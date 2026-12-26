@@ -10,10 +10,10 @@ command -v "$CXX" >/dev/null 2>&1 || CXX=clang++
 mkdir -p build
 cat compiler/cordon.cor runtime/tensor.cor runtime/lm.cor > build/cordon_full.cor
 echo "== stage 0: bootstrap seed =="
-"$CXX" -std=c++20 -O1 -o build/seed bootstrap/seed.cpp
+"$CXX" -std=c++20 -O2 -o build/seed bootstrap/seed.cpp
 echo "== stage 1: seed compiles the Cordon compiler =="
 ./build/seed build/cordon_full.cor build/stage1.cpp
-"$CXX" -std=c++20 -O1 -o build/cordon-stage1 build/stage1.cpp
+"$CXX" -std=c++20 -O2 -o build/cordon-stage1 build/stage1.cpp
 echo "== stage 2: the Cordon compiler compiles itself =="
 ./build/cordon-stage1 build build/cordon_full.cor -o build/cordon-stage2
 echo "== stage 3: and again =="

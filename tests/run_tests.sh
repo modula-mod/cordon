@@ -14,7 +14,7 @@ ok "bootstrap build + fixpoint (stage2 == stage3)"
 CORDON=./build/cordon
 
 # positive checks
-for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor examples/tensor_kernel.cor examples/lm_train.cor; do
+for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor examples/tensor_kernel.cor examples/lm_train.cor examples/lm_tied.cor; do
     "$CORDON" check "$f" > /dev/null || { echo "FAIL - check $f"; exit 1; }
     ok "check $f"
 done
@@ -121,6 +121,28 @@ ok "Phase F: regression promotion blocked even with approval"
 "$GOV" rollback --registry "$REG" --approve-by Andrei > /dev/null || { echo "FAIL - rollback"; exit 1; }
 grep -q "entry base .* promoted" "$REG" || { echo "FAIL - rollback did not restore base"; cat "$REG"; exit 1; }
 ok "Phase F: rollback restores the previous promoted checkpoint"
+
+# Compression & efficiency (v1.1): binary checkpoints, int8 storage, tied embeddings
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o /tmp/cordon-govern > /dev/null || { echo "FAIL - govern build (compression)"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cmp_text.cmodel > /dev/null 2>&1 || { echo "FAIL - cmp text train"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cmp_bin.cmodel --binary 1 > /dev/null 2>&1 || { echo "FAIL - cmp binary train"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cmp_i8.cmodel --compress int8 > /dev/null 2>&1 || { echo "FAIL - cmp int8 train"; exit 1; }
+S_TEXT=$(stat -c %s /tmp/cmp_text.cmodel)
+S_BIN=$(stat -c %s /tmp/cmp_bin.cmodel)
+S_I8=$(stat -c %s /tmp/cmp_i8.cmodel)
+[ "$S_BIN" -lt "$S_TEXT" ] || { echo "FAIL - binary checkpoint not smaller: $S_BIN vs $S_TEXT"; exit 1; }
+[ "$S_I8" -lt $((S_BIN / 10)) ] || { echo "FAIL - int8 checkpoint not >10x smaller than binary: $S_I8 vs $S_BIN"; exit 1; }
+E_TEXT=$(/tmp/cordon-govern evaluate --ckpt /tmp/cmp_text.cmodel --data tests/corpus.txt | awk '{print $2}')
+E_BIN=$(/tmp/cordon-govern evaluate --ckpt /tmp/cmp_bin.cmodel --data tests/corpus.txt | awk '{print $2}')
+E_I8=$(/tmp/cordon-govern evaluate --ckpt /tmp/cmp_i8.cmodel --data tests/corpus.txt | awk '{print $2}')
+[ "$E_TEXT" = "$E_BIN" ] || { echo "FAIL - binary checkpoint is not lossless: $E_TEXT vs $E_BIN"; exit 1; }
+ok "binary .cmodel v2: $S_TEXT -> $S_BIN bytes, bit-identical heldout ($E_BIN)"
+awk -v a="$E_TEXT" -v b="$E_I8" 'BEGIN { d = b - a; if (d < 0) d = -d; exit !(d < 0.05) }' || { echo "FAIL - int8 heldout drift too large: $E_TEXT vs $E_I8"; exit 1; }
+ok "int8 checkpoint: $S_I8 bytes (params at 1 byte/value), heldout drift $E_TEXT -> $E_I8"
+"$CORDON" train examples/lm_tied.cor --data tests/corpus.txt --steps 60 --out /tmp/cmp_tied.cmodel > /tmp/cmp_tied.log 2>&1 || { echo "FAIL - tied training"; cat /tmp/cmp_tied.log; exit 1; }
+grep -q "params 28 tensors" /tmp/cmp_tied.log || { echo "FAIL - tied model should have 28 tensors (no wout/bout)"; cat /tmp/cmp_tied.log; exit 1; }
+if grep -q "param wout" /tmp/cmp_tied.cmodel; then echo "FAIL - tied checkpoint contains wout"; exit 1; fi
+ok "tied embeddings: 28 tensors / 35,968 params (vs 30 / 46,528), trains and saves"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

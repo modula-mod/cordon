@@ -27,7 +27,7 @@ pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`)
 
 ```sh
 sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
-./build/cordon version    # cordon 1.0.0 (self-hosted - written in Cordon)
+./build/cordon version    # cordon 1.1.0 (self-hosted - written in Cordon)
 ./build/cordon check examples/tiny_lm.cor
 ./build/cordon run examples/hello.cor
 ./build/cordon run examples/numeric_kernel.cor
@@ -63,8 +63,11 @@ Requires only a C++20 compiler (g++ or clang++).
   promotion blocked without a named human approver, regressions
   blocked even with one, rollback built in. The engine cannot approve
   its own release.
-- **Toolchain 1.0.0** — all six phases carry acceptance evidence;
-  conformance suite 25/25 from a clean build.
+- **Toolchain 1.1.0** — all six phases carry acceptance evidence;
+  conformance suite 29/29 from a clean build. Compression pass:
+  binary .cmodel v2 (2.5× smaller, lossless), int8 checkpoint storage
+  (57× smaller, held-out drift +0.0016), tied embeddings (−22.7%
+  parameters), -O2 codegen.
 
 Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md) ·

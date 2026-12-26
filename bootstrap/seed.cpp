@@ -549,6 +549,10 @@ static string cordon_join(const vector<string>& parts, const string& sep) {
 static long long cordon_abs(long long v) { return llabs(v); }
 static double cordon_abs(double v) { return fabs(v); }
 static long long cordon_now_ms() { return (long long)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count(); }
+static long long cordon_f64_bits(double v) { long long b; memcpy(&b, &v, 8); return b; }
+static double cordon_bits_f64(long long b) { double v; memcpy(&v, &b, 8); return v; }
+static long long cordon_f64_byte(double v, long long k) { unsigned char b[8]; memcpy(b, &v, 8); return (long long)b[k & 7]; }
+static double cordon_bytes_f64(long long a, long long b, long long c, long long d, long long e, long long f, long long g, long long h) { unsigned char bs[8] = {(unsigned char)a, (unsigned char)b, (unsigned char)c, (unsigned char)d, (unsigned char)e, (unsigned char)f, (unsigned char)g, (unsigned char)h}; double v; memcpy(&v, bs, 8); return v; }
 )CPP";
 
 struct Codegen {
@@ -654,7 +658,8 @@ struct Codegen {
                 if (n == "tensor" || n == "matmul" || n == "relu") fail("seed: tensor builtins are not in Cordon-S", e.line, e.col);
                 if (n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64") return "string";
                 if (n == "args") return "Array<string>";
-                if (n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc") return "i64";
+                if (n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc" || n == "f64_bits" || n == "f64_byte") return "i64";
+                if (n == "bits_f64" || n == "bytes_f64") return "f64";
                 if (n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "tmean" || n == "tsum") return "f64";
                 if (n == "abs") return typeOf(e.children[1]);
                 if (n == "write_file") return "bool";
@@ -768,6 +773,10 @@ struct Codegen {
         if (n == "pow") return "std::pow((double)(" + arg(0) + "), (double)(" + arg(1) + "))";
         if (n == "now_ms") return "cordon_now_ms()";
         if (n == "ftrunc") return "((long long)(" + arg(0) + "))";
+        if (n == "f64_bits") return "cordon_f64_bits(" + arg(0) + ")";
+        if (n == "bits_f64") return "cordon_bits_f64(" + arg(0) + ")";
+        if (n == "f64_byte") return "cordon_f64_byte(" + arg(0) + ", " + arg(1) + ")";
+        if (n == "bytes_f64") return "cordon_bytes_f64(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ", " + arg(4) + ", " + arg(5) + ", " + arg(6) + ", " + arg(7) + ")";
         if (n == "ln") return "std::log((double)(" + arg(0) + "))";
         if (n == "cos") return "std::cos((double)(" + arg(0) + "))";
         if (n == "sin") return "std::sin((double)(" + arg(0) + "))";

@@ -200,6 +200,7 @@ struct LM {
     width: i64;
     heads: i64;
     seq: i64;
+    tied: i64;
     params: Array<i64>;
     names: Array<string>;
     tok: Tok;
@@ -248,8 +249,8 @@ fn shape1d(n: i64) -> Array<i64> {
     return s;
 }
 
-fn lm_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok) -> LM {
-    var lm: LM = LM { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, params: [], names: [], tok: tok };
+fn lm_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, tied: i64) -> LM {
+    var lm: LM = LM { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, tied: tied, params: [], names: [], tok: tok };
     let d: i64 = width;
     let xavier: f64 = 1.0 / sqrt(d * 1.0);
     lm_add_param(lm, "emb", shape2d(vocab, d), 0.05, 0);
@@ -273,8 +274,10 @@ fn lm_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok) 
     }
     lm_add_param(lm, "lnfg", shape1d(d), 0.0, 2);
     lm_add_param(lm, "lnfb", shape1d(d), 0.0, 1);
-    lm_add_param(lm, "wout", shape2d(d, vocab), xavier, 0);
-    lm_add_param(lm, "bout", shape1d(vocab), 0.0, 1);
+    if tied == 0 {
+        lm_add_param(lm, "wout", shape2d(d, vocab), xavier, 0);
+        lm_add_param(lm, "bout", shape1d(vocab), 0.0, 1);
+    }
     return lm;
 }
 
@@ -371,6 +374,11 @@ fn lm_forward(lm: LM, ids: Array<i64>) -> i64 {
         li = li + 1;
     }
     let xf: i64 = lm_ln(lm, x, "lnfg", "lnfb");
+    if lm.tied == 1 {
+        // Tied embeddings: the output head reuses the embedding matrix
+        // (transposed) — no separate wout/bout parameters at all.
+        return matmul(xf, ttranspose(lm_get(lm, "emb")));
+    }
     return tadd(matmul(xf, lm_get(lm, "wout")), lm_get(lm, "bout"));
 }
 
@@ -434,7 +442,7 @@ fn lm_eval_windows(lm: LM, ids: Array<i64>, windows: i64) -> f64 {
 fn lm_save(lm: LM, path: string, step: i64, opt: AdamW) {
     var lines: Array<string> = [];
     push(lines, "CORDON-CMODEL 1");
-    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq));
+    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + " tied=" + str_i64(lm.tied));
     push(lines, "step " + str_i64(step));
     push(lines, "rng " + str_i64(trng_state()));
     var m: i64 = 0;
@@ -506,7 +514,7 @@ fn lm_load(path: string) -> LMLoad {
     var seq: i64 = 0;
     var step: i64 = 0;
     var tok: Tok = Tok { ma: [], mb: [] };
-    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, params: [], names: [], tok: tok };
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: tok };
     var mm: Array<Array<f64>> = [];
     var vv: Array<Array<f64>> = [];
     var li: i64 = 1;
@@ -520,6 +528,7 @@ fn lm_load(path: string) -> LMLoad {
                 width = cfg_val(line, "width");
                 heads = cfg_val(line, "heads");
                 seq = cfg_val(line, "seq");
+                lm.tied = cfg_val(line, "tied");
             }
             if words[0] == "step" {
                 step = to_i64(words[1]);
@@ -681,7 +690,7 @@ fn lm_generate(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
 
 // Used by Phase F governance: load a checkpoint and score it on a corpus.
 fn lm_eval_ckpt(ckpt_path: string, data_path: string) -> f64 {
-    let loaded: LMLoad = lm_load(ckpt_path);
+    let loaded: LMLoad = lm_load_any(ckpt_path);
     let corpus: string = read_file(data_path);
     let ids: Array<i64> = tok_encode(loaded.lm.tok, corpus);
     return lm_eval_windows(loaded.lm, ids, 8);
@@ -697,3 +706,276 @@ fn flag_val(a: Array<string>, name: string) -> string {
     return "";
 }
 
+
+// ---------------- binary checkpoints (.cmodel v2) ----------------
+// Same information as v1, but the payload is raw bytes instead of
+// decimal text: f64 mode stores 8 bytes per value (vs ~20 in text);
+// i8 mode stores one byte per value plus a per-tensor scale (the
+// Phase E quantiser) — roughly 20x smaller than v1 text, at bounded
+// quantisation error. i8 checkpoints are for storage and inference;
+// they do not carry optimizer state (resume from them is approximate
+// by design and documented as such). v1 text stays fully readable.
+
+fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
+    if mode == 0 {
+        lm_save(lm, path, step, opt);
+        return;
+    }
+    // per-tensor scales first (i8 mode), so the header can carry them
+    var scales: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(lm.params) {
+        if mode == 2 {
+            let q: Quant = tquant_int8(lm.params[i]);
+            push(scales, q.scale);
+        } else {
+            push(scales, 0.0);
+        }
+        i = i + 1;
+    }
+    var lines: Array<string> = [];
+    push(lines, "CORDON-CMODEL-BIN 2");
+    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + " tied=" + str_i64(lm.tied));
+    push(lines, "step " + str_i64(step));
+    push(lines, "rng " + str_i64(trng_state()));
+    var m: i64 = 0;
+    while m < len(lm.tok.ma) {
+        push(lines, "merge " + str_i64(lm.tok.ma[m]) + " " + str_i64(lm.tok.mb[m]));
+        m = m + 1;
+    }
+    var p: i64 = 0;
+    while p < len(lm.params) {
+        let h: i64 = lm.params[p];
+        var mode_s: string = "f64";
+        if mode == 2 {
+            mode_s = "i8";
+        }
+        push(lines, "param " + lm.names[p] + " " + str_i64(len(TAPE[h].shape)) + " " + join_i64(TAPE[h].shape) + " " + mode_s + " " + str_f64(scales[p]));
+        p = p + 1;
+    }
+    var with_adam: bool = false;
+    if mode == 1 && len(opt.m) == len(lm.params) {
+        with_adam = true;
+        var j: i64 = 0;
+        while j < len(lm.params) {
+            push(lines, "adam_m " + str_i64(j));
+            push(lines, "adam_v " + str_i64(j));
+            j = j + 1;
+        }
+    }
+    push(lines, "data");
+    var parts: Array<string> = [];
+    var p2: i64 = 0;
+    while p2 < len(lm.params) {
+        let data: Array<f64> = TAPE[lm.params[p2]].data;
+        var k: i64 = 0;
+        if mode == 2 {
+            let qq: Quant = tquant_int8(lm.params[p2]);
+            while k < len(qq.data) {
+                push(parts, chr(ftrunc(qq.data[k]) + 127));
+                k = k + 1;
+            }
+        } else {
+            while k < len(data) {
+                var b: i64 = 0;
+                while b < 8 {
+                    push(parts, chr(f64_byte(data[k], b)));
+                    b = b + 1;
+                }
+                k = k + 1;
+            }
+        }
+        p2 = p2 + 1;
+    }
+    if with_adam {
+        var a2: i64 = 0;
+        while a2 < len(lm.params) {
+            var src: Array<f64> = opt.m[a2];
+            var k2: i64 = 0;
+            while k2 < len(src) {
+                var b2: i64 = 0;
+                while b2 < 8 {
+                    push(parts, chr(f64_byte(src[k2], b2)));
+                    b2 = b2 + 1;
+                }
+                k2 = k2 + 1;
+            }
+            src = opt.v[a2];
+            var k3: i64 = 0;
+            while k3 < len(src) {
+                var b3: i64 = 0;
+                while b3 < 8 {
+                    push(parts, chr(f64_byte(src[k3], b3)));
+                    b3 = b3 + 1;
+                }
+                k3 = k3 + 1;
+            }
+            a2 = a2 + 1;
+        }
+    }
+    let ok: bool = write_file(path, join(lines, "\n") + "\n" + join(parts, ""));
+    if !ok {
+        eprint("lm: cannot write checkpoint " + path);
+        exit(1);
+    }
+}
+
+fn lm_load_bin(path: string) -> LMLoad {
+    let content: string = read_file(path);
+    // locate the "data" line; payload starts right after its newline
+    var payload_start: i64 = 0 - 1;
+    var pos: i64 = 0;
+    var line_start: i64 = 0;
+    while pos < len(content) && payload_start < 0 {
+        if ord_at(content, pos) == 10 {
+            let line: string = substring(content, line_start, pos - line_start);
+            if line == "data" {
+                payload_start = pos + 1;
+            }
+            line_start = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if payload_start < 0 {
+        eprint("lm: corrupt binary checkpoint (no data section) in " + path);
+        exit(1);
+    }
+    let header: string = substring(content, 0, payload_start);
+    let lines: Array<string> = str_split(header, 10);
+    var tok: Tok = Tok { ma: [], mb: [] };
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: tok };
+    var step: i64 = 0;
+    var p_modes: Array<string> = [];
+    var p_scales: Array<f64> = [];
+    var adam_idx: Array<i64> = [];
+    var adam_kind: Array<string> = [];
+    var li: i64 = 1;
+    while li < len(lines) {
+        let line: string = lines[li];
+        let words: Array<string> = str_words(line);
+        if len(words) > 0 {
+            if words[0] == "config" {
+                lm.vocab = cfg_val(line, "vocab");
+                lm.layers = cfg_val(line, "layers");
+                lm.width = cfg_val(line, "width");
+                lm.heads = cfg_val(line, "heads");
+                lm.seq = cfg_val(line, "seq");
+                lm.tied = cfg_val(line, "tied");
+            }
+            if words[0] == "step" {
+                step = to_i64(words[1]);
+            }
+            if words[0] == "rng" {
+                trng_set(to_i64(words[1]));
+            }
+            if words[0] == "merge" {
+                push(tok.ma, to_i64(words[1]));
+                push(tok.mb, to_i64(words[2]));
+            }
+            if words[0] == "param" {
+                let rank: i64 = to_i64(words[2]);
+                var pshape: Array<i64> = [];
+                var w: i64 = 0;
+                while w < rank {
+                    push(pshape, to_i64(words[3 + w]));
+                    w = w + 1;
+                }
+                push(p_modes, words[3 + rank]);
+                push(p_scales, to_f64(words[4 + rank]));
+                // values are read from the payload in order, below;
+                // park the shape in a placeholder param for now
+                push(lm.names, words[1]);
+                var marker: Array<f64> = [];
+                push(marker, rank);
+                var dw: i64 = 0;
+                while dw < rank {
+                    push(marker, pshape[dw] * 1.0);
+                    dw = dw + 1;
+                }
+                let mh: i64 = t_from(marker, shape1d(len(marker)), false);
+                push(lm.params, mh);
+            }
+            if words[0] == "adam_m" || words[0] == "adam_v" {
+                push(adam_idx, to_i64(words[1]));
+                push(adam_kind, words[0]);
+            }
+        }
+        li = li + 1;
+    }
+    lm.tok = tok;
+    // read payloads in order, replacing the placeholder params
+    var cur: i64 = payload_start;
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let marker: Array<f64> = tdata_flat(lm.params[pi]);
+        let rank: i64 = ftrunc(marker[0]);
+        var pshape: Array<i64> = [];
+        var n: i64 = 1;
+        var dw2: i64 = 0;
+        while dw2 < rank {
+            let dim: i64 = ftrunc(marker[1 + dw2]);
+            push(pshape, dim);
+            n = n * dim;
+            dw2 = dw2 + 1;
+        }
+        var vals: Array<f64> = [];
+        var k: i64 = 0;
+        if p_modes[pi] == "i8" {
+            while k < n {
+                let byte: i64 = ord_at(content, cur);
+                cur = cur + 1;
+                push(vals, (byte - 127) * 1.0 * p_scales[pi]);
+                k = k + 1;
+            }
+        } else {
+            while k < n {
+                let v: f64 = bytes_f64(ord_at(content, cur), ord_at(content, cur + 1), ord_at(content, cur + 2), ord_at(content, cur + 3), ord_at(content, cur + 4), ord_at(content, cur + 5), ord_at(content, cur + 6), ord_at(content, cur + 7));
+                cur = cur + 8;
+                push(vals, v);
+                k = k + 1;
+            }
+        }
+        lm.params[pi] = tparam(vals, pshape);
+        pi = pi + 1;
+    }
+    var mm: Array<Array<f64>> = [];
+    var vv: Array<Array<f64>> = [];
+    var ai: i64 = 0;
+    while ai < len(adam_idx) {
+        let pidx: i64 = adam_idx[ai];
+        let n2: i64 = len(TAPE[lm.params[pidx]].data);
+        var vals2: Array<f64> = [];
+        var k2: i64 = 0;
+        while k2 < n2 {
+            let v2: f64 = bytes_f64(ord_at(content, cur), ord_at(content, cur + 1), ord_at(content, cur + 2), ord_at(content, cur + 3), ord_at(content, cur + 4), ord_at(content, cur + 5), ord_at(content, cur + 6), ord_at(content, cur + 7));
+            cur = cur + 8;
+            push(vals2, v2);
+            k2 = k2 + 1;
+        }
+        if adam_kind[ai] == "adam_m" {
+            while len(mm) <= pidx {
+                var e1: Array<f64> = [];
+                push(mm, e1);
+            }
+            mm[pidx] = vals2;
+        } else {
+            while len(vv) <= pidx {
+                var e2: Array<f64> = [];
+                push(vv, e2);
+            }
+            vv[pidx] = vals2;
+        }
+        ai = ai + 1;
+    }
+    let out: LMLoad = LMLoad { lm: lm, step: step, m: mm, v: vv };
+    return out;
+}
+
+fn lm_load_any(path: string) -> LMLoad {
+    let content: string = read_file(path);
+    let lines: Array<string> = str_split(content, 10);
+    if len(lines) > 0 && lines[0] == "CORDON-CMODEL-BIN 2" {
+        return lm_load_bin(path);
+    }
+    return lm_load(path);
+}

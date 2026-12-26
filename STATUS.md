@@ -33,6 +33,25 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Compression & efficiency pass — v1.1 (2026-12-26)
+
+Measured on the 46,528-parameter model (same seed, same 120 steps):
+
+- **Binary .cmodel v2** — raw-byte payloads: 2,782,635 → **1,119,065
+  bytes** (2.5×), bit-identical held-out loss on load (lossless).
+- **Int8 checkpoint storage** (`--compress int8`) — **48,831 bytes**
+  (57× smaller than text, 23× than binary f64); held-out drift
+  +0.0016 (3.9378 → 3.9393). Carries no optimizer state: for storage
+  and inference, resume from it is approximate — documented, not hidden.
+- **Tied embeddings** (`tied: 1` in the model declaration) — the output
+  head reuses the embedding matrix: 35,968 params instead of 46,528
+  (−22.7%) and no wout/bout tensors; held-out 4.11 vs 3.94 at 120 steps
+  on the tiny corpus (fewer parameters, slightly less capacity — the
+  trade-off is reported, not spun).
+- **-O2 codegen** for build/run (was -O1).
+- Language grew `f64_byte` / `bytes_f64` / `f64_bits` / `bits_f64`
+  builtins to make binary formats possible. Suite **29/29**.
+
 ## Implemented and verified — Phases D, E, F in Cordon (2026-12-26) — v1.0
 
 - **Phase D (tiny LLM)** — `runtime/lm.cor`: BPE tokenizer (roundtrip

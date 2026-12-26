@@ -861,7 +861,7 @@ struct Env {
 
 fn is_builtin(n: string) -> bool {
     return n == "print" || n == "len" || n == "abs" || n == "sqrt"
-        || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "now_ms" || n == "ftrunc"
+        || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "now_ms" || n == "ftrunc" || n == "f64_bits" || n == "bits_f64" || n == "f64_byte" || n == "bytes_f64"
         || n == "tensor" || n == "matmul" || n == "relu" || n == "tsum"
         || n == "tmean" || n == "shape" || n == "tdata" || n == "titem" || n == "read_file"
         || n == "write_file" || n == "args" || n == "exit" || n == "system"
@@ -1274,6 +1274,18 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "ftrunc" {
                     return "i64";
                 }
+                if callee.text == "f64_bits" {
+                    return "i64";
+                }
+                if callee.text == "bits_f64" {
+                    return "f64";
+                }
+                if callee.text == "f64_byte" {
+                    return "i64";
+                }
+                if callee.text == "bytes_f64" {
+                    return "f64";
+                }
                 return "";
             }
             if !in_ai {
@@ -1374,6 +1386,10 @@ fn prelude_lines() -> Array<string> {
     push(lines, "static long long cordon_abs(long long v) { return llabs(v); }");
     push(lines, "static double cordon_abs(double v) { return fabs(v); }");
     push(lines, "static long long cordon_now_ms() { return (long long)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count(); }");
+    push(lines, "static long long cordon_f64_bits(double v) { long long b; memcpy(&b, &v, 8); return b; }");
+    push(lines, "static double cordon_bits_f64(long long b) { double v; memcpy(&v, &b, 8); return v; }");
+    push(lines, "static long long cordon_f64_byte(double v, long long k) { unsigned char b[8]; memcpy(b, &v, 8); return (long long)b[k & 7]; }");
+    push(lines, "static double cordon_bytes_f64(long long a, long long b, long long c, long long d, long long e, long long f, long long g, long long h) { unsigned char bs[8] = {(unsigned char)a, (unsigned char)b, (unsigned char)c, (unsigned char)d, (unsigned char)e, (unsigned char)f, (unsigned char)g, (unsigned char)h}; double v; memcpy(&v, bs, 8); return v; }");
     return lines;
 }
 
@@ -1570,8 +1586,17 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "args" {
                 return "Array<string>";
             }
-            if n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc" {
+            if n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc" || n == "f64_bits" {
                 return "i64";
+            }
+            if n == "bits_f64" {
+                return "f64";
+            }
+            if n == "f64_byte" {
+                return "i64";
+            }
+            if n == "bytes_f64" {
+                return "f64";
             }
             if n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" {
                 return "f64";
@@ -1802,6 +1827,18 @@ fn gen_call(cg: Cg, e: Node) -> string {
     }
     if n == "ftrunc" {
         return "((long long)(" + args[0] + "))";
+    }
+    if n == "f64_bits" {
+        return "cordon_f64_bits(" + args[0] + ")";
+    }
+    if n == "bits_f64" {
+        return "cordon_bits_f64(" + args[0] + ")";
+    }
+    if n == "f64_byte" {
+        return "cordon_f64_byte(" + args[0] + ", " + args[1] + ")";
+    }
+    if n == "bytes_f64" {
+        return "cordon_bytes_f64(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ", " + args[4] + ", " + args[5] + ", " + args[6] + ", " + args[7] + ")";
     }
     if n == "abs" {
         return "cordon_abs(" + args[0] + ")";
@@ -2138,7 +2175,7 @@ fn do_build(files: Array<string>, out_path: string) {
     if !ok {
         fail_at(1, 1, "cannot write " + cpp_path);
     }
-    let rc: i64 = system("g++ -std=c++20 -O1 -o " + out_path + " " + cpp_path);
+    let rc: i64 = system("g++ -std=c++20 -O2 -o " + out_path + " " + cpp_path);
     if rc != 0 {
         fail_at(1, 1, "C++ build failed for " + join(files, " + "));
     }
@@ -2152,7 +2189,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.0.0 (self-hosted - written in Cordon; Phases A-F complete)");
+        print("cordon 1.1.0 (self-hosted - written in Cordon; Phases A-F + compression/efficiency)");
         return;
     }
     if cmd == "train" {
@@ -2291,12 +2328,12 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         seed = to_i64(seed_flag);
     }
     let t0: i64 = now_ms();
-    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
     var start_step: i64 = 0;
     var opt: AdamW = adamw_new(lm.params, lr, 0.0);
     var ids: Array<i64> = [];
     if resume_path != "" {
-        let loaded: LMLoad = lm_load(resume_path);
+        let loaded: LMLoad = lm_load_any(resume_path);
         lm = loaded.lm;
         start_step = loaded.step;
         ids = tok_encode(lm.tok, corpus);
@@ -2315,7 +2352,8 @@ fn lm_run_train(prog: Node, a: Array<string>) {
             eprint("train: tokenizer roundtrip FAILED");
             exit(1);
         }
-        lm = lm_init(tok_vocab(tok), layers, width, heads, seq, tok);
+        let tied: i64 = decl_prop_i(model_decl, "tied", 0);
+        lm = lm_init(tok_vocab(tok), layers, width, heads, seq, tok, tied);
         opt = adamw_new(lm.params, lr, 0.0);
         print("tokenizer: vocab " + str_i64(lm.vocab) + " (" + str_i64(len(tok.ma)) + " BPE merges), corpus " + str_i64(len(corpus)) + " bytes -> " + str_i64(len(ids)) + " tokens, roundtrip OK");
     }
@@ -2362,7 +2400,14 @@ fn lm_run_train(prog: Node, a: Array<string>) {
             print("step " + str_i64(start_step + step) + " train " + str_f64(loss_val) + " heldout " + str_f64(heldout));
         }
     }
-    lm_save(lm, out, start_step + steps, opt);
+    var save_mode: i64 = 0;
+    if flag_val(a, "--compress") == "int8" {
+        save_mode = 2;
+    }
+    if flag_val(a, "--binary") == "1" {
+        save_mode = 1;
+    }
+    lm_save2(lm, out, start_step + steps, opt, save_mode);
     print("saved " + out + " (step " + str_i64(start_step + steps) + ", " + str_i64(now_ms() - t0) + " ms)");
     let gen_flag: string = flag_val(a, "--gen");
     if gen_flag != "" {
