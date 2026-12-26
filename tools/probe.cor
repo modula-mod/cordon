@@ -1,0 +1,301 @@
+// probe.cor — builds the factual-retention probe for the CBC
+// three-arm experiment (docs/CBC.md). Retention is the battery's
+// claim, so the probe is derived from the training corpus itself:
+//   kept    = corpus lines the battery KEPT (factual subset)
+//   dropped = corpus lines the battery DROPPED (factual subset)
+// Each arm's checkpoint is scored on both files with `cordon gate`;
+// the battery arm should retain kept lines nearly like the full arm
+// while the random arm should not — and all arms should be equally
+// unfamiliar with dropped lines they never saw.
+//
+//   probe --lib <library> --battery <battery> --kept <out> --dropped <out> --n 200
+
+fn pb_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        var b: i64 = h[i];
+        var d: i64 = 0;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        if b >= 97 && b <= 102 { d = b - 87; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+fn pb_has(keys: Array<string>, used: Array<i64>, cap: i64, key: string) -> i64 {
+    var idx: i64 = pb_slot(key, cap);
+    while used[idx] == 1 {
+        if keys[idx] == key { return 1; }
+        idx = (idx + 1) % cap;
+    }
+    return 0;
+}
+
+fn pb_add(var keys: Array<string>, var used: Array<i64>, cap: i64, key: string) {
+    var idx: i64 = pb_slot(key, cap);
+    while used[idx] == 1 {
+        if keys[idx] == key { return; }
+        idx = (idx + 1) % cap;
+    }
+    used[idx] = 1;
+    keys[idx] = key;
+}
+
+fn pb_lines(text: string) -> Array<string> {
+    var raw: Array<string> = str_split(text, 10);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(raw) {
+        var s: string = raw[i];
+        if len(s) > 0 && s[len(s) - 1] == 13 { s = substring(s, 0, len(s) - 1); }
+        push(out, s);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pb_factual(s: string) -> i64 {
+    if len(s) < 40 { return 0; }
+    var i: i64 = 0;
+    var digit: i64 = 0;
+    while i < len(s) {
+        if s[i] >= 48 && s[i] <= 57 { digit = 1; }
+        i = i + 1;
+    }
+    return digit;
+}
+
+fn pb_sample(pool: Array<string>, n: i64) -> Array<string> {
+    var out: Array<string> = [];
+    if len(pool) == 0 { return out; }
+    var stride: i64 = len(pool) / n;
+    if stride < 1 { stride = 1; }
+    var i: i64 = 0;
+    while i < len(pool) && len(out) < n {
+        push(out, pool[i]);
+        i = i + stride;
+    }
+    return out;
+}
+
+fn pb_arg(a: Array<string>, flag: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn pb_atoi(s: string) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn pb_words(s: string) -> Array<string> {
+    var raw: Array<string> = str_split(s, 32);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(raw) {
+        if len(raw[i]) > 0 { push(out, raw[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pb_has_digit(w: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(w) {
+        if w[i] >= 48 && w[i] <= 57 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// exposure: how many of the probe's lines actually appear in an
+// arm's training corpus. Measured, never assumed (Andrei's
+// correction: arm A saw the dropped lines; arm B saw some).
+fn pb_exposure(probe_path: string, corpus_path: string) {
+    let corpus: Array<string> = pb_lines(read_file(corpus_path));
+    let probe: Array<string> = pb_lines(read_file(probe_path));
+    let CAP: i64 = 4194304;
+    var keys: Array<string> = [];
+    var used: Array<i64> = [];
+    var i: i64 = 0;
+    while i < CAP { push(keys, ""); push(used, 0); i = i + 1; }
+    i = 0;
+    while i < len(corpus) {
+        if len(corpus[i]) > 0 { pb_add(keys, used, CAP, corpus[i]); }
+        i = i + 1;
+    }
+    var hit: i64 = 0;
+    var tot: i64 = 0;
+    i = 0;
+    while i < len(probe) {
+        if len(probe[i]) > 0 {
+            tot = tot + 1;
+            if pb_has(keys, used, CAP, probe[i]) == 1 { hit = hit + 1; }
+        }
+        i = i + 1;
+    }
+    print("EXPOSURE probe=" + probe_path + " corpus=" + corpus_path
+        + " present=" + str_i64(hit) + " of " + str_i64(tot));
+}
+
+// paraphrase: held-out questions in a template that appears in NO
+// training corpus. Each item states a probe fact's context with the
+// number blanked, then gives the answer: the TRUE file carries the
+// fact's real number, the FALSE file the same item with one digit
+// changed. An arm that understands the fact scores the true file
+// lower; an arm that only memorised wording gains nothing, because
+// this wording was never trained on.
+fn pb_paraphrase(in_path: string, true_path: string, false_path: string, maxn: i64) {
+    let lines: Array<string> = pb_lines(read_file(in_path));
+    var trues: Array<string> = [];
+    var falses: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(lines) && len(trues) < maxn {
+        let w: Array<string> = pb_words(lines[i]);
+        var di: i64 = 0 - 1;
+        var j: i64 = 0;
+        while j < len(w) {
+            if di < 0 && pb_has_digit(w[j]) == 1 { di = j; }
+            j = j + 1;
+        }
+        if di >= 3 {
+            var numtok: string = w[di];
+            // strip trailing punctuation from the number token
+            var stripping: i64 = 1;
+            while len(numtok) > 0 && stripping == 1 {
+                let lb: i64 = numtok[len(numtok) - 1];
+                if lb == 46 || lb == 44 || lb == 59 || lb == 58 || lb == 33 || lb == 63 {
+                    numtok = substring(numtok, 0, len(numtok) - 1);
+                } else {
+                    stripping = 0;
+                }
+            }
+            // quality filter: at least two digits (not a stray page
+            // marker) and a capitalised name among the preceding
+            // words — the number should belong to a statement about
+            // something, not float free.
+            var ndig: i64 = 0;
+            var colon: i64 = 0;
+            var cj2: i64 = 0;
+            while cj2 < len(numtok) {
+                if numtok[cj2] >= 48 && numtok[cj2] <= 57 { ndig = ndig + 1; }
+                if numtok[cj2] == 58 { colon = 1; }
+                cj2 = cj2 + 1;
+            }
+            if colon == 1 { ndig = 0; }
+            // reject citation scaffolding ("Chapter 12", "page 44")
+            if di >= 1 {
+                let pw: string = w[di - 1];
+                if pw == "Chapter" || pw == "chapter" || pw == "page" || pw == "Page" || pw == "verse" || pw == "ver." {
+                    ndig = 0;
+                }
+            }
+            var hasname: i64 = 0;
+            var nj: i64 = 1;
+            while nj < di {
+                if len(w[nj]) > 0 && w[nj][0] >= 65 && w[nj][0] <= 90 { hasname = 1; }
+                nj = nj + 1;
+            }
+            if len(numtok) > 0 && ndig >= 2 && hasname == 1 {
+                // perturb: first digit +3 mod 10, format preserved
+                var chars: Array<string> = [];
+                var done: i64 = 0;
+                var cj: i64 = 0;
+                while cj < len(numtok) {
+                    let b: i64 = numtok[cj];
+                    if done == 0 && b >= 48 && b <= 57 {
+                        push(chars, chr(48 + ((b - 48 + 3) % 10)));
+                        done = 1;
+                    } else {
+                        push(chars, chr(b));
+                    }
+                    cj = cj + 1;
+                }
+                let falsenum: string = join(chars, "");
+                var before: Array<string> = [];
+                var bj: i64 = di - 6;
+                if bj < 0 { bj = 0; }
+                while bj < di { push(before, w[bj]); bj = bj + 1; }
+                var after: Array<string> = [];
+                var aj: i64 = di + 1;
+                while aj < len(w) && aj <= di + 2 { push(after, w[aj]); aj = aj + 1; }
+                let item: string = "Fill in the missing number: " + join(before, " ")
+                    + " ___ " + join(after, " ") + ". The missing number is ";
+                push(trues, item + numtok);
+                push(falses, item + falsenum);
+            }
+        }
+        i = i + 1;
+    }
+    write_file(true_path, join(trues, "\n") + "\n");
+    write_file(false_path, join(falses, "\n") + "\n");
+    print("PARAPHRASE items: " + str_i64(len(trues)) + " from " + in_path);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) > 0 && a[0] == "exposure" {
+        pb_exposure(pb_arg(a, "--probe"), pb_arg(a, "--corpus"));
+        return;
+    }
+    if len(a) > 0 && a[0] == "paraphrase" {
+        var mx: i64 = pb_atoi(pb_arg(a, "--max"));
+        if mx <= 0 { mx = 100; }
+        pb_paraphrase(pb_arg(a, "--in"), pb_arg(a, "--true"), pb_arg(a, "--false"), mx);
+        return;
+    }
+    let lib: Array<string> = pb_lines(read_file(pb_arg(a, "--lib")));
+    let bat: Array<string> = pb_lines(read_file(pb_arg(a, "--battery")));
+    var n: i64 = pb_atoi(pb_arg(a, "--n"));
+    if n <= 0 { n = 200; }
+    let CAP: i64 = 4194304;
+    var keys: Array<string> = [];
+    var used: Array<i64> = [];
+    var i: i64 = 0;
+    while i < CAP { push(keys, ""); push(used, 0); i = i + 1; }
+    i = 0;
+    while i < len(bat) {
+        if len(bat[i]) > 0 { pb_add(keys, used, CAP, bat[i]); }
+        i = i + 1;
+    }
+    var kept_pool: Array<string> = [];
+    var drop_pool: Array<string> = [];
+    i = 0;
+    while i < len(lib) {
+        let ln: string = lib[i];
+        if pb_factual(ln) == 1 {
+            if pb_has(keys, used, CAP, ln) == 1 {
+                push(kept_pool, ln);
+            } else {
+                push(drop_pool, ln);
+            }
+        }
+        i = i + 1;
+    }
+    let kept: Array<string> = pb_sample(kept_pool, n);
+    let dropped: Array<string> = pb_sample(drop_pool, n);
+    write_file(pb_arg(a, "--kept"), join(kept, "\n") + "\n");
+    write_file(pb_arg(a, "--dropped"), join(dropped, "\n") + "\n");
+    if pb_arg(a, "--kept-pool") != "" {
+        write_file(pb_arg(a, "--kept-pool"), join(kept_pool, "\n") + "\n");
+        write_file(pb_arg(a, "--dropped-pool"), join(drop_pool, "\n") + "\n");
+    }
+    print("PROBE BUILT");
+    print("  factual kept pool: " + str_i64(len(kept_pool)) + " -> probe " + str_i64(len(kept)));
+    print("  factual dropped pool: " + str_i64(len(drop_pool)) + " -> probe " + str_i64(len(dropped)));
+}

@@ -94,6 +94,7 @@ grep -q "profile total tape nodes" /tmp/cordon-e.out || { echo "FAIL - profiler 
 ok "Phase E proofs (fused == unfused exactly, int8 quant bound, profiler)"
 
 # Phase F v2: signed governance — keyed approval, hash-chained records
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/fcheck.cor -o /tmp/fcheck > /dev/null || { echo "FAIL - fcheck build"; exit 1; }
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o /tmp/cordon-govern > /dev/null || { echo "FAIL - govern build"; exit 1; }
 GOV=/tmp/cordon-govern
 REG=/tmp/cordon-registry.txt
@@ -258,6 +259,7 @@ ok "f32 language model: trains (heldout $F32H), standard checkpoint + provenance
 "$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 60 --width 16 --out /tmp/cordon-student.cmodel --eval datasets/eval/heldout.txt > /tmp/cordon-distil.log 2>&1 || { echo "FAIL - distil run"; cat /tmp/cordon-distil.log; exit 1; }
 grep -q "DISTIL DONE" /tmp/cordon-distil.log || { echo "FAIL - distil incomplete"; cat /tmp/cordon-distil.log; exit 1; }
 grep -q "ESSENCE PROOF (evalproto-1)" /tmp/cordon-distil.log || { echo "FAIL - no essence proof"; cat /tmp/cordon-distil.log; exit 1; }
+grep -q "ESSENCE PROOF: PASS" /tmp/cordon-distil.log || { echo "FAIL - essence proof did not PASS"; cat /tmp/cordon-distil.log; exit 1; }
 grep -q "kind distillation" /tmp/cordon-student.cmodel.prov || { echo "FAIL - student provenance lacks distillation record"; exit 1; }
 ok "distillation: student trained from the teacher's soft answers, essence proof under evalproto-1, provenance records the teacher"
 
@@ -272,7 +274,7 @@ ok "sampled tokeniser: BPE learned from a 500-byte sample, full-corpus roundtrip
 # usage telemetry written, governance path scores it consistently
 "$CORDON" train examples/lm_moe.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-moe.cmodel --binary 1 --f32 1 > /tmp/cordon-moe.log 2>&1 || { echo "FAIL - MoE training"; cat /tmp/cordon-moe.log; exit 1; }
 MOEH=$(grep "TRAIN DONE" /tmp/cordon-moe.log | sed 's/.*heldout=//')
-python3 -c "import sys; sys.exit(0 if float('$MOEH') < 5.0 else 1)" || { echo "FAIL - MoE heldout too high: $MOEH"; exit 1; }
+/tmp/fcheck lt "$MOEH" 5.0 || { echo "FAIL - MoE heldout too high: $MOEH"; exit 1; }
 test -f /tmp/cordon-moe.cmodel.usage || { echo "FAIL - MoE usage file missing"; exit 1; }
 grep -q "expert usage layer 0" /tmp/cordon-moe.log || { echo "FAIL - MoE usage report missing"; exit 1; }
 ok "MoE + RoPE: trains (heldout $MOEH), expert usage telemetry written, load balancing active"
@@ -336,11 +338,11 @@ ok "compliance gate (ADR-004): no foreign implementations beyond the inventoried
 "$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor tools/chunkify.cor -o /tmp/cordon-chunkify > /dev/null || { echo "FAIL - chunkify build"; exit 1; }
 /tmp/cordon-pack --ckpt /tmp/cordon-gbase.cmodel --out /tmp/cordon-tiny8.cpak --bits 8 --eval datasets/eval/heldout.txt > /tmp/cordon-pack8.log 2>&1 || { echo "FAIL - pack int8"; cat /tmp/cordon-pack8.log; exit 1; }
 DEV8=$(grep "deviation:" /tmp/cordon-pack8.log | awk '{print $2}')
-python3 -c "import sys; sys.exit(0 if abs(float('$DEV8')) < 0.01 else 1)" || { echo "FAIL - int8 packed deviation too large: $DEV8"; exit 1; }
+/tmp/fcheck abslt "$DEV8" 0.01 || { echo "FAIL - int8 packed deviation too large: $DEV8"; exit 1; }
 ok "MISSION-03 packed int8: weights stay packed, deviation vs the f64 oracle $DEV8"
 /tmp/cordon-pack --ckpt /tmp/cordon-gbase.cmodel --out /tmp/cordon-tiny4.cpak --bits 4 --eval datasets/eval/heldout.txt > /tmp/cordon-pack4.log 2>&1 || { echo "FAIL - pack int4"; cat /tmp/cordon-pack4.log; exit 1; }
 DEV4=$(grep "deviation:" /tmp/cordon-pack4.log | awk '{print $2}')
-python3 -c "import sys; sys.exit(0 if abs(float('$DEV4')) < 0.10 else 1)" || { echo "FAIL - int4 packed deviation too large: $DEV4"; exit 1; }
+/tmp/fcheck abslt "$DEV4" 0.10 || { echo "FAIL - int4 packed deviation too large: $DEV4"; exit 1; }
 ok "MISSION-03 packed int4: deviation vs the f64 oracle $DEV4"
 rm -rf /tmp/cordon-tinychunks
 /tmp/cordon-chunkify --pak /tmp/cordon-tiny8.cpak --outdir /tmp/cordon-tinychunks --model tiny-60 > /dev/null || { echo "FAIL - chunkify"; exit 1; }
@@ -352,7 +354,7 @@ ok "MISSION-03 virtual parameter engine: paging, eviction determinism, pinning, 
 /tmp/cordon-reason --pak /tmp/cordon-tiny8.cpak > /tmp/cordon-reason.log 2>&1 || { echo "FAIL - reason"; cat /tmp/cordon-reason.log; exit 1; }
 grep -q "ALL REASON PROOFS PASSED" /tmp/cordon-reason.log || { echo "FAIL - reason incomplete"; cat /tmp/cordon-reason.log; exit 1; }
 ok "MISSION-03 retrieval reasoning: governed fact learned with weights untouched, UNKNOWN instead of fabrication (6 checks)"
-"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor core/nodus.cor tools/bench03.cor -o /tmp/cordon-bench03 > /dev/null || { echo "FAIL - bench03 build"; exit 1; }
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor core/nodus.cor core/ledger.cor core/governor.cor tools/bench03.cor -o /tmp/cordon-bench03 > /dev/null || { echo "FAIL - bench03 build"; exit 1; }
 /tmp/cordon-bench03 --ckpt /tmp/cordon-gbase.cmodel --pak8 /tmp/cordon-tiny8.cpak --pak4 /tmp/cordon-tiny4.cpak --chunks /tmp/cordon-tinychunks --eval datasets/eval/heldout.txt --prompt "the " --pinfer /tmp/cordon-pinfer > /tmp/cordon-bench03.log 2>&1 || { echo "FAIL - bench03"; cat /tmp/cordon-bench03.log; exit 1; }
 grep -q "MISSION-03 BENCHMARK" /tmp/cordon-bench03.log || { echo "FAIL - bench03 table missing"; exit 1; }
 ok "MISSION-03 benchmark table produced (dense vs packed vs paged on identical inputs)"

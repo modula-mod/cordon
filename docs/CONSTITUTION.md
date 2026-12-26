@@ -4,7 +4,7 @@ Status: vertical slice IMPLEMENTED and proven (2026-12-26).
 Source: `core/` (contracts, ledger, nodus, aki, gaia, governor,
 mar, child, bus, budget, genome, lab, interop) with two proof
 fixtures: `tools/cycle.cor` (34 checks) and `tools/integrity.cor`
-(40 checks), both wired into the conformance suite.
+(46 checks), both wired into the conformance suite.
 
 ## The design rule
 

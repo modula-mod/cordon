@@ -2291,7 +2291,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.8.0 (self-hosted - written in Cordon; MoE + RoPE, acceptance gate, govern v3, compliance gate)");
+        print("cordon 1.8.1 (self-hosted - written in Cordon; audit hardening: authority MACs verified, gate pinned to evalproto-1, isolation canonicalised)");
         return;
     }
     if cmd == "infer" {
@@ -2413,6 +2413,94 @@ fn decl_prop_f(decl: Node, name: string, fallback: f64) -> f64 {
     return to_f64(v);
 }
 
+// --- dataset isolation (evalproto-1), hardened ---
+// The pinned hashes alone were exact-match only: appending one
+// newline to a frozen corpus changed its hash and slipped past.
+// The check now also (a) hashes the corpus with trailing
+// whitespace stripped, and (b) when the genuine eval files are
+// readable, searches the corpus for their full text with a
+// CR-insensitive KMP scan — a CRLF copy, an embedded copy, or a
+// copy with bytes appended or prepended is still the eval corpus.
+fn iso_lps(needle: string) -> Array<i64> {
+    var lps: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(needle) { push(lps, 0); i = i + 1; }
+    var k: i64 = 0;
+    i = 1;
+    while i < len(needle) {
+        if needle[i] == needle[k] {
+            k = k + 1;
+            lps[i] = k;
+            i = i + 1;
+        } else {
+            if k > 0 { k = lps[k - 1]; } else { i = i + 1; }
+        }
+    }
+    return lps;
+}
+
+fn iso_contains_cr(hay: string, needle: string) -> bool {
+    if len(needle) == 0 { return false; }
+    let lps: Array<i64> = iso_lps(needle);
+    var h: i64 = 0;
+    var n: i64 = 0;
+    while h < len(hay) {
+        let b: i64 = hay[h];
+        if b == 13 {
+            h = h + 1;
+        } else {
+            if b == needle[n] {
+                n = n + 1;
+                h = h + 1;
+                if n == len(needle) { return true; }
+            } else {
+                if n > 0 { n = lps[n - 1]; } else { h = h + 1; }
+            }
+        }
+    }
+    return false;
+}
+
+fn iso_strip_trailing(s: string) -> string {
+    var t: string = s;
+    var trimming: i64 = 1;
+    while trimming == 1 && len(t) > 0 {
+        let lb: i64 = t[len(t) - 1];
+        if lb == 10 || lb == 13 || lb == 32 || lb == 9 {
+            t = substring(t, 0, len(t) - 1);
+        } else {
+            trimming = 0;
+        }
+    }
+    return t;
+}
+
+fn iso_violation(corpus: string) -> bool {
+    let h1: string = "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a";
+    let h2: string = "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+    let raw: string = sha256(corpus);
+    if raw == h1 || raw == h2 { return true; }
+    let t: string = iso_strip_trailing(corpus);
+    if len(t) != len(corpus) {
+        let ts: string = sha256(t);
+        if ts == h1 || ts == h2 { return true; }
+    }
+    var paths: Array<string> = ["datasets/eval/heldout.txt", "datasets/eval/audit.txt"];
+    var i: i64 = 0;
+    while i < len(paths) {
+        if file_exists(paths[i]) {
+            let e: string = read_file(paths[i]);
+            let es: string = sha256(e);
+            if es == h1 || es == h2 {
+                if iso_contains_cr(corpus, e) { return true; }
+                if iso_contains_cr(corpus, iso_strip_trailing(e)) { return true; }
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn lm_run_train(prog: Node, a: Array<string>) {
     var model_decl: Node = prog;
     var train_decl: Node = prog;
@@ -2445,7 +2533,7 @@ fn lm_run_train(prog: Node, a: Array<string>) {
     // on. Their hashes are pinned here and in docs/eval-protocol.md;
     // a new protocol pins new hashes. No flag overrides this.
     let data_sha: string = sha256(corpus);
-    if data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+    if iso_violation(corpus) {
         eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
         exit(1);
     }
@@ -2498,16 +2586,27 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         print("resumed " + resume_path + " at step " + str_i64(start_step) + " (vocab " + str_i64(lm.vocab) + ", width " + str_i64(lm.width) + ", layers " + str_i64(lm.layers) + ")");
     } else {
         tseed(seed);
-        var tok_text: string = corpus;
-        var sample_n: i64 = 5000000;
-        if flag_val(a, "--tok-sample") != "" {
-            sample_n = to_i64(flag_val(a, "--tok-sample"));
+        var tok: Tok = Tok { ma: [], mb: [] };
+        if flag_val(a, "--merges-from") != "" {
+            let ref: LMLoad = lm_load_any(flag_val(a, "--merges-from"));
+            tok = ref.lm.tok;
+            if len(tok.ma) != merges_wanted {
+                eprint("train: --merges-from tokenizer has " + str_i64(len(tok.ma)) + " merges, declaration wants " + str_i64(merges_wanted));
+                exit(1);
+            }
+            print("tokenizer: FROZEN merges loaded from " + flag_val(a, "--merges-from") + " (" + str_i64(len(tok.ma)) + " merges) - not learned from this corpus");
+        } else {
+            var tok_text: string = corpus;
+            var sample_n: i64 = 5000000;
+            if flag_val(a, "--tok-sample") != "" {
+                sample_n = to_i64(flag_val(a, "--tok-sample"));
+            }
+            if sample_n > 0 && len(corpus) > sample_n {
+                tok_text = substring(corpus, 0, sample_n);
+                print("tokenizer: learning BPE from a " + str_i64(len(tok_text)) + " byte sample of the " + str_i64(len(corpus)) + " byte corpus (v1.8 sampled tokeniser)");
+            }
+            tok = tok_train(tok_text, merges_wanted);
         }
-        if sample_n > 0 && len(corpus) > sample_n {
-            tok_text = substring(corpus, 0, sample_n);
-            print("tokenizer: learning BPE from a " + str_i64(len(tok_text)) + " byte sample of the " + str_i64(len(corpus)) + " byte corpus (v1.8 sampled tokeniser)");
-        }
-        let tok: Tok = tok_train(tok_text, merges_wanted);
         ids = tok_encode(tok, corpus);
         if tok_decode(tok, ids) != corpus {
             eprint("train: tokenizer roundtrip FAILED");
@@ -2991,15 +3090,43 @@ fn lm_run_gate(a: Array<string>) {
     let ckpt: string = flag_val(a, "--ckpt");
     let data: string = flag_val(a, "--data");
     if ckpt == "" || data == "" || flag_val(a, "--reference") == "" {
-        eprint("usage: cordon gate --ckpt <ckpt> --data <frozen corpus> --reference <score> [--epsilon <e>]");
+        eprint("usage: cordon gate --ckpt <ckpt> --data <frozen corpus> --reference <score> [--epsilon <e>] [--windows <n>] [--research]");
         exit(1);
+    }
+    // The gate is the Compression Ratchet's instrument, so it is
+    // pinned to evalproto-1 by default: data that is not a frozen
+    // protocol corpus is refused. Research scoring on other data
+    // (retention probes, paraphrase pairs) requires the explicit
+    // --research flag and is labelled as such in the record — it
+    // can never masquerade as a protocol measurement.
+    var research: i64 = 0;
+    var ai: i64 = 0;
+    while ai < len(a) {
+        if a[ai] == "--research" { research = 1; }
+        ai = ai + 1;
+    }
+    let data_sha: string = sha256(read_file(data));
+    let pinned: bool = data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+    if !pinned && research == 0 {
+        eprint("GATE REFUSED: --data is not a frozen evalproto-1 corpus (sha256 " + data_sha + "). The gate is pinned to the protocol; pass --research for non-protocol scoring.");
+        exit(1);
+    }
+    if !pinned {
+        print("GATE RESEARCH: unpinned data (sha256 " + data_sha + ") - not an evalproto-1 measurement");
     }
     var eps: f64 = 0.10;
     if flag_val(a, "--epsilon") != "" {
         eps = to_f64(flag_val(a, "--epsilon"));
     }
+    var windows: i64 = 32;
+    if flag_val(a, "--windows") != "" {
+        windows = to_i64(flag_val(a, "--windows"));
+    }
+    if windows < 1 {
+        windows = 1;
+    }
     let reference: f64 = to_f64(flag_val(a, "--reference"));
-    let score: f64 = lm_eval_ckpt(ckpt, data);
+    let score: f64 = lm_eval_ckpt_w(ckpt, data, windows);
     let sha: string = sha256(read_file(ckpt));
     var verdict: string = "PASS";
     var why: string = "within the permitted regression";
@@ -3014,8 +3141,11 @@ fn lm_run_gate(a: Array<string>) {
     print("GATE ckpt " + ckpt);
     print("GATE ckpt_sha256 " + sha);
     print("GATE score " + str_f64(score) + " reference " + str_f64(reference) + " epsilon " + str_f64(eps));
+    print("GATE windows " + str_i64(windows));
     print("GATE VERDICT: " + verdict + " (" + why + ")");
-    let rec: string = "cordon-gate v1\nckpt_sha256 " + sha + "\nscore " + str_f64(score) + "\nreference " + str_f64(reference) + "\nepsilon " + str_f64(eps) + "\nverdict " + verdict + "\n";
+    var proto: string = "evalproto-1";
+    if !pinned { proto = "research"; }
+    let rec: string = "cordon-gate v1\nckpt_sha256 " + sha + "\nscore " + str_f64(score) + "\nreference " + str_f64(reference) + "\nepsilon " + str_f64(eps) + "\nwindows " + str_i64(windows) + "\nprotocol " + proto + "\ndata_sha256 " + data_sha + "\nverdict " + verdict + "\n";
     let wok: bool = write_file(ckpt + ".gate", rec);
     if verdict != "PASS" {
         exit(1);
@@ -3044,7 +3174,7 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
     }
     let corpus: string = read_file(data_path);
     let data_sha: string = sha256(corpus);
-    if data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+    if iso_violation(corpus) {
         eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
         exit(1);
     }
@@ -3206,6 +3336,7 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
             print("ESSENCE PROOF: PASS - the student kept the essence within epsilon at " + str_f64(sp * 100.0 / (tp * 1.0)) + "% of the teacher's size");
         } else {
             print("ESSENCE PROOF: FAIL - the student lost too much; this distillation is rejected");
+            exit(1);
         }
     }
     print("DISTIL DONE");
@@ -3245,7 +3376,7 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
     }
     let corpus: string = read_file(data_path);
     let data_sha: string = sha256(corpus);
-    if data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+    if iso_violation(corpus) {
         eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
         exit(1);
     }
@@ -3294,16 +3425,27 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
     } else {
         tseed(seed);
         RNG32S = seed * 2654435761 + 97;
-        var tok_text: string = corpus;
-        var sample_n: i64 = 5000000;
-        if flag_val(a, "--tok-sample") != "" {
-            sample_n = to_i64(flag_val(a, "--tok-sample"));
+        var tok: Tok = Tok { ma: [], mb: [] };
+        if flag_val(a, "--merges-from") != "" {
+            let ref: LMLoad = lm_load_any(flag_val(a, "--merges-from"));
+            tok = ref.lm.tok;
+            if len(tok.ma) != merges_wanted {
+                eprint("train: --merges-from tokenizer has " + str_i64(len(tok.ma)) + " merges, declaration wants " + str_i64(merges_wanted));
+                exit(1);
+            }
+            print("tokenizer: FROZEN merges loaded from " + flag_val(a, "--merges-from") + " (" + str_i64(len(tok.ma)) + " merges) - not learned from this corpus");
+        } else {
+            var tok_text: string = corpus;
+            var sample_n: i64 = 5000000;
+            if flag_val(a, "--tok-sample") != "" {
+                sample_n = to_i64(flag_val(a, "--tok-sample"));
+            }
+            if sample_n > 0 && len(corpus) > sample_n {
+                tok_text = substring(corpus, 0, sample_n);
+                print("tokenizer: learning BPE from a " + str_i64(len(tok_text)) + " byte sample of the " + str_i64(len(corpus)) + " byte corpus (v1.8 sampled tokeniser)");
+            }
+            tok = tok_train(tok_text, merges_wanted);
         }
-        if sample_n > 0 && len(corpus) > sample_n {
-            tok_text = substring(corpus, 0, sample_n);
-            print("tokenizer: learning BPE from a " + str_i64(len(tok_text)) + " byte sample of the " + str_i64(len(corpus)) + " byte corpus (v1.8 sampled tokeniser)");
-        }
-        let tok: Tok = tok_train(tok_text, merges_wanted);
         ids = tok_encode(tok, corpus);
         if tok_decode(tok, ids) != corpus {
             eprint("train: tokenizer roundtrip FAILED");

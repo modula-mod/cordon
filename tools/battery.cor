@@ -1,0 +1,559 @@
+// battery.cor — the Cordon Battery Compressor (CBC), stage 2 (Separate)
+// and stage 3 (Condense) v1. Design: docs/CBC.md. Central rule:
+// compress redundancy, not intelligence — rare, factual, questioning
+// and dialogic passages score HIGH; duplicated mass scores zero.
+//
+//   battery analyse  --in <corpus>
+//   battery condense --in <corpus> --target <bytes> --out <file>
+//                    --manifest <file>
+//
+// Condense v1: exact line deduplication, then passage-level (20-line)
+// value selection — passages keep their original order in the output
+// so documents stay coherent. Value = base + digit bonus (facts,
+// quantities) + question bonus + dialogue bonus + word rarity
+// (mean 100/(100+freq)); selection is greedy by value density until
+// the byte target is met. The manifest records achieved size and
+// vocabulary coverage so the claim is checkable.
+
+struct StrSet {
+    keys: Array<string>,
+    counts: Array<i64>,
+    used: Array<i64>,
+    cap: i64,
+}
+
+fn bat_hexval(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    return 0;
+}
+
+fn bat_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        v = v * 16 + bat_hexval(h[i]);
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+fn set_new(cap: i64) -> StrSet {
+    var keys: Array<string> = [];
+    var counts: Array<i64> = [];
+    var used: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap {
+        push(keys, "");
+        push(counts, 0);
+        push(used, 0);
+        i = i + 1;
+    }
+    return StrSet { keys: keys, counts: counts, used: used, cap: cap };
+}
+
+// returns the new count for key (1 = first occurrence)
+fn set_add(var st: StrSet, key: string) -> i64 {
+    var idx: i64 = bat_slot(key, st.cap);
+    while st.used[idx] == 1 {
+        if st.keys[idx] == key {
+            st.counts[idx] = st.counts[idx] + 1;
+            return st.counts[idx];
+        }
+        idx = (idx + 1) % st.cap;
+    }
+    st.used[idx] = 1;
+    st.keys[idx] = key;
+    st.counts[idx] = 1;
+    return 1;
+}
+
+fn set_count(st: StrSet, key: string) -> i64 {
+    var idx: i64 = bat_slot(key, st.cap);
+    while st.used[idx] == 1 {
+        if st.keys[idx] == key { return st.counts[idx]; }
+        idx = (idx + 1) % st.cap;
+    }
+    return 0;
+}
+
+fn bat_lines(text: string) -> Array<string> {
+    return str_split(text, 10);
+}
+
+fn bat_words(line: string) -> Array<string> {
+    return str_words(line);
+}
+
+fn bat_has(line: string, kind: i64) -> i64 {
+    var i: i64 = 0;
+    let n: i64 = len(line);
+    while i < n {
+        let b: i64 = line[i];
+        if kind == 0 && b >= 48 && b <= 57 { return 1; }
+        if kind == 1 && b == 63 { return 1; }
+        if kind == 2 && b == 34 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn bat_analyse(path: string) {
+    let text: string = read_file(path);
+    var lines: Array<string> = bat_lines(text);
+    var lset: StrSet = set_new(4194304);
+    var wset: StrSet = set_new(2097152);
+    var dup_bytes: i64 = 0;
+    var nwords: i64 = 0;
+    var dlines: i64 = 0;
+    var qlines: i64 = 0;
+    var dqlines: i64 = 0;
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        let c: i64 = set_add(lset, ln);
+        if c > 1 { dup_bytes = dup_bytes + len(ln) + 1; }
+        if bat_has(ln, 0) == 1 { dlines = dlines + 1; }
+        if bat_has(ln, 1) == 1 { qlines = qlines + 1; }
+        if bat_has(ln, 2) == 1 { dqlines = dqlines + 1; }
+        var ws: Array<string> = bat_words(ln);
+        var j: i64 = 0;
+        while j < len(ws) {
+            set_add(wset, ws[j]);
+            nwords = nwords + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var uniq_lines: i64 = 0;
+    var uniq_words: i64 = 0;
+    var k: i64 = 0;
+    while k < lset.cap {
+        if lset.used[k] == 1 { uniq_lines = uniq_lines + 1; }
+        k = k + 1;
+    }
+    k = 0;
+    while k < wset.cap {
+        if wset.used[k] == 1 { uniq_words = uniq_words + 1; }
+        k = k + 1;
+    }
+    print("CBC ANALYSE");
+    print("  bytes:            " + str_i64(len(text)));
+    print("  lines:            " + str_i64(len(lines)));
+    print("  unique lines:     " + str_i64(uniq_lines));
+    print("  duplicate bytes:  " + str_i64(dup_bytes));
+    print("  words:            " + str_i64(nwords));
+    print("  unique words:     " + str_i64(uniq_words));
+    print("  lines with digit: " + str_i64(dlines));
+    print("  lines with '?':   " + str_i64(qlines));
+    print("  lines with quote: " + str_i64(dqlines));
+}
+
+// quicksort passages by density, descending (parallel arrays)
+fn bat_qs(var score: Array<f64>, var idx: Array<i64>, lo: i64, hi: i64) {
+    if lo >= hi { return; }
+    let pivot: f64 = score[(lo + hi) / 2];
+    var i: i64 = lo;
+    var j: i64 = hi;
+    while i <= j {
+        while score[i] > pivot { i = i + 1; }
+        while score[j] < pivot { j = j - 1; }
+        if i <= j {
+            let ts: f64 = score[i]; score[i] = score[j]; score[j] = ts;
+            let ti: i64 = idx[i]; idx[i] = idx[j]; idx[j] = ti;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    if lo < j { bat_qs(score, idx, lo, j); }
+    if i < hi { bat_qs(score, idx, i, hi); }
+}
+
+fn bat_isletter(b: i64) -> i64 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return 1; }
+    return 0;
+}
+
+// matching key for a word: lowercase, strip non-letters at both ends
+fn bat_key(w: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(w);
+    while lo < hi && bat_isletter(w[lo]) == 0 { lo = lo + 1; }
+    while hi > lo && bat_isletter(w[hi - 1]) == 0 { hi = hi - 1; }
+    var out: string = "";
+    var i: i64 = lo;
+    while i < hi {
+        var b: i64 = w[i];
+        if b >= 65 && b <= 90 { b = b + 32; }
+        out = out + chr(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+// a name token: Capitalised, second byte lowercase, not line-initial
+fn bat_is_name(w: string) -> i64 {
+    if len(w) < 2 { return 0; }
+    let a: i64 = w[0];
+    let b: i64 = w[1];
+    if a >= 65 && a <= 90 && b >= 97 && b <= 122 { return 1; }
+    return 0;
+}
+
+// reference vocabulary from dictionary / word-list files: every word
+// token in them, keyed. A rare corpus word found here is verified
+// (a real word); one found nowhere is suspect (typo / OCR noise).
+fn bat_refset(refs: string) -> StrSet {
+    var rs: StrSet = set_new(2097152);
+    var files: Array<string> = str_split(refs, 44);
+    var f: i64 = 0;
+    while f < len(files) {
+        if len(files[f]) > 0 && file_exists(files[f]) {
+            let t: string = read_file(files[f]);
+            var ls: Array<string> = bat_lines(t);
+            var i: i64 = 0;
+            while i < len(ls) {
+                var ws: Array<string> = bat_words(ls[i]);
+                var j: i64 = 0;
+                while j < len(ws) {
+                    let k: string = bat_key(ws[j]);
+                    if len(k) > 0 { set_add(rs, k); }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        }
+        f = f + 1;
+    }
+    return rs;
+}
+
+fn bat_condense(path: string, target: i64, reserve_milli: i64, refs: string, out_path: string, man_path: string) {
+    let text: string = read_file(path);
+    var lines: Array<string> = bat_lines(text);
+    var refset: StrSet = bat_refset(refs);
+    // keyed word frequencies over the whole corpus
+    var wset: StrSet = set_new(2097152);
+    var i: i64 = 0;
+    while i < len(lines) {
+        var ws: Array<string> = bat_words(lines[i]);
+        var j: i64 = 0;
+        while j < len(ws) {
+            let k: string = bat_key(ws[j]);
+            if len(k) > 0 { set_add(wset, k); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    // dedupe lines, preserving first-occurrence order
+    var lset: StrSet = set_new(4194304);
+    var uniq: Array<string> = [];
+    i = 0;
+    while i < len(lines) {
+        if set_add(lset, lines[i]) == 1 { push(uniq, lines[i]); }
+        i = i + 1;
+    }
+    // corpus-level concept sets (Reserve Cell accounting): verified
+    // rare keys (corpus frequency <= 5 AND present in the reference
+    // vocabulary — a real word, not a typo), name keys, factual lines.
+    var vall: StrSet = set_new(1048576);
+    var nall: StrSet = set_new(1048576);
+    var digit_uniq: i64 = 0;
+    i = 0;
+    while i < len(uniq) {
+        let ln: string = uniq[i];
+        if bat_has(ln, 0) == 1 { digit_uniq = digit_uniq + 1; }
+        var ws: Array<string> = bat_words(ln);
+        var j: i64 = 0;
+        while j < len(ws) {
+            let k: string = bat_key(ws[j]);
+            if len(k) > 0 {
+                if set_count(wset, k) <= 5 && set_count(refset, k) >= 1 {
+                    set_add(vall, k);
+                }
+                if j > 0 && bat_is_name(ws[j]) == 1 { set_add(nall, k); }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    // passages of 20 unique lines, scored two ways: main density
+    // (value per byte) and reserve density (verified-rare + name
+    // items per byte — what density compression would discard)
+    let PL: i64 = 20;
+    var np: i64 = (len(uniq) + PL - 1) / PL;
+    var pscore: Array<f64> = [];
+    var pres: Array<f64> = [];
+    var pbytes: Array<i64> = [];
+    var pidx: Array<i64> = [];
+    var p: i64 = 0;
+    while p < np {
+        var sc: f64 = 0.0;
+        var items: f64 = 0.0;
+        var by: i64 = 0;
+        var seen: Array<string> = [];
+        var t: i64 = 0;
+        while t < PL {
+            let li: i64 = p * PL + t;
+            if li < len(uniq) {
+                let ln: string = uniq[li];
+                by = by + len(ln) + 1;
+                var s: f64 = 1.0;
+                if bat_has(ln, 0) == 1 { s = s + 0.6; items = items + 0.5; }
+                if bat_has(ln, 1) == 1 { s = s + 0.6; }
+                if bat_has(ln, 2) == 1 { s = s + 0.3; }
+                var ws: Array<string> = bat_words(ln);
+                if len(ws) > 0 {
+                    var rar: f64 = 0.0;
+                    var j: i64 = 0;
+                    while j < len(ws) {
+                        let k: string = bat_key(ws[j]);
+                        if len(k) > 0 {
+                            let fr: i64 = set_count(wset, k);
+                            rar = rar + 100.0 / (100.0 + fr * 1.0);
+                            var dup: i64 = 0;
+                            var q: i64 = 0;
+                            while q < len(seen) {
+                                if seen[q] == k { dup = 1; }
+                                q = q + 1;
+                            }
+                            if dup == 0 {
+                                push(seen, k);
+                                if fr <= 5 && set_count(refset, k) >= 1 {
+                                    items = items + 1.0;
+                                }
+                                if j > 0 && bat_is_name(ws[j]) == 1 {
+                                    items = items + 1.0;
+                                }
+                            }
+                        }
+                        j = j + 1;
+                    }
+                    s = s + rar / (len(ws) * 1.0);
+                }
+                sc = sc + s;
+            }
+            t = t + 1;
+        }
+        push(pscore, sc * 1000.0 / (by * 1.0));
+        push(pres, items * 1000.0 / (by * 1.0));
+        push(pbytes, by);
+        push(pidx, p);
+        p = p + 1;
+    }
+    var chosen: Array<i64> = [];
+    p = 0;
+    while p < np { push(chosen, 0); p = p + 1; }
+    var got: i64 = 0;
+    // Reserve Cell first: its budget share is protected — the main
+    // selector may not spend it, and reserve passages are chosen by
+    // reserve density alone.
+    var reserve_target: i64 = target * reserve_milli / 1000;
+    var reserve_got: i64 = 0;
+    if reserve_target > 0 {
+        var ridx: Array<i64> = [];
+        p = 0;
+        while p < np { push(ridx, p); p = p + 1; }
+        bat_qs(pres, ridx, 0, np - 1);
+        var rank: i64 = 0;
+        while rank < np && reserve_got < reserve_target {
+            let pi: i64 = ridx[rank];
+            if pres[rank] > 0.0 {
+                chosen[pi] = 2;
+                reserve_got = reserve_got + pbytes[pi];
+                got = got + pbytes[pi];
+            }
+            rank = rank + 1;
+        }
+    }
+    // main battery fills the rest by value density
+    bat_qs(pscore, pidx, 0, np - 1);
+    var rank2: i64 = 0;
+    while rank2 < np && got < target {
+        let pi: i64 = pidx[rank2];
+        if chosen[pi] == 0 {
+            chosen[pi] = 1;
+            got = got + pbytes[pi];
+        }
+        rank2 = rank2 + 1;
+    }
+    // emit in original order; measure concept coverage: keyed
+    // vocabulary, verified-rare keys, name keys, factual lines
+    var oset: StrSet = set_new(2097152);
+    var vout: StrSet = set_new(1048576);
+    var nout: StrSet = set_new(1048576);
+    var digit_out: i64 = 0;
+    var out_lines: Array<string> = [];
+    p = 0;
+    while p < np {
+        if chosen[p] >= 1 {
+            var t: i64 = 0;
+            while t < PL {
+                let li: i64 = p * PL + t;
+                if li < len(uniq) {
+                    push(out_lines, uniq[li]);
+                    if bat_has(uniq[li], 0) == 1 { digit_out = digit_out + 1; }
+                    var ws: Array<string> = bat_words(uniq[li]);
+                    var j: i64 = 0;
+                    while j < len(ws) {
+                        let k: string = bat_key(ws[j]);
+                        if len(k) > 0 {
+                            set_add(oset, k);
+                            if set_count(vall, k) >= 1 { set_add(vout, k); }
+                            if j > 0 && bat_is_name(ws[j]) == 1 { set_add(nout, k); }
+                        }
+                        j = j + 1;
+                    }
+                }
+                t = t + 1;
+            }
+        }
+        p = p + 1;
+    }
+    let out: string = join(out_lines, "\n") + "\n";
+    write_file(out_path, out);
+    var cov_words: i64 = 0;
+    var all_words: i64 = 0;
+    var cov_v: i64 = 0;
+    var all_v: i64 = 0;
+    var cov_n: i64 = 0;
+    var all_n: i64 = 0;
+    var k: i64 = 0;
+    while k < oset.cap {
+        if oset.used[k] == 1 { cov_words = cov_words + 1; }
+        k = k + 1;
+    }
+    k = 0;
+    while k < wset.cap {
+        if wset.used[k] == 1 { all_words = all_words + 1; }
+        k = k + 1;
+    }
+    k = 0;
+    while k < vall.cap {
+        if vall.used[k] == 1 { all_v = all_v + 1; }
+        if vout.used[k] == 1 { cov_v = cov_v + 1; }
+        if nall.used[k] == 1 { all_n = all_n + 1; }
+        if nout.used[k] == 1 { cov_n = cov_n + 1; }
+        k = k + 1;
+    }
+    var kept_p: i64 = 0;
+    var kept_r: i64 = 0;
+    p = 0;
+    while p < np {
+        if chosen[p] >= 1 { kept_p = kept_p + 1; }
+        if chosen[p] == 2 { kept_r = kept_r + 1; }
+        p = p + 1;
+    }
+    var man: string = "cbc-battery v2\n";
+    man = man + "source " + path + "\n";
+    man = man + "source_sha256 " + sha256(text) + "\n";
+    man = man + "source_bytes " + str_i64(len(text)) + "\n";
+    man = man + "target_bytes " + str_i64(target) + "\n";
+    man = man + "battery_bytes " + str_i64(len(out)) + "\n";
+    man = man + "reserve_target_bytes " + str_i64(reserve_target) + "\n";
+    man = man + "reserve_bytes " + str_i64(reserve_got) + "\n";
+    man = man + "unique_lines " + str_i64(len(uniq)) + "\n";
+    man = man + "passages_kept " + str_i64(kept_p) + " of " + str_i64(np) + "\n";
+    man = man + "reserve_passages " + str_i64(kept_r) + "\n";
+    man = man + "vocab_coverage " + str_i64(cov_words) + " of " + str_i64(all_words) + "\n";
+    man = man + "verified_rare_coverage " + str_i64(cov_v) + " of " + str_i64(all_v) + "\n";
+    man = man + "name_coverage " + str_i64(cov_n) + " of " + str_i64(all_n) + "\n";
+    man = man + "factual_lines " + str_i64(digit_out) + " of " + str_i64(digit_uniq) + "\n";
+    write_file(man_path, man);
+    print("CBC CONDENSE (with Reserve Cell)");
+    print("  source bytes:   " + str_i64(len(text)));
+    print("  target bytes:   " + str_i64(target));
+    print("  battery bytes:  " + str_i64(len(out)));
+    print("  reserve bytes:  " + str_i64(reserve_got) + " of " + str_i64(reserve_target) + " protected");
+    print("  passages kept:  " + str_i64(kept_p) + " of " + str_i64(np) + " (" + str_i64(kept_r) + " reserve)");
+    print("  vocab coverage: " + str_i64(cov_words) + " of " + str_i64(all_words));
+    print("  verified rare:  " + str_i64(cov_v) + " of " + str_i64(all_v));
+    print("  names:          " + str_i64(cov_n) + " of " + str_i64(all_n));
+    print("  factual lines:  " + str_i64(digit_out) + " of " + str_i64(digit_uniq));
+}
+
+fn bat_arg(a: Array<string>, flag: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn bat_atoi(s: string) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); }
+        i = i + 1;
+    }
+    return v;
+}
+
+// ordinary random subset (arm B of the CBC experiment): a seeded
+// Fisher-Yates shuffle of the corpus's lines, taken until the byte
+// target is met. This is the honest "just pick some of it" baseline
+// the battery must beat.
+fn bat_sample(in_path: string, target: i64, out_path: string) {
+    let text: string = read_file(in_path);
+    var L: Array<string> = bat_lines(text);
+    var idx: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(L) { push(idx, i); i = i + 1; }
+    var st: i64 = 20261226;
+    i = len(idx) - 1;
+    while i > 0 {
+        st = (st * 1103515245 + 12345) % 2147483648;
+        if st < 0 { st = 0 - st; }
+        let j: i64 = st % (i + 1);
+        let tmp: i64 = idx[i];
+        idx[i] = idx[j];
+        idx[j] = tmp;
+        i = i - 1;
+    }
+    var out: Array<string> = [];
+    var bytes: i64 = 0;
+    i = 0;
+    while i < len(idx) && bytes < target {
+        let ln: string = L[idx[i]];
+        push(out, ln);
+        bytes = bytes + len(ln) + 1;
+        i = i + 1;
+    }
+    write_file(out_path, join(out, "\n") + "\n");
+    print("BATTERY SAMPLE");
+    print("  lines taken: " + str_i64(len(out)) + " of " + str_i64(len(L)));
+    print("  bytes: " + str_i64(bytes) + " (target " + str_i64(target) + ")");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("usage: battery analyse|condense|sample --in <corpus> [--target N --out F --manifest F]");
+        return;
+    }
+    let mode: string = a[0];
+    let inp: string = bat_arg(a, "--in");
+    if mode == "analyse" {
+        bat_analyse(inp);
+    } else {
+        if mode == "condense" {
+            bat_condense(inp, bat_atoi(bat_arg(a, "--target")),
+                         bat_atoi(bat_arg(a, "--reserve")),
+                         bat_arg(a, "--refs"),
+                         bat_arg(a, "--out"), bat_arg(a, "--manifest"));
+        } else {
+            if mode == "sample" {
+                bat_sample(inp, bat_atoi(bat_arg(a, "--target")), bat_arg(a, "--out"));
+            } else {
+                print("unknown mode: " + mode);
+            }
+        }
+    }
+}

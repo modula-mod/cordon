@@ -7,7 +7,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 ## Implemented and verified — self-hosting (2026-12-26)
 
 - **The Cordon compiler is written in Cordon** — `compiler/cordon.cor`
-  (2,031 lines): lexer, parser, checker, C++ code generator, CLI
+  (3,640 lines): lexer, parser, checker, C++ code generator, CLI
   (`check` / `build` / `run` / `version`). It compiles `.cor` programs
   to native binaries.
 - **Fixpoint proven** — stage2 and stage3 generated C++ are
@@ -16,7 +16,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Zero Python** — every `.py` file from the first implementation was
   deleted (Andrei's ruling: Cordon is not Python). The only non-Cordon
   code in the repo is the frozen bootstrap seed, `bootstrap/seed.cpp`.
-- **Conformance suite** — `tests/run_tests.sh` (17 tests): bootstrap +
+- **Conformance suite** — `tests/run_tests.sh` (58 tests): bootstrap +
   fixpoint, positive checks (including the compiler checking its own
   source), exact native outputs for hello and the numeric kernel,
   6 negative programs rejected with the right diagnostics, `build`
@@ -65,7 +65,7 @@ within budget and issues receipts, Ledger remembers in a
 hash-chained, tamper-evident log. Two proof fixtures pass:
 `tools/cycle.cor` (34 checks — the full GAIA -> AKI -> Governor
 -> MAR -> Nodus -> Ledger cycle plus every rejection path) and
-`tools/integrity.cor` (40 checks — the Intelligence Bus with role
+`tools/integrity.cor` (46 checks — the Intelligence Bus with role
 enforcement, conflict coexistence and resolution, budget-aware
 reasoning, fault recovery, the hash-bound Genome, the sandboxed
 evolution laboratory with Pareto promotion, the interop
@@ -412,3 +412,23 @@ inference energy and memory; a roughly 1 GB total on-device footprint
 for a frontier-class model. These are the programme's north star. They
 will be believed when independent, fair, repeatable measurement says
 so — and not one day before.
+
+## Audit hardening — v1.8.1 (2026-12-26)
+
+An external audit of this repository was verified claim by claim;
+the true findings are fixed here. Authority: Nodus verifies the
+Governor MAC before canonicalising, the Governor denies unknown
+proposal kinds by default, revocations count only with a valid
+MAC, and MAR refuses sandbox-escaping file names (six adversarial
+checks added; integrity fixture now 46). Evaluation: distil exits
+non-zero on a failed essence proof and the suite asserts PASS;
+the gate is pinned to evalproto-1 by default (research scoring is
+explicitly labelled) and scores 32 windows by default. Isolation
+is canonicalised (trailing-whitespace and CRLF/containment
+variants of a frozen corpus are refused). The suite no longer
+uses Python (tools/fcheck.cor). Committed build artefacts
+(halving/) and the failed WikiText downloads were removed from
+the tree; CI runs the bootstrap fixpoint and the suite on push.
+Remaining audit items, verified with repros and queued: checker
+ergonomics (var parameters, named arguments, reassignment and
+argument type checks, break outside loops).

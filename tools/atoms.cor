@@ -1,0 +1,443 @@
+// atoms.cor — Knowledge Atoms for the Cordon Battery Compressor.
+// Design: docs/CBC.md. A Knowledge Atom is a compact record:
+//   ATOM|concept=<term>|pos=<pos>|era=<year>|source=<ref>|syn=<list>|meaning=<text>
+// The meaning text is VERBATIM from the source (dates, units and
+// negation preserved); qualifiers are additive metadata, never a
+// rewrite. Terms and concepts are distinct: one term may yield
+// several atoms (polysemy — one per Defn block), and synonym lists
+// link several terms to one concept.
+//
+//   atoms extract  --dict <websters.txt> --out <atoms.txt> --card <card.txt>
+//   atoms discharge --atoms <atoms.txt> --n <count> --out <examples.txt>
+//
+// v1 source: Webster's Revised Unabridged Dictionary (1913), MICRA /
+// Project Gutenberg #29765 — entries are an ALL-CAPS headword line, a
+// pronunciation line carrying the part of speech, then Defn: blocks.
+
+fn at_starts(s: string, prefix: string) -> i64 {
+    if len(s) < len(prefix) { return 0; }
+    if substring(s, 0, len(prefix)) == prefix { return 1; }
+    return 0;
+}
+
+fn at_find(s: string, needle: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn at_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var b: i64 = s[i];
+        if b >= 65 && b <= 90 { b = b + 32; }
+        out = out + chr(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn at_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && s[lo] == 32 { lo = lo + 1; }
+    while hi > lo && s[hi - 1] == 32 { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+// an ALL-CAPS headword line: letters, spaces, hyphens, apostrophes
+fn at_caps_line(s: string) -> i64 {
+    if len(s) < 2 { return 0; }
+    var letters: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b >= 65 && b <= 90 { letters = letters + 1; } else {
+            if b != 32 && b != 45 && b != 39 && b != 46 { return 0; }
+        }
+        i = i + 1;
+    }
+    if letters >= 2 { return 1; }
+    return 0;
+}
+
+fn at_pos_of(line: string) -> string {
+    var marks: Array<string> = [];
+    push(marks, ", v. t.");
+    push(marks, ", v. i.");
+    push(marks, ", imp.");
+    push(marks, ", p. p.");
+    push(marks, ", n.");
+    push(marks, ", a.");
+    push(marks, ", v.");
+    push(marks, ", adv.");
+    push(marks, ", prep.");
+    push(marks, ", conj.");
+    push(marks, ", pron.");
+    push(marks, ", interj.");
+    var i: i64 = 0;
+    while i < len(marks) {
+        if at_find(line, marks[i]) >= 0 {
+            return substring(marks[i], 2, len(marks[i]) - 2);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+global AT_STATE: i64 = 424243;
+
+fn at_rand(n: i64) -> i64 {
+    AT_STATE = (AT_STATE * 1103515245 + 12345) % 2147483648;
+    if AT_STATE < 0 { AT_STATE = 0 - AT_STATE; }
+    return AT_STATE % n;
+}
+
+fn at_clean(s: string) -> string {
+    if len(s) > 0 && s[len(s) - 1] == 13 {
+        return substring(s, 0, len(s) - 1);
+    }
+    return s;
+}
+
+// tiny string->i64 map (sha256 slot, linear probe) for link resolution
+fn at_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        var b: i64 = h[i];
+        var d: i64 = 0;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        if b >= 97 && b <= 102 { d = b - 87; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+fn at_map_put(var mk: Array<string>, var mv: Array<i64>, var mu: Array<i64>, cap: i64, key: string, val: i64) {
+    var idx: i64 = at_slot(key, cap);
+    while mu[idx] == 1 {
+        if mk[idx] == key { return; }
+        idx = (idx + 1) % cap;
+    }
+    mu[idx] = 1;
+    mk[idx] = key;
+    mv[idx] = val;
+}
+
+fn at_map_get(mk: Array<string>, mv: Array<i64>, mu: Array<i64>, cap: i64, key: string) -> i64 {
+    var idx: i64 = at_slot(key, cap);
+    while mu[idx] == 1 {
+        if mk[idx] == key { return mv[idx]; }
+        idx = (idx + 1) % cap;
+    }
+    return -1;
+}
+
+fn at_extract(dict_path: string, out_path: string, card_path: string) {
+    let text: string = read_file(dict_path);
+    var Lraw: Array<string> = str_split(text, 10);
+    var L: Array<string> = [];
+    var ci: i64 = 0;
+    while ci < len(Lraw) {
+        push(L, at_clean(Lraw[ci]));
+        ci = ci + 1;
+    }
+    var a_term: Array<string> = [];
+    var a_pos: Array<string> = [];
+    var a_id: Array<string> = [];
+    var a_syn: Array<string> = [];
+    var a_meaning: Array<string> = [];
+    var a_loc: Array<i64> = [];
+    var a_trunc: Array<i64> = [];
+    var term: string = "";
+    var pos: string = "";
+    var terms: i64 = 0;
+    var syn_blocks: i64 = 0;
+    var defn_bytes: i64 = 0;
+    var i: i64 = 0;
+    while i < len(L) {
+        let ln: string = L[i];
+        var consumed: i64 = 0;
+        if at_caps_line(ln) == 1 {
+            var j: i64 = i + 1;
+            while j < len(L) && len(at_trim(L[j])) == 0 { j = j + 1; }
+            if j < len(L) {
+                let p: string = at_pos_of(L[j]);
+                if p != "" {
+                    term = at_lower(at_trim(ln));
+                    pos = p;
+                    terms = terms + 1;
+                    i = j + 1;
+                    consumed = 1;
+                }
+            }
+        }
+        if consumed == 0 && at_starts(ln, "Defn:") == 1 && term != "" {
+            let defn_line: i64 = i;
+            var meaning: string = at_trim(substring(ln, 6, len(ln) - 6));
+            i = i + 1;
+            while i < len(L) && len(at_trim(L[i])) > 0
+                    && at_caps_line(L[i]) == 0
+                    && at_starts(L[i], "Syn.") == 0
+                    && at_starts(L[i], "Defn:") == 0 {
+                meaning = meaning + " " + at_trim(L[i]);
+                i = i + 1;
+            }
+            defn_bytes = defn_bytes + len(meaning);
+            var trunc: i64 = 0;
+            if len(meaning) > 400 {
+                var cut: i64 = 400;
+                var k: i64 = 399;
+                while k > 200 {
+                    if meaning[k] == 46 || meaning[k] == 59 { cut = k + 1; k = 0; }
+                    if k > 0 { k = k - 1; }
+                }
+                meaning = substring(meaning, 0, cut);
+                trunc = 1;
+            }
+            // stable identity: source + source line + term. The line
+            // is unique per Defn block in this exact source file,
+            // whose sha256 the store header records — so the id is
+            // stable for this edition and meaningless without it.
+            push(a_term, term);
+            push(a_pos, pos);
+            push(a_id, "w1913:" + str_i64(defn_line) + ":" + term);
+            push(a_syn, "");
+            push(a_meaning, meaning);
+            push(a_loc, defn_line);
+            push(a_trunc, trunc);
+            consumed = 1;
+        }
+        if consumed == 0 && at_starts(ln, "Syn.") == 1 && len(a_term) > 0 {
+            var syn: string = at_trim(substring(ln, 5, len(ln) - 5));
+            i = i + 1;
+            while i < len(L) && len(at_trim(L[i])) > 0 && at_caps_line(L[i]) == 0 {
+                syn = syn + " " + at_trim(L[i]);
+                i = i + 1;
+            }
+            syn = at_trim(syn);
+            if at_starts(syn, "--") == 1 { syn = at_trim(substring(syn, 2, len(syn) - 2)); }
+            if len(syn) > 200 { syn = substring(syn, 0, 200); }
+            let la: i64 = len(a_term) - 1;
+            a_syn[la] = at_lower(syn);
+            syn_blocks = syn_blocks + 1;
+            consumed = 1;
+        }
+        if consumed == 0 { i = i + 1; }
+    }
+    // index terms for link resolution: term -> first atom, and
+    // term|pos -> first atom with that part of speech
+    let MCAP: i64 = 524288;
+    var mk: Array<string> = [];
+    var mv: Array<i64> = [];
+    var mu: Array<i64> = [];
+    var mi: i64 = 0;
+    while mi < MCAP { push(mk, ""); push(mv, -1); push(mu, 0); mi = mi + 1; }
+    var ai: i64 = 0;
+    while ai < len(a_term) {
+        at_map_put(mk, mv, mu, MCAP, a_term[ai], ai);
+        at_map_put(mk, mv, mu, MCAP, a_term[ai] + "|" + a_pos[ai], ai);
+        ai = ai + 1;
+    }
+    // build atom records; synonyms become LINK records — linked,
+    // never merged: each atom keeps its own meaning, and discharge
+    // never substitutes a linked term's meaning for another's.
+    var recs: Array<string> = [];
+    ai = 0;
+    while ai < len(a_term) {
+        var r: string = "ATOM|id=" + a_id[ai] + "|concept=" + a_term[ai]
+            + "|pos=" + a_pos[ai] + "|loc=" + str_i64(a_loc[ai]);
+        if a_trunc[ai] == 1 { r = r + "|trunc=1"; }
+        if a_syn[ai] != "" { r = r + "|syn=" + a_syn[ai]; }
+        r = r + "|meaning=" + a_meaning[ai];
+        push(recs, r);
+        ai = ai + 1;
+    }
+    var links_resolved: i64 = 0;
+    var links_total: i64 = 0;
+    ai = 0;
+    while ai < len(a_term) {
+        if a_syn[ai] != "" {
+            var groups: Array<string> = str_split(a_syn[ai], 59);
+            var g: i64 = 0;
+            while g < len(groups) {
+                var items: Array<string> = str_split(groups[g], 44);
+                var h: i64 = 0;
+                while h < len(items) {
+                    var it: string = at_trim(items[h]);
+                    while len(it) > 0 && it[len(it) - 1] == 46 {
+                        it = substring(it, 0, len(it) - 1);
+                    }
+                    if len(it) > 0 && len(it) <= 30 && at_find(it, "--") < 0 {
+                        links_total = links_total + 1;
+                        var tgt: i64 = at_map_get(mk, mv, mu, MCAP, it + "|" + a_pos[ai]);
+                        if tgt < 0 { tgt = at_map_get(mk, mv, mu, MCAP, it); }
+                        var lr: string = "LINK|from=" + a_id[ai] + "|rel=synonym|note=overlap-not-identity|to=";
+                        if tgt >= 0 {
+                            lr = lr + a_id[tgt];
+                            links_resolved = links_resolved + 1;
+                        } else {
+                            lr = lr + "term:" + it;
+                        }
+                        push(recs, lr);
+                    }
+                    h = h + 1;
+                }
+                g = g + 1;
+            }
+        }
+        ai = ai + 1;
+    }
+    let out: string = "ATOMS v3|era=1913|source=websters-1913|source_sha256="
+        + sha256(text) + "\n" + join(recs, "\n") + "\n";
+    write_file(out_path, out);
+    var card: string = "cbc-atoms v3\n";
+    card = card + "source " + dict_path + " (Webster's 1913, public domain)\n";
+    card = card + "source_sha256 " + sha256(text) + "\n";
+    card = card + "terms " + str_i64(terms) + "\n";
+    card = card + "atoms " + str_i64(len(a_term)) + "\n";
+    card = card + "syn_blocks " + str_i64(syn_blocks) + "\n";
+    card = card + "links_resolved " + str_i64(links_resolved) + "\n";
+    card = card + "links_total " + str_i64(links_total) + "\n";
+    card = card + "defn_bytes_source " + str_i64(defn_bytes) + "\n";
+    card = card + "atom_bytes " + str_i64(len(out)) + "\n";
+    write_file(card_path, card);
+    print("ATOMS EXTRACT");
+    print("  terms (headwords): " + str_i64(terms));
+    print("  atoms (meanings):  " + str_i64(len(a_term)));
+    print("  synonym blocks:    " + str_i64(syn_blocks));
+    print("  links resolved:    " + str_i64(links_resolved) + " of " + str_i64(links_total));
+    print("  defn bytes source: " + str_i64(defn_bytes));
+    print("  atom store bytes:  " + str_i64(len(out)));
+}
+
+fn at_after(s: string, marker: string) -> string {
+    var i: i64 = 0;
+    while i + len(marker) <= len(s) {
+        if substring(s, i, len(marker)) == marker {
+            return substring(s, i + len(marker), len(s) - i - len(marker));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn at_field(line: string, name: string) -> string {
+    var parts: Array<string> = str_split(line, 124);
+    var i: i64 = 0;
+    while i < len(parts) {
+        if at_starts(parts[i], name + "=") == 1 {
+            return substring(parts[i], len(name) + 1, len(parts[i]) - len(name) - 1);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn at_sentence(meaning: string) -> string {
+    var m: string = meaning;
+    if len(m) > 0 {
+        let b: i64 = m[0];
+        if b >= 65 && b <= 90 {
+            m = chr(b + 32) + substring(m, 1, len(m) - 1);
+        }
+    }
+    if len(m) > 0 && m[len(m) - 1] != 46 { m = m + "."; }
+    return m;
+}
+
+fn at_discharge(atoms_path: string, n: i64, out_path: string) {
+    let text: string = read_file(atoms_path);
+    var L: Array<string> = str_split(text, 10);
+    var concepts: Array<string> = [];
+    var poss: Array<string> = [];
+    var meanings: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(L) {
+        if at_starts(L[i], "ATOM|") == 1 {
+            push(concepts, at_field(L[i], "concept"));
+            push(poss, at_field(L[i], "pos"));
+            push(meanings, at_after(L[i], "|meaning="));
+        }
+        i = i + 1;
+    }
+    var out_lines: Array<string> = [];
+    var t: i64 = 0;
+    while t < n && len(concepts) > 0 {
+        let ai: i64 = t % len(concepts);
+        let c: string = concepts[ai];
+        let m: string = meanings[ai];
+        let pick: i64 = at_rand(3);
+        var line: string = "";
+        if pick == 0 {
+            line = "The word \"" + c + "\" means " + at_sentence(m);
+        }
+        if pick == 1 && poss[ai] == "n." {
+            var art: string = "a";
+            let f: i64 = c[0];
+            if f == 97 || f == 101 || f == 105 || f == 111 || f == 117 { art = "an"; }
+            line = "Q: What is " + art + " " + c + "? A: " + m;
+        }
+        if pick == 2 || line == "" {
+            var cap: string = chr(c[0] - 32) + substring(c, 1, len(c) - 1);
+            line = cap + ". " + m;
+        }
+        push(out_lines, line);
+        t = t + 1;
+    }
+    write_file(out_path, join(out_lines, "\n") + "\n");
+    print("ATOMS DISCHARGE");
+    print("  atoms available: " + str_i64(len(concepts)));
+    print("  examples written: " + str_i64(len(out_lines)));
+    var s: i64 = 0;
+    while s < 3 && s < len(out_lines) {
+        print("  SAMPLE: " + out_lines[s]);
+        s = s + 1;
+    }
+}
+
+fn at_arg(a: Array<string>, flag: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn at_atoi(s: string) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("usage: atoms extract --dict F --out F --card F | discharge --atoms F --n N --out F");
+        return;
+    }
+    if a[0] == "extract" {
+        at_extract(at_arg(a, "--dict"), at_arg(a, "--out"), at_arg(a, "--card"));
+    } else {
+        if a[0] == "discharge" {
+            at_discharge(at_arg(a, "--atoms"), at_atoi(at_arg(a, "--n")), at_arg(a, "--out"));
+        } else {
+            print("unknown mode: " + a[0]);
+        }
+    }
+}

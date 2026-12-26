@@ -71,7 +71,7 @@ list). Tensor `+ - * /` delegate to the runtime's broadcast semantics.
 Shapes are validated at runtime in v0.2; static shape checking and
 language-level `backward` arrive in later slices (see ROADMAP Phase C
 limits). The full differentiable library (autograd, AdamW, SGD) lives in
-`runtime/` and is exercised directly by `tests/test_tensor.py`.
+`runtime/` and is exercised directly by `tests/tensor_proofs.cor`.
 
 ## Execution (v0.3, self-hosted)
 

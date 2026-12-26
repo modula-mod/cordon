@@ -171,6 +171,183 @@ fn tok_encode(tok: Tok, text: string) -> Array<i64> {
     return ids;
 }
 
+// tok_encode_fast — the rank-ordered encoder (v1.9 tokenisation
+// optimisation). Produces EXACTLY the ids tok_encode produces:
+// BPE encoding applies merges in learned (rank) order, so a
+// min-heap over adjacent-pair ranks, ties broken by position
+// (left-to-right within a rank), with stale-entry skipping, is
+// the same computation without rescanning the whole sequence
+// once per merge. The pair-rank table is a linear-probe hash
+// of (a, b) -> rank+1. tok_encode remains the oracle; the
+// suite proves equality (tools/tokproof.cor).
+struct HItem {
+    rank: i64,
+    pos: i64,
+}
+
+fn h_less(x: HItem, y: HItem) -> bool {
+    if x.rank != y.rank {
+        return x.rank < y.rank;
+    }
+    return x.pos < y.pos;
+}
+
+fn heap_push(var h: Array<HItem>, it: HItem) {
+    push(h, it);
+    var i: i64 = len(h) - 1;
+    var done: bool = false;
+    while i > 0 && !done {
+        let p: i64 = (i - 1) / 2;
+        if h_less(h[i], h[p]) {
+            let tmp: HItem = h[i];
+            h[i] = h[p];
+            h[p] = tmp;
+            i = p;
+        } else {
+            done = true;
+        }
+    }
+}
+
+fn heap_pop(var h: Array<HItem>) -> HItem {
+    let top: HItem = h[0];
+    let last: HItem = h[len(h) - 1];
+    truncate(h, len(h) - 1);
+    if len(h) > 0 {
+        h[0] = last;
+        var d: i64 = 0;
+        var done: bool = false;
+        while !done {
+            let l: i64 = d * 2 + 1;
+            let rr: i64 = d * 2 + 2;
+            var smallest: i64 = d;
+            if l < len(h) && h_less(h[l], h[smallest]) {
+                smallest = l;
+            }
+            if rr < len(h) && h_less(h[rr], h[smallest]) {
+                smallest = rr;
+            }
+            if smallest == d {
+                done = true;
+            } else {
+                let tmp2: HItem = h[d];
+                h[d] = h[smallest];
+                h[smallest] = tmp2;
+                d = smallest;
+            }
+        }
+    }
+    return top;
+}
+
+fn prank_build(tok: Tok) -> Array<i64> {
+    var tab: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 16384 {
+        push(tab, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(tok.ma) {
+        let key: i64 = tok.ma[i] * 4096 + tok.mb[i];
+        var slot: i64 = key % 16384;
+        while tab[slot] != 0 {
+            slot = (slot + 1) % 16384;
+        }
+        tab[slot] = (key + 1) * 100000 + (i + 1);
+        i = i + 1;
+    }
+    return tab;
+}
+
+fn prank_get(tab: Array<i64>, a: i64, b: i64) -> i64 {
+    let key: i64 = a * 4096 + b;
+    var slot: i64 = key % 16384;
+    while tab[slot] != 0 {
+        let v: i64 = tab[slot];
+        if v / 100000 == key + 1 {
+            return (v % 100000) - 1;
+        }
+        slot = (slot + 1) % 16384;
+    }
+    return -1;
+}
+
+fn tok_encode_fast(tok: Tok, text: string) -> Array<i64> {
+    let tab: Array<i64> = prank_build(tok);
+    var ids: Array<i64> = tok_bytes(text);
+    let n: i64 = len(ids);
+    if n < 2 || len(tok.ma) == 0 {
+        return ids;
+    }
+    var prev: Array<i64> = [];
+    var next: Array<i64> = [];
+    var alive: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(prev, i - 1);
+        if i + 1 < n {
+            push(next, i + 1);
+        } else {
+            push(next, -1);
+        }
+        push(alive, 1);
+        i = i + 1;
+    }
+    var heap: Array<HItem> = [];
+    i = 0;
+    while i + 1 < n {
+        let r: i64 = prank_get(tab, ids[i], ids[i + 1]);
+        if r >= 0 {
+            heap_push(heap, HItem { rank: r, pos: i });
+        }
+        i = i + 1;
+    }
+    while len(heap) > 0 {
+        let top: HItem = heap_pop(heap);
+        let pos: i64 = top.pos;
+        if alive[pos] == 1 {
+            let j: i64 = next[pos];
+            if j >= 0 && alive[j] == 1 && prank_get(tab, ids[pos], ids[j]) == top.rank {
+                ids[pos] = 256 + top.rank;
+                alive[j] = 0;
+                let nj: i64 = next[j];
+                next[pos] = nj;
+                if nj >= 0 {
+                    prev[nj] = pos;
+                }
+                let pi: i64 = prev[pos];
+                if pi >= 0 {
+                    let r2: i64 = prank_get(tab, ids[pi], ids[pos]);
+                    if r2 >= 0 {
+                        heap_push(heap, HItem { rank: r2, pos: pi });
+                    }
+                }
+                if nj >= 0 {
+                    let r3: i64 = prank_get(tab, ids[pos], ids[nj]);
+                    if r3 >= 0 {
+                        heap_push(heap, HItem { rank: r3, pos: pos });
+                    }
+                }
+            }
+        }
+    }
+    var out: Array<i64> = [];
+    i = 0;
+    var cur: i64 = 0;
+    // walk the linked list from the head
+    var head: i64 = 0;
+    while head < n && alive[head] == 0 {
+        head = head + 1;
+    }
+    cur = head;
+    while cur >= 0 {
+        push(out, ids[cur]);
+        cur = next[cur];
+    }
+    return out;
+}
+
 fn tok_expand(tok: Tok, id: i64, var out: Array<i64>) {
     if id < 256 {
         push(out, id);
@@ -840,10 +1017,17 @@ fn lm_generate(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
 
 // Used by Phase F governance: load a checkpoint and score it on a corpus.
 fn lm_eval_ckpt(ckpt_path: string, data_path: string) -> f64 {
+    return lm_eval_ckpt_w(ckpt_path, data_path, 8);
+}
+
+// Windowed variant: evalproto-1 fixes 8 windows for protocol
+// comparability; the acceptance gate scores ratchet rounds over
+// more windows (default 32) so a lucky slice cannot skew a round.
+fn lm_eval_ckpt_w(ckpt_path: string, data_path: string, windows: i64) -> f64 {
     let loaded: LMLoad = lm_load_any(ckpt_path);
     let corpus: string = read_file(data_path);
     let ids: Array<i64> = tok_encode(loaded.lm.tok, corpus);
-    return lm_eval_windows(loaded.lm, ids, 8);
+    return lm_eval_windows(loaded.lm, ids, windows);
 }
 fn flag_val(a: Array<string>, name: string) -> string {
     var i: i64 = 0;

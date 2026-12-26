@@ -1,0 +1,649 @@
+// cap.cor — Cordon Atom Pack (CAP): a native binary packing for
+// Knowledge Atom stores. Design: docs/CBC.md. This layer is
+// SEMANTICS-FREE and COMPLETELY LOSSLESS: decode(pack(x)) must equal
+// x byte for byte, and `cap verify` proves it on the actual store.
+//
+// What it exploits (structure, not knowledge):
+//   - repeated strings (concepts, parts of speech, meaning words)
+//     are interned once in a shared dictionary and referenced by
+//     compact numeric ids;
+//   - source-line offsets are stored as deltas (they increase
+//     monotonically through a dictionary);
+//   - links reference atoms by ordinal, not by string id — the
+//     readable identity (source:line:term) is reconstructed from
+//     fields on decode;
+//   - a sense index (concept -> its atom ordinals) and the source
+//     hash travel in the pack, so multiple meanings stay distinct
+//     and the pack is bound to its exact source edition.
+//
+//   cap pack    --in <atoms.txt> --out <atoms.cap>
+//   cap unpack  --in <atoms.cap> --out <atoms.txt>
+//   cap verify  --in <atoms.txt>            (pack+unpack in memory)
+
+fn cp_starts(s: string, prefix: string) -> i64 {
+    if len(s) < len(prefix) { return 0; }
+    if substring(s, 0, len(prefix)) == prefix { return 1; }
+    return 0;
+}
+
+fn cp_field(line: string, name: string) -> string {
+    var parts: Array<string> = str_split(line, 124);
+    var i: i64 = 0;
+    while i < len(parts) {
+        if cp_starts(parts[i], name + "=") == 1 {
+            return substring(parts[i], len(name) + 1, len(parts[i]) - len(name) - 1);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cp_find(s: string, needle: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// everything after the first occurrence of marker (meanings may
+// themselves contain '|' — the v3 line format is split-parsed for
+// the short fields only; meaning is always the rest of the line)
+fn cp_after(s: string, marker: string) -> string {
+    let i: i64 = cp_find(s, marker);
+    if i < 0 { return ""; }
+    return substring(s, i + len(marker), len(s) - i - len(marker));
+}
+
+fn cp_between(s: string, a: string, b: string) -> string {
+    let i: i64 = cp_find(s, a);
+    if i < 0 { return ""; }
+    let rest: string = substring(s, i + len(a), len(s) - i - len(a));
+    let j: i64 = cp_find(rest, b);
+    if j < 0 { return rest; }
+    return substring(rest, 0, j);
+}
+
+fn cp_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && s[lo] == 32 { lo = lo + 1; }
+    while hi > lo && s[hi - 1] == 32 { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+// ---------- byte emitter: parts flushed through an 8 KB buffer ----
+global CP_PARTS: Array<string> = [];
+global CP_BUF: string = "";
+
+fn cp_flush() {
+    if len(CP_BUF) > 0 {
+        push(CP_PARTS, CP_BUF);
+        CP_BUF = "";
+    }
+}
+
+fn cp_put(s: string) {
+    CP_BUF = CP_BUF + s;
+    if len(CP_BUF) >= 8192 { cp_flush(); }
+}
+
+fn cp_byte(b: i64) {
+    cp_put(chr(b));
+}
+
+fn cp_varint(v: i64) {
+    var x: i64 = v;
+    var done: i64 = 0;
+    while done == 0 {
+        var b: i64 = x % 128;
+        x = x / 128;
+        if x > 0 { cp_byte(b + 128); } else { cp_byte(b); done = 1; }
+    }
+}
+
+fn cp_raw(s: string) {
+    cp_varint(len(s));
+    cp_put(s);
+}
+
+// ---------- byte reader -------------------------------------------
+global CP_DATA: string = "";
+global CP_POS: i64 = 0;
+
+fn cp_rbyte() -> i64 {
+    let b: i64 = CP_DATA[CP_POS];
+    CP_POS = CP_POS + 1;
+    return b;
+}
+
+fn cp_rvarint() -> i64 {
+    var v: i64 = 0;
+    var shift: i64 = 1;
+    var done: i64 = 0;
+    while done == 0 {
+        let b: i64 = cp_rbyte();
+        if b >= 128 {
+            v = v + (b - 128) * shift;
+            shift = shift * 128;
+        } else {
+            v = v + b * shift;
+            done = 1;
+        }
+    }
+    return v;
+}
+
+fn cp_rraw() -> string {
+    let n: i64 = cp_rvarint();
+    let s: string = substring(CP_DATA, CP_POS, n);
+    CP_POS = CP_POS + n;
+    return s;
+}
+
+// ---------- string dictionary (sha256-slot set with counts) -------
+fn cp_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        var b: i64 = h[i];
+        var d: i64 = 0;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        if b >= 97 && b <= 102 { d = b - 87; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+struct CpDict {
+    keys: Array<string>,
+    counts: Array<i64>,
+    used: Array<i64>,
+    cap: i64,
+}
+
+fn cp_dict_new(cap: i64) -> CpDict {
+    var keys: Array<string> = [];
+    var counts: Array<i64> = [];
+    var used: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap { push(keys, ""); push(counts, 0); push(used, 0); i = i + 1; }
+    return CpDict { keys: keys, counts: counts, used: used, cap: cap };
+}
+
+fn cp_dict_add(var d: CpDict, key: string) -> i64 {
+    var idx: i64 = cp_slot(key, d.cap);
+    while d.used[idx] == 1 {
+        if d.keys[idx] == key {
+            d.counts[idx] = d.counts[idx] + 1;
+            return d.counts[idx];
+        }
+        idx = (idx + 1) % d.cap;
+    }
+    d.used[idx] = 1;
+    d.keys[idx] = key;
+    d.counts[idx] = 1;
+    return 1;
+}
+
+fn cp_dict_count(d: CpDict, key: string) -> i64 {
+    var idx: i64 = cp_slot(key, d.cap);
+    while d.used[idx] == 1 {
+        if d.keys[idx] == key { return d.counts[idx]; }
+        idx = (idx + 1) % d.cap;
+    }
+    return 0;
+}
+
+// a string field: interned (tag 0 + dict id) or inline (tag 1 + raw)
+fn cp_put_str(d: CpDict, ids: Array<i64>, s: string) {
+    var idx: i64 = cp_slot(s, d.cap);
+    var found: i64 = -1;
+    var scanning: i64 = 1;
+    while scanning == 1 && d.used[idx] == 1 {
+        if d.keys[idx] == s {
+            found = ids[idx];
+            scanning = 0;
+        } else {
+            idx = (idx + 1) % d.cap;
+        }
+    }
+    if found >= 0 {
+        cp_byte(0);
+        cp_varint(found);
+    } else {
+        cp_byte(1);
+        cp_raw(s);
+    }
+}
+
+fn cp_map_put(var mk: Array<string>, var mv: Array<i64>, var mu: Array<i64>, cap: i64, key: string, val: i64) {
+    var idx: i64 = cp_slot(key, cap);
+    while mu[idx] == 1 {
+        if mk[idx] == key { return; }
+        idx = (idx + 1) % cap;
+    }
+    mu[idx] = 1;
+    mk[idx] = key;
+    mv[idx] = val;
+}
+
+fn cp_map_get(mk: Array<string>, mv: Array<i64>, mu: Array<i64>, cap: i64, key: string) -> i64 {
+    var idx: i64 = cp_slot(key, cap);
+    while mu[idx] == 1 {
+        if mk[idx] == key { return mv[idx]; }
+        idx = (idx + 1) % cap;
+    }
+    return -1;
+}
+
+fn cp_get_str(dict: Array<string>) -> string {
+    let tag: i64 = cp_rbyte();
+    if tag == 0 {
+        return dict[cp_rvarint()];
+    }
+    return cp_rraw();
+}
+
+// word characters for meaning tokenisation
+fn cp_isword(b: i64) -> i64 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { return 1; }
+    if b == 39 { return 1; }
+    return 0;
+}
+
+// split a meaning into lossless tokens: maximal word runs and
+// maximal non-word runs; concatenating the tokens restores the text
+fn cp_tokens(m: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(m) {
+        let w: i64 = cp_isword(m[i]);
+        var j: i64 = i;
+        var run: i64 = 1;
+        while j < len(m) && run == 1 {
+            if cp_isword(m[j]) != w { run = 0; } else { j = j + 1; }
+        }
+        push(out, substring(m, i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+fn cp_pack(text: string) -> string {
+    // ---- parse the v3 store ----
+    var L: Array<string> = str_split(text, 10);
+    var era: string = "";
+    var source: string = "";
+    var source_sha: string = "";
+    var a_concept: Array<string> = [];
+    var a_pos: Array<string> = [];
+    var a_loc: Array<i64> = [];
+    var a_trunc: Array<i64> = [];
+    var a_syn: Array<string> = [];
+    var a_meaning: Array<string> = [];
+    var l_from: Array<string> = [];
+    var l_to: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(L) {
+        let ln: string = L[i];
+        if cp_starts(ln, "ATOMS v3|") == 1 {
+            era = cp_field(ln, "era");
+            source = cp_field(ln, "source");
+            source_sha = cp_field(ln, "source_sha256");
+        }
+        if cp_starts(ln, "ATOM|") == 1 {
+            push(a_concept, cp_field(ln, "concept"));
+            push(a_pos, cp_field(ln, "pos"));
+            push(a_loc, to_i64(cp_field(ln, "loc")));
+            if cp_field(ln, "trunc") == "1" { push(a_trunc, 1); } else { push(a_trunc, 0); }
+            push(a_syn, cp_between(ln, "|syn=", "|meaning="));
+            push(a_meaning, cp_after(ln, "|meaning="));
+        }
+        if cp_starts(ln, "LINK|") == 1 {
+            push(l_from, cp_field(ln, "from"));
+            push(l_to, cp_field(ln, "to"));
+        }
+        i = i + 1;
+    }
+    // atom ids are derived (source-line:term); map id -> ordinal
+    // ---- build the dictionary: concepts, pos, syn, link terms and
+    // meaning word-tokens with frequency >= 2 ----
+    var d: CpDict = cp_dict_new(1048576);
+    i = 0;
+    while i < len(a_concept) {
+        cp_dict_add(d, a_concept[i]);
+        cp_dict_add(d, a_pos[i]);
+        if a_syn[i] != "" { cp_dict_add(d, a_syn[i]); }
+        var toks: Array<string> = cp_tokens(a_meaning[i]);
+        var t: i64 = 0;
+        while t < len(toks) {
+            if cp_isword(toks[t][0]) == 1 { cp_dict_add(d, toks[t]); }
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l_to) {
+        if cp_starts(l_to[i], "term:") == 1 {
+            cp_dict_add(d, substring(l_to[i], 5, len(l_to[i]) - 5));
+        }
+        i = i + 1;
+    }
+    // final dictionary: strings with count >= 2, in slot order
+    var dict: Array<string> = [];
+    var did: Array<i64> = [];
+    var dused: Array<i64> = [];
+    i = 0;
+    while i < d.cap { push(did, -1); push(dused, 0); i = i + 1; }
+    i = 0;
+    while i < d.cap {
+        if d.used[i] == 1 && d.counts[i] >= 2 {
+            did[i] = len(dict);
+            dused[i] = 1;
+            push(dict, d.keys[i]);
+        }
+        i = i + 1;
+    }
+    // ---- emit ----
+    CP_PARTS = [];
+    CP_BUF = "";
+    cp_put("CAP1");
+    cp_raw(era);
+    cp_raw(source);
+    cp_raw(source_sha);
+    cp_varint(len(dict));
+    i = 0;
+    while i < len(dict) { cp_raw(dict[i]); i = i + 1; }
+    cp_varint(len(a_concept));
+    var prev_loc: i64 = 0;
+    i = 0;
+    while i < len(a_concept) {
+        cp_varint(a_loc[i] - prev_loc);
+        prev_loc = a_loc[i];
+        cp_put_str(d, did, a_concept[i]);
+        cp_put_str(d, did, a_pos[i]);
+        var flags: i64 = a_trunc[i];
+        if a_syn[i] != "" { flags = flags + 2; }
+        cp_byte(flags);
+        if a_syn[i] != "" { cp_put_str(d, did, a_syn[i]); }
+        var toks2: Array<string> = cp_tokens(a_meaning[i]);
+        cp_varint(len(toks2));
+        var t: i64 = 0;
+        while t < len(toks2) {
+            if cp_isword(toks2[t][0]) == 1 {
+                cp_put_str(d, did, toks2[t]);
+            } else {
+                cp_byte(1);
+                cp_raw(toks2[t]);
+            }
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    // sense index: concepts in first-appearance order; per-concept
+    // atom ordinals built in two linear passes (count, then fill a
+    // flat array through offsets) and emitted delta-encoded
+    var corder: Array<string> = [];
+    var ccount: Array<i64> = [];
+    var mk2: Array<string> = [];
+    var mv2: Array<i64> = [];
+    var mu2: Array<i64> = [];
+    var mi: i64 = 0;
+    while mi < 524288 { push(mk2, ""); push(mv2, -1); push(mu2, 0); mi = mi + 1; }
+    i = 0;
+    while i < len(a_concept) {
+        var ci: i64 = cp_map_get(mk2, mv2, mu2, 524288, a_concept[i]);
+        if ci < 0 {
+            ci = len(corder);
+            cp_map_put(mk2, mv2, mu2, 524288, a_concept[i], ci);
+            push(corder, a_concept[i]);
+            push(ccount, 0);
+        }
+        ccount[ci] = ccount[ci] + 1;
+        i = i + 1;
+    }
+    var coff: Array<i64> = [];
+    var ccur: Array<i64> = [];
+    var run: i64 = 0;
+    var c: i64 = 0;
+    while c < len(corder) {
+        push(coff, run);
+        push(ccur, run);
+        run = run + ccount[c];
+        c = c + 1;
+    }
+    var flat: Array<i64> = [];
+    i = 0;
+    while i < len(a_concept) { push(flat, 0); i = i + 1; }
+    i = 0;
+    while i < len(a_concept) {
+        let ci2: i64 = cp_map_get(mk2, mv2, mu2, 524288, a_concept[i]);
+        flat[ccur[ci2]] = i;
+        ccur[ci2] = ccur[ci2] + 1;
+        i = i + 1;
+    }
+    cp_varint(len(corder));
+    c = 0;
+    while c < len(corder) {
+        cp_put_str(d, did, corder[c]);
+        cp_varint(ccount[c]);
+        var prev: i64 = 0;
+        var o: i64 = 0;
+        while o < ccount[c] {
+            let ord: i64 = flat[coff[c] + o];
+            cp_varint(ord - prev);
+            prev = ord;
+            o = o + 1;
+        }
+        c = c + 1;
+    }
+    // links: from ordinal (delta), to atom ordinal or term string
+    cp_varint(len(l_from));
+    var prev_from: i64 = 0;
+    i = 0;
+    while i < len(l_from) {
+        // resolve from-id to ordinal by linear scan of id strings is
+        // O(n^2); ids embed the loc, so parse loc and binary-search
+        // the (sorted) loc array instead.
+        var floc: i64 = cp_id_loc(l_from[i]);
+        var ford: i64 = cp_ord_of_loc(a_loc, floc);
+        cp_varint(ford - prev_from);
+        prev_from = ford;
+        if cp_starts(l_to[i], "term:") == 1 {
+            cp_byte(1);
+            cp_put_str(d, did, substring(l_to[i], 5, len(l_to[i]) - 5));
+        } else {
+            cp_byte(0);
+            var tloc: i64 = cp_id_loc(l_to[i]);
+            cp_varint(cp_ord_of_loc(a_loc, tloc));
+        }
+        i = i + 1;
+    }
+    cp_flush();
+    return join(CP_PARTS, "");
+}
+
+// extract the numeric line component from an atom id w1913:<loc>:<term>
+fn cp_id_loc(id: string) -> i64 {
+    var parts: Array<string> = str_split(id, 58);
+    if len(parts) >= 2 { return to_i64(parts[1]); }
+    return -1;
+}
+
+// loc values are strictly increasing in extraction order
+fn cp_ord_of_loc(locs: Array<i64>, loc: i64) -> i64 {
+    var lo: i64 = 0;
+    var hi: i64 = len(locs) - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        if locs[mid] == loc { return mid; }
+        if locs[mid] < loc { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return -1;
+}
+
+fn cp_unpack(pack: string) -> string {
+    CP_DATA = pack;
+    CP_POS = 0;
+    let magic: string = substring(pack, 0, 4);
+    CP_POS = 4;
+    if magic != "CAP1" { return ""; }
+    let era: string = cp_rraw();
+    let source: string = cp_rraw();
+    let source_sha: string = cp_rraw();
+    let nd: i64 = cp_rvarint();
+    var dict: Array<string> = [];
+    var i: i64 = 0;
+    while i < nd { push(dict, cp_rraw()); i = i + 1; }
+    let na: i64 = cp_rvarint();
+    var a_concept: Array<string> = [];
+    var a_pos: Array<string> = [];
+    var a_loc: Array<i64> = [];
+    var a_trunc: Array<i64> = [];
+    var a_syn: Array<string> = [];
+    var a_meaning: Array<string> = [];
+    var prev_loc: i64 = 0;
+    i = 0;
+    while i < na {
+        let loc: i64 = prev_loc + cp_rvarint();
+        prev_loc = loc;
+        push(a_loc, loc);
+        push(a_concept, cp_get_str(dict));
+        push(a_pos, cp_get_str(dict));
+        let flags: i64 = cp_rbyte();
+        push(a_trunc, flags % 2);
+        if flags >= 2 { push(a_syn, cp_get_str(dict)); } else { push(a_syn, ""); }
+        let nt: i64 = cp_rvarint();
+        var m: string = "";
+        var parts: Array<string> = [];
+        var t: i64 = 0;
+        while t < nt {
+            push(parts, cp_get_str(dict));
+            t = t + 1;
+        }
+        m = join(parts, "");
+        push(a_meaning, m);
+        i = i + 1;
+    }
+    // sense index: parsed and cross-checked, then discarded (it is
+    // derived data; the check proves the pack is self-consistent)
+    let nc: i64 = cp_rvarint();
+    var sense_bad: i64 = 0;
+    var c: i64 = 0;
+    while c < nc {
+        let cn: string = cp_get_str(dict);
+        let cnt: i64 = cp_rvarint();
+        var prev: i64 = 0;
+        var o: i64 = 0;
+        var counted: i64 = 0;
+        while o < cnt {
+            let ord: i64 = prev + cp_rvarint();
+            prev = ord;
+            if ord < 0 || ord >= na { sense_bad = 1; }
+            if ord >= 0 && ord < na {
+                if a_concept[ord] != cn { sense_bad = 1; }
+            }
+            counted = counted + 1;
+            o = o + 1;
+        }
+        if counted != cnt { sense_bad = 1; }
+        c = c + 1;
+    }
+    if sense_bad == 1 { return ""; }
+    let nl: i64 = cp_rvarint();
+    var l_from: Array<string> = [];
+    var l_to: Array<string> = [];
+    var prev_from: i64 = 0;
+    i = 0;
+    while i < nl {
+        let ford: i64 = prev_from + cp_rvarint();
+        prev_from = ford;
+        push(l_from, "w1913:" + str_i64(a_loc[ford]) + ":" + a_concept[ford]);
+        let tag: i64 = cp_rbyte();
+        if tag == 1 {
+            push(l_to, "term:" + cp_get_str(dict));
+        } else {
+            let tord: i64 = cp_rvarint();
+            push(l_to, "w1913:" + str_i64(a_loc[tord]) + ":" + a_concept[tord]);
+        }
+        i = i + 1;
+    }
+    // rebuild the exact v3 text
+    var recs: Array<string> = [];
+    i = 0;
+    while i < na {
+        var r: string = "ATOM|id=w1913:" + str_i64(a_loc[i]) + ":" + a_concept[i]
+            + "|concept=" + a_concept[i] + "|pos=" + a_pos[i]
+            + "|loc=" + str_i64(a_loc[i]);
+        if a_trunc[i] == 1 { r = r + "|trunc=1"; }
+        if a_syn[i] != "" { r = r + "|syn=" + a_syn[i]; }
+        r = r + "|meaning=" + a_meaning[i];
+        push(recs, r);
+        i = i + 1;
+    }
+    i = 0;
+    while i < nl {
+        push(recs, "LINK|from=" + l_from[i] + "|rel=synonym|note=overlap-not-identity|to=" + l_to[i]);
+        i = i + 1;
+    }
+    var out: string = "ATOMS v3|era=" + era + "|source=" + source
+        + "|source_sha256=" + source_sha + "\n" + join(recs, "\n") + "\n";
+    return out;
+}
+
+fn cp_arg(a: Array<string>, flag: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("usage: cap pack --in F --out F | cap unpack --in F --out F | cap verify --in F");
+        return;
+    }
+    if a[0] == "pack" {
+        let text: string = read_file(cp_arg(a, "--in"));
+        let pack: string = cp_pack(text);
+        write_file(cp_arg(a, "--out"), pack);
+        print("CAP PACK");
+        print("  text bytes: " + str_i64(len(text)));
+        print("  pack bytes: " + str_i64(len(pack)));
+    } else {
+        if a[0] == "unpack" {
+            let pack: string = read_file(cp_arg(a, "--in"));
+            let text: string = cp_unpack(pack);
+            write_file(cp_arg(a, "--out"), text);
+            print("CAP UNPACK");
+            print("  pack bytes: " + str_i64(len(pack)));
+            print("  text bytes: " + str_i64(len(text)));
+        } else {
+            if a[0] == "verify" {
+                let text: string = read_file(cp_arg(a, "--in"));
+                let pack: string = cp_pack(text);
+                let back: string = cp_unpack(pack);
+                print("CAP VERIFY");
+                print("  text bytes: " + str_i64(len(text)));
+                print("  pack bytes: " + str_i64(len(pack)));
+                if back == text {
+                    print("  LOSSLESS: PASS (decoded store is byte-identical)");
+                    print("  sha256: " + sha256(back));
+                } else {
+                    print("  LOSSLESS: FAIL (decoded store differs)");
+                }
+            } else {
+                print("unknown mode: " + a[0]);
+            }
+        }
+    }
+}
