@@ -93,15 +93,22 @@ grep -q "ALL PHASE E PROOFS PASSED" /tmp/cordon-e.out || { echo "FAIL - Phase E 
 grep -q "profile total tape nodes" /tmp/cordon-e.out || { echo "FAIL - profiler report missing"; exit 1; }
 ok "Phase E proofs (fused == unfused exactly, int8 quant bound, profiler)"
 
-# Phase F: governed improvement — the engine cannot promote itself
+# Phase F v2: signed governance — keyed approval, hash-chained records
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o /tmp/cordon-govern > /dev/null || { echo "FAIL - govern build"; exit 1; }
 GOV=/tmp/cordon-govern
 REG=/tmp/cordon-registry.txt
 rm -f "$REG"
+printf 'suite-approver-secret\n' > /tmp/cordon-key.txt
+printf 'attacker-key\n' > /tmp/cordon-badkey.txt
 "$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-gbase.cmodel > /dev/null 2>&1 || { echo "FAIL - govern base training"; exit 1; }
 "$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --resume /tmp/cordon-gbase.cmodel --out /tmp/cordon-gcand.cmodel > /dev/null 2>&1 || { echo "FAIL - govern candidate training"; exit 1; }
 "$GOV" propose --registry "$REG" --name base --ckpt /tmp/cordon-gbase.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose base"; exit 1; }
-"$GOV" promote --registry "$REG" --name base --approve-by Andrei > /dev/null || { echo "FAIL - promote base with approval"; exit 1; }
+if "$GOV" promote --registry "$REG" --name base --approve-by Andrei 2> /tmp/cordon-gov0.err; then
+    echo "FAIL - promotion without a key was allowed"; exit 1
+fi
+grep -q "cryptographic" /tmp/cordon-gov0.err || { echo "FAIL - key-required message missing"; cat /tmp/cordon-gov0.err; exit 1; }
+ok "Phase F: promotion without a key is blocked (a name is not authorisation)"
+"$GOV" promote --registry "$REG" --name base --approve-by Andrei --key /tmp/cordon-key.txt > /dev/null || { echo "FAIL - promote base with key"; exit 1; }
 "$GOV" propose --registry "$REG" --name cand --ckpt /tmp/cordon-gcand.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose cand"; exit 1; }
 if "$GOV" promote --registry "$REG" --name cand 2> /tmp/cordon-gov.err; then
     echo "FAIL - promotion without human approval was allowed"; exit 1
@@ -109,18 +116,35 @@ fi
 grep -q "PROMOTION BLOCKED" /tmp/cordon-gov.err || { echo "FAIL - block message missing"; cat /tmp/cordon-gov.err; exit 1; }
 grep -q "entry cand .* proposed" "$REG" || { echo "FAIL - blocked promotion changed the registry"; cat "$REG"; exit 1; }
 ok "Phase F: promotion without a human approver is blocked, registry untouched"
-"$GOV" promote --registry "$REG" --name cand --approve-by Andrei > /dev/null || { echo "FAIL - promote cand with approval"; exit 1; }
+if "$GOV" promote --registry "$REG" --name cand --approve-by Mallory --key /tmp/cordon-badkey.txt 2> /tmp/cordon-gov3.err; then
+    echo "FAIL - promotion with the wrong key was allowed"; exit 1
+fi
+grep -q "fingerprint" /tmp/cordon-gov3.err || { echo "FAIL - wrong-key message missing"; cat /tmp/cordon-gov3.err; exit 1; }
+ok "Phase F: promotion with the wrong key is blocked (registry is bound to its approver key)"
+"$GOV" promote --registry "$REG" --name cand --approve-by Andrei --key /tmp/cordon-key.txt > /dev/null || { echo "FAIL - promote cand with key"; exit 1; }
 grep -q "entry cand .* promoted" "$REG" || { echo "FAIL - cand not promoted"; cat "$REG"; exit 1; }
-ok "Phase F: better candidate promoted with human approval"
+grep -q "record 2 PROMOTE name=cand ckpt_sha=" "$REG" || { echo "FAIL - signed promotion record missing"; cat "$REG"; exit 1; }
+ok "Phase F: better candidate promoted with keyed approval, signed record chained"
+"$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt | grep -q "REGISTRY OK" || { echo "FAIL - verify of a valid registry"; "$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt; exit 1; }
+ok "Phase F: registry verifies (signatures + hash chain intact)"
+cp "$REG" /tmp/cordon-registry.bak
+sed -i 's/name=cand/name=mallory/' "$REG"
+if "$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt > /tmp/cordon-gov4.out 2>&1; then
+    echo "FAIL - tampered registry verified OK"; exit 1
+fi
+grep -q "TAMPERED" /tmp/cordon-gov4.out || { echo "FAIL - tamper not reported"; cat /tmp/cordon-gov4.out; exit 1; }
+cp /tmp/cordon-registry.bak "$REG"
+ok "Phase F: any modification to a signed record is detected"
 "$GOV" propose --registry "$REG" --name dupe --ckpt /tmp/cordon-gbase.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose dupe"; exit 1; }
-if "$GOV" promote --registry "$REG" --name dupe --approve-by Andrei 2> /tmp/cordon-gov2.err; then
+if "$GOV" promote --registry "$REG" --name dupe --approve-by Andrei --key /tmp/cordon-key.txt 2> /tmp/cordon-gov2.err; then
     echo "FAIL - regression promotion was allowed"; exit 1
 fi
 grep -q "regression gate" /tmp/cordon-gov2.err || { echo "FAIL - regression block message missing"; cat /tmp/cordon-gov2.err; exit 1; }
-ok "Phase F: regression promotion blocked even with approval"
-"$GOV" rollback --registry "$REG" --approve-by Andrei > /dev/null || { echo "FAIL - rollback"; exit 1; }
+ok "Phase F: regression promotion blocked even with keyed approval"
+"$GOV" rollback --registry "$REG" --approve-by Andrei --key /tmp/cordon-key.txt > /dev/null || { echo "FAIL - rollback"; exit 1; }
 grep -q "entry base .* promoted" "$REG" || { echo "FAIL - rollback did not restore base"; cat "$REG"; exit 1; }
-ok "Phase F: rollback restores the previous promoted checkpoint"
+"$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt | grep -q "REGISTRY OK" || { echo "FAIL - verify after rollback"; exit 1; }
+ok "Phase F: rollback restores the previous promoted checkpoint (signed, chain still verifies)"
 
 # Compression & efficiency (v1.1): binary checkpoints, int8 storage, tied embeddings
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o /tmp/cordon-govern > /dev/null || { echo "FAIL - govern build (compression)"; exit 1; }
@@ -154,6 +178,16 @@ ok "tied embeddings: 28 tensors / 35,968 params (vs 30 / 46,528), trains and sav
 "$CORDON" run runtime/tensor.cor tests/backend_proofs.cor > /tmp/cordon-be.out 2>&1 || { echo "FAIL - backend proofs"; cat /tmp/cordon-be.out; exit 1; }
 grep -q "ALL BACKEND PROOFS PASSED" /tmp/cordon-be.out || { echo "FAIL - backend proofs incomplete"; cat /tmp/cordon-be.out; exit 1; }
 ok "parallel CPU backend: 300x300 matmul bit-identical to scalar reference"
+
+# v1.4: f32 runtime (real float lowering, gradcheck, XOR, speed vs f64)
+"$CORDON" build runtime/tensor32.cor tests/tensor32_proofs.cor -o /tmp/cordon-p32 > /dev/null 2>&1 || { echo "FAIL - tensor32 build"; exit 1; }
+/tmp/cordon-p32 > /tmp/cordon-32.out 2>&1 || { echo "FAIL - tensor32 proofs run"; cat /tmp/cordon-32.out; exit 1; }
+grep -q "PASS f32 gradcheck" /tmp/cordon-32.out || { echo "FAIL - f32 gradcheck"; cat /tmp/cordon-32.out; exit 1; }
+grep -q "PASS f32 XOR" /tmp/cordon-32.out || { echo "FAIL - f32 XOR"; cat /tmp/cordon-32.out; exit 1; }
+"$CORDON" build runtime/tensor.cor tests/bench64.cor -o /tmp/cordon-b64 > /dev/null 2>&1 || { echo "FAIL - bench64 build"; exit 1; }
+B32=$(grep BENCH32 /tmp/cordon-32.out)
+B64=$(/tmp/cordon-b64 | grep BENCH64)
+ok "f32 runtime: gradcheck + XOR pass; speed $B32 vs f64 $B64 (same workload)"
 PROMPT="modula is a digital assembly layer and you own the data always"
 GC=$("$CORDON" infer --ckpt /tmp/cordon-full.cmodel --prompt "$PROMPT" --gen 40 | grep GENERATED)
 GU=$("$CORDON" infer --ckpt /tmp/cordon-full.cmodel --prompt "$PROMPT" --gen 40 --no-cache 1 | grep GENERATED)

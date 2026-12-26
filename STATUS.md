@@ -33,6 +33,74 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Signed governance + frozen evaluation — v1.5.0 (2026-12-26)
+
+An external review (ChatGPT, via Andrei) of v1.3.0 found: bare-name
+approval is not authorisation; the learner evaluated on its own
+growing pool; learner subprocess results went unchecked. Follow-up
+review added: HMAC ≠ proof of humanity; freeze the protocol, not
+just the data; transactional promotion; five acceptance criteria.
+All accepted and implemented:
+
+- **Signed governance (govern v2)**: new `sha256` language builtin
+  (verified against the standard test vectors). Promotion/rollback
+  require `--key <keyfile>`; records are HMAC-SHA256-signed over a
+  canonical serialisation binding checkpoint SHA-256, eval dataset
+  SHA-256, metric, protocol id, approver and decision; records are
+  hash-chained; the registry binds itself to the first approver
+  key's fingerprint. `govern verify` detects any modification;
+  `govern anchor` prints the chain head for external recording.
+  Stated honestly in the tool: an HMAC proves key possession, not
+  humanity; Ed25519 is the recorded future step. Suite proves:
+  no-key blocked, wrong-key blocked, regression blocked, tamper
+  detected, rollback signed.
+- **Frozen evaluation protocol** (`docs/eval-protocol.md`,
+  `evalproto-1`): immutable eval corpus (*The Time Machine*, hash
+  pinned, never trained on) + a separate restricted audit corpus
+  (*A Christmas Carol*) for periodic audits only. The learner now
+  evaluates ONLY against the frozen set, so cycle scores are
+  comparable. Governance records carry protocol + data hash.
+- **Transactional learner**: the cycle is an explicit state machine
+  (FEED → TRAIN → INTEGRITY → EVALUATE → PUBLISH → VERIFY) with
+  exit codes checked at every stage; publication is atomic
+  (temp + move) and verified by re-hashing the live file; any
+  failure preserves the previous served model. Channel separation
+  is explicit in code: the learner publishes only to the demo
+  channel and holds no approver key; production promotion exists
+  only as `govern promote` with a keyed human approval.
+- **Roadmap note** (from the same review): continuous improvement
+  as a first-class language construct — dataset isolation,
+  provenance and publication authority enforced by the compiler —
+  is recorded in ROADMAP as the distinctive long-term direction.
+- Suite 38/38.
+
+## f32 runtime + library — v1.4.0 (2026-12-26)
+
+- **f32 is real now**: codegen lowered `f32` to C++ `double` — a
+  silent fiction the new f32 work exposed. `cpp_type` (seed +
+  compiler) now maps f32 → `float`. Fixpoint intact.
+- **`runtime/tensor32.cor`**: a full f32 autograd tape (broadcast
+  binops, unary ops, matmul with a parallel f32 backend builtin,
+  transpose/reshape/sum/mean/sum_axis1, AdamW, RNG) — half the
+  memory traffic of the f64 runtime. Proofs
+  (`tests/tensor32_proofs.cor`): gradcheck worst error 1.3e-06,
+  XOR learned (loss 0.0003), and a benchmark on an LM-shaped
+  workload: **f32 ≈ 9–12.6 ms/step vs f64 ≈ 21.6–24.1 ms/step —
+  about 2× faster**. Step 1 of the f32 migration; the LM port onto
+  tensor32 is the follow-on, not yet done. Checkpoints stay
+  f64/int8/int4 (f32 is a compute mode).
+- **Dataset library**: eight more public-domain books prepared by
+  the toolchain's own dataset tool (Frankenstein, Dracula,
+  Moby-Dick, Jane Eyre, Great Expectations, A Tale of Two Cities,
+  Dorian Gray, Jekyll & Hyde) — combined library corpus
+  **10,957,438 bytes / 12 books**, card in
+  `docs/datasets/english-library.md`.
+- **Chat demo**: the page now sends the recent conversation and the
+  server prompts with its tail (~140 chars), so replies continue a
+  thread instead of echoing a single line; the footer states this
+  honestly. Deployed and verified live.
+- Suite 34/34.
+
 ## Speed, compression & autonomy — v1.3.0 (2026-12-26)
 
 Andrei's direction: Cordon is both a coding language and an LLM

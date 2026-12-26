@@ -1,28 +1,42 @@
-// Cordon governance — Phase F, written in Cordon.
-// An experiment registry with a promotion gate that an improvement
-// engine cannot open by itself:
-//
+// Cordon governance — Phase F, v2 (signed), written in Cordon.
 //   cordon build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o build/govern
-//   govern evaluate --ckpt <c.cmodel> --data <corpus.txt>
-//   govern propose  --registry <r.txt> --name <n> --ckpt <c.cmodel> --data <corpus.txt>
-//   govern promote  --registry <r.txt> --name <n> --approve-by <human>
-//   govern rollback --registry <r.txt> --approve-by <human>
+//   govern evaluate --ckpt <c.cmodel> --data <eval.txt>
+//   govern propose  --registry <r.txt> --name <n> --ckpt <c.cmodel> --data <eval.txt>
+//   govern promote  --registry <r.txt> --name <n> --approve-by <human> --key <keyfile>
+//   govern rollback --registry <r.txt> --approve-by <human> --key <keyfile>
+//   govern verify   --registry <r.txt> --key <keyfile>
+//   govern anchor   --registry <r.txt>
 //
-// Registry lines: entry <name> <ckpt> <heldout> <status>
-// status: proposed | promoted | superseded | rolledback
+// v2 answers the external review of v1 (2026-12-26):
+// - A bare --approve-by name was attribution, not authorisation.
+//   Promotion and rollback now require the approver's KEY (a secret
+//   in a file the improvement engine never holds). Records are
+//   HMAC-SHA256-signed and hash-chained: any edit to a past record
+//   breaks verification. Honest scope note: an HMAC proves that
+//   someone holding the key authorised the record — it does not by
+//   itself prove a human was present. Key custody is the operator's
+//   boundary; Ed25519 (verification without a shared secret) is the
+//   recorded future step.
+// - Every signature binds the checkpoint's SHA-256, the evaluation
+//   dataset's SHA-256, the metric, the evaluation protocol id and
+//   the decision — over a canonical pipe-joined serialisation.
+// - Evaluation follows the frozen protocol (docs/eval-protocol.md):
+//   protocol id evalproto-1; scores are only comparable under it.
+// - `anchor` prints the chain head so it can be recorded outside
+//   this system (a local ledger + its key can always be rewritten
+//   wholesale; external anchors are what make that detectable).
 //
-// Rules (the charter's governed-improvement contract):
-// - propose only records a measured candidate; it promotes nothing.
-// - promote requires (a) a human approver named with --approve-by and
-//   (b) the candidate's recorded held-out loss to be strictly better
-//   than the currently promoted entry's. Missing either: blocked,
-//   registry untouched.
-// - rollback requires a human approver too, and restores the most
-//   recently superseded entry.
+// Registry v2 lines:
+//   chain v2 protocol evalproto-1
+//   entry <name> <ckpt> <heldout> <status> data_sha=<h> protocol=<p>
+//   record <seq> PROMOTE name=<n> ckpt_sha=<h> heldout=<v> protocol=<p> data_sha=<h> by=<who> prev=<mac|GENESIS> mac=<hmac>
+//   record <seq> ROLLBACK name=<n> by=<who> prev=<mac|GENESIS> mac=<hmac>
+// Entry statuses are a readability cache; the record chain is the
+// authority for what is promoted.
 
 fn reg_lines(path: string) -> Array<string> {
     var empty: Array<string> = [];
-    if system("test -f " + path) != 0 {
+    if !file_exists(path) {
         return empty;
     }
     let content: string = read_file(path);
@@ -57,6 +71,19 @@ fn entry_field(line: string, idx: i64) -> string {
     return "";
 }
 
+fn kv_field(line: string, key: string) -> string {
+    let words: Array<string> = str_words(line);
+    var i: i64 = 0;
+    while i < len(words) {
+        let w: string = words[i];
+        if len(w) > len(key) + 1 && substring(w, 0, len(key) + 1) == key + "=" {
+            return substring(w, len(key) + 1, len(w) - len(key) - 1);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
 fn find_entry(lines: Array<string>, name: string) -> i64 {
     var i: i64 = 0;
     while i < len(lines) {
@@ -68,27 +95,212 @@ fn find_entry(lines: Array<string>, name: string) -> i64 {
     return 0 - 1;
 }
 
-fn promoted_index(lines: Array<string>) -> i64 {
+fn set_status(var lines: Array<string>, idx: i64, status: string) -> Array<string> {
+    let w: Array<string> = str_words(lines[idx]);
+    var tail: string = "";
+    if len(w) > 5 {
+        tail = " " + w[5];
+    }
+    if len(w) > 6 {
+        tail = tail + " " + w[6];
+    }
+    lines[idx] = "entry " + w[1] + " " + w[2] + " " + w[3] + " " + status + tail;
+    return lines;
+}
+
+// ---- records: the signed chain ----
+
+fn record_lines(lines: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
     var i: i64 = 0;
     while i < len(lines) {
-        if entry_field(lines[i], 4) == "promoted" {
-            return i;
+        if entry_field(lines[i], 0) == "record" {
+            push(out, lines[i]);
         }
         i = i + 1;
     }
-    return 0 - 1;
+    return out;
 }
 
-fn set_status(var lines: Array<string>, idx: i64, status: string) -> Array<string> {
-    let words: Array<string> = str_words(lines[idx]);
-    lines[idx] = "entry " + words[1] + " " + words[2] + " " + words[3] + " " + status;
+fn chain_head(lines: Array<string>) -> string {
+    let recs: Array<string> = record_lines(lines);
+    if len(recs) == 0 {
+        return "GENESIS";
+    }
+    return kv_field(recs[len(recs) - 1], "mac");
+}
+
+// promoted state derived from records: returns [name, heldout] of the
+// currently promoted entry, or ["", ""] when nothing is promoted.
+fn promoted_state(lines: Array<string>) -> Array<string> {
+    let recs: Array<string> = record_lines(lines);
+    var out: Array<string> = [];
+    var name: string = "";
+    var held: string = "";
+    var i: i64 = 0;
+    while i < len(recs) {
+        if entry_field(recs[i], 2) == "PROMOTE" || entry_field(recs[i], 2) == "ROLLBACK" {
+            name = kv_field(recs[i], "name");
+            held = kv_field(recs[i], "heldout");
+            if entry_field(recs[i], 2) == "ROLLBACK" {
+                // rollback records carry no heldout; take it from the entry
+                let ei: i64 = find_entry(lines, name);
+                if ei >= 0 {
+                    held = entry_field(lines[ei], 3);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    push(out, name);
+    push(out, held);
+    return out;
+}
+
+fn prev_promoted_name(lines: Array<string>, current: string) -> string {
+    let recs: Array<string> = record_lines(lines);
+    var prev: string = "";
+    var i: i64 = 0;
+    while i < len(recs) {
+        if entry_field(recs[i], 2) == "PROMOTE" || entry_field(recs[i], 2) == "ROLLBACK" {
+            let n: string = kv_field(recs[i], "name");
+            if n != current && n != "" {
+                prev = n;
+            }
+        }
+        i = i + 1;
+    }
+    return prev;
+}
+
+// ---- key handling + HMAC-SHA256 ----
+
+fn read_key(path: string) -> string {
+    if path == "" {
+        eprint("GOVERNANCE BLOCKED: --key <keyfile> is required. Approval must be cryptographic, not a bare name.");
+        exit(1);
+    }
+    if !file_exists(path) {
+        eprint("govern: key file not found: " + path);
+        exit(1);
+    }
+    let content: string = read_file(path);
+    let parts: Array<string> = str_split(content, 10);
+    var key: string = "";
+    if len(parts) > 0 {
+        key = parts[0];
+    }
+    // trim trailing spaces / CR
+    while len(key) > 0 {
+        let c: i64 = ord_at(key, len(key) - 1);
+        if c == 32 || c == 13 || c == 9 {
+            key = substring(key, 0, len(key) - 1);
+        } else {
+            return key;
+        }
+    }
+    return key;
+}
+
+fn hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0;
+}
+
+fn hex_to_bytes(hex: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i + 1 < len(hex) {
+        let v: i64 = hexval(ord_at(hex, i)) * 16 + hexval(ord_at(hex, i + 1));
+        out = out + chr(v);
+        i = i + 2;
+    }
+    return out;
+}
+
+// Cordon has no bitwise operators yet; XOR by arithmetic on bits.
+fn xor8(a: i64, b: i64) -> i64 {
+    var out: i64 = 0;
+    var p: i64 = 1;
+    var aa: i64 = a;
+    var bb: i64 = b;
+    var i: i64 = 0;
+    while i < 8 {
+        if aa % 2 != bb % 2 {
+            out = out + p;
+        }
+        aa = aa / 2;
+        bb = bb / 2;
+        p = p * 2;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hmac_sha256(key: string, msg: string) -> string {
+    if len(key) > 64 {
+        eprint("govern: key too long (max 64 bytes)");
+        exit(1);
+    }
+    var pad: string = key;
+    while len(pad) < 64 {
+        pad = pad + chr(0);
+    }
+    var ipad: string = "";
+    var opad: string = "";
+    var i: i64 = 0;
+    while i < 64 {
+        let b: i64 = ord_at(pad, i);
+        ipad = ipad + chr(xor8(b, 54));
+        opad = opad + chr(xor8(b, 92));
+        i = i + 1;
+    }
+    let inner_hex: string = sha256(ipad + msg);
+    return sha256(opad + hex_to_bytes(inner_hex));
+}
+
+// The first keyed action on a registry binds it to that approver
+// key: the chain header records sha256(key) as keyfp. Later keyed
+// actions must present a key with the same fingerprint. (The MAC
+// chain remains the real integrity proof; keyfp stops casual
+// wrong-key writes from ever entering the ledger.)
+fn check_keyfp(var lines: Array<string>, key: string) -> Array<string> {
+    if len(lines) == 0 {
+        return lines;
+    }
+    let fp: string = sha256(key);
+    let existing: string = kv_field(lines[0], "keyfp");
+    if existing == "" {
+        lines[0] = lines[0] + " keyfp=" + fp;
+        return lines;
+    }
+    if existing != fp {
+        eprint("GOVERNANCE BLOCKED: the supplied key does not match this registry's approver key fingerprint.");
+        exit(1);
+    }
     return lines;
+}
+
+fn canonical_promote(name: string, ckpt_sha: string, held: string, protocol: string, data_sha: string, by: string, prev: string) -> string {
+    return "v2|PROMOTE|" + name + "|" + ckpt_sha + "|" + held + "|" + protocol + "|" + data_sha + "|" + by + "|" + prev;
+}
+
+fn canonical_rollback(name: string, by: string, prev: string) -> string {
+    return "v2|ROLLBACK|" + name + "|" + by + "|" + prev;
 }
 
 fn govern_main() {
     let a: Array<string> = args();
     if len(a) == 0 {
-        eprint("usage: govern <evaluate|propose|promote|rollback> [flags]");
+        eprint("usage: govern <evaluate|propose|promote|rollback|verify|anchor> [flags]");
         exit(2);
     }
     let cmd: string = a[0];
@@ -101,6 +313,7 @@ fn govern_main() {
         }
         let loss: f64 = lm_eval_ckpt(ckpt, data);
         print("heldout " + str_f64(loss));
+        print("protocol evalproto-1 data_sha " + sha256(read_file(data)));
         return;
     }
     if cmd == "propose" {
@@ -113,22 +326,26 @@ fn govern_main() {
             exit(2);
         }
         let loss: f64 = lm_eval_ckpt(ckpt, data);
+        let dsha: string = sha256(read_file(data));
         var lines: Array<string> = reg_lines(reg);
+        if len(lines) == 0 {
+            push(lines, "chain v2 protocol evalproto-1");
+        }
         if find_entry(lines, name) >= 0 {
             eprint("govern propose: '" + name + "' is already in the registry");
             exit(1);
         }
-        push(lines, "entry " + name + " " + ckpt + " " + str_f64(loss) + " proposed");
+        push(lines, "entry " + name + " " + ckpt + " " + str_f64(loss) + " proposed data_sha=" + dsha + " protocol=evalproto-1");
         reg_write(reg, lines);
-        let pi: i64 = promoted_index(lines);
-        if pi < 0 {
-            print("PROPOSED " + name + " heldout=" + str_f64(loss) + " (no promoted baseline yet; promotion still needs a human)");
+        let st: Array<string> = promoted_state(lines);
+        if st[0] == "" {
+            print("PROPOSED " + name + " heldout=" + str_f64(loss) + " (no promoted baseline yet; promotion needs a keyed human approval)");
         } else {
-            let base: f64 = to_f64(entry_field(lines[pi], 3));
+            let base: f64 = to_f64(st[1]);
             if loss < base {
-                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " BETTER than promoted " + entry_field(lines[pi], 1) + " (" + str_f64(base) + ") - awaiting human approval");
+                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " BETTER than promoted " + st[0] + " (" + str_f64(base) + ") - awaiting keyed human approval");
             } else {
-                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " NOT better than promoted " + entry_field(lines[pi], 1) + " (" + str_f64(base) + ") - promotion would be blocked as a regression");
+                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " NOT better than promoted " + st[0] + " (" + str_f64(base) + ") - promotion would be blocked as a regression");
             }
         }
         return;
@@ -141,7 +358,9 @@ fn govern_main() {
             eprint("PROMOTION BLOCKED: a named human approver is required (--approve-by <name>). The improvement engine cannot approve its own release.");
             exit(1);
         }
+        let key: string = read_key(flag_val(a, "--key"));
         var lines: Array<string> = reg_lines(reg);
+        lines = check_keyfp(lines, key);
         let idx: i64 = find_entry(lines, name);
         if idx < 0 {
             eprint("govern promote: no registry entry named '" + name + "'");
@@ -152,18 +371,36 @@ fn govern_main() {
             exit(1);
         }
         let cand: f64 = to_f64(entry_field(lines[idx], 3));
-        let pi: i64 = promoted_index(lines);
-        if pi >= 0 {
-            let base: f64 = to_f64(entry_field(lines[pi], 3));
+        let st: Array<string> = promoted_state(lines);
+        if st[0] != "" {
+            let base: f64 = to_f64(st[1]);
             if !(cand < base) {
                 eprint("PROMOTION BLOCKED: candidate heldout " + str_f64(cand) + " does not beat promoted " + str_f64(base) + " (regression gate)");
                 exit(1);
             }
-            lines = set_status(lines, pi, "superseded");
+        }
+        let ckpt_path: string = entry_field(lines[idx], 2);
+        if !file_exists(ckpt_path) {
+            eprint("govern promote: checkpoint file missing: " + ckpt_path);
+            exit(1);
+        }
+        let ckpt_sha: string = sha256(read_file(ckpt_path));
+        let data_sha: string = kv_field(lines[idx], "data_sha");
+        let protocol: string = kv_field(lines[idx], "protocol");
+        let prev: string = chain_head(lines);
+        let canon: string = canonical_promote(name, ckpt_sha, entry_field(lines[idx], 3), protocol, data_sha, approver, prev);
+        let mac: string = hmac_sha256(key, canon);
+        let seq: i64 = len(record_lines(lines)) + 1;
+        if st[0] != "" {
+            let oi: i64 = find_entry(lines, st[0]);
+            if oi >= 0 {
+                lines = set_status(lines, oi, "superseded");
+            }
         }
         lines = set_status(lines, idx, "promoted");
+        push(lines, "record " + str_i64(seq) + " PROMOTE name=" + name + " ckpt_sha=" + ckpt_sha + " heldout=" + entry_field(lines[idx], 3) + " protocol=" + protocol + " data_sha=" + data_sha + " by=" + approver + " prev=" + prev + " mac=" + mac);
         reg_write(reg, lines);
-        print("PROMOTED " + name + " heldout=" + str_f64(cand) + " (approved by " + approver + ")");
+        print("PROMOTED " + name + " heldout=" + str_f64(cand) + " (keyed approval by " + approver + ", record " + str_i64(seq) + ", mac " + substring(mac, 0, 12) + "...)");
         return;
     }
     if cmd == "rollback" {
@@ -173,26 +410,77 @@ fn govern_main() {
             eprint("ROLLBACK BLOCKED: a named human approver is required (--approve-by <name>)");
             exit(1);
         }
+        let key: string = read_key(flag_val(a, "--key"));
         var lines: Array<string> = reg_lines(reg);
-        var target: i64 = 0 - 1;
-        var i: i64 = 0;
-        while i < len(lines) {
-            if entry_field(lines[i], 4) == "superseded" {
-                target = i;
-            }
-            i = i + 1;
-        }
-        if target < 0 {
-            eprint("govern rollback: no superseded entry to roll back to");
+        lines = check_keyfp(lines, key);
+        let st: Array<string> = promoted_state(lines);
+        if st[0] == "" {
+            eprint("govern rollback: nothing is promoted");
             exit(1);
         }
-        let pi: i64 = promoted_index(lines);
-        if pi >= 0 {
-            lines = set_status(lines, pi, "rolledback");
+        let target: string = prev_promoted_name(lines, st[0]);
+        if target == "" {
+            eprint("govern rollback: no earlier promoted entry to roll back to");
+            exit(1);
         }
-        lines = set_status(lines, target, "promoted");
+        let prev: string = chain_head(lines);
+        let mac: string = hmac_sha256(key, canonical_rollback(target, approver, prev));
+        let seq: i64 = len(record_lines(lines)) + 1;
+        let ci: i64 = find_entry(lines, st[0]);
+        if ci >= 0 {
+            lines = set_status(lines, ci, "rolledback");
+        }
+        let ti: i64 = find_entry(lines, target);
+        if ti >= 0 {
+            lines = set_status(lines, ti, "promoted");
+        }
+        push(lines, "record " + str_i64(seq) + " ROLLBACK name=" + target + " by=" + approver + " prev=" + prev + " mac=" + mac);
         reg_write(reg, lines);
-        print("ROLLED BACK: " + entry_field(lines[target], 1) + " is promoted again (approved by " + approver + ")");
+        print("ROLLED BACK: " + target + " is promoted again (keyed approval by " + approver + ", record " + str_i64(seq) + ")");
+        return;
+    }
+    if cmd == "verify" {
+        let reg: string = flag_val(a, "--registry");
+        let key: string = read_key(flag_val(a, "--key"));
+        var lines: Array<string> = reg_lines(reg);
+        // verify never binds a key; it only enforces an existing keyfp
+        if len(lines) > 0 {
+            let fp0: string = kv_field(lines[0], "keyfp");
+            if fp0 != "" && fp0 != sha256(key) {
+                print("REGISTRY TAMPERED: key fingerprint mismatch (wrong key for this registry)");
+                exit(1);
+            }
+        }
+        let recs: Array<string> = record_lines(lines);
+        var prev: string = "GENESIS";
+        var i: i64 = 0;
+        while i < len(recs) {
+            let r: string = recs[i];
+            let kind: string = entry_field(r, 2);
+            var canon: string = "";
+            if kind == "PROMOTE" {
+                canon = canonical_promote(kv_field(r, "name"), kv_field(r, "ckpt_sha"), kv_field(r, "heldout"), kv_field(r, "protocol"), kv_field(r, "data_sha"), kv_field(r, "by"), kv_field(r, "prev"));
+            } else {
+                canon = canonical_rollback(kv_field(r, "name"), kv_field(r, "by"), kv_field(r, "prev"));
+            }
+            if kv_field(r, "prev") != prev {
+                print("REGISTRY TAMPERED: record " + entry_field(r, 1) + " breaks the hash chain");
+                exit(1);
+            }
+            if hmac_sha256(key, canon) != kv_field(r, "mac") {
+                print("REGISTRY TAMPERED: record " + entry_field(r, 1) + " has an invalid signature (or wrong key)");
+                exit(1);
+            }
+            prev = kv_field(r, "mac");
+            i = i + 1;
+        }
+        print("REGISTRY OK: " + str_i64(len(recs)) + " signed record(s), chain intact, head " + substring(prev, 0, 12) + "...");
+        return;
+    }
+    if cmd == "anchor" {
+        let reg: string = flag_val(a, "--registry");
+        let lines: Array<string> = reg_lines(reg);
+        print("ANCHOR " + chain_head(lines));
         return;
     }
     eprint("govern: unknown command " + cmd);

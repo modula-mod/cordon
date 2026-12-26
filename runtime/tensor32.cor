@@ -1,0 +1,690 @@
+// tensor32.cor — the f32 tensor runtime: reverse-mode autograd over
+// 32-bit floats. Same architecture as tensor.cor (global tape, tensor
+// handles are indices), half the memory traffic. This is step 1 of
+// the f32 migration: the core op set an LM needs, with gradchecks in
+// tests/tensor32_proofs.cor. Precision note: f32 has ~7 decimal
+// digits; gradients are checked to f32-appropriate tolerances, and
+// model checkpoints stay f64/int8/int4 — f32 is a *compute* mode.
+
+struct T32 {
+    data: Array<f32>;
+    grad: Array<f32>;
+    shape: Array<i64>;
+    op: i64;
+    a: i64;
+    b: i64;
+    aux: f32;
+    req: bool;
+}
+
+global TAPE32: Array<T32> = [];
+global RNG32S: i64 = 424243;
+
+fn zeros32(n: i64) -> Array<f32> {
+    var out: Array<f32> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(out, 0.0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn numel32(s: Array<i64>) -> i64 {
+    var n: i64 = 1;
+    var i: i64 = 0;
+    while i < len(s) {
+        n = n * s[i];
+        i = i + 1;
+    }
+    if len(s) == 0 {
+        return 1;
+    }
+    return n;
+}
+
+fn node32(data: Array<f32>, shape: Array<i64>, op: i64, a: i64, b: i64, aux: f32, req: bool) -> i64 {
+    push(TAPE32, T32 { data: data, grad: zeros32(len(data)), shape: shape, op: op, a: a, b: b, aux: aux, req: req });
+    return len(TAPE32) - 1;
+}
+
+fn t32(data: Array<f32>, shape: Array<i64>) -> i64 {
+    return node32(data, shape, 0, 0 - 1, 0 - 1, 0.0, false);
+}
+
+fn t32param(data: Array<f32>, shape: Array<i64>) -> i64 {
+    return node32(data, shape, 0, 0 - 1, 0 - 1, 0.0, true);
+}
+
+fn t32const(v: f32) -> i64 {
+    var d: Array<f32> = [];
+    push(d, v);
+    var s: Array<i64> = [];
+    return node32(d, s, 0, 0 - 1, 0 - 1, 0.0, false);
+}
+
+fn bshape32(sa: Array<i64>, sb: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var na: i64 = len(sa);
+    var nb: i64 = len(sb);
+    var n: i64 = na;
+    if nb > n {
+        n = nb;
+    }
+    var i: i64 = 0;
+    while i < n {
+        var da: i64 = 1;
+        var db: i64 = 1;
+        if i < na {
+            da = sa[na - 1 - i];
+        }
+        if i < nb {
+            db = sb[nb - 1 - i];
+        }
+        var d: i64 = da;
+        if db > d {
+            d = db;
+        }
+        push(out, d);
+        i = i + 1;
+    }
+    // reverse
+    var rev: Array<i64> = [];
+    var j: i64 = len(out) - 1;
+    while j >= 0 {
+        push(rev, out[j]);
+        j = j - 1;
+    }
+    return rev;
+}
+
+fn bcast32(data: Array<f32>, fs: Array<i64>, ts: Array<i64>) -> Array<f32> {
+    if len(fs) == len(ts) {
+        var same: bool = true;
+        var i0: i64 = 0;
+        while i0 < len(fs) {
+            if fs[i0] != ts[i0] {
+                same = false;
+            }
+            i0 = i0 + 1;
+        }
+        if same {
+            return data;
+        }
+    }
+    // general path via index math on the flat arrays (ranks <= 2 in practice)
+    var out: Array<f32> = zeros32(numel32(ts));
+    var total: i64 = numel32(ts);
+    var idx: i64 = 0;
+    while idx < total {
+        // decode multi-index in `to`
+        var rem: i64 = idx;
+        var src: i64 = 0;
+        var stride: i64 = 1;
+        var dim: i64 = len(ts) - 1;
+        while dim >= 0 {
+            let extent: i64 = ts[dim];
+            let coord: i64 = rem % extent;
+            rem = rem / extent;
+            var fextent: i64 = 1;
+            if dim >= len(ts) - len(fs) {
+                fextent = fs[dim - (len(ts) - len(fs))];
+            }
+            if fextent != 1 {
+                src = src + coord * stride;
+                stride = stride * fextent;
+            }
+            dim = dim - 1;
+        }
+        out[idx] = data[src];
+        idx = idx + 1;
+    }
+    return out;
+}
+
+fn unbcast32(g: Array<f32>, fs: Array<i64>, ts: Array<i64>) -> Array<f32> {
+    if len(fs) == len(ts) {
+        var same: bool = true;
+        var i0: i64 = 0;
+        while i0 < len(fs) {
+            if fs[i0] != ts[i0] {
+                same = false;
+            }
+            i0 = i0 + 1;
+        }
+        if same {
+            return g;
+        }
+    }
+    var out: Array<f32> = zeros32(numel32(ts));
+    var total: i64 = numel32(fs);
+    var idx: i64 = 0;
+    while idx < total {
+        var rem: i64 = idx;
+        var dst: i64 = 0;
+        var stride: i64 = 1;
+        var dim: i64 = len(fs) - 1;
+        while dim >= 0 {
+            let extent: i64 = fs[dim];
+            let coord: i64 = rem % extent;
+            rem = rem / extent;
+            var textent: i64 = 1;
+            if dim >= len(fs) - len(ts) {
+                textent = ts[dim - (len(fs) - len(ts))];
+            }
+            if textent != 1 {
+                dst = dst + coord * stride;
+                stride = stride * textent;
+            }
+            dim = dim - 1;
+        }
+        out[dst] = out[dst] + g[idx];
+        idx = idx + 1;
+    }
+    return out;
+}
+
+fn binop32(a: i64, b: i64, op: i64) -> i64 {
+    let os: Array<i64> = bshape32(TAPE32[a].shape, TAPE32[b].shape);
+    let da: Array<f32> = bcast32(TAPE32[a].data, TAPE32[a].shape, os);
+    let db: Array<f32> = bcast32(TAPE32[b].data, TAPE32[b].shape, os);
+    var out: Array<f32> = zeros32(len(da));
+    var i: i64 = 0;
+    while i < len(da) {
+        if op == 1 {
+            out[i] = da[i] + db[i];
+        }
+        if op == 2 {
+            out[i] = da[i] - db[i];
+        }
+        if op == 3 {
+            out[i] = da[i] * db[i];
+        }
+        if op == 4 {
+            out[i] = da[i] / db[i];
+        }
+        i = i + 1;
+    }
+    return node32(out, os, op, a, b, 0.0, TAPE32[a].req || TAPE32[b].req);
+}
+
+fn t32add(a: i64, b: i64) -> i64 { return binop32(a, b, 1); }
+fn t32sub(a: i64, b: i64) -> i64 { return binop32(a, b, 2); }
+fn t32mul(a: i64, b: i64) -> i64 { return binop32(a, b, 3); }
+fn t32div(a: i64, b: i64) -> i64 { return binop32(a, b, 4); }
+
+fn unop32(a: i64, op: i64, aux: f32) -> i64 {
+    let d: Array<f32> = TAPE32[a].data;
+    var out: Array<f32> = zeros32(len(d));
+    var i: i64 = 0;
+    while i < len(d) {
+        if op == 16 {
+            out[i] = 0.0 - d[i];
+        }
+        if op == 6 {
+            if d[i] > 0.0 {
+                out[i] = d[i];
+            } else {
+                out[i] = 0.0;
+            }
+        }
+        if op == 7 {
+            let e2: f32 = exp32(d[i] * 2.0);
+            out[i] = (e2 - 1.0) / (e2 + 1.0);
+        }
+        if op == 8 {
+            out[i] = 1.0 / (1.0 + exp32(0.0 - d[i]));
+        }
+        if op == 9 {
+            out[i] = exp32(d[i]);
+        }
+        if op == 10 {
+            out[i] = ln32(d[i]);
+        }
+        if op == 11 {
+            out[i] = pow32(d[i], aux);
+        }
+        i = i + 1;
+    }
+    return node32(out, TAPE32[a].shape, op, a, 0 - 1, aux, TAPE32[a].req);
+}
+
+fn exp32(x: f32) -> f32 {
+    let r: f64 = pow(2.718281828459045, x * 1.0);
+    return r;
+}
+
+fn ln32(x: f32) -> f32 {
+    let r: f64 = ln(x * 1.0);
+    return r;
+}
+
+fn pow32(x: f32, y: f32) -> f32 {
+    let r: f64 = pow(x * 1.0, y * 1.0);
+    return r;
+}
+
+fn t32neg(a: i64) -> i64 { return unop32(a, 16, 0.0); }
+fn t32relu(a: i64) -> i64 { return unop32(a, 6, 0.0); }
+fn t32tanh(a: i64) -> i64 { return unop32(a, 7, 0.0); }
+fn t32sigmoid(a: i64) -> i64 { return unop32(a, 8, 0.0); }
+fn t32exp(a: i64) -> i64 { return unop32(a, 9, 0.0); }
+fn t32log(a: i64) -> i64 { return unop32(a, 10, 0.0); }
+
+fn matmul32_arr(x: Array<f32>, xs: Array<i64>, y: Array<f32>, ys: Array<i64>) -> Array<f32> {
+    let m: i64 = xs[0];
+    let kk: i64 = xs[1];
+    let n: i64 = ys[1];
+    if m * kk * n >= 262144 {
+        return par_matmul_f32(x, xs, y, ys);
+    }
+    var out: Array<f32> = zeros32(m * n);
+    var i: i64 = 0;
+    while i < m {
+        var k: i64 = 0;
+        while k < kk {
+            let aik: f32 = x[i * kk + k];
+            var j: i64 = 0;
+            while j < n {
+                out[i * n + j] = out[i * n + j] + aik * y[k * n + j];
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn transpose32_arr(data: Array<f32>, s: Array<i64>) -> Array<f32> {
+    var out: Array<f32> = zeros32(len(data));
+    var i: i64 = 0;
+    while i < s[0] {
+        var j: i64 = 0;
+        while j < s[1] {
+            out[j * s[0] + i] = data[i * s[1] + j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn swapped32(s: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    push(out, s[1]);
+    push(out, s[0]);
+    return out;
+}
+
+fn t32matmul(a: i64, b: i64) -> i64 {
+    let sa: Array<i64> = TAPE32[a].shape;
+    let sb: Array<i64> = TAPE32[b].shape;
+    var os: Array<i64> = [];
+    push(os, sa[0]);
+    push(os, sb[1]);
+    let out: Array<f32> = matmul32_arr(TAPE32[a].data, sa, TAPE32[b].data, sb);
+    return node32(out, os, 5, a, b, 0.0, TAPE32[a].req || TAPE32[b].req);
+}
+
+fn t32transpose(a: i64) -> i64 {
+    let s: Array<i64> = TAPE32[a].shape;
+    let out: Array<f32> = transpose32_arr(TAPE32[a].data, s);
+    return node32(out, swapped32(s), 14, a, 0 - 1, 0.0, TAPE32[a].req);
+}
+
+fn t32reshape(a: i64, ns: Array<i64>) -> i64 {
+    return node32(TAPE32[a].data, ns, 15, a, 0 - 1, 0.0, TAPE32[a].req);
+}
+
+fn t32sum(a: i64) -> i64 {
+    let d: Array<f32> = TAPE32[a].data;
+    var s: f32 = 0.0;
+    var i: i64 = 0;
+    while i < len(d) {
+        s = s + d[i];
+        i = i + 1;
+    }
+    var out: Array<f32> = [];
+    push(out, s);
+    var es: Array<i64> = [];
+    return node32(out, es, 12, a, 0 - 1, 0.0, TAPE32[a].req);
+}
+
+fn t32mean(a: i64) -> i64 {
+    let d: Array<f32> = TAPE32[a].data;
+    var s: f32 = 0.0;
+    var i: i64 = 0;
+    while i < len(d) {
+        s = s + d[i];
+        i = i + 1;
+    }
+    var out: Array<f32> = [];
+    push(out, s / (len(d) * 1.0));
+    var es: Array<i64> = [];
+    return node32(out, es, 13, a, 0 - 1, 0.0, TAPE32[a].req);
+}
+
+fn t32sum_axis1(a: i64) -> i64 {
+    let s: Array<i64> = TAPE32[a].shape;
+    let d: Array<f32> = TAPE32[a].data;
+    var out: Array<f32> = zeros32(s[0]);
+    var i: i64 = 0;
+    while i < s[0] {
+        var j: i64 = 0;
+        var acc: f32 = 0.0;
+        while j < s[1] {
+            acc = acc + d[i * s[1] + j];
+            j = j + 1;
+        }
+        out[i] = acc;
+        i = i + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, s[0]);
+    return node32(out, os, 20, a, 0 - 1, 0.0, TAPE32[a].req);
+}
+
+fn acc32(t: i64, delta: Array<f32>) {
+    var g: Array<f32> = TAPE32[t].grad;
+    var i: i64 = 0;
+    while i < len(g) {
+        g[i] = g[i] + delta[i];
+        i = i + 1;
+    }
+    TAPE32[t].grad = g;
+}
+
+fn t32tape_clear() {
+    truncate(TAPE32, 0);
+}
+
+fn t32tape_mark() -> i64 {
+    return len(TAPE32);
+}
+
+fn t32tape_rewind(mark: i64) {
+    truncate(TAPE32, mark);
+}
+
+fn t32zero_grads() {
+    var i: i64 = 0;
+    while i < len(TAPE32) {
+        TAPE32[i].grad = zeros32(len(TAPE32[i].data));
+        i = i + 1;
+    }
+}
+
+fn t32backward(loss: i64) {
+    // reverse order of creation is a valid topo order for this tape
+    t32zero_grads();
+    var seed: Array<f32> = [];
+    push(seed, 1.0);
+    TAPE32[loss].grad = seed;
+    var ti: i64 = len(TAPE32) - 1;
+    while ti >= 0 {
+        let t: i64 = ti;
+        ti = ti - 1;
+        if !TAPE32[t].req && TAPE32[t].op == 0 {
+            // leaf without grad requirement: still propagate through ops below
+        }
+        let g: Array<f32> = TAPE32[t].grad;
+        let op: i64 = TAPE32[t].op;
+        let a: i64 = TAPE32[t].a;
+        let b: i64 = TAPE32[t].b;
+        if op >= 1 && op <= 4 {
+            let os: Array<i64> = TAPE32[t].shape;
+            if op == 1 {
+                acc32(a, unbcast32(g, os, TAPE32[a].shape));
+                acc32(b, unbcast32(g, os, TAPE32[b].shape));
+            }
+            if op == 2 {
+                acc32(a, unbcast32(g, os, TAPE32[a].shape));
+                var ng: Array<f32> = zeros32(len(g));
+                var ni: i64 = 0;
+                while ni < len(g) {
+                    ng[ni] = 0.0 - g[ni];
+                    ni = ni + 1;
+                }
+                acc32(b, unbcast32(ng, os, TAPE32[b].shape));
+            }
+            if op == 3 {
+                let da: Array<f32> = bcast32(TAPE32[a].data, TAPE32[a].shape, os);
+                let db: Array<f32> = bcast32(TAPE32[b].data, TAPE32[b].shape, os);
+                var ga: Array<f32> = zeros32(len(g));
+                var gb: Array<f32> = zeros32(len(g));
+                var mi: i64 = 0;
+                while mi < len(g) {
+                    ga[mi] = g[mi] * db[mi];
+                    gb[mi] = g[mi] * da[mi];
+                    mi = mi + 1;
+                }
+                acc32(a, unbcast32(ga, os, TAPE32[a].shape));
+                acc32(b, unbcast32(gb, os, TAPE32[b].shape));
+            }
+            if op == 4 {
+                let da: Array<f32> = bcast32(TAPE32[a].data, TAPE32[a].shape, os);
+                let db: Array<f32> = bcast32(TAPE32[b].data, TAPE32[b].shape, os);
+                var ga4: Array<f32> = zeros32(len(g));
+                var gb4: Array<f32> = zeros32(len(g));
+                var qi: i64 = 0;
+                while qi < len(g) {
+                    ga4[qi] = g[qi] / db[qi];
+                    gb4[qi] = 0.0 - g[qi] * da[qi] / (db[qi] * db[qi]);
+                    qi = qi + 1;
+                }
+                acc32(a, unbcast32(ga4, os, TAPE32[a].shape));
+                acc32(b, unbcast32(gb4, os, TAPE32[b].shape));
+            }
+        }
+        if op == 16 {
+            var ng2: Array<f32> = zeros32(len(g));
+            var n2: i64 = 0;
+            while n2 < len(g) {
+                ng2[n2] = 0.0 - g[n2];
+                n2 = n2 + 1;
+            }
+            acc32(a, ng2);
+        }
+        if op == 6 {
+            var rg: Array<f32> = zeros32(len(g));
+            var ri: i64 = 0;
+            while ri < len(g) {
+                if TAPE32[a].data[ri] > 0.0 {
+                    rg[ri] = g[ri];
+                }
+                ri = ri + 1;
+            }
+            acc32(a, rg);
+        }
+        if op == 7 {
+            var tg: Array<f32> = zeros32(len(g));
+            var ui: i64 = 0;
+            while ui < len(g) {
+                let y: f32 = TAPE32[t].data[ui];
+                tg[ui] = g[ui] * (1.0 - y * y);
+                ui = ui + 1;
+            }
+            acc32(a, tg);
+        }
+        if op == 8 {
+            var sg: Array<f32> = zeros32(len(g));
+            var si: i64 = 0;
+            while si < len(g) {
+                let y: f32 = TAPE32[t].data[si];
+                sg[si] = g[si] * y * (1.0 - y);
+                si = si + 1;
+            }
+            acc32(a, sg);
+        }
+        if op == 9 {
+            var eg: Array<f32> = zeros32(len(g));
+            var ei: i64 = 0;
+            while ei < len(g) {
+                eg[ei] = g[ei] * TAPE32[t].data[ei];
+                ei = ei + 1;
+            }
+            acc32(a, eg);
+        }
+        if op == 10 {
+            var lg: Array<f32> = zeros32(len(g));
+            var li: i64 = 0;
+            while li < len(g) {
+                lg[li] = g[li] / TAPE32[a].data[li];
+                li = li + 1;
+            }
+            acc32(a, lg);
+        }
+        if op == 11 {
+            var pg: Array<f32> = zeros32(len(g));
+            var pi2: i64 = 0;
+            while pi2 < len(g) {
+                pg[pi2] = g[pi2] * TAPE32[t].aux * pow32(TAPE32[a].data[pi2], TAPE32[t].aux - 1.0);
+                pi2 = pi2 + 1;
+            }
+            acc32(a, pg);
+        }
+        if op == 5 {
+            let ga5: Array<f32> = matmul32_arr(g, TAPE32[t].shape, transpose32_arr(TAPE32[b].data, TAPE32[b].shape), swapped32(TAPE32[b].shape));
+            let gb5: Array<f32> = matmul32_arr(transpose32_arr(TAPE32[a].data, TAPE32[a].shape), swapped32(TAPE32[a].shape), g, TAPE32[t].shape);
+            acc32(a, ga5);
+            acc32(b, gb5);
+        }
+        if op == 14 {
+            acc32(a, transpose32_arr(g, TAPE32[t].shape));
+        }
+        if op == 15 {
+            acc32(a, g);
+        }
+        if op == 12 {
+            var bg: Array<f32> = zeros32(len(TAPE32[a].data));
+            var bi2: i64 = 0;
+            while bi2 < len(bg) {
+                bg[bi2] = g[0];
+                bi2 = bi2 + 1;
+            }
+            acc32(a, bg);
+        }
+        if op == 13 {
+            var mg: Array<f32> = zeros32(len(TAPE32[a].data));
+            var mi2: i64 = 0;
+            let nv: f32 = len(TAPE32[a].data) * 1.0;
+            while mi2 < len(mg) {
+                mg[mi2] = g[0] / nv;
+                mi2 = mi2 + 1;
+            }
+            acc32(a, mg);
+        }
+        if op == 20 {
+            let s: Array<i64> = TAPE32[a].shape;
+            var bg2: Array<f32> = zeros32(len(TAPE32[a].data));
+            var i2: i64 = 0;
+            while i2 < s[0] {
+                var j2: i64 = 0;
+                while j2 < s[1] {
+                    bg2[i2 * s[1] + j2] = g[i2];
+                    j2 = j2 + 1;
+                }
+                i2 = i2 + 1;
+            }
+            acc32(a, bg2);
+        }
+    }
+}
+
+// ---- f32 optimiser (AdamW) ----
+
+struct Opt32 {
+    m: Array<Array<f32>>;
+    v: Array<Array<f32>>;
+    t: i64;
+}
+
+fn opt32_new(params: Array<i64>) -> Opt32 {
+    var m: Array<Array<f32>> = [];
+    var v: Array<Array<f32>> = [];
+    var i: i64 = 0;
+    while i < len(params) {
+        push(m, zeros32(len(TAPE32[params[i]].data)));
+        push(v, zeros32(len(TAPE32[params[i]].data)));
+        i = i + 1;
+    }
+    return Opt32 { m: m, v: v, t: 0 };
+}
+
+fn opt32_step(var opt: Opt32, params: Array<i64>, lr: f32, wd: f32) {
+    opt.t = opt.t + 1;
+    let b1: f32 = 0.9;
+    let b2: f32 = 0.999;
+    let eps: f32 = 0.00000001;
+    var bc1: f32 = 1.0;
+    var pw: i64 = 0;
+    while pw < opt.t {
+        bc1 = bc1 * b1;
+        pw = pw + 1;
+    }
+    bc1 = 1.0 - bc1;
+    var bc2: f32 = 1.0;
+    pw = 0;
+    while pw < opt.t {
+        bc2 = bc2 * b2;
+        pw = pw + 1;
+    }
+    bc2 = 1.0 - bc2;
+    var i: i64 = 0;
+    while i < len(params) {
+        let p: i64 = params[i];
+        var data: Array<f32> = TAPE32[p].data;
+        let grad: Array<f32> = TAPE32[p].grad;
+        var mm: Array<f32> = opt.m[i];
+        var vv: Array<f32> = opt.v[i];
+        var j: i64 = 0;
+        while j < len(data) {
+            mm[j] = b1 * mm[j] + (1.0 - b1) * grad[j];
+            vv[j] = b2 * vv[j] + (1.0 - b2) * grad[j] * grad[j];
+            let mhat: f32 = mm[j] / bc1;
+            let vhat: f32 = vv[j] / bc2;
+            var nv: f64 = sqrt(vhat * 1.0);
+            data[j] = data[j] - lr * (mhat / (nv + eps)) - lr * wd * data[j];
+            j = j + 1;
+        }
+        opt.m[i] = mm;
+        opt.v[i] = vv;
+        TAPE32[p].data = data;
+        i = i + 1;
+    }
+}
+
+// ---- f32 RNG (same LCG family as the f64 runtime) ----
+
+fn rng32_next() -> f32 {
+    RNG32S = (RNG32S * 6364136223846793005 + 1442695040888963407) % 9223372036854775807;
+    if RNG32S < 0 {
+        RNG32S = 0 - RNG32S;
+    }
+    let u: f64 = (RNG32S % 1000000) * 1.0 / 1000000.0;
+    return u;
+}
+
+fn rng32_gauss() -> f32 {
+    var u1: f32 = rng32_next();
+    if u1 < 0.000001 {
+        u1 = 0.000001;
+    }
+    let u2: f32 = rng32_next();
+    let r: f64 = sqrt(0.0 - 2.0 * ln(u1 * 1.0));
+    let th: f64 = 6.283185307179586 * (u2 * 1.0);
+    let g: f64 = r * cos(th);
+    return g;
+}
+
+fn t32randn(shape: Array<i64>, scale: f32) -> i64 {
+    var d: Array<f32> = [];
+    var i: i64 = 0;
+    while i < numel32(shape) {
+        let g: f32 = rng32_gauss();
+        push(d, g * scale);
+        i = i + 1;
+    }
+    return t32param(d, shape);
+}

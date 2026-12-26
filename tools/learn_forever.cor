@@ -1,26 +1,32 @@
-// learn_forever — Cordon's autonomous learner, written in Cordon.
+// learn_forever — Cordon's autonomous learner, written in Cordon. v2.
 //   cordon build runtime/tensor.cor runtime/lm.cor tools/learn_forever.cor -o learn
-//   ./learn            (runs forever; stop the process to stop learning)
+//   ./learn          (runs forever; stop the process to stop learning)
+//   ./learn once     (a single cycle, for testing)
 //
-// What it does, forever, in cycles:
-//   1. FEED: takes the next book from a built-in manifest of
-//      public-domain Project Gutenberg ids, downloads it, verifies it
-//      really is a Gutenberg text, prepares it with the dataset tool,
-//      and appends it to its own corpus pool. It feeds itself.
-//   2. LEARN: trains the model another chunk of steps, always resuming
-//      from its latest checkpoint (learning never restarts).
-//   3. JUDGE: an independent evaluation (the govern evaluator) scores
-//      the new checkpoint on held-out data.
-//   4. PROMOTE: only if the score improved does the new model replace
-//      the served one (published as an int8 .cmodel to the chat demo).
-//      A worse model never reaches the public — the regression gate
-//      from Phase F still holds, even in autonomy.
-// Everything is logged to autonomy.log; state lives in
-// autonomy-state.txt so a restart continues where it left off.
-// Boundaries it will not cross: it downloads only from
-// gutenberg.org, only the manifest's public-domain books, and it
-// writes only inside its working directory plus the one served-model
-// path it publishes to.
+// Each cycle is a small state machine, and every stage is checked —
+// a failure at any stage preserves the previously served model:
+//   FEED      take the next book from the built-in public-domain
+//             Gutenberg manifest, verify it, prepare it with the
+//             dataset tool, append it to the corpus pool.
+//   TRAIN     train 150 more steps, resuming from the latest
+//             checkpoint (learning never restarts). Exit code and
+//             checkpoint existence are checked.
+//   INTEGRITY the new checkpoint's SHA-256 is computed and logged.
+//   EVALUATE  scored by the independent govern evaluator under the
+//             FROZEN protocol (docs/eval-protocol.md): always the
+//             same immutable eval.txt (The Time Machine, never
+//             trained on), so scores are comparable across cycles.
+//   PUBLISH   only if the frozen-eval score improved: the int8 model
+//             is written to a temp path, atomically moved into the
+//             served slot, and verified by re-hashing the live file.
+//             A worse model never reaches the demo.
+//
+// CHANNEL SEPARATION (deliberate): this program publishes ONLY to
+// the demo channel (the chat page's model file). Production releases
+// go through `govern promote`, which requires a keyed human approval
+// — this program holds no approver key, has no code path to the
+// registry, and could not promote to production if it wanted to.
+// The improvement gate it applies is the demo channel's policy.
 
 fn lfind(content: string, marker: string) -> i64 {
     var i: i64 = 0;
@@ -56,9 +62,24 @@ fn alog(msg: string) {
     print(msg);
 }
 
+fn file_sha(path: string) -> string {
+    if !file_exists(path) {
+        return "";
+    }
+    return sha256(read_file(path));
+}
+
 fn main() {
-    // public-domain manifest (Project Gutenberg ids)
     var ids: Array<i64> = [84, 98, 74, 76, 345, 2701, 1400, 1184, 1232, 1952, 1080, 43, 174, 209, 1260, 768, 4300, 2600, 135, 100];
+    var once: bool = false;
+    let av: Array<string> = args();
+    var ai: i64 = 0;
+    while ai < len(av) {
+        if av[ai] == "once" {
+            once = true;
+        }
+        ai = ai + 1;
+    }
     var idx: i64 = 0;
     var cycle: i64 = 0;
     var served: f64 = 999.0;
@@ -74,67 +95,113 @@ fn main() {
             served = to_f64(state_val(st, "served"));
         }
     }
-    alog("autonomy: starting at cycle " + str_i64(cycle) + ", book index " + str_i64(idx) + ", served heldout " + str_f64(served));
-    while true {
+    alog("autonomy: starting at cycle " + str_i64(cycle) + ", book index " + str_i64(idx) + ", served frozen-eval heldout " + str_f64(served));
+    var running: bool = true;
+    while running {
         cycle = cycle + 1;
+        var abort: bool = false;
         // ---- FEED ----
         if idx < len(ids) {
             let gid: string = str_i64(ids[idx]);
-            alog("cycle " + str_i64(cycle) + ": fetching gutenberg " + gid);
+            alog("cycle " + str_i64(cycle) + " FEED: fetching gutenberg " + gid);
             let rc: i64 = system("curl -sL --max-time 180 https://www.gutenberg.org/cache/epub/" + gid + "/pg" + gid + ".txt -o raw_next.txt");
             var fed: bool = false;
-            if file_exists("raw_next.txt") {
+            if rc == 0 && file_exists("raw_next.txt") {
                 let raw: string = read_file("raw_next.txt");
                 if len(raw) > 20000 && lfind(raw, "Project Gutenberg") >= 0 {
                     let rc2: i64 = system("./dataset --in raw_next.txt --out prep_next.txt");
-                    if file_exists("prep_next.txt") {
+                    if rc2 == 0 && file_exists("prep_next.txt") {
                         let pool: string = read_file("pool.txt");
                         let prep: string = read_file("prep_next.txt");
                         let okw: bool = write_file("pool.txt", pool + "\n" + prep);
                         fed = true;
-                        alog("cycle " + str_i64(cycle) + ": fed gutenberg " + gid + " (" + str_i64(len(prep)) + " bytes prepared); pool is now " + str_i64(len(pool) + len(prep)) + " bytes");
+                        alog("cycle " + str_i64(cycle) + " FEED: gutenberg " + gid + " added (" + str_i64(len(prep)) + " bytes); pool now " + str_i64(len(pool) + len(prep)) + " bytes");
                     }
                 }
             }
             if !fed {
-                alog("cycle " + str_i64(cycle) + ": gutenberg " + gid + " unavailable or invalid, skipped");
+                alog("cycle " + str_i64(cycle) + " FEED: gutenberg " + gid + " unavailable or invalid, skipped (learning continues)");
             }
             idx = idx + 1;
         } else {
-            alog("cycle " + str_i64(cycle) + ": manifest exhausted; continuing to learn from the pool (it will re-read its books)");
+            alog("cycle " + str_i64(cycle) + " FEED: manifest exhausted; learning continues from the pool");
         }
-        // ---- LEARN ----
+        // ---- TRAIN ----
         var resume_flag: string = "";
         if file_exists("current.cmodel") {
             resume_flag = " --resume current.cmodel";
         }
         let trc: i64 = system("./cordon train decl.cor --data pool.txt --steps 150" + resume_flag + " --out next.cmodel --binary 1 > train_out.txt 2>&1");
-        if !file_exists("next.cmodel") {
-            alog("cycle " + str_i64(cycle) + ": training produced no checkpoint; see train_out.txt");
-            let sl: i64 = system("sleep 30");
-        } else {
-            // ---- JUDGE ----
-            let erc: i64 = system("./govern evaluate --ckpt next.cmodel --data pool.txt > eval_out.txt 2>&1");
-            var held: f64 = 0.0 - 1.0;
-            if file_exists("eval_out.txt") {
+        if trc != 0 || !file_exists("next.cmodel") {
+            alog("cycle " + str_i64(cycle) + " TRAIN FAILED (rc=" + str_i64(trc) + "); served model preserved, cycle aborted");
+            abort = true;
+        }
+        var held: f64 = 0.0 - 1.0;
+        if !abort {
+            // ---- INTEGRITY ----
+            let nh: string = file_sha("next.cmodel");
+            if nh == "" {
+                alog("cycle " + str_i64(cycle) + " INTEGRITY FAILED: cannot hash the new checkpoint; cycle aborted");
+                abort = true;
+            } else {
+                alog("cycle " + str_i64(cycle) + " INTEGRITY: next.cmodel sha256 " + substring(nh, 0, 16) + "...");
+            }
+        }
+        if !abort {
+            // ---- EVALUATE (frozen protocol) ----
+            let erc: i64 = system("./govern evaluate --ckpt next.cmodel --data eval.txt > eval_out.txt 2>&1");
+            if erc != 0 || !file_exists("eval_out.txt") {
+                alog("cycle " + str_i64(cycle) + " EVALUATE FAILED (rc=" + str_i64(erc) + "); cycle aborted");
+                abort = true;
+            } else {
                 let ev: string = read_file("eval_out.txt");
                 let w: Array<string> = str_words(ev);
                 if len(w) >= 2 && w[0] == "heldout" {
                     held = to_f64(w[1]);
+                } else {
+                    alog("cycle " + str_i64(cycle) + " EVALUATE: unparsable evaluator output; cycle aborted");
+                    abort = true;
                 }
             }
+        }
+        if !abort {
             let cpc: i64 = system("cp next.cmodel current.cmodel");
+            if cpc != 0 {
+                alog("cycle " + str_i64(cycle) + " STAGE FAILED: could not stage the new checkpoint as current; cycle aborted");
+                abort = true;
+            }
+        }
+        if !abort {
+            // ---- PUBLISH (demo channel only, improvement-gated) ----
             if held >= 0.0 && held < served {
-                // ---- PROMOTE (improvement gate) ----
-                served = held;
                 let src: i64 = system("./cordon train decl.cor --data pool.txt --steps 0 --resume next.cmodel --out served_i8.cmodel --compress int8 > /dev/null 2>&1");
-                let pub: i64 = system("cp served_i8.cmodel /srv/cordon-chat/model.cmodel.new && mv /srv/cordon-chat/model.cmodel.new /srv/cordon-chat/model.cmodel");
-                alog("cycle " + str_i64(cycle) + ": PROMOTED heldout " + str_f64(held) + " (int8 published to the chat demo)");
+                var published: bool = false;
+                if src == 0 && file_exists("served_i8.cmodel") {
+                    let want: string = file_sha("served_i8.cmodel");
+                    let pub: i64 = system("cp served_i8.cmodel /srv/cordon-chat/model.cmodel.new && mv /srv/cordon-chat/model.cmodel.new /srv/cordon-chat/model.cmodel");
+                    if pub == 0 {
+                        let live: string = file_sha("/srv/cordon-chat/model.cmodel");
+                        if live == want && want != "" {
+                            published = true;
+                        }
+                    }
+                }
+                if published {
+                    served = held;
+                    alog("cycle " + str_i64(cycle) + " PUBLISHED: frozen-eval heldout " + str_f64(held) + " (int8 verified live at the demo)");
+                } else {
+                    alog("cycle " + str_i64(cycle) + " PUBLISH FAILED: served model left untouched (previous known-good preserved)");
+                }
             } else {
-                alog("cycle " + str_i64(cycle) + ": heldout " + str_f64(held) + " did not beat served " + str_f64(served) + "; learning continues, served model unchanged");
+                alog("cycle " + str_i64(cycle) + " DECISION: frozen-eval heldout " + str_f64(held) + " did not beat served " + str_f64(served) + "; demo unchanged, learning continues");
             }
         }
         let wok: bool = write_file("autonomy-state.txt", "idx " + str_i64(idx) + "\ncycle " + str_i64(cycle) + "\nserved " + str_f64(served) + "\n");
-        let sl2: i64 = system("sleep 10");
+        if once {
+            running = false;
+        } else {
+            let sl2: i64 = system("sleep 10");
+        }
     }
+    alog("autonomy: exit after cycle " + str_i64(cycle));
 }

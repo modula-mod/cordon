@@ -530,6 +530,51 @@ static string cordon_read_file(const string& path) {
     stringstream ss; ss << in.rdbuf(); return ss.str();
 }
 static bool cordon_file_exists(const string& path) { ifstream in(path, ios::binary); return in.good(); }
+static string cordon_sha256(const string& input) {
+    static const unsigned int K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    auto rotr = [](unsigned int x, int n) { return (x >> n) | (x << (32 - n)); };
+    vector<unsigned char> msg(input.begin(), input.end());
+    unsigned long long bitlen = (unsigned long long)msg.size() * 8;
+    msg.push_back(0x80);
+    while (msg.size() % 64 != 56) msg.push_back(0);
+    for (int i = 7; i >= 0; i--) msg.push_back((unsigned char)(bitlen >> (i * 8)));
+    unsigned int h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    for (size_t chunk = 0; chunk < msg.size(); chunk += 64) {
+        unsigned int w[64];
+        for (int i = 0; i < 16; i++)
+            w[i] = ((unsigned int)msg[chunk + i * 4] << 24) | ((unsigned int)msg[chunk + i * 4 + 1] << 16) | ((unsigned int)msg[chunk + i * 4 + 2] << 8) | (unsigned int)msg[chunk + i * 4 + 3];
+        for (int i = 16; i < 64; i++) {
+            unsigned int s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            unsigned int s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        unsigned int a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; i++) {
+            unsigned int S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            unsigned int ch = (e & f) ^ ((~e) & g);
+            unsigned int t1 = hh + S1 + ch + K[i] + w[i];
+            unsigned int S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            unsigned int mj = (a & b) ^ (a & c) ^ (b & c);
+            unsigned int t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    const char* hexd = "0123456789abcdef";
+    string out;
+    for (int i = 0; i < 8; i++)
+        for (int s = 28; s >= 0; s -= 4)
+            out += hexd[(h[i] >> s) & 0xf];
+    return out;
+}
 static bool cordon_write_file(const string& path, const string& content) {
     ofstream out(path, ios::binary);
     if (!out) return false;
@@ -555,6 +600,23 @@ static long long cordon_f64_bits(double v) { long long b; memcpy(&b, &v, 8); ret
 static double cordon_bits_f64(long long b) { double v; memcpy(&v, &b, 8); return v; }
 static long long cordon_f64_byte(double v, long long k) { unsigned char b[8]; memcpy(b, &v, 8); return (long long)b[k & 7]; }
 static double cordon_bytes_f64(long long a, long long b, long long c, long long d, long long e, long long f, long long g, long long h) { unsigned char bs[8] = {(unsigned char)a, (unsigned char)b, (unsigned char)c, (unsigned char)d, (unsigned char)e, (unsigned char)f, (unsigned char)g, (unsigned char)h}; double v; memcpy(&v, bs, 8); return v; }
+static vector<float> cordon_par_matmul_f32(const vector<float>& A, const vector<long long>& ash, const vector<float>& B, const vector<long long>& bsh) {
+    long long m = ash[0], kk = ash[1], n = bsh[1];
+    vector<float> C((size_t)(m * n), 0.0f);
+    unsigned hw = thread::hardware_concurrency();
+    long long threads = hw == 0 ? 1 : (long long)hw;
+    if (threads > m) threads = m;
+    if (threads < 1) threads = 1;
+    vector<thread> pool;
+    for (long long t = 0; t < threads; t++) {
+        long long r0 = m * t / threads, r1 = m * (t + 1) / threads;
+        pool.emplace_back([&, r0, r1]() {
+            for (long long i = r0; i < r1; i++) for (long long k = 0; k < kk; k++) { float aik = A[(size_t)(i * kk + k)]; for (long long j = 0; j < n; j++) C[(size_t)(i * n + j)] += aik * B[(size_t)(k * n + j)]; }
+        });
+    }
+    for (auto& th : pool) th.join();
+    return C;
+}
 // Parallel elementwise kernels (bit-identical: elementwise ops have no
 // accumulation order). op codes match tensor.cor binop/unop.
 static vector<double> cordon_par_elem2(const vector<double>& A, const vector<double>& B, long long op) {
@@ -653,7 +715,8 @@ struct Codegen {
     }
     static string cppType(const string& c, const N& at) {
         if (c == "i64" || c == "i32") return "long long";
-        if (c == "f64" || c == "f32") return "double";
+        if (c == "f64") return "double";
+        if (c == "f32") return "float";
         if (c == "bool") return "bool";
         if (c == "string") return "string";
         if (c == "void") return "void";
@@ -736,10 +799,12 @@ struct Codegen {
                 if (n == "bits_f64" || n == "bytes_f64") return "f64";
                 if (n == "par_matmul") return "Array<f64>";
                 if (n == "par_elem2" || n == "par_elem1") return "Array<f64>";
+                if (n == "par_matmul_f32") return "Array<f32>";
                 if (n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "tmean" || n == "tsum") return "f64";
                 if (n == "abs") return typeOf(e.children[1]);
                 if (n == "write_file") return "bool";
                 if (n == "file_exists") return "bool";
+                if (n == "sha256") return "string";
                 auto f = funcs.find(n);
                 if (f != funcs.end()) return f->second.ret;
             }
@@ -836,6 +901,7 @@ struct Codegen {
         if (n == "read_file") return "cordon_read_file(" + arg(0) + ")";
         if (n == "write_file") return "cordon_write_file(" + arg(0) + ", " + arg(1) + ")";
         if (n == "file_exists") return "cordon_file_exists(" + arg(0) + ")";
+        if (n == "sha256") return "cordon_sha256(" + arg(0) + ")";
         if (n == "args") return "__cordon_args";
         if (n == "exit") return "exit((int)(" + arg(0) + "))";
         if (n == "system") return "((long long)std::system(string(" + arg(0) + ").c_str()))";
@@ -856,6 +922,7 @@ struct Codegen {
         if (n == "f64_byte") return "cordon_f64_byte(" + arg(0) + ", " + arg(1) + ")";
         if (n == "bytes_f64") return "cordon_bytes_f64(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ", " + arg(4) + ", " + arg(5) + ", " + arg(6) + ", " + arg(7) + ")";
         if (n == "par_matmul") return "cordon_par_matmul(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ")";
+        if (n == "par_matmul_f32") return "cordon_par_matmul_f32(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ")";
         if (n == "par_elem2") return "cordon_par_elem2(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
         if (n == "par_elem1") return "cordon_par_elem1(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
         if (n == "ln") return "std::log((double)(" + arg(0) + "))";

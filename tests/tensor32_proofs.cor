@@ -1,0 +1,174 @@
+// Proofs for the f32 tensor runtime (runtime/tensor32.cor):
+//   1. gradcheck: analytic gradients vs finite differences (f32 tolerances)
+//   2. XOR learned by an f32 MLP with AdamW32
+//   3. benchmark: LM-shaped training steps, timed (compared by the
+//      suite against the same workload on the f64 runtime)
+// Build: cordon build runtime/tensor32.cor tests/tensor32_proofs.cor
+
+fn check(name: string, cond: bool) {
+    if cond {
+        print("PASS " + name);
+    } else {
+        print("FAIL " + name);
+    }
+}
+
+fn absf(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+
+// small deterministic graph: loss = sum( relu(x @ W) * v )
+fn graph_loss(xd: Array<f32>, wd: Array<f32>, vd: Array<f32>) -> i64 {
+    var xs: Array<i64> = [];
+    push(xs, 2);
+    push(xs, 3);
+    var ws: Array<i64> = [];
+    push(ws, 3);
+    push(ws, 2);
+    var vs: Array<i64> = [];
+    push(vs, 2);
+    push(vs, 2);
+    let x: i64 = t32(xd, xs);
+    let w: i64 = t32param(wd, ws);
+    let v: i64 = t32param(vd, vs);
+    let h: i64 = t32relu(t32matmul(x, w));
+    let loss: i64 = t32sum(t32mul(h, v));
+    return loss;
+}
+
+fn loss_val(xd: Array<f32>, wd: Array<f32>, vd: Array<f32>) -> f64 {
+    t32tape_clear();
+    let loss: i64 = graph_loss(xd, wd, vd);
+    return TAPE32[loss].data[0] * 1.0;
+}
+
+fn main() {
+    // ---- gradcheck ----
+    var xd: Array<f32> = [0.5, 0.0 - 1.0, 2.0, 1.0, 0.25, 0.0 - 0.5];
+    var wd: Array<f32> = [0.3, 0.0 - 0.7, 1.2, 0.9, 0.0 - 0.4, 0.6];
+    var vd: Array<f32> = [1.5, 0.0 - 0.5, 0.75, 2.0];
+    t32tape_clear();
+    let loss: i64 = graph_loss(xd, wd, vd);
+    t32backward(loss);
+    // W is node index 1 in graph_loss; capture its grads before the
+    // perturbation loop rebuilds the tape
+    var ag: Array<f64> = [];
+    var gi: i64 = 0;
+    while gi < 6 {
+        push(ag, TAPE32[1].grad[gi] * 1.0);
+        gi = gi + 1;
+    }
+    var worst: f64 = 0.0;
+    var wi: i64 = 0;
+    while wi < 6 {
+        let analytic: f64 = ag[wi];
+        let orig: f32 = wd[wi];
+        let h: f32 = 0.01;
+        wd[wi] = orig + h;
+        let lp: f64 = loss_val(xd, wd, vd);
+        wd[wi] = orig - h;
+        let lm2: f64 = loss_val(xd, wd, vd);
+        wd[wi] = orig;
+        let numeric: f64 = (lp - lm2) / (2.0 * (h * 1.0));
+        let d: f64 = absf(analytic - numeric);
+        if d > worst {
+            worst = d;
+        }
+        wi = wi + 1;
+    }
+    print("gradcheck worst |analytic-numeric| = " + str_f64(worst));
+    check("f32 gradcheck within 5e-3", worst < 0.005);
+
+    // ---- XOR in f32 ----
+    t32tape_clear();
+    RNG32S = 777;
+    var s1: Array<i64> = [];
+    push(s1, 2);
+    push(s1, 8);
+    var s2: Array<i64> = [];
+    push(s2, 8);
+    push(s2, 1);
+    let w1: i64 = t32randn(s1, 1.0);
+    var b1d: Array<f32> = zeros32(8);
+    var sb1: Array<i64> = [];
+    push(sb1, 8);
+    let b1: i64 = t32param(b1d, sb1);
+    let w2: i64 = t32randn(s2, 1.0);
+    var b2d: Array<f32> = zeros32(1);
+    var sb2: Array<i64> = [];
+    push(sb2, 1);
+    let b2: i64 = t32param(b2d, sb2);
+    var params: Array<i64> = [];
+    push(params, w1);
+    push(params, b1);
+    push(params, w2);
+    push(params, b2);
+    var opt: Opt32 = opt32_new(params);
+    var inputs: Array<Array<f32>> = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]];
+    var targets: Array<f32> = [0.0, 1.0, 1.0, 0.0];
+    let mark: i64 = t32tape_mark();
+    var step: i64 = 0;
+    var final_loss: f64 = 0.0;
+    while step < 400 {
+        t32tape_rewind(mark);
+        var total: i64 = t32const(0.0);
+        var ci: i64 = 0;
+        while ci < 4 {
+            var xs2: Array<i64> = [];
+            push(xs2, 1);
+            push(xs2, 2);
+            let x: i64 = t32(inputs[ci], xs2);
+            var h1: i64 = t32tanh(t32add(t32matmul(x, w1), b1));
+            var out: i64 = t32tanh(t32add(t32matmul(h1, w2), b2));
+            let diff: i64 = t32sub(out, t32const(targets[ci]));
+            total = t32add(total, t32mul(diff, diff));
+            ci = ci + 1;
+        }
+        t32backward(total);
+        opt32_step(opt, params, 0.05, 0.0);
+        final_loss = TAPE32[total].data[0] * 1.0;
+        step = step + 1;
+    }
+    print("xor final loss " + str_f64(final_loss));
+    check("f32 XOR learned (loss < 0.1)", final_loss < 0.1);
+
+    // ---- benchmark: LM-shaped steps ----
+    // [256,256] x [256,256] matmul MLP, 20 forward+backward steps
+    t32tape_clear();
+    RNG32S = 99;
+    var bs1: Array<i64> = [];
+    push(bs1, 256);
+    push(bs1, 256);
+    var bs2: Array<i64> = [];
+    push(bs2, 256);
+    push(bs2, 64);
+    let bw1: i64 = t32randn(bs1, 0.1);
+    let bw2: i64 = t32randn(bs2, 0.1);
+    var bx: Array<f32> = [];
+    var bi: i64 = 0;
+    while bi < 256 * 256 {
+        push(bx, rng32_next() - 0.5);
+        bi = bi + 1;
+    }
+    var bxs: Array<i64> = [];
+    push(bxs, 256);
+    push(bxs, 256);
+    let bmark: i64 = t32tape_mark();
+    let t0: i64 = now_ms();
+    var bs: i64 = 0;
+    while bs < 20 {
+        t32tape_rewind(bmark);
+        let x: i64 = t32(bx, bxs);
+        let h: i64 = t32relu(t32matmul(x, bw1));
+        let o: i64 = t32matmul(h, bw2);
+        let l: i64 = t32mean(t32mul(o, o));
+        t32backward(l);
+        bs = bs + 1;
+    }
+    let dt: i64 = now_ms() - t0;
+    print("BENCH32 ms/step " + str_f64((dt * 1.0) / 20.0));
+    print("TENSOR32 PROOFS DONE");
+}

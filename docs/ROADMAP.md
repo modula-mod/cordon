@@ -114,13 +114,24 @@ not claimed here.)
 `tools/govern.cor`: experiment registry + independent evaluator over
 `.cmodel` checkpoints, built on the LM runtime.
 
-- **Acceptance met** (`tests/run_tests.sh` tests 22–25): propose only
-  records a measured candidate; **promotion without a named human
-  approver is blocked** and leaves the registry untouched; a better
-  candidate promotes with approval; a **regression is blocked even
-  with approval**; rollback restores the previously promoted
-  checkpoint. Signed lineage remains future work (registry is a plain
-  text ledger in v1.0) and is not claimed.
+- **Acceptance met** (suite, Phase F section): propose only records
+  a measured candidate; promotion without a **keyed** approval is
+  blocked (v2, 2026-12-26: HMAC-signed, hash-chained records;
+  `govern verify` detects tampering; see STATUS v1.5.0). A better
+  candidate promotes with keyed approval; a **regression is blocked
+  even with approval**; rollback restores the previously promoted
+  checkpoint. Ed25519 signatures (verification without a shared
+  secret) remain the recorded next step for lineage.
+
+## Long-term direction: lifecycle as a language construct
+
+Continuous improvement should eventually be a first-class construct
+of the language rather than a loop of shell commands: dataset
+isolation, checkpoint provenance, evaluation policy and publication
+authority enforced by the compiler and runtime by construction.
+That — a language that makes the whole model-improvement lifecycle
+verifiable — is Cordon's distinctive long-term bet. (Direction
+recorded 2026-12-26; not yet designed, not claimed.)
 
 ## First ten deliverables (Master Spec §20)
 
