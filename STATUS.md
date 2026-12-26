@@ -16,7 +16,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Zero Python** — every `.py` file from the first implementation was
   deleted (Andrei's ruling: Cordon is not Python). The only non-Cordon
   code in the repo is the frozen bootstrap seed, `bootstrap/seed.cpp`.
-- **Conformance suite** — `tests/run_tests.sh` (62 tests): bootstrap +
+- **Conformance suite** — `tests/run_tests.sh` (64 tests): bootstrap +
   fixpoint, positive checks (including the compiler checking its own
   source), exact native outputs for hello and the numeric kernel,
   6 negative programs rejected with the right diagnostics, `build`
@@ -463,3 +463,18 @@ rollback's target check, v1.8.2). One suite test covers
 promote+rollback on a tampered registry (suite 62 tests). With
 this, the governance hold conditions from the external audits are
 all closed in source.
+
+## Checker ergonomics + top-k — v1.8.4 (2026-12-26)
+
+The audit's compiler findings, each verified with a repro, are
+fixed in the checker: var parameters are mutable as declared;
+named arguments count, bind by name and are type-checked (codegen
+emits them in parameter order); assignment and call-argument type
+mismatches fail in `cordon check` instead of leaking to g++;
+break/continue outside a loop are check errors. One addition from
+testing: var parameters require lvalue arguments (a mutable
+reference cannot bind a literal), rejected with an explicit
+message. Inference gains --topk sampling: the distribution is
+restricted to the k highest-logit tokens and renormalised; with
+top-k off, generation is bit-identical to before (verified), and
+--topk 1 equals greedy. Two suite tests lock both in (suite 64).

@@ -301,6 +301,10 @@ GI=$("$CORDON" infer --ckpt /tmp/cmp_i8.cmodel --prompt "$PROMPT" --gen 40 | gre
 GB=$("$CORDON" infer --ckpt /tmp/cmp_bin.cmodel --prompt "$PROMPT" --gen 40 | grep GENERATED)
 [ "$GI" = "$GB" ] || { echo "FAIL - int8 inference diverged:"; echo "int8: $GI"; echo "f64:  $GB"; exit 1; }
 ok "int8 inference: greedy output identical to the f64 model (40/40 tokens)"
+GK=$("$CORDON" infer --ckpt /tmp/cordon-full.cmodel --prompt "$PROMPT" --gen 40 --temp 0.8 --topk 1 | grep GENERATED)
+GG=$("$CORDON" infer --ckpt /tmp/cordon-full.cmodel --prompt "$PROMPT" --gen 40 --temp 0 | grep GENERATED)
+[ "$GK" = "$GG" ] || { echo "FAIL - topk 1 diverged from greedy:"; echo "topk1:  $GK"; echo "greedy: $GG"; exit 1; }
+ok "top-k sampling: --topk 1 equals greedy; off path bit-identical (v1.8.4)"
 
 # v1.7: f32 language model (the LM on the f32 runtime)
 "$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-f32lm.cmodel --binary 1 --f32 1 > /tmp/cordon-f32lm.log 2>&1 || { echo "FAIL - f32 LM training"; cat /tmp/cordon-f32lm.log; exit 1; }
@@ -385,6 +389,48 @@ REPOROOT=$(pwd)
 grep -q "COMPLIANCE: PASS" /tmp/cordon-compliance.log || { echo "FAIL - compliance verdict missing"; cat /tmp/cordon-compliance.log; exit 1; }
 rm -f compliance-list.txt
 ok "compliance gate (ADR-004): no foreign implementations beyond the inventoried migration blockers"
+
+# v1.8.4: checker ergonomics — the four defects verified by the
+# external audit's repros (var params, named args, type mismatches
+# leaking to g++, break outside a loop) must stay fixed.
+mkdir -p /tmp/cordon-checker
+cat > /tmp/cordon-checker/good.cor <<'EOF'
+fn bump(var x: i64) -> i64 { x = x + 1; return x; }
+fn f(a: i64, b: i64) -> i64 { return a * 10 + b; }
+fn main() {
+    var v: i64 = 41;
+    let r: i64 = bump(v);
+    print(str_i64(r) + " " + str_i64(v) + " " + str_i64(f(b: 2, a: 1)));
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        i = i + 1;
+        if i == 3 { continue; }
+        if i == 8 { break; }
+        s = s + i;
+    }
+    print(str_i64(s));
+}
+EOF
+"$CORDON" build /tmp/cordon-checker/good.cor -o /tmp/cordon-checker/good > /dev/null || { echo "FAIL - checker positive control build"; exit 1; }
+[ "$(/tmp/cordon-checker/good)" = "42 42 12
+25" ] || { echo "FAIL - checker positive control output"; /tmp/cordon-checker/good; exit 1; }
+cat > /tmp/cordon-checker/bad1.cor <<'EOF'
+fn main() { var x: i64 = 1; x = "hello"; }
+EOF
+cat > /tmp/cordon-checker/bad2.cor <<'EOF'
+fn g(a: i64) -> i64 { return a; }
+fn main() { print(str_i64(g("hello"))); }
+EOF
+cat > /tmp/cordon-checker/bad3.cor <<'EOF'
+fn main() { break; }
+EOF
+for b in bad1 bad2 bad3; do
+    if "$CORDON" check /tmp/cordon-checker/$b.cor > /dev/null 2>&1; then
+        echo "FAIL - checker accepted $b.cor"; exit 1
+    fi
+done
+ok "checker ergonomics: var params + named args work; type mismatches and stray break rejected in check (v1.8.4)"
 
 
 # MISSION-03: the One-Gigabyte Intelligence Runtime — packed

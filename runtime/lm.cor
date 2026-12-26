@@ -396,6 +396,11 @@ struct LM {
 global LM_AUX: i64 = 0 - 1;
 global LM_USAGE: Array<i64> = [];
 
+// Top-k sampling width for generation (0 = off, unrestricted). Set by
+// lm_run_infer from --topk; every other caller leaves it 0, which
+// keeps lm_sample_topk an exact pass-through to lm_sample.
+global LM_TOPK: i64 = 0;
+
 fn lm_add_param(var lm: LM, name: string, shape: Array<i64>, scale: f64, kind: i64) -> i64 {
     var h: i64 = 0;
     if kind == 0 {
@@ -977,6 +982,74 @@ fn lm_sample(logits_row: Array<f64>, temp: f64) -> i64 {
     return picked;
 }
 
+// Top-k sampling: restrict the temperature distribution to the k
+// highest-logit tokens, renormalise over that set only, then draw
+// exactly as lm_sample does. topk <= 0, topk >= vocab, or temp <= 0
+// (greedy) delegate to lm_sample unchanged, so behaviour with top-k
+// off is bit-identical, RNG draws included.
+fn lm_sample_topk(logits_row: Array<f64>, temp: f64, topk: i64) -> i64 {
+    if topk <= 0 || topk >= len(logits_row) || temp <= 0.0 {
+        return lm_sample(logits_row, temp);
+    }
+    // Select the topk winners by repeated argmax (ties keep the
+    // lower index, matching lm_sample's greedy tie-break).
+    var kept: Array<bool> = [];
+    var z: i64 = 0;
+    while z < len(logits_row) {
+        push(kept, false);
+        z = z + 1;
+    }
+    var s: i64 = 0;
+    while s < topk {
+        var best: i64 = 0 - 1;
+        var i: i64 = 0;
+        while i < len(logits_row) {
+            if !kept[i] {
+                if best < 0 || logits_row[i] > logits_row[best] {
+                    best = i;
+                }
+            }
+            i = i + 1;
+        }
+        kept[best] = true;
+        s = s + 1;
+    }
+    var mx: f64 = logits_row[0];
+    var j: i64 = 1;
+    while j < len(logits_row) {
+        if logits_row[j] > mx {
+            mx = logits_row[j];
+        }
+        j = j + 1;
+    }
+    var total: f64 = 0.0;
+    var exps: Array<f64> = [];
+    var k: i64 = 0;
+    while k < len(logits_row) {
+        var e: f64 = 0.0;
+        if kept[k] {
+            e = pow(2.718281828459045, (logits_row[k] - mx) / temp);
+            total = total + e;
+        }
+        push(exps, e);
+        k = k + 1;
+    }
+    var draw: f64 = rand_uniform() * total;
+    var acc: f64 = 0.0;
+    var idx: i64 = 0;
+    var picked: i64 = len(logits_row) - 1;
+    var done: bool = false;
+    while idx < len(exps) && !done {
+        acc = acc + exps[idx];
+        if draw < acc {
+            picked = idx;
+            done = true;
+        }
+        idx = idx + 1;
+    }
+    return picked;
+}
+
 fn lm_generate(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
     var window: Array<i64> = [];
     var i: i64 = 0;
@@ -1001,7 +1074,7 @@ fn lm_generate(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
         let logits: i64 = lm_forward(lm, window);
         let row: Array<f64> = lm_row(logits, lm.seq - 1);
         tape_rewind(mark);
-        let next: i64 = lm_sample(row, temp);
+        let next: i64 = lm_sample_topk(row, temp, LM_TOPK);
         push(out, next);
         var w3: i64 = 1;
         while w3 < lm.seq {
@@ -1500,7 +1573,7 @@ fn lm_generate_cached(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i6
     var out: Array<i64> = [];
     var step: i64 = 0;
     while step < n {
-        let next: i64 = lm_sample(row, temp);
+        let next: i64 = lm_sample_topk(row, temp, LM_TOPK);
         push(out, next);
         push(all, next);
         step = step + 1;
@@ -1537,7 +1610,7 @@ fn lm_generate_cached(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i6
     return out;
 }
 
-// cordon infer --ckpt <c.cmodel> --prompt "..." --gen N [--temp T] [--no-cache]
+// cordon infer --ckpt <c.cmodel> --prompt "..." --gen N [--temp T] [--topk K] [--no-cache]
 // Loads any .cmodel (text v1, binary v2 f64, binary v2 int8 — int8
 // weights are dequantised at load, so inference runs on the compressed
 // model's weights) and generates, reporting wall time per token.
@@ -1561,6 +1634,10 @@ fn lm_run_infer(a: Array<string>) {
     if temp_flag != "" {
         temp = to_f64(temp_flag);
     }
+    let topk_flag: string = flag_val(a, "--topk");
+    if topk_flag != "" {
+        LM_TOPK = to_i64(topk_flag);
+    }
     let loaded: LMLoad = lm_load_any(ckpt);
     let lm: LM = loaded.lm;
     let pids: Array<i64> = tok_encode(lm.tok, prompt);
@@ -1577,6 +1654,9 @@ fn lm_run_infer(a: Array<string>) {
         print("mode: kv-cache");
     }
     let dt: i64 = now_ms() - t0;
+    if LM_TOPK > 0 {
+        print("topk: " + str_i64(LM_TOPK));
+    }
     print("GENERATED: " + tok_decode(lm.tok, out));
     var per: f64 = 0.0;
     if gen_n > 0 {

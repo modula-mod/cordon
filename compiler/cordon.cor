@@ -847,8 +847,15 @@ struct Ctx {
     fn_names: Array<string>;
     fn_argc: Array<i64>;
     fn_rets: Array<string>;
+    fn_powners: Array<i64>;
+    fn_pnames: Array<string>;
+    fn_ptypes: Array<string>;
+    fn_pmut: Array<bool>;
     models: Array<string>;
     struct_names: Array<string>;
+    st_fowners: Array<i64>;
+    st_fnames: Array<string>;
+    st_ftypes: Array<string>;
     g_names: Array<string>;
     g_types: Array<string>;
 }
@@ -943,8 +950,30 @@ fn ctx_global_index(ctx: Ctx, name: string) -> i64 {
     return 0 - 1;
 }
 
+fn ctx_field_type(ctx: Ctx, st: string, field: string) -> string {
+    var si: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i < len(ctx.struct_names) {
+        if ctx.struct_names[i] == st {
+            si = i;
+        }
+        i = i + 1;
+    }
+    if si < 0 {
+        return "";
+    }
+    var j: i64 = 0;
+    while j < len(ctx.st_fnames) {
+        if ctx.st_fowners[j] == si && ctx.st_fnames[j] == field {
+            return ctx.st_ftypes[j];
+        }
+        j = j + 1;
+    }
+    return "";
+}
+
 fn check_program(prog: Node) {
-    var ctx: Ctx = Ctx { fn_names: [], fn_argc: [], fn_rets: [], models: [], struct_names: [], g_names: [], g_types: [] };
+    var ctx: Ctx = Ctx { fn_names: [], fn_argc: [], fn_rets: [], fn_powners: [], fn_pnames: [], fn_ptypes: [], fn_pmut: [], models: [], struct_names: [], st_fowners: [], st_fnames: [], st_ftypes: [], g_names: [], g_types: [] };
     var i: i64 = 0;
     while i < len(prog.children) {
         let d: Node = prog.children[i];
@@ -952,6 +981,7 @@ fn check_program(prog: Node) {
             if str_in(ctx.fn_names, d.text) {
                 fail_at(d.line, d.col, "duplicate function '" + d.text + "'");
             }
+            let fi: i64 = len(ctx.fn_names);
             push(ctx.fn_names, d.text);
             var argc: i64 = 0;
             var ret: string = "";
@@ -959,6 +989,16 @@ fn check_program(prog: Node) {
             while j < len(d.children) {
                 if d.children[j].kind == 27 {
                     argc = argc + 1;
+                    push(ctx.fn_powners, fi);
+                    push(ctx.fn_pnames, d.children[j].text);
+                    push(ctx.fn_ptypes, type_canon(d.children[j].children[0]));
+                    var pm: bool = false;
+                    if len(d.children[j].fields) > 0 {
+                        if d.children[j].fields[0].node.text == "true" {
+                            pm = true;
+                        }
+                    }
+                    push(ctx.fn_pmut, pm);
                 }
                 if d.children[j].kind == 31 {
                     ret = type_canon(d.children[j].children[0]);
@@ -972,7 +1012,15 @@ fn check_program(prog: Node) {
             if str_in(ctx.struct_names, d.text) {
                 fail_at(d.line, d.col, "duplicate struct '" + d.text + "'");
             }
+            let si: i64 = len(ctx.struct_names);
             push(ctx.struct_names, d.text);
+            var sj: i64 = 0;
+            while sj < len(d.children) {
+                push(ctx.st_fowners, si);
+                push(ctx.st_fnames, d.children[sj].text);
+                push(ctx.st_ftypes, type_canon(d.children[sj].children[0]));
+                sj = sj + 1;
+            }
         }
         if d.kind == 4 && d.text == "model" {
             let target: string = d.fields[0].node.text;
@@ -1019,21 +1067,27 @@ fn check_fn(ctx: Ctx, fnn: Node) {
             push(env.names, ch.text);
             let pt: string = type_canon(ch.children[0]);
             push(env.types, pt);
-            push(env.muts, false);
+            var pmut: bool = false;
+            if len(ch.fields) > 0 {
+                if ch.fields[0].node.text == "true" {
+                    pmut = true;
+                }
+            }
+            push(env.muts, pmut);
         }
         if ch.kind == 31 {
             ret = type_canon(ch.children[0]);
         }
         i = i + 1;
     }
-    check_block(ctx, env, body, ret, fnn.text);
+    check_block(ctx, env, body, ret, fnn.text, 0);
 }
 
-fn check_block(ctx: Ctx, var env: Env, block: Node, fn_ret: string, fn_name: string) {
+fn check_block(ctx: Ctx, var env: Env, block: Node, fn_ret: string, fn_name: string, depth: i64) {
     let mark: i64 = len(env.names);
     var i: i64 = 0;
     while i < len(block.children) {
-        check_stmt(ctx, env, block.children[i], fn_ret, fn_name);
+        check_stmt(ctx, env, block.children[i], fn_ret, fn_name, depth);
         i = i + 1;
     }
     truncate(env.names, mark);
@@ -1041,7 +1095,7 @@ fn check_block(ctx: Ctx, var env: Env, block: Node, fn_ret: string, fn_name: str
     truncate(env.muts, mark);
 }
 
-fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string) {
+fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string, depth: i64) {
     if s.kind == 6 {
         var value: Node = s.children[len(s.children) - 1];
         var declared: string = "";
@@ -1069,21 +1123,48 @@ fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string) 
     }
     if s.kind == 7 {
         let target: Node = s.children[0];
+        var tt: string = "";
+        var tname: string = "";
         if target.kind == 18 {
             let idx: i64 = env_index(env, target.text);
             if idx < 0 {
-                if ctx_global_index(ctx, target.text) < 0 {
+                let gi: i64 = ctx_global_index(ctx, target.text);
+                if gi < 0 {
                     fail_at(s.line, s.col, "assignment to undefined variable '" + target.text + "'");
+                } else {
+                    tt = ctx.g_types[gi];
                 }
             } else {
                 if !env.muts[idx] {
                     fail_at(s.line, s.col, "cannot assign to immutable let '" + target.text + "' (declare it with var)");
                 }
+                tt = env.types[idx];
             }
+            tname = target.text;
         } else {
             let ignored: string = check_expr(ctx, env, target, false);
+            if target.kind == 22 {
+                let bt: string = check_expr(ctx, env, target.children[0], false);
+                if starts_with(bt, "Array<") {
+                    tt = substring(bt, 6, len(bt) - 7);
+                }
+                if bt == "string" {
+                    tt = "i64";
+                }
+                tname = "element";
+            }
+            if target.kind == 23 {
+                let bt2: string = check_expr(ctx, env, target.children[0], false);
+                tt = ctx_field_type(ctx, bt2, target.text);
+                tname = target.text;
+            }
         }
         let vt2: string = check_expr(ctx, env, s.children[1], false);
+        if tt != "" && vt2 != "" && vt2 != tt {
+            if !(is_numeric_t(vt2) && is_numeric_t(tt)) {
+                fail_at(s.line, s.col, "assignment to '" + tname + "': target has type " + tt + " but value is " + vt2);
+            }
+        }
         return;
     }
     if s.kind == 13 {
@@ -1106,9 +1187,9 @@ fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string) 
         if ct != "" && ct != "bool" {
             fail_at(s.line, s.col, "if condition must be bool, found " + ct);
         }
-        check_block(ctx, env, s.children[1], fn_ret, fn_name);
+        check_block(ctx, env, s.children[1], fn_ret, fn_name, depth);
         if len(s.children) > 2 {
-            check_block(ctx, env, s.children[2], fn_ret, fn_name);
+            check_block(ctx, env, s.children[2], fn_ret, fn_name, depth);
         }
         return;
     }
@@ -1117,7 +1198,19 @@ fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string) 
         if ct2 != "" && ct2 != "bool" {
             fail_at(s.line, s.col, "while condition must be bool, found " + ct2);
         }
-        check_block(ctx, env, s.children[1], fn_ret, fn_name);
+        check_block(ctx, env, s.children[1], fn_ret, fn_name, depth + 1);
+        return;
+    }
+    if s.kind == 11 {
+        if depth == 0 {
+            fail_at(s.line, s.col, "break outside a loop");
+        }
+        return;
+    }
+    if s.kind == 12 {
+        if depth == 0 {
+            fail_at(s.line, s.col, "continue outside a loop");
+        }
         return;
     }
 }
@@ -1234,15 +1327,23 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
         return check_expr(ctx, env, e.children[0], in_ai);
     }
     if e.kind == 21 {
-        var argc: i64 = 0;
+        var pos_types: Array<string> = [];
+        var pos_nodes: Array<Node> = [];
+        var nam_names: Array<string> = [];
+        var nam_types: Array<string> = [];
+        var nam_nodes: Array<Node> = [];
         var i: i64 = 1;
         while i < len(e.children) {
             let a: Node = e.children[i];
             if a.kind == 30 {
                 let kv: string = check_expr(ctx, env, a.children[0], in_ai);
+                push(nam_names, a.text);
+                push(nam_types, kv);
+                push(nam_nodes, a.children[0]);
             } else {
                 let av: string = check_expr(ctx, env, a, in_ai);
-                argc = argc + 1;
+                push(pos_types, av);
+                push(pos_nodes, a);
             }
             i = i + 1;
         }
@@ -1250,8 +1351,76 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
         if callee.kind == 18 {
             let fi: i64 = ctx_fn_index(ctx, callee.text);
             if fi >= 0 {
-                if argc != ctx.fn_argc[fi] {
-                    fail_at(e.line, e.col, "function '" + callee.text + "' expects " + str_i64(ctx.fn_argc[fi]) + " argument(s), got " + str_i64(argc));
+                let total: i64 = len(pos_types) + len(nam_names);
+                if total != ctx.fn_argc[fi] {
+                    fail_at(e.line, e.col, "function '" + callee.text + "' expects " + str_i64(ctx.fn_argc[fi]) + " argument(s), got " + str_i64(total));
+                }
+                var pnames: Array<string> = [];
+                var ptypes: Array<string> = [];
+                var pmuts: Array<bool> = [];
+                var pj: i64 = 0;
+                while pj < len(ctx.fn_pnames) {
+                    if ctx.fn_powners[pj] == fi {
+                        push(pnames, ctx.fn_pnames[pj]);
+                        push(ptypes, ctx.fn_ptypes[pj]);
+                        push(pmuts, ctx.fn_pmut[pj]);
+                    }
+                    pj = pj + 1;
+                }
+                var n: i64 = 0;
+                while n < len(nam_names) {
+                    var px: i64 = 0 - 1;
+                    var q: i64 = 0;
+                    while q < len(pnames) {
+                        if pnames[q] == nam_names[n] {
+                            px = q;
+                        }
+                        q = q + 1;
+                    }
+                    if px < 0 {
+                        fail_at(e.line, e.col, "function '" + callee.text + "' has no parameter named '" + nam_names[n] + "'");
+                    }
+                    if px < len(pos_types) {
+                        fail_at(e.line, e.col, "argument '" + nam_names[n] + "' of function '" + callee.text + "' is already given positionally");
+                    }
+                    var m: i64 = 0;
+                    while m < len(nam_names) {
+                        if m != n && nam_names[m] == nam_names[n] {
+                            fail_at(e.line, e.col, "duplicate named argument '" + nam_names[n] + "' in call to '" + callee.text + "'");
+                        }
+                        m = m + 1;
+                    }
+                    let npt: string = ptypes[px];
+                    let nat: string = nam_types[n];
+                    if npt != "" && nat != "" && nat != npt {
+                        if !(is_numeric_t(nat) && is_numeric_t(npt)) {
+                            fail_at(e.line, e.col, "argument '" + nam_names[n] + "' of function '" + callee.text + "' has type " + npt + " but value is " + nat);
+                        }
+                    }
+                    if pmuts[px] {
+                        let nk: i64 = nam_nodes[n].kind;
+                        if nk != 18 && nk != 22 && nk != 23 {
+                            fail_at(e.line, e.col, "argument '" + nam_names[n] + "' of function '" + callee.text + "' feeds a var parameter, which the callee mutates: pass a variable, field or element, not a value");
+                        }
+                    }
+                    n = n + 1;
+                }
+                var p2: i64 = 0;
+                while p2 < len(pos_types) {
+                    let ppt: string = ptypes[p2];
+                    let pat: string = pos_types[p2];
+                    if ppt != "" && pat != "" && pat != ppt {
+                        if !(is_numeric_t(pat) && is_numeric_t(ppt)) {
+                            fail_at(e.line, e.col, "argument " + str_i64(p2 + 1) + " of function '" + callee.text + "' has type " + ppt + " but value is " + pat);
+                        }
+                    }
+                    if pmuts[p2] {
+                        let pk2: i64 = pos_nodes[p2].kind;
+                        if pk2 != 18 && pk2 != 22 && pk2 != 23 {
+                            fail_at(e.line, e.col, "argument " + str_i64(p2 + 1) + " of function '" + callee.text + "' feeds a var parameter, which the callee mutates: pass a variable, field or element, not a value");
+                        }
+                    }
+                    p2 = p2 + 1;
                 }
                 return ctx.fn_rets[fi];
             }
@@ -1830,10 +1999,82 @@ fn gen_call(cg: Cg, e: Node) -> string {
         fail_at(e.line, e.col, "codegen: only direct calls are in Cordon-S");
     }
     let n: string = callee.text;
+    var anodes: Array<Node> = [];
+    var ai0: i64 = 1;
+    while ai0 < len(e.children) {
+        push(anodes, e.children[ai0]);
+        ai0 = ai0 + 1;
+    }
+    var has_named: bool = false;
+    var s0: i64 = 0;
+    while s0 < len(anodes) {
+        if anodes[s0].kind == 30 {
+            has_named = true;
+        }
+        s0 = s0 + 1;
+    }
+    if has_named {
+        let fi0: i64 = cg_fn_index(cg, n);
+        if fi0 < 0 {
+            fail_at(e.line, e.col, "codegen: named arguments are only supported for user-defined functions");
+        }
+        var pnames: Array<string> = [];
+        var j0: i64 = 0;
+        while j0 < len(cg.fn_pnames) {
+            if cg.fn_powners[j0] == fi0 {
+                push(pnames, cg.fn_pnames[j0]);
+            }
+            j0 = j0 + 1;
+        }
+        var npos: i64 = 0;
+        var c0: i64 = 0;
+        while c0 < len(anodes) {
+            if anodes[c0].kind != 30 {
+                npos = npos + 1;
+            }
+            c0 = c0 + 1;
+        }
+        var ordered: Array<Node> = [];
+        var pi: i64 = 0;
+        while pi < len(pnames) {
+            if pi < npos {
+                var cnt: i64 = 0;
+                var k0: i64 = 0;
+                var picked: Node = anodes[0];
+                while k0 < len(anodes) {
+                    if anodes[k0].kind != 30 {
+                        if cnt == pi {
+                            picked = anodes[k0];
+                        }
+                        cnt = cnt + 1;
+                    }
+                    k0 = k0 + 1;
+                }
+                push(ordered, picked);
+            } else {
+                var k1: i64 = 0;
+                var picked2: Node = anodes[0];
+                var found2: bool = false;
+                while k1 < len(anodes) {
+                    if anodes[k1].kind == 30 && anodes[k1].text == pnames[pi] {
+                        picked2 = anodes[k1].children[0];
+                        found2 = true;
+                    }
+                    k1 = k1 + 1;
+                }
+                if !found2 {
+                    fail_at(e.line, e.col, "codegen: no argument given for parameter '" + pnames[pi] + "' of '" + n + "'");
+                }
+                push(ordered, picked2);
+            }
+            pi = pi + 1;
+        }
+        anodes = ordered;
+    }
     var args: Array<string> = [];
-    var ai: i64 = 1;
-    while ai < len(e.children) {
-        let a: string = gen_expr(cg, e.children[ai], "");
+    var ai: i64 = 0;
+    while ai < len(anodes) {
+        let a: string = gen_expr(cg, anodes[ai], "");
         push(args, a);
         ai = ai + 1;
     }
@@ -1973,7 +2214,7 @@ fn gen_call(cg: Cg, e: Node) -> string {
         if expected == "" {
             push(parts, args[i]);
         } else {
-            let re: string = gen_expr(cg, e.children[1 + i], expected);
+            let re: string = gen_expr(cg, anodes[i], expected);
             push(parts, re);
         }
         i = i + 1;
@@ -2291,7 +2532,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.8.3 (self-hosted - written in Cordon; audit hardening: authority MACs verified, gate pinned to evalproto-1, isolation canonicalised)");
+        print("cordon 1.8.4 (self-hosted - written in Cordon; audit hardening: authority MACs verified, gate pinned to evalproto-1, isolation canonicalised)");
         return;
     }
     if cmd == "infer" {
