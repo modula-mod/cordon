@@ -17,7 +17,10 @@
 
 set -u
 cd "$(dirname "$0")/.."
-DATA=datasets/prepared/real-library.txt
+# The corpus lives OUTSIDE the repo on the training host (it is a
+# large derived artifact; repo syncs must never delete it). Override
+# with CORDON_DATA when launching elsewhere.
+DATA=${CORDON_DATA:-datasets/prepared/real-library.txt}
 EVAL=datasets/eval/heldout.txt
 WORK=halving
 mkdir -p "$WORK"
