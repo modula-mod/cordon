@@ -1,6 +1,12 @@
 # ADR-001 — Reference compiler host language: Python (stdlib only), for Phase B
 
-**Status:** accepted, 2026-12-26 · **Deciders:** Andrei (founder), Matei (implementer)
+**Status:** SUPERSEDED by ADR-003, 2026-12-26. Andrei rejected this
+decision ("Cordon is not Python, or Java, HTML, etc.") and chose a
+self-hosted rewrite: the compiler is now written in Cordon. All Python
+files were deleted from the repository the same day. This ADR is kept
+only as the record of the rejected path.
+
+**Was:** accepted, 2026-12-26 · **Deciders:** Andrei (founder), Matei (implementer)
 
 ## Context
 

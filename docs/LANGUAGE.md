@@ -73,16 +73,22 @@ language-level `backward` arrive in later slices (see ROADMAP Phase C
 limits). The full differentiable library (autograd, AdamW, SGD) lives in
 `runtime/` and is exercised directly by `tests/test_tensor.py`.
 
-## Execution (v0.1)
+## Execution (v0.3, self-hosted)
 
-`cordon run` executes `fn main()` with a tree-walking interpreter — the
-reference executor for Phase B. Native code generation (LLVM backend,
-Master Spec §07) is a later phase; the interpreter's job is to pin the
-language semantics down with tests before codegen exists.
+The compiler is written in Cordon (`compiler/cordon.cor`, ADR-003).
+`cordon build` transpiles the Cordon-S subset plus the scalar language
+to C++20 and builds a **native binary**; `cordon run` is build + execute.
+A direct native backend (LLVM, Master Spec §07) is later work.
 
-`cordon run` on a program containing `train` or `improve` declarations
-**refuses with an explicit diagnostic** naming Phase D/F. Checked is not
-executed, and the toolchain never pretends otherwise.
+v0.3 language additions over v0.1: struct literals and field access,
+assignment to array elements and struct fields, array literals, and the
+bootstrap semantics documented in `docs/BOOTSTRAP.md` (aggregate
+parameters by reference; string indexing yields a byte value; struct
+literals need parentheses inside `if`/`while` conditions).
+
+`cordon build`/`run` on a program containing `train` or `improve`
+declarations **refuses with an explicit diagnostic** naming Phase D.
+Checked is not executed, and the toolchain never pretends otherwise.
 
 ## Not yet in v0.1 (spec-proposed, unimplemented)
 

@@ -16,21 +16,35 @@ contracts, threat model — as candidate specifications.
   threat model (ch.17 §081). These are design documents, written before the
   phases that implement them.
 
-## Phase B — Minimal compiler ✅ v0.1 (2026-12-26)
+## Phase B — Minimal compiler ✅ v0.3, SELF-HOSTED (2026-12-26)
 
 Lexer, parser, AST, name resolution, scalar type checker, CLI, diagnostics,
-test harness, tree-walking interpreter for the scalar subset.
+test harness — and, per Andrei's decision (ADR-003), the compiler is
+**written in Cordon** and compiles `.cor` to native binaries via C++.
 
+- History: v0.1/v0.2 were a Python prototype (Matei's ADR-001). Andrei
+  rejected it — "Cordon is not Python" — and chose a rewrite in Cordon
+  itself over the C++/Rust/C options offered. All Python was deleted.
 - **Acceptance (spec): compile hello world and deterministic numerical
-  kernels.** ✅ Proven: `examples/hello.cor` runs; `examples/numeric_kernel.cor`
-  prints dot = 32.0 and sqrt(2) ≈ 1.414213562373095, identically across runs;
-  17 unit tests pass (`tests/`).
-- Known v0.1 limits (honest list): no tensor execution yet (Phase C), no
-  native code generation — the interpreter is the reference executor; block
-  scoping in the checker is conservative; `train`/`improve` declarations are
-  checked, never executed (explicit diagnostic, Phase D).
+  kernels.** ✅ Re-proven on the self-hosted compiler: `hello.cor` and
+  `numeric_kernel.cor` compile to native binaries and print exactly
+  `dot = 32.0` / `sqrt2 ~ 1.414213562373095`; the conformance suite
+  (`tests/run_tests.sh`) passes, including the **fixpoint proof**:
+  stage2 and stage3 generated C++ byte-identical.
+- Known v0.3 limits: code generation targets C++ (a native backend is
+  later work); the supported language is the Cordon-S subset plus the
+  scalar language (`docs/BOOTSTRAP.md`); `train`/`improve` declarations
+  are checked, never executed (explicit diagnostic, Phase D).
 
-## Phase C — Differentiable tensors ✅ v0.2 (2026-12-26)
+## Phase C — Differentiable tensors ◐ proven in the deleted prototype; returning in Cordon
+
+> Status after the ADR-003 rewrite: Phase C passed its acceptance gate
+> in the Python prototype (below), which no longer exists. The tensor
+> runtime returns as `runtime/tensor.cor`, written in Cordon — that port
+> is the current next slice, and until it lands Phase C is *specified
+> and formerly proven*, not present. (Former record follows.)
+
+## Phase C — Differentiable tensors ✅ v0.2 (2026-12-26, Python prototype — deleted)
 
 Tensor type with static/symbolic shapes, matmul, reductions, reverse-mode
 autograd, AdamW, memory accounting.

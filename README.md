@@ -6,51 +6,64 @@ creating original Cordon-native models — expressing a model, its learning
 objective, dataset policy, training strategy, evaluation gates and release
 criteria in one typed, reproducible system.
 
+> **Cordon is written in Cordon.** The compiler (`compiler/cordon.cor`)
+> is a Cordon program that compiles itself to a native binary — the
+> stage2/stage3 fixpoint is verified. The only other code in this repo
+> is the small frozen bootstrap seed that lit the first build
+> (`bootstrap/seed.cpp`, see `docs/BOOTSTRAP.md`). No Python, no Java,
+> no frameworks.
+
 > Cordon is a design-and-build programme in progress, not an existing
-> frontier system. What is implemented, verified, proposed and imagined is
-> kept distinct at all times — see [`STATUS.md`](STATUS.md).
+> frontier system. What is implemented, verified, proposed and imagined
+> is kept distinct at all times — see [`STATUS.md`](STATUS.md).
 
 ## The boundary
 
-The runtime loads only native `.cmodel` artifacts produced and validated by
-the Cordon toolchain. No GGUF, ONNX, PyTorch or other external pretrained
-checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`).
+The runtime loads only native `.cmodel` artifacts produced and validated
+by the Cordon toolchain. No GGUF, ONNX, PyTorch or other external
+pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`).
+
+## Build it (from nothing)
+
+```sh
+sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
+./build/cordon version    # cordon 0.3.0 (self-hosted - written in Cordon)
+./build/cordon check examples/tiny_lm.cor
+./build/cordon run examples/hello.cor
+./build/cordon run examples/numeric_kernel.cor
+sh tests/run_tests.sh     # the full conformance suite
+```
+
+Requires only a C++20 compiler (g++ or clang++).
 
 ## Where things stand
 
-- **Phase A (specification)** — foundations laid: charter, language v0.1,
+- **Phase A (specification)** — foundations laid: charter, language spec,
   roadmap, ADRs, full spec map.
-- **Phase B (minimal compiler)** — ✅ v0.1: lexer, parser, checker, CLI and
-  reference interpreter. Hello world and a deterministic numerical kernel
-  compile and run.
-- **Phase C (differentiable tensors)** — ✅ v0.2: autograd tensor runtime,
-  SGD + AdamW, gradients verified against finite differences, and real
-  training proofs (linear regression, XOR MLP). 30 tests pass.
-- **Next** — Phase D: tokenizer, tiny transformer, and the `train`
-  declaration wired to a real training loop with checkpoints.
+- **Phase B (minimal compiler)** — ✅ and **self-hosted**: the compiler
+  is written in Cordon, compiles `.cor` to native binaries, and compiles
+  itself (fixpoint byte-identical). Hello world and the deterministic
+  numeric kernel run natively; AI declarations are checked, with
+  training execution honestly refused as Phase D.
+- **Phase C (differentiable tensors)** — passed its acceptance gate in
+  an earlier prototype that was deleted in the self-hosting rewrite;
+  returning as `runtime/tensor.cor`, written in Cordon. Next slice.
+- **Next after that** — Phase D: tokenizer, tiny transformer, and the
+  `train` declaration wired to a real training loop with checkpoints.
 
 Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
+[`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md) ·
 [`docs/CHARTER.md`](docs/CHARTER.md) · [`docs/LANGUAGE.md`](docs/LANGUAGE.md) ·
 [`docs/SPEC-MAP.md`](docs/SPEC-MAP.md)
-
-## Try it
-
-```sh
-./cordon check examples/tiny_lm.cor     # validates the model/train/evaluate declarations
-./cordon run   examples/hello.cor       # Hello from Cordon.
-./cordon run   examples/numeric_kernel.cor
-python3 -m unittest discover -s tests   # the Phase B test suite
-```
 
 ## Layout
 
 ```text
-compiler/   lexer, parser, AST, checker, interpreter (Phase B)
-runtime/    differentiable tensors + optimizers (Phase C)
-tools/      the cordon CLI
+compiler/   cordon.cor — the compiler, written in Cordon
+bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh
 examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor
-tests/      compiler conformance + tensor/autograd/training proofs
-docs/       charter, roadmap, language spec, spec map, ADRs, source specs
+tests/      conformance suite (shell + the Cordon compiler itself)
+docs/       charter, roadmap, bootstrap, language spec, spec map, ADRs, source specs
 ```
 
 ---

@@ -1,0 +1,2038 @@
+// The Cordon compiler, written in Cordon (ADR-003).
+// Compiled the first time by bootstrap/seed (the minimal Cordon-S
+// transpiler), after which it compiles itself — see docs/BOOTSTRAP.md
+// for the fixpoint proof. This file is the real compiler: lexer, parser,
+// checker and C++ code generator for Cordon-S + the scalar language,
+// plus validation of model/train/evaluate/improve declarations.
+//
+// Token kinds: 1 IDENT, 2 INT, 3 FLOAT, 4 STRING, 5 KW, 6 SYM, 7 EOF
+// Node kinds: 1 Program, 2 Fn, 3 Struct, 4 AIDecl, 5 Prop, 6 Let,
+// 7 Assign, 8 Return, 9 If, 10 While, 11 Break, 12 Continue, 13 ExprStmt,
+// 14 IntLit, 15 FloatLit, 16 StrLit, 17 BoolLit, 18 Ident, 19 Binary,
+// 20 Unary, 21 Call, 22 Index, 23 Member, 24 ArrayLit, 25 StructLit,
+// 26 Type, 27 Param, 28 Field, 29 Block, 30 KwArg, 31 ReturnType, 32 DimList
+
+struct Token {
+    kind: i64;
+    text: string;
+    line: i64;
+    col: i64;
+}
+
+struct Node {
+    kind: i64;
+    text: string;
+    line: i64;
+    col: i64;
+    children: Array<Node>;
+    fields: Array<NField>;
+}
+
+struct NField {
+    name: string;
+    node: Node;
+}
+
+struct Parser {
+    toks: Array<Token>;
+    pos: i64;
+    nosl: bool;
+}
+
+fn fail_at(line: i64, col: i64, msg: string) {
+    eprint("error:" + str_i64(line) + ":" + str_i64(col) + ": " + msg);
+    exit(1);
+}
+
+fn is_alpha(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_keyword(s: string) -> bool {
+    return s == "fn" || s == "let" || s == "var" || s == "return" || s == "if"
+        || s == "else" || s == "while" || s == "for" || s == "in" || s == "true"
+        || s == "false" || s == "struct" || s == "enum" || s == "trait"
+        || s == "model" || s == "train" || s == "evaluate" || s == "improve"
+        || s == "deploy" || s == "import" || s == "from" || s == "as"
+        || s == "break" || s == "continue";
+}
+
+fn is_two_char(s: string) -> bool {
+    return s == "==" || s == "!=" || s == "<=" || s == ">=" || s == "&&"
+        || s == "||" || s == "->" || s == "..";
+}
+
+fn is_one_char(s: string) -> bool {
+    return s == "(" || s == ")" || s == "{" || s == "}" || s == "[" || s == "]"
+        || s == "<" || s == ">" || s == ":" || s == ";" || s == "," || s == "."
+        || s == "=" || s == "+" || s == "-" || s == "*" || s == "/" || s == "%"
+        || s == "!" || s == "@";
+}
+
+fn lex(src: string) -> Array<Token> {
+    var out: Array<Token> = [];
+    var i: i64 = 0;
+    var line: i64 = 1;
+    var col: i64 = 1;
+    let n: i64 = len(src);
+    while i < n {
+        let c: i64 = ord_at(src, i);
+        if c == 32 || c == 9 || c == 13 {
+            i = i + 1;
+            col = col + 1;
+        } else {
+            if c == 10 {
+                i = i + 1;
+                line = line + 1;
+                col = 1;
+            } else {
+                if substring(src, i, 2) == "//" {
+                    while i < n && ord_at(src, i) != 10 {
+                        i = i + 1;
+                        col = col + 1;
+                    }
+                } else {
+                    let sl: i64 = line;
+                    let sc: i64 = col;
+                    if is_alpha(c) {
+                        var j: i64 = i;
+                        while j < n && (is_alpha(ord_at(src, j)) || is_digit(ord_at(src, j))) {
+                            j = j + 1;
+                        }
+                        let word: string = substring(src, i, j - i);
+                        col = col + (j - i);
+                        i = j;
+                        var kind: i64 = 1;
+                        if is_keyword(word) {
+                            kind = 5;
+                        }
+                        let t: Token = Token { kind: kind, text: word, line: sl, col: sc };
+                        push(out, t);
+                    } else {
+                        if is_digit(c) {
+                            var j2: i64 = i;
+                            var dot: bool = false;
+                            var scanning: bool = true;
+                            while j2 < n && scanning {
+                                let d: i64 = ord_at(src, j2);
+                                if is_digit(d) {
+                                    j2 = j2 + 1;
+                                } else {
+                                    if d == 46 && !dot {
+                                        if j2 + 1 < n && ord_at(src, j2 + 1) == 46 {
+                                            scanning = false;
+                                        } else {
+                                            dot = true;
+                                            j2 = j2 + 1;
+                                        }
+                                    } else {
+                                        scanning = false;
+                                    }
+                                }
+                            }
+                            var isfloat: bool = dot;
+                            if j2 < n && (ord_at(src, j2) == 101 || ord_at(src, j2) == 69) {
+                                var k: i64 = j2 + 1;
+                                if k < n && (ord_at(src, k) == 43 || ord_at(src, k) == 45) {
+                                    k = k + 1;
+                                }
+                                if k < n && is_digit(ord_at(src, k)) {
+                                    while k < n && is_digit(ord_at(src, k)) {
+                                        k = k + 1;
+                                    }
+                                    j2 = k;
+                                    isfloat = true;
+                                }
+                            }
+                            let text: string = substring(src, i, j2 - i);
+                            col = col + (j2 - i);
+                            i = j2;
+                            var nkind: i64 = 2;
+                            if isfloat {
+                                nkind = 3;
+                            }
+                            let t2: Token = Token { kind: nkind, text: text, line: sl, col: sc };
+                            push(out, t2);
+                        } else {
+                            if c == 34 {
+                                var j3: i64 = i + 1;
+                                var buf: string = "";
+                                var closed: bool = false;
+                                while j3 < n && !closed {
+                                    let ch: i64 = ord_at(src, j3);
+                                    if ch == 34 {
+                                        closed = true;
+                                    } else {
+                                        if ch == 92 && j3 + 1 < n {
+                                            let e: i64 = ord_at(src, j3 + 1);
+                                            if e == 110 {
+                                                buf = buf + "\n";
+                                            } else {
+                                                if e == 116 {
+                                                    buf = buf + "\t";
+                                                } else {
+                                                    buf = buf + chr(e);
+                                                }
+                                            }
+                                            j3 = j3 + 2;
+                                        } else {
+                                            buf = buf + chr(ch);
+                                            j3 = j3 + 1;
+                                        }
+                                    }
+                                }
+                                if !closed {
+                                    fail_at(sl, sc, "unterminated string literal");
+                                }
+                                col = col + (j3 + 1 - i);
+                                i = j3 + 1;
+                                let t3: Token = Token { kind: 4, text: buf, line: sl, col: sc };
+                                push(out, t3);
+                            } else {
+                                let two: string = substring(src, i, 2);
+                                if is_two_char(two) {
+                                    let t4: Token = Token { kind: 6, text: two, line: sl, col: sc };
+                                    push(out, t4);
+                                    i = i + 2;
+                                    col = col + 2;
+                                } else {
+                                    let one: string = substring(src, i, 1);
+                                    if is_one_char(one) {
+                                        let t5: Token = Token { kind: 6, text: one, line: sl, col: sc };
+                                        push(out, t5);
+                                        i = i + 1;
+                                        col = col + 1;
+                                    } else {
+                                        fail_at(sl, sc, "unexpected character");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eof: Token = Token { kind: 7, text: "", line: line, col: col };
+    push(out, eof);
+    return out;
+}
+
+// ---------------- Parser ----------------
+
+fn mk_node(kind: i64, tok: Token) -> Node {
+    let n: Node = Node { kind: kind, text: "", line: tok.line, col: tok.col, children: [], fields: [] };
+    return n;
+}
+
+fn add_child(n: Node, child: Node) -> Node {
+    push(n.children, child);
+    return n;
+}
+
+fn pk(p: Parser) -> Token {
+    return p.toks[p.pos];
+}
+
+fn pk_at(p: Parser, ahead: i64) -> Token {
+    var idx: i64 = p.pos + ahead;
+    if idx >= len(p.toks) {
+        idx = len(p.toks) - 1;
+    }
+    return p.toks[idx];
+}
+
+fn adv(p: Parser) -> Token {
+    let t: Token = p.toks[p.pos];
+    if p.pos < len(p.toks) - 1 {
+        p.pos = p.pos + 1;
+    }
+    return t;
+}
+
+fn at_sym(p: Parser, s: string) -> bool {
+    let t: Token = pk(p);
+    return t.kind == 6 && t.text == s;
+}
+
+fn at_kw(p: Parser, s: string) -> bool {
+    let t: Token = pk(p);
+    return t.kind == 5 && t.text == s;
+}
+
+fn expect_sym(p: Parser, s: string) -> Token {
+    let t: Token = pk(p);
+    if !at_sym(p, s) {
+        fail_at(t.line, t.col, "expected '" + s + "', found '" + t.text + "'");
+    }
+    return adv(p);
+}
+
+fn expect_ident(p: Parser, what: string) -> Token {
+    let t: Token = pk(p);
+    if t.kind != 1 {
+        fail_at(t.line, t.col, "expected " + what + ", found '" + t.text + "'");
+    }
+    return adv(p);
+}
+
+fn parse_program(p: Parser) -> Node {
+    var prog: Node = Node { kind: 1, text: "", line: 1, col: 1, children: [], fields: [] };
+    while pk(p).kind != 7 {
+        let d: Node = parse_decl(p);
+        prog = add_child(prog, d);
+    }
+    return prog;
+}
+
+fn parse_decl(p: Parser) -> Node {
+    let t: Token = pk(p);
+    if t.kind == 5 && t.text == "fn" {
+        return parse_fn(p);
+    }
+    if t.kind == 5 && t.text == "struct" {
+        return parse_struct(p);
+    }
+    if t.kind == 5 && (t.text == "model" || t.text == "train" || t.text == "evaluate" || t.text == "improve" || t.text == "deploy") {
+        return parse_ai_decl(p);
+    }
+    fail_at(t.line, t.col, "expected a declaration, found '" + t.text + "'");
+    return parse_fn(p);
+}
+
+fn parse_fn(p: Parser) -> Node {
+    let kw: Token = adv(p);
+    var fnn: Node = mk_node(2, kw);
+    let name: Token = expect_ident(p, "function name");
+    fnn.text = name.text;
+    expect_sym(p, "(");
+    if !at_sym(p, ")") {
+        var more: bool = true;
+        while more {
+            let pname: Token = expect_ident(p, "parameter name");
+            var param: Node = mk_node(27, pname);
+            param.text = pname.text;
+            expect_sym(p, ":");
+            let pty: Node = parse_type(p);
+            param = add_child(param, pty);
+            fnn = add_child(fnn, param);
+            if at_sym(p, ",") {
+                adv(p);
+            } else {
+                more = false;
+            }
+        }
+    }
+    expect_sym(p, ")");
+    if at_sym(p, "->") {
+        adv(p);
+        var rt: Node = mk_node(31, kw);
+        let rty: Node = parse_type(p);
+        rt = add_child(rt, rty);
+        fnn = add_child(fnn, rt);
+    }
+    let body: Node = parse_block(p);
+    fnn = add_child(fnn, body);
+    return fnn;
+}
+
+fn parse_struct(p: Parser) -> Node {
+    let kw: Token = adv(p);
+    var st: Node = mk_node(3, kw);
+    let name: Token = expect_ident(p, "struct name");
+    st.text = name.text;
+    expect_sym(p, "{");
+    while !at_sym(p, "}") {
+        let fname: Token = expect_ident(p, "field name");
+        var f: Node = mk_node(28, fname);
+        f.text = fname.text;
+        expect_sym(p, ":");
+        let fty: Node = parse_type(p);
+        f = add_child(f, fty);
+        st = add_child(st, f);
+        if at_sym(p, ";") || at_sym(p, ",") {
+            adv(p);
+        }
+    }
+    expect_sym(p, "}");
+    return st;
+}
+
+fn parse_ai_decl(p: Parser) -> Node {
+    let kw: Token = adv(p);
+    var d: Node = mk_node(4, kw);
+    d.text = kw.text;
+    let target: Token = expect_ident(p, "target name");
+    var tf: NField = NField { name: "__target", node: mk_node(18, target) };
+    tf.node.text = target.text;
+    push(d.fields, tf);
+    expect_sym(p, "{");
+    while !at_sym(p, "}") {
+        let pname: Token = expect_ident(p, "property name");
+        var prop: Node = mk_node(5, pname);
+        prop.text = pname.text;
+        expect_sym(p, ":");
+        let v: Node = parse_expr(p);
+        prop = add_child(prop, v);
+        expect_sym(p, ";");
+        d = add_child(d, prop);
+    }
+    expect_sym(p, "}");
+    return d;
+}
+
+fn parse_type(p: Parser) -> Node {
+    let t: Token = pk(p);
+    if t.kind != 1 {
+        fail_at(t.line, t.col, "expected a type, found '" + t.text + "'");
+    }
+    adv(p);
+    var ty: Node = mk_node(26, t);
+    ty.text = t.text;
+    if at_sym(p, "<") {
+        adv(p);
+        var more: bool = true;
+        while more {
+            let a: Node = parse_type_arg(p);
+            ty = add_child(ty, a);
+            if at_sym(p, ",") {
+                adv(p);
+            } else {
+                more = false;
+            }
+        }
+        expect_sym(p, ">");
+    }
+    return ty;
+}
+
+fn parse_type_arg(p: Parser) -> Node {
+    let t: Token = pk(p);
+    if at_sym(p, "[") {
+        adv(p);
+        var list: Node = mk_node(32, t);
+        var more: bool = true;
+        while more {
+            let a: Node = parse_type_arg(p);
+            list = add_child(list, a);
+            if at_sym(p, ",") {
+                adv(p);
+            } else {
+                more = false;
+            }
+        }
+        expect_sym(p, "]");
+        return list;
+    }
+    if t.kind == 2 {
+        adv(p);
+        var n: Node = mk_node(14, t);
+        n.text = t.text;
+        return n;
+    }
+    if t.kind == 1 {
+        return parse_type(p);
+    }
+    fail_at(t.line, t.col, "unexpected token in type arguments");
+    return parse_type(p);
+}
+
+fn parse_block(p: Parser) -> Node {
+    let open: Token = expect_sym(p, "{");
+    var block: Node = mk_node(29, open);
+    while !at_sym(p, "}") {
+        if pk(p).kind == 7 {
+            let t: Token = pk(p);
+            fail_at(t.line, t.col, "unterminated block");
+        }
+        let s: Node = parse_stmt(p);
+        block = add_child(block, s);
+    }
+    expect_sym(p, "}");
+    return block;
+}
+
+fn looks_like_assign(p: Parser) -> bool {
+    if pk(p).kind != 1 {
+        return false;
+    }
+    var i: i64 = p.pos + 1;
+    var scanning: bool = true;
+    var result: bool = false;
+    while scanning {
+        let t: Token = pk_at(p, i - p.pos);
+        if t.kind == 6 && t.text == "[" {
+            var depth: i64 = 0;
+            var inner: bool = true;
+            while inner {
+                let u: Token = pk_at(p, i - p.pos);
+                if u.kind == 6 && u.text == "[" {
+                    depth = depth + 1;
+                }
+                if u.kind == 6 && u.text == "]" {
+                    depth = depth - 1;
+                }
+                i = i + 1;
+                if depth <= 0 || u.kind == 7 {
+                    inner = false;
+                }
+            }
+        } else {
+            if t.kind == 6 && t.text == "." {
+                i = i + 2;
+            } else {
+                if t.kind == 6 && t.text == "=" {
+                    result = true;
+                }
+                scanning = false;
+            }
+        }
+    }
+    return result;
+}
+
+fn parse_stmt(p: Parser) -> Node {
+    let t: Token = pk(p);
+    if t.kind == 5 && (t.text == "let" || t.text == "var") {
+        adv(p);
+        let name: Token = expect_ident(p, "variable name");
+        var s: Node = mk_node(6, t);
+        s.text = name.text;
+        var flag: NField = NField { name: "mutable", node: mk_node(17, t) };
+        if t.text == "var" {
+            flag.node.text = "true";
+        } else {
+            flag.node.text = "false";
+        }
+        push(s.fields, flag);
+        if at_sym(p, ":") {
+            adv(p);
+            let ty: Node = parse_type(p);
+            s = add_child(s, ty);
+        }
+        expect_sym(p, "=");
+        let v: Node = parse_expr(p);
+        s = add_child(s, v);
+        expect_sym(p, ";");
+        return s;
+    }
+    if t.kind == 5 && t.text == "return" {
+        adv(p);
+        var r: Node = mk_node(8, t);
+        if !at_sym(p, ";") {
+            let v2: Node = parse_expr(p);
+            r = add_child(r, v2);
+        }
+        expect_sym(p, ";");
+        return r;
+    }
+    if t.kind == 5 && t.text == "if" {
+        adv(p);
+        var s2: Node = mk_node(9, t);
+        let save: bool = p.nosl;
+        p.nosl = true;
+        let cond: Node = parse_expr(p);
+        p.nosl = save;
+        s2 = add_child(s2, cond);
+        let thenb: Node = parse_block(p);
+        s2 = add_child(s2, thenb);
+        if at_kw(p, "else") {
+            adv(p);
+            let elseb: Node = parse_block(p);
+            s2 = add_child(s2, elseb);
+        }
+        return s2;
+    }
+    if t.kind == 5 && t.text == "while" {
+        adv(p);
+        var s3: Node = mk_node(10, t);
+        let save2: bool = p.nosl;
+        p.nosl = true;
+        let cond2: Node = parse_expr(p);
+        p.nosl = save2;
+        s3 = add_child(s3, cond2);
+        let body: Node = parse_block(p);
+        s3 = add_child(s3, body);
+        return s3;
+    }
+    if t.kind == 5 && t.text == "break" {
+        adv(p);
+        expect_sym(p, ";");
+        return mk_node(11, t);
+    }
+    if t.kind == 5 && t.text == "continue" {
+        adv(p);
+        expect_sym(p, ";");
+        return mk_node(12, t);
+    }
+    if looks_like_assign(p) {
+        var target: Node = parse_lvalue(p);
+        expect_sym(p, "=");
+        var a: Node = mk_node(7, t);
+        a = add_child(a, target);
+        let v3: Node = parse_expr(p);
+        a = add_child(a, v3);
+        expect_sym(p, ";");
+        return a;
+    }
+    var e: Node = mk_node(13, t);
+    let ev: Node = parse_expr(p);
+    e = add_child(e, ev);
+    expect_sym(p, ";");
+    return e;
+}
+
+fn parse_lvalue(p: Parser) -> Node {
+    let id: Token = expect_ident(p, "assignment target");
+    var expr: Node = mk_node(18, id);
+    expr.text = id.text;
+    var scanning: bool = true;
+    while scanning {
+        if at_sym(p, "[") {
+            let open: Token = adv(p);
+            var ix: Node = mk_node(22, open);
+            ix = add_child(ix, expr);
+            let idx: Node = parse_expr(p);
+            ix = add_child(ix, idx);
+            expect_sym(p, "]");
+            expr = ix;
+        } else {
+            if at_sym(p, ".") {
+                adv(p);
+                let f: Token = expect_ident(p, "field name");
+                var m: Node = mk_node(23, f);
+                m.text = f.text;
+                m = add_child(m, expr);
+                expr = m;
+            } else {
+                scanning = false;
+            }
+        }
+    }
+    return expr;
+}
+
+fn op_in_level(level: i64, op: string) -> bool {
+    if level == 0 {
+        return op == "||";
+    }
+    if level == 1 {
+        return op == "&&";
+    }
+    if level == 2 {
+        return op == "==" || op == "!=";
+    }
+    if level == 3 {
+        return op == "<" || op == "<=" || op == ">" || op == ">=";
+    }
+    if level == 4 {
+        return op == "+" || op == "-";
+    }
+    return op == "*" || op == "/" || op == "%";
+}
+
+fn parse_expr(p: Parser) -> Node {
+    return parse_binary(p, 0);
+}
+
+fn parse_binary(p: Parser, level: i64) -> Node {
+    if level >= 6 {
+        return parse_unary(p);
+    }
+    var left: Node = parse_binary(p, level + 1);
+    var scanning: bool = true;
+    while scanning {
+        let t: Token = pk(p);
+        if t.kind == 6 && op_in_level(level, t.text) {
+            adv(p);
+            var b: Node = mk_node(19, t);
+            b.text = t.text;
+            b = add_child(b, left);
+            let right: Node = parse_binary(p, level + 1);
+            b = add_child(b, right);
+            left = b;
+        } else {
+            scanning = false;
+        }
+    }
+    return left;
+}
+
+fn parse_unary(p: Parser) -> Node {
+    let t: Token = pk(p);
+    if t.kind == 6 && (t.text == "-" || t.text == "!") {
+        adv(p);
+        var u: Node = mk_node(20, t);
+        u.text = t.text;
+        let operand: Node = parse_unary(p);
+        u = add_child(u, operand);
+        return u;
+    }
+    return parse_postfix(p);
+}
+
+fn parse_postfix(p: Parser) -> Node {
+    var expr: Node = parse_primary(p);
+    var scanning: bool = true;
+    while scanning {
+        if at_sym(p, "(") {
+            let open: Token = adv(p);
+            var call: Node = mk_node(21, open);
+            call = add_child(call, expr);
+            if !at_sym(p, ")") {
+                var more: bool = true;
+                while more {
+                    let a1: Token = pk(p);
+                    let a2: Token = pk_at(p, 1);
+                    if a1.kind == 1 && a2.kind == 6 && a2.text == ":" {
+                        let kname: Token = adv(p);
+                        adv(p);
+                        var kw: Node = mk_node(30, kname);
+                        kw.text = kname.text;
+                        let kv: Node = parse_expr(p);
+                        kw = add_child(kw, kv);
+                        call = add_child(call, kw);
+                    } else {
+                        let av: Node = parse_expr(p);
+                        call = add_child(call, av);
+                    }
+                    if at_sym(p, ",") {
+                        adv(p);
+                    } else {
+                        more = false;
+                    }
+                }
+            }
+            expect_sym(p, ")");
+            expr = call;
+        } else {
+            if at_sym(p, "[") {
+                let open2: Token = adv(p);
+                var ix: Node = mk_node(22, open2);
+                ix = add_child(ix, expr);
+                let idx: Node = parse_expr(p);
+                ix = add_child(ix, idx);
+                expect_sym(p, "]");
+                expr = ix;
+            } else {
+                if at_sym(p, ".") {
+                    adv(p);
+                    let f: Token = expect_ident(p, "field name");
+                    var m: Node = mk_node(23, f);
+                    m.text = f.text;
+                    m = add_child(m, expr);
+                    expr = m;
+                } else {
+                    scanning = false;
+                }
+            }
+        }
+    }
+    return expr;
+}
+
+fn parse_primary(p: Parser) -> Node {
+    let t: Token = pk(p);
+    if t.kind == 2 {
+        adv(p);
+        var n: Node = mk_node(14, t);
+        n.text = t.text;
+        return n;
+    }
+    if t.kind == 3 {
+        adv(p);
+        var n2: Node = mk_node(15, t);
+        n2.text = t.text;
+        return n2;
+    }
+    if t.kind == 4 {
+        adv(p);
+        var n3: Node = mk_node(16, t);
+        n3.text = t.text;
+        return n3;
+    }
+    if t.kind == 5 && (t.text == "true" || t.text == "false") {
+        adv(p);
+        var n4: Node = mk_node(17, t);
+        n4.text = t.text;
+        return n4;
+    }
+    if t.kind == 1 {
+        adv(p);
+        if at_sym(p, "{") && !p.nosl {
+            var lit: Node = mk_node(25, t);
+            lit.text = t.text;
+            adv(p);
+            while !at_sym(p, "}") {
+                let fname: Token = expect_ident(p, "field name");
+                var f: Node = mk_node(28, fname);
+                f.text = fname.text;
+                expect_sym(p, ":");
+                let fv: Node = parse_expr(p);
+                f = add_child(f, fv);
+                lit = add_child(lit, f);
+                if at_sym(p, ",") || at_sym(p, ";") {
+                    adv(p);
+                }
+            }
+            expect_sym(p, "}");
+            return lit;
+        }
+        var n5: Node = mk_node(18, t);
+        n5.text = t.text;
+        return n5;
+    }
+    if at_sym(p, "[") {
+        let open: Token = adv(p);
+        var arr: Node = mk_node(24, open);
+        if !at_sym(p, "]") {
+            var more: bool = true;
+            while more {
+                let el: Node = parse_expr(p);
+                arr = add_child(arr, el);
+                if at_sym(p, ",") {
+                    adv(p);
+                } else {
+                    more = false;
+                }
+            }
+        }
+        expect_sym(p, "]");
+        return arr;
+    }
+    if at_sym(p, "(") {
+        adv(p);
+        let e: Node = parse_expr(p);
+        expect_sym(p, ")");
+        return e;
+    }
+    fail_at(t.line, t.col, "expected an expression, found '" + t.text + "'");
+    return mk_node(14, t);
+}
+
+// ---------------- Checker ----------------
+
+struct Ctx {
+    fn_names: Array<string>;
+    fn_argc: Array<i64>;
+    fn_rets: Array<string>;
+    models: Array<string>;
+    struct_names: Array<string>;
+}
+
+struct Env {
+    names: Array<string>;
+    types: Array<string>;
+    muts: Array<bool>;
+}
+
+fn is_builtin(n: string) -> bool {
+    return n == "print" || n == "len" || n == "abs" || n == "sqrt"
+        || n == "tensor" || n == "matmul" || n == "relu" || n == "tsum"
+        || n == "tmean" || n == "shape" || n == "tdata" || n == "read_file"
+        || n == "write_file" || n == "args" || n == "exit" || n == "system"
+        || n == "ord_at" || n == "chr" || n == "substring" || n == "join"
+        || n == "str_i64" || n == "str_f64" || n == "to_i64" || n == "to_f64"
+        || n == "push" || n == "truncate" || n == "eprint";
+}
+
+fn is_numeric_t(t: string) -> bool {
+    return t == "i64" || t == "i32" || t == "f64" || t == "f32";
+}
+
+fn type_canon(ty: Node) -> string {
+    if ty.kind == 32 {
+        var parts: Array<string> = [];
+        var i: i64 = 0;
+        while i < len(ty.children) {
+            let c: string = type_canon(ty.children[i]);
+            push(parts, c);
+            i = i + 1;
+        }
+        return "[" + join(parts, ", ") + "]";
+    }
+    var s: string = ty.text;
+    if len(ty.children) > 0 {
+        var parts2: Array<string> = [];
+        var j: i64 = 0;
+        while j < len(ty.children) {
+            let c2: string = type_canon(ty.children[j]);
+            push(parts2, c2);
+            j = j + 1;
+        }
+        s = s + "<" + join(parts2, ", ") + ">";
+    }
+    return s;
+}
+
+fn ctx_fn_index(ctx: Ctx, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(ctx.fn_names) {
+        if ctx.fn_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn str_in(list: Array<string>, name: string) -> bool {
+    var i: i64 = 0;
+    while i < len(list) {
+        if list[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn env_index(env: Env, name: string) -> i64 {
+    var i: i64 = len(env.names) - 1;
+    while i >= 0 {
+        if env.names[i] == name {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn check_program(prog: Node) {
+    var ctx: Ctx = Ctx { fn_names: [], fn_argc: [], fn_rets: [], models: [], struct_names: [] };
+    var i: i64 = 0;
+    while i < len(prog.children) {
+        let d: Node = prog.children[i];
+        if d.kind == 2 {
+            if str_in(ctx.fn_names, d.text) {
+                fail_at(d.line, d.col, "duplicate function '" + d.text + "'");
+            }
+            push(ctx.fn_names, d.text);
+            var argc: i64 = 0;
+            var ret: string = "";
+            var j: i64 = 0;
+            while j < len(d.children) {
+                if d.children[j].kind == 27 {
+                    argc = argc + 1;
+                }
+                if d.children[j].kind == 31 {
+                    ret = type_canon(d.children[j].children[0]);
+                }
+                j = j + 1;
+            }
+            push(ctx.fn_argc, argc);
+            push(ctx.fn_rets, ret);
+        }
+        if d.kind == 3 {
+            if str_in(ctx.struct_names, d.text) {
+                fail_at(d.line, d.col, "duplicate struct '" + d.text + "'");
+            }
+            push(ctx.struct_names, d.text);
+        }
+        if d.kind == 4 && d.text == "model" {
+            let target: string = d.fields[0].node.text;
+            if str_in(ctx.models, target) {
+                fail_at(d.line, d.col, "duplicate model '" + target + "'");
+            }
+            push(ctx.models, target);
+        }
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < len(prog.children) {
+        let d2: Node = prog.children[k];
+        if d2.kind == 2 {
+            check_fn(ctx, d2);
+        }
+        if d2.kind == 4 {
+            check_ai_decl(ctx, d2);
+        }
+        k = k + 1;
+    }
+}
+
+fn check_fn(ctx: Ctx, fnn: Node) {
+    var env: Env = Env { names: [], types: [], muts: [] };
+    var ret: string = "";
+    var body: Node = fnn.children[len(fnn.children) - 1];
+    var i: i64 = 0;
+    while i < len(fnn.children) {
+        let ch: Node = fnn.children[i];
+        if ch.kind == 27 {
+            push(env.names, ch.text);
+            let pt: string = type_canon(ch.children[0]);
+            push(env.types, pt);
+            push(env.muts, false);
+        }
+        if ch.kind == 31 {
+            ret = type_canon(ch.children[0]);
+        }
+        i = i + 1;
+    }
+    check_block(ctx, env, body, ret, fnn.text);
+}
+
+fn check_block(ctx: Ctx, env: Env, block: Node, fn_ret: string, fn_name: string) {
+    let mark: i64 = len(env.names);
+    var i: i64 = 0;
+    while i < len(block.children) {
+        check_stmt(ctx, env, block.children[i], fn_ret, fn_name);
+        i = i + 1;
+    }
+    truncate(env.names, mark);
+    truncate(env.types, mark);
+    truncate(env.muts, mark);
+}
+
+fn check_stmt(ctx: Ctx, env: Env, s: Node, fn_ret: string, fn_name: string) {
+    if s.kind == 6 {
+        var value: Node = s.children[len(s.children) - 1];
+        var declared: string = "";
+        if len(s.children) == 2 {
+            declared = type_canon(s.children[0]);
+        }
+        let vt: string = check_expr(ctx, env, value, false);
+        if declared != "" && vt != "" && vt != declared {
+            if !(is_numeric_t(vt) && is_numeric_t(declared)) {
+                fail_at(s.line, s.col, "let '" + s.text + "': declared type " + declared + " but value is " + vt);
+            }
+        }
+        var final_t: string = vt;
+        if declared != "" {
+            final_t = declared;
+        }
+        push(env.names, s.text);
+        push(env.types, final_t);
+        var mut: bool = false;
+        if s.fields[0].node.text == "true" {
+            mut = true;
+        }
+        push(env.muts, mut);
+        return;
+    }
+    if s.kind == 7 {
+        let target: Node = s.children[0];
+        if target.kind == 18 {
+            let idx: i64 = env_index(env, target.text);
+            if idx < 0 {
+                fail_at(s.line, s.col, "assignment to undefined variable '" + target.text + "'");
+            }
+            if !env.muts[idx] {
+                fail_at(s.line, s.col, "cannot assign to immutable let '" + target.text + "' (declare it with var)");
+            }
+        } else {
+            let ignored: string = check_expr(ctx, env, target, false);
+        }
+        let vt2: string = check_expr(ctx, env, s.children[1], false);
+        return;
+    }
+    if s.kind == 13 {
+        let vt3: string = check_expr(ctx, env, s.children[0], false);
+        return;
+    }
+    if s.kind == 8 {
+        if len(s.children) > 0 {
+            let vt4: string = check_expr(ctx, env, s.children[0], false);
+            if fn_ret != "" && vt4 != "" && vt4 != fn_ret {
+                if !(is_numeric_t(vt4) && is_numeric_t(fn_ret)) {
+                    fail_at(s.line, s.col, "function '" + fn_name + "' declares return type " + fn_ret + " but returns " + vt4);
+                }
+            }
+        }
+        return;
+    }
+    if s.kind == 9 {
+        let ct: string = check_expr(ctx, env, s.children[0], false);
+        if ct != "" && ct != "bool" {
+            fail_at(s.line, s.col, "if condition must be bool, found " + ct);
+        }
+        check_block(ctx, env, s.children[1], fn_ret, fn_name);
+        if len(s.children) > 2 {
+            check_block(ctx, env, s.children[2], fn_ret, fn_name);
+        }
+        return;
+    }
+    if s.kind == 10 {
+        let ct2: string = check_expr(ctx, env, s.children[0], false);
+        if ct2 != "" && ct2 != "bool" {
+            fail_at(s.line, s.col, "while condition must be bool, found " + ct2);
+        }
+        check_block(ctx, env, s.children[1], fn_ret, fn_name);
+        return;
+    }
+}
+
+fn check_ai_decl(ctx: Ctx, d: Node) {
+    var seen: Array<string> = [];
+    var i: i64 = 0;
+    var env: Env = Env { names: [], types: [], muts: [] };
+    while i < len(d.children) {
+        let prop: Node = d.children[i];
+        if str_in(seen, prop.text) {
+            fail_at(prop.line, prop.col, "duplicate property '" + prop.text + "' in " + d.text);
+        }
+        push(seen, prop.text);
+        let vt: string = check_expr(ctx, env, prop.children[0], true);
+        i = i + 1;
+    }
+    let target: string = d.fields[0].node.text;
+    if d.text == "train" || d.text == "evaluate" || d.text == "improve" || d.text == "deploy" {
+        if !str_in(ctx.models, target) {
+            fail_at(d.line, d.col, d.text + " references undeclared model '" + target + "'");
+        }
+    }
+    if d.text == "model" {
+        var width: i64 = 0 - 1;
+        var heads: i64 = 0 - 1;
+        var j: i64 = 0;
+        while j < len(d.children) {
+            let p: Node = d.children[j];
+            if p.text == "vocab" || p.text == "layers" || p.text == "width" || p.text == "heads" {
+                if p.children[0].kind != 14 {
+                    fail_at(p.line, p.col, "model field '" + p.text + "' must be an integer literal in v0.3");
+                }
+                if p.text == "width" {
+                    width = to_i64(p.children[0].text);
+                }
+                if p.text == "heads" {
+                    heads = to_i64(p.children[0].text);
+                }
+            }
+            j = j + 1;
+        }
+        if width >= 0 && heads > 0 {
+            if width % heads != 0 {
+                fail_at(d.line, d.col, "model '" + target + "': width " + str_i64(width) + " is not divisible by heads " + str_i64(heads) + " (constraint: hidden % heads == 0)");
+            }
+        }
+    }
+}
+
+fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
+    if e.kind == 14 {
+        return "i64";
+    }
+    if e.kind == 15 {
+        return "f64";
+    }
+    if e.kind == 16 {
+        return "string";
+    }
+    if e.kind == 17 {
+        return "bool";
+    }
+    if e.kind == 18 {
+        if in_ai {
+            return "";
+        }
+        let idx: i64 = env_index(env, e.text);
+        if idx >= 0 {
+            return env.types[idx];
+        }
+        if ctx_fn_index(ctx, e.text) >= 0 {
+            return "";
+        }
+        if is_builtin(e.text) {
+            return "";
+        }
+        if str_in(ctx.models, e.text) {
+            return "";
+        }
+        fail_at(e.line, e.col, "undefined name '" + e.text + "'");
+        return "";
+    }
+    if e.kind == 19 {
+        let lt: string = check_expr(ctx, env, e.children[0], in_ai);
+        let rt: string = check_expr(ctx, env, e.children[1], in_ai);
+        if e.text == "==" || e.text == "!=" || e.text == "<" || e.text == "<=" || e.text == ">" || e.text == ">=" {
+            return "bool";
+        }
+        if e.text == "&&" || e.text == "||" {
+            return "bool";
+        }
+        if lt != "" && rt != "" {
+            if lt == "string" || rt == "string" {
+                if !(lt == "string" && rt == "string" && e.text == "+") {
+                    fail_at(e.line, e.col, "cannot apply '" + e.text + "' to " + lt + " and " + rt);
+                }
+                return "string";
+            }
+            if is_numeric_t(lt) && is_numeric_t(rt) {
+                if lt == "f64" || lt == "f32" || rt == "f64" || rt == "f32" {
+                    return "f64";
+                }
+                return "i64";
+            }
+        }
+        return "";
+    }
+    if e.kind == 20 {
+        return check_expr(ctx, env, e.children[0], in_ai);
+    }
+    if e.kind == 21 {
+        var argc: i64 = 0;
+        var i: i64 = 1;
+        while i < len(e.children) {
+            let a: Node = e.children[i];
+            if a.kind == 30 {
+                let kv: string = check_expr(ctx, env, a.children[0], in_ai);
+            } else {
+                let av: string = check_expr(ctx, env, a, in_ai);
+                argc = argc + 1;
+            }
+            i = i + 1;
+        }
+        let callee: Node = e.children[0];
+        if callee.kind == 18 {
+            let fi: i64 = ctx_fn_index(ctx, callee.text);
+            if fi >= 0 {
+                if argc != ctx.fn_argc[fi] {
+                    fail_at(e.line, e.col, "function '" + callee.text + "' expects " + str_i64(ctx.fn_argc[fi]) + " argument(s), got " + str_i64(argc));
+                }
+                return ctx.fn_rets[fi];
+            }
+            if is_builtin(callee.text) {
+                if callee.text == "print" {
+                    return "void";
+                }
+                if callee.text == "len" {
+                    return "i64";
+                }
+                if callee.text == "sqrt" {
+                    return "f64";
+                }
+                return "";
+            }
+            if !in_ai {
+                fail_at(e.line, e.col, "call to undefined function '" + callee.text + "'");
+            }
+        }
+        return "";
+    }
+    if e.kind == 22 {
+        let t1: string = check_expr(ctx, env, e.children[0], in_ai);
+        let t2: string = check_expr(ctx, env, e.children[1], in_ai);
+        return "";
+    }
+    if e.kind == 23 {
+        let t3: string = check_expr(ctx, env, e.children[0], in_ai);
+        return "";
+    }
+    if e.kind == 24 {
+        var j: i64 = 0;
+        while j < len(e.children) {
+            let t4: string = check_expr(ctx, env, e.children[j], in_ai);
+            j = j + 1;
+        }
+        return "";
+    }
+    if e.kind == 25 {
+        var k: i64 = 0;
+        while k < len(e.children) {
+            let t5: string = check_expr(ctx, env, e.children[k].children[0], in_ai);
+            k = k + 1;
+        }
+        return e.text;
+    }
+    return "";
+}
+
+// ---------------- Code generation (Cordon-S -> C++20) ----------------
+// The generated prelude mirrors bootstrap/seed.cpp's prelude semantically.
+// Fixpoint note: what matters is that THIS compiler's output is stable
+// across stages (see docs/BOOTSTRAP.md), not that it matches the seed's.
+
+fn prelude_lines() -> Array<string> {
+    var lines: Array<string> = [];
+    push(lines, "#include <bits/stdc++.h>");
+    push(lines, "using namespace std;");
+    push(lines, "static vector<string> __cordon_args;");
+    push(lines, "static string cordon_fmt(long long v) { return to_string(v); }");
+    push(lines, "static string cordon_fmt(int v) { return to_string(v); }");
+    push(lines, "static string cordon_fmt(bool v) { return v ? \"true\" : \"false\"; }");
+    push(lines, "static string cordon_fmt(const string& v) { return v; }");
+    push(lines, "static string cordon_fmt(const char* v) { return string(v); }");
+    push(lines, "static string cordon_fmt(double v) {");
+    push(lines, "    char buf[64];");
+    push(lines, "    auto r = to_chars(buf, buf + sizeof(buf), v);");
+    push(lines, "    string s(buf, r.ptr);");
+    push(lines, "    if (s.find('.') == string::npos && s.find('e') == string::npos && s.find(\"inf\") == string::npos && s.find(\"nan\") == string::npos) s += \".0\";");
+    push(lines, "    return s;");
+    push(lines, "}");
+    push(lines, "template <typename T> static string cordon_fmt(const vector<T>& v) {");
+    push(lines, "    string out = \"[\";");
+    push(lines, "    for (size_t i = 0; i < v.size(); i++) { if (i) out += \", \"; out += cordon_fmt(v[i]); }");
+    push(lines, "    out += \"]\";");
+    push(lines, "    return out;");
+    push(lines, "}");
+    push(lines, "template <typename... Args> static void cordon_print(Args&&... args) {");
+    push(lines, "    vector<string> parts = {cordon_fmt(args)...};");
+    push(lines, "    for (size_t i = 0; i < parts.size(); i++) { if (i) cout << \" \"; cout << parts[i]; }");
+    push(lines, "    cout << \"\\n\";");
+    push(lines, "}");
+    push(lines, "template <typename... Args> static void cordon_eprint(Args&&... args) {");
+    push(lines, "    vector<string> parts = {cordon_fmt(args)...};");
+    push(lines, "    for (size_t i = 0; i < parts.size(); i++) { if (i) cerr << \" \"; cerr << parts[i]; }");
+    push(lines, "    cerr << \"\\n\";");
+    push(lines, "}");
+    push(lines, "static string cordon_read_file(const string& path) {");
+    push(lines, "    ifstream in(path, ios::binary);");
+    push(lines, "    if (!in) { fprintf(stderr, \"error: cannot read file: %s\\n\", path.c_str()); exit(1); }");
+    push(lines, "    stringstream ss; ss << in.rdbuf(); return ss.str();");
+    push(lines, "}");
+    push(lines, "static bool cordon_write_file(const string& path, const string& content) {");
+    push(lines, "    ofstream out(path, ios::binary);");
+    push(lines, "    if (!out) return false;");
+    push(lines, "    out << content; return true;");
+    push(lines, "}");
+    push(lines, "static long long cordon_to_i64(const string& s) { try { return stoll(s); } catch (...) { return 0; } }");
+    push(lines, "static double cordon_to_f64(const string& s) { try { return stod(s); } catch (...) { return 0.0; } }");
+    push(lines, "static string cordon_substring(const string& s, long long start, long long len) {");
+    push(lines, "    if (start < 0) start = 0;");
+    push(lines, "    if (start >= (long long)s.size()) return \"\";");
+    push(lines, "    return s.substr((size_t)start, (size_t)max<long long>(0, len));");
+    push(lines, "}");
+    push(lines, "static string cordon_chr(long long code) { return string(1, (char)code); }");
+    push(lines, "static string cordon_join(const vector<string>& parts, const string& sep) {");
+    push(lines, "    string out;");
+    push(lines, "    for (size_t i = 0; i < parts.size(); i++) { if (i) out += sep; out += parts[i]; }");
+    push(lines, "    return out;");
+    push(lines, "}");
+    push(lines, "static long long cordon_abs(long long v) { return llabs(v); }");
+    push(lines, "static double cordon_abs(double v) { return fabs(v); }");
+    return lines;
+}
+
+struct Cg {
+    st_names: Array<string>;
+    st_fowners: Array<i64>;
+    st_fnames: Array<string>;
+    st_ftypes: Array<string>;
+    fn_names: Array<string>;
+    fn_rets: Array<string>;
+    fn_powners: Array<i64>;
+    fn_pnames: Array<string>;
+    fn_ptypes: Array<string>;
+    names: Array<string>;
+    types: Array<string>;
+    lines: Array<string>;
+}
+
+fn starts_with(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) {
+        return false;
+    }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn cg_fn_index(cg: Cg, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(cg.fn_names) {
+        if cg.fn_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cg_struct_index(cg: Cg, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(cg.st_names) {
+        if cg.st_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cg_lookup(cg: Cg, name: string, at: Node) -> string {
+    var i: i64 = len(cg.names) - 1;
+    while i >= 0 {
+        if cg.names[i] == name {
+            return cg.types[i];
+        }
+        i = i - 1;
+    }
+    fail_at(at.line, at.col, "codegen: unknown variable '" + name + "'");
+    return "";
+}
+
+fn cpp_type(cg: Cg, canon: string, at: Node) -> string {
+    if canon == "i64" || canon == "i32" {
+        return "long long";
+    }
+    if canon == "f64" || canon == "f32" {
+        return "double";
+    }
+    if canon == "bool" {
+        return "bool";
+    }
+    if canon == "string" {
+        return "string";
+    }
+    if canon == "void" {
+        return "void";
+    }
+    if starts_with(canon, "Array<") {
+        let inner: string = substring(canon, 6, len(canon) - 7);
+        let inner_cpp: string = cpp_type(cg, inner, at);
+        return "vector<" + inner_cpp + ">";
+    }
+    if cg_struct_index(cg, canon) >= 0 {
+        return canon;
+    }
+    fail_at(at.line, at.col, "type '" + canon + "' is not in the Cordon-S subset (codegen)");
+    return "";
+}
+
+fn param_cpp_type(cg: Cg, canon: string, at: Node) -> string {
+    let base: string = cpp_type(cg, canon, at);
+    if starts_with(canon, "Array<") || cg_struct_index(cg, canon) >= 0 {
+        return base + "&";
+    }
+    return base;
+}
+
+fn cg_typeof(cg: Cg, e: Node) -> string {
+    if e.kind == 14 {
+        return "i64";
+    }
+    if e.kind == 15 {
+        return "f64";
+    }
+    if e.kind == 16 {
+        return "string";
+    }
+    if e.kind == 17 {
+        return "bool";
+    }
+    if e.kind == 18 {
+        return cg_lookup(cg, e.text, e);
+    }
+    if e.kind == 19 {
+        if e.text == "==" || e.text == "!=" || e.text == "<" || e.text == "<=" || e.text == ">" || e.text == ">=" || e.text == "&&" || e.text == "||" {
+            return "bool";
+        }
+        let lt: string = cg_typeof(cg, e.children[0]);
+        if lt == "string" {
+            return "string";
+        }
+        let rt: string = cg_typeof(cg, e.children[1]);
+        if lt == "f64" || rt == "f64" {
+            return "f64";
+        }
+        return lt;
+    }
+    if e.kind == 20 {
+        if e.text == "!" {
+            return "bool";
+        }
+        return cg_typeof(cg, e.children[0]);
+    }
+    if e.kind == 22 {
+        let tt: string = cg_typeof(cg, e.children[0]);
+        if tt == "string" {
+            return "i64";
+        }
+        if starts_with(tt, "Array<") {
+            return substring(tt, 6, len(tt) - 7);
+        }
+        fail_at(e.line, e.col, "codegen: cannot index type " + tt);
+        return "";
+    }
+    if e.kind == 23 {
+        let tt2: string = cg_typeof(cg, e.children[0]);
+        let si: i64 = cg_struct_index(cg, tt2);
+        if si < 0 {
+            fail_at(e.line, e.col, "codegen: member access on non-struct type " + tt2);
+            return "";
+        }
+        var i: i64 = 0;
+        while i < len(cg.st_fnames) {
+            if cg.st_fowners[i] == si && cg.st_fnames[i] == e.text {
+                return cg.st_ftypes[i];
+            }
+            i = i + 1;
+        }
+        fail_at(e.line, e.col, "codegen: struct " + tt2 + " has no field " + e.text);
+        return "";
+    }
+    if e.kind == 25 {
+        return e.text;
+    }
+    if e.kind == 24 {
+        if len(e.children) == 0 {
+            return "Array<i64>";
+        }
+        let et: string = cg_typeof(cg, e.children[0]);
+        return "Array<" + et + ">";
+    }
+    if e.kind == 21 {
+        let callee: Node = e.children[0];
+        if callee.kind == 18 {
+            let n: string = callee.text;
+            if n == "len" {
+                return "i64";
+            }
+            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" {
+                return "string";
+            }
+            if n == "args" {
+                return "Array<string>";
+            }
+            if n == "to_i64" || n == "ord_at" || n == "system" {
+                return "i64";
+            }
+            if n == "to_f64" || n == "sqrt" {
+                return "f64";
+            }
+            if n == "abs" {
+                return cg_typeof(cg, e.children[1]);
+            }
+            if n == "write_file" {
+                return "bool";
+            }
+            let fi: i64 = cg_fn_index(cg, n);
+            if fi >= 0 {
+                return cg.fn_rets[fi];
+            }
+        }
+        return "i64";
+    }
+    return "i64";
+}
+
+fn escape_str(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 34 {
+            out = out + "\\\"";
+        } else {
+            if c == 92 {
+                out = out + "\\\\";
+            } else {
+                if c == 10 {
+                    out = out + "\\n";
+                } else {
+                    if c == 9 {
+                        out = out + "\\t";
+                    } else {
+                        out = out + chr(c);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn gen_expr(cg: Cg, e: Node, expected: string) -> string {
+    if e.kind == 14 {
+        return e.text;
+    }
+    if e.kind == 15 {
+        return e.text;
+    }
+    if e.kind == 16 {
+        return "\"" + escape_str(e.text) + "\"";
+    }
+    if e.kind == 17 {
+        return e.text;
+    }
+    if e.kind == 18 {
+        if e.text == "main" {
+            return "cordon_main";
+        }
+        return e.text;
+    }
+    if e.kind == 19 {
+        let l: string = gen_expr(cg, e.children[0], "");
+        let r: string = gen_expr(cg, e.children[1], "");
+        return "(" + l + " " + e.text + " " + r + ")";
+    }
+    if e.kind == 20 {
+        let o: string = gen_expr(cg, e.children[0], "");
+        return "(" + e.text + o + ")";
+    }
+    if e.kind == 22 {
+        let tt: string = cg_typeof(cg, e.children[0]);
+        let target: string = gen_expr(cg, e.children[0], "");
+        let idx: string = gen_expr(cg, e.children[1], "");
+        if tt == "string" {
+            return "((long long)(unsigned char)(" + target + ")[" + idx + "])";
+        }
+        return "(" + target + ")[" + idx + "]";
+    }
+    if e.kind == 23 {
+        let o2: string = gen_expr(cg, e.children[0], "");
+        return "(" + o2 + ")." + e.text;
+    }
+    if e.kind == 24 {
+        var elem: string = "";
+        if starts_with(expected, "Array<") {
+            elem = substring(expected, 6, len(expected) - 7);
+        } else {
+            if len(e.children) > 0 {
+                elem = cg_typeof(cg, e.children[0]);
+            } else {
+                fail_at(e.line, e.col, "codegen: cannot infer empty array literal type; annotate it");
+            }
+        }
+        let elem_cpp: string = cpp_type(cg, elem, e);
+        var parts: Array<string> = [];
+        var i: i64 = 0;
+        while i < len(e.children) {
+            let pe: string = gen_expr(cg, e.children[i], elem);
+            push(parts, pe);
+            i = i + 1;
+        }
+        return "vector<" + elem_cpp + ">{" + join(parts, ", ") + "}";
+    }
+    if e.kind == 25 {
+        let si: i64 = cg_struct_index(cg, e.text);
+        if si < 0 {
+            fail_at(e.line, e.col, "codegen: unknown struct " + e.text);
+        }
+        var parts2: Array<string> = [];
+        var j: i64 = 0;
+        while j < len(cg.st_fnames) {
+            if cg.st_fowners[j] == si {
+                var found: string = "";
+                var has: bool = false;
+                var k: i64 = 0;
+                while k < len(e.children) {
+                    if e.children[k].text == cg.st_fnames[j] {
+                        found = gen_expr(cg, e.children[k].children[0], cg.st_ftypes[j]);
+                        has = true;
+                    }
+                    k = k + 1;
+                }
+                if has {
+                    push(parts2, "." + cg.st_fnames[j] + " = " + found);
+                }
+            }
+            j = j + 1;
+        }
+        return e.text + "{" + join(parts2, ", ") + "}";
+    }
+    if e.kind == 21 {
+        return gen_call(cg, e);
+    }
+    fail_at(e.line, e.col, "codegen: unsupported expression kind " + str_i64(e.kind));
+    return "";
+}
+
+fn gen_call(cg: Cg, e: Node) -> string {
+    let callee: Node = e.children[0];
+    if callee.kind != 18 {
+        fail_at(e.line, e.col, "codegen: only direct calls are in Cordon-S");
+    }
+    let n: string = callee.text;
+    var args: Array<string> = [];
+    var ai: i64 = 1;
+    while ai < len(e.children) {
+        let a: string = gen_expr(cg, e.children[ai], "");
+        push(args, a);
+        ai = ai + 1;
+    }
+    if n == "print" {
+        return "cordon_print(" + join(args, ", ") + ")";
+    }
+    if n == "eprint" {
+        return "cordon_eprint(" + join(args, ", ") + ")";
+    }
+    if n == "len" {
+        return "((long long)(" + args[0] + ").size())";
+    }
+    if n == "push" {
+        return "(" + args[0] + ").push_back(" + args[1] + ")";
+    }
+    if n == "truncate" {
+        return "(" + args[0] + ").resize((size_t)(" + args[1] + "))";
+    }
+    if n == "read_file" {
+        return "cordon_read_file(" + args[0] + ")";
+    }
+    if n == "write_file" {
+        return "cordon_write_file(" + args[0] + ", " + args[1] + ")";
+    }
+    if n == "args" {
+        return "__cordon_args";
+    }
+    if n == "exit" {
+        return "exit((int)(" + args[0] + "))";
+    }
+    if n == "system" {
+        return "((long long)std::system(string(" + args[0] + ").c_str()))";
+    }
+    if n == "ord_at" {
+        return "((long long)(unsigned char)(" + args[0] + ")[" + args[1] + "])";
+    }
+    if n == "chr" {
+        return "cordon_chr(" + args[0] + ")";
+    }
+    if n == "substring" {
+        return "cordon_substring(" + args[0] + ", " + args[1] + ", " + args[2] + ")";
+    }
+    if n == "join" {
+        return "cordon_join(" + args[0] + ", " + args[1] + ")";
+    }
+    if n == "str_i64" {
+        return "to_string(" + args[0] + ")";
+    }
+    if n == "str_f64" {
+        return "cordon_fmt((double)(" + args[0] + "))";
+    }
+    if n == "to_i64" {
+        return "cordon_to_i64(" + args[0] + ")";
+    }
+    if n == "to_f64" {
+        return "cordon_to_f64(" + args[0] + ")";
+    }
+    if n == "sqrt" {
+        return "std::sqrt((double)(" + args[0] + "))";
+    }
+    if n == "abs" {
+        return "cordon_abs(" + args[0] + ")";
+    }
+    if n == "tensor" || n == "matmul" || n == "relu" || n == "tsum" || n == "tmean" || n == "shape" || n == "tdata" {
+        fail_at(e.line, e.col, "codegen: tensor builtins return with runtime/tensor.cor (next slice); not in Cordon-S yet");
+    }
+    var fname: string = n;
+    if n == "main" {
+        fname = "cordon_main";
+    }
+    let fi: i64 = cg_fn_index(cg, n);
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(args) {
+        var expected: string = "";
+        if fi >= 0 {
+            var seen: i64 = 0 - 1;
+            var j: i64 = 0;
+            while j < len(cg.fn_pnames) {
+                if cg.fn_powners[j] == fi {
+                    seen = seen + 1;
+                    if seen == i {
+                        expected = cg.fn_ptypes[j];
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        if expected == "" {
+            push(parts, args[i]);
+        } else {
+            let re: string = gen_expr(cg, e.children[1 + i], expected);
+            push(parts, re);
+        }
+        i = i + 1;
+    }
+    return fname + "(" + join(parts, ", ") + ")";
+}
+
+fn gen_block(cg: Cg, block: Node) {
+    push(cg.lines, "{");
+    let mark: i64 = len(cg.names);
+    var i: i64 = 0;
+    while i < len(block.children) {
+        gen_stmt(cg, block.children[i]);
+        i = i + 1;
+    }
+    truncate(cg.names, mark);
+    truncate(cg.types, mark);
+    push(cg.lines, "}");
+}
+
+fn gen_stmt(cg: Cg, s: Node) {
+    if s.kind == 6 {
+        var value: Node = s.children[len(s.children) - 1];
+        var cty: string = "";
+        if len(s.children) == 2 {
+            cty = type_canon(s.children[0]);
+        } else {
+            cty = cg_typeof(cg, value);
+        }
+        push(cg.names, s.text);
+        push(cg.types, cty);
+        let ct: string = cpp_type(cg, cty, s);
+        let ve: string = gen_expr(cg, value, cty);
+        push(cg.lines, ct + " " + s.text + " = " + ve + ";");
+        return;
+    }
+    if s.kind == 7 {
+        let tt: string = cg_typeof(cg, s.children[0]);
+        let te: string = gen_expr(cg, s.children[0], "");
+        let ve2: string = gen_expr(cg, s.children[1], tt);
+        push(cg.lines, te + " = " + ve2 + ";");
+        return;
+    }
+    if s.kind == 8 {
+        if len(s.children) > 0 {
+            let re: string = gen_expr(cg, s.children[0], "");
+            push(cg.lines, "return " + re + ";");
+        } else {
+            push(cg.lines, "return;");
+        }
+        return;
+    }
+    if s.kind == 13 {
+        let ee: string = gen_expr(cg, s.children[0], "");
+        push(cg.lines, ee + ";");
+        return;
+    }
+    if s.kind == 11 {
+        push(cg.lines, "break;");
+        return;
+    }
+    if s.kind == 12 {
+        push(cg.lines, "continue;");
+        return;
+    }
+    if s.kind == 9 {
+        let ce: string = gen_expr(cg, s.children[0], "");
+        push(cg.lines, "if (" + ce + ")");
+        gen_block(cg, s.children[1]);
+        if len(s.children) > 2 {
+            push(cg.lines, "else");
+            gen_block(cg, s.children[2]);
+        }
+        return;
+    }
+    if s.kind == 10 {
+        let ce2: string = gen_expr(cg, s.children[0], "");
+        push(cg.lines, "while (" + ce2 + ")");
+        gen_block(cg, s.children[1]);
+        return;
+    }
+    fail_at(s.line, s.col, "codegen: unsupported statement kind " + str_i64(s.kind));
+}
+
+fn generate(prog: Node) -> string {
+    var cg: Cg = Cg { st_names: [], st_fowners: [], st_fnames: [], st_ftypes: [], fn_names: [], fn_rets: [], fn_powners: [], fn_pnames: [], fn_ptypes: [], names: [], types: [], lines: [] };
+    var i: i64 = 0;
+    while i < len(prog.children) {
+        let d: Node = prog.children[i];
+        if d.kind == 4 {
+            fail_at(d.line, d.col, "build does not compile AI declarations ('" + d.text + "'); use check for them — training execution is Phase D");
+        }
+        if d.kind == 3 {
+            let si: i64 = len(cg.st_names);
+            push(cg.st_names, d.text);
+            var j: i64 = 0;
+            while j < len(d.children) {
+                push(cg.st_fowners, si);
+                push(cg.st_fnames, d.children[j].text);
+                let ft: string = type_canon(d.children[j].children[0]);
+                push(cg.st_ftypes, ft);
+                j = j + 1;
+            }
+        }
+        if d.kind == 2 {
+            let fi: i64 = len(cg.fn_names);
+            push(cg.fn_names, d.text);
+            var ret: string = "void";
+            var k: i64 = 0;
+            while k < len(d.children) {
+                if d.children[k].kind == 27 {
+                    push(cg.fn_powners, fi);
+                    push(cg.fn_pnames, d.children[k].text);
+                    let pt: string = type_canon(d.children[k].children[0]);
+                    push(cg.fn_ptypes, pt);
+                }
+                if d.children[k].kind == 31 {
+                    ret = type_canon(d.children[k].children[0]);
+                }
+                k = k + 1;
+            }
+            push(cg.fn_rets, ret);
+        }
+        i = i + 1;
+    }
+    cg.lines = prelude_lines();
+    var f: i64 = 0;
+    while f < len(prog.children) {
+        if prog.children[f].kind == 3 {
+            push(cg.lines, "struct " + prog.children[f].text + ";");
+        }
+        f = f + 1;
+    }
+    var a: i64 = 0;
+    while a < len(prog.children) {
+        let d2: Node = prog.children[a];
+        if d2.kind == 3 {
+            push(cg.lines, "struct " + d2.text + " {");
+            var b: i64 = 0;
+            while b < len(cg.st_fnames) {
+                if cg.st_fowners[b] == cg_struct_index(cg, d2.text) {
+                    let ft2: string = cpp_type(cg, cg.st_ftypes[b], d2);
+                    push(cg.lines, ft2 + " " + cg.st_fnames[b] + ";");
+                }
+                b = b + 1;
+            }
+            push(cg.lines, "};");
+        }
+        a = a + 1;
+    }
+    var c: i64 = 0;
+    while c < len(prog.children) {
+        let d3: Node = prog.children[c];
+        if d3.kind == 2 {
+            let fi2: i64 = cg_fn_index(cg, d3.text);
+            var fname: string = d3.text;
+            if d3.text == "main" {
+                fname = "cordon_main";
+            }
+            var params: Array<string> = [];
+            var p: i64 = 0;
+            while p < len(cg.fn_pnames) {
+                if cg.fn_powners[p] == fi2 {
+                    let pct: string = param_cpp_type(cg, cg.fn_ptypes[p], d3);
+                    push(params, pct + " " + cg.fn_pnames[p]);
+                }
+                p = p + 1;
+            }
+            let rt: string = cpp_type(cg, cg.fn_rets[fi2], d3);
+            push(cg.lines, rt + " " + fname + "(" + join(params, ", ") + ");");
+        }
+        c = c + 1;
+    }
+    var e2: i64 = 0;
+    while e2 < len(prog.children) {
+        let d4: Node = prog.children[e2];
+        if d4.kind == 2 {
+            let fi3: i64 = cg_fn_index(cg, d4.text);
+            var fname2: string = d4.text;
+            if d4.text == "main" {
+                fname2 = "cordon_main";
+            }
+            var params2: Array<string> = [];
+            truncate(cg.names, 0);
+            truncate(cg.types, 0);
+            var p2: i64 = 0;
+            while p2 < len(cg.fn_pnames) {
+                if cg.fn_powners[p2] == fi3 {
+                    let pct2: string = param_cpp_type(cg, cg.fn_ptypes[p2], d4);
+                    push(params2, pct2 + " " + cg.fn_pnames[p2]);
+                    push(cg.names, cg.fn_pnames[p2]);
+                    push(cg.types, cg.fn_ptypes[p2]);
+                }
+                p2 = p2 + 1;
+            }
+            let rt2: string = cpp_type(cg, cg.fn_rets[fi3], d4);
+            push(cg.lines, rt2 + " " + fname2 + "(" + join(params2, ", ") + ")");
+            let body: Node = d4.children[len(d4.children) - 1];
+            gen_block(cg, body);
+        }
+        e2 = e2 + 1;
+    }
+    if cg_fn_index(cg, "main") >= 0 {
+        push(cg.lines, "int main(int argc, char** argv) {");
+        push(cg.lines, "__cordon_args.assign(argv + 1, argv + argc);");
+        let mi: i64 = cg_fn_index(cg, "main");
+        if cg.fn_rets[mi] == "void" {
+            push(cg.lines, "cordon_main();");
+            push(cg.lines, "return 0;");
+        } else {
+            push(cg.lines, "return (int)cordon_main();");
+        }
+        push(cg.lines, "}");
+    }
+    return join(cg.lines, "\n") + "\n";
+}
+
+// ---------------- CLI ----------------
+
+fn load_program(path: string) -> Node {
+    let src: string = read_file(path);
+    let toks: Array<Token> = lex(src);
+    var p: Parser = Parser { toks: toks, pos: 0, nosl: false };
+    let prog: Node = parse_program(p);
+    return prog;
+}
+
+fn do_check(path: string) {
+    let prog: Node = load_program(path);
+    check_program(prog);
+    var fns: i64 = 0;
+    var ais: i64 = 0;
+    var i: i64 = 0;
+    while i < len(prog.children) {
+        if prog.children[i].kind == 2 {
+            fns = fns + 1;
+        }
+        if prog.children[i].kind == 4 {
+            ais = ais + 1;
+        }
+        i = i + 1;
+    }
+    print("OK " + path + ": " + str_i64(len(prog.children)) + " declaration(s), " + str_i64(fns) + " fn, " + str_i64(ais) + " AI declaration(s) - all checks passed");
+}
+
+fn do_build(path: string, out_path: string) {
+    let prog: Node = load_program(path);
+    check_program(prog);
+    let cpp: string = generate(prog);
+    let cpp_path: string = out_path + ".cpp";
+    let ok: bool = write_file(cpp_path, cpp);
+    if !ok {
+        fail_at(1, 1, "cannot write " + cpp_path);
+    }
+    let rc: i64 = system("g++ -std=c++20 -O1 -o " + out_path + " " + cpp_path);
+    if rc != 0 {
+        fail_at(1, 1, "C++ build failed for " + path);
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: cordon <check|build|run|version> <file.cor> [-o <out>]");
+        exit(2);
+    }
+    let cmd: string = a[0];
+    if cmd == "version" {
+        print("cordon 0.3.0 (self-hosted - written in Cordon)");
+        return;
+    }
+    if len(a) < 2 {
+        eprint("usage: cordon <check|build|run|version> <file.cor> [-o <out>]");
+        exit(2);
+    }
+    if cmd == "check" {
+        do_check(a[1]);
+        return;
+    }
+    if cmd == "build" {
+        var out_path: string = "a.out";
+        var i: i64 = 2;
+        while i < len(a) {
+            if a[i] == "-o" && i + 1 < len(a) {
+                out_path = a[i + 1];
+            }
+            i = i + 1;
+        }
+        do_build(a[1], out_path);
+        print("built " + out_path);
+        return;
+    }
+    if cmd == "run" {
+        do_build(a[1], "/tmp/cordon-run.bin");
+        let rc: i64 = system("/tmp/cordon-run.bin");
+        if rc != 0 {
+            exit(1);
+        }
+        return;
+    }
+    eprint("unknown command: " + cmd);
+    exit(2);
+}
