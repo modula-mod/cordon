@@ -33,6 +33,29 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Inference & backend pass — v1.2 (2026-12-26)
+
+- **`cordon infer`** — loads any `.cmodel` (text v1, binary f64,
+  binary int8; int8 weights dequantise at load) and generates.
+  Greedy output from the int8 checkpoint is **token-identical** to the
+  f64 model on the suite's 40-token test.
+- **KV-cache generation** — one token per step with per-layer K/V
+  caches; greedy output **bit-identical** to the uncached generator
+  (suite-proven), **2.05 vs 8.45 ms/token (4.1×)** within the context
+  window. Honest limit: past the window, absolute positional
+  embeddings force a cache rebuild per slide (measured 5.7 vs 7.7
+  ms/token) — relative positions (RoPE) are the real fix and are
+  future work, recorded here rather than hidden.
+- **Parallel CPU backend** — `par_matmul` builtin: row-partitioned
+  multithreaded matmul in the generated code, used by the tensor
+  runtime above 262,144 multiply-adds. Results **bit-identical** to
+  the scalar path (same accumulation order); measured 8 ms vs 86 ms
+  on a 300×300 matmul (~10×). This is the Phase E "one accelerator
+  backend" in CPU form; no GPU exists in the build environment, and
+  none is claimed.
+- Suite **32/32**. Showcase charts from real runs live in the chat
+  report of 2026-12-26 and the numbers above come from those runs.
+
 ## Compression & efficiency pass — v1.1 (2026-12-26)
 
 Measured on the 46,528-parameter model (same seed, same 120 steps):

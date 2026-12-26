@@ -493,6 +493,7 @@ struct Parser {
 
 // ---------------- Code generation (Cordon-S -> C++20) ----------------
 static const char* PRELUDE = R"CPP(#include <bits/stdc++.h>
+#include <thread>
 using namespace std;
 static vector<string> __cordon_args;
 static string cordon_fmt(long long v) { return to_string(v); }
@@ -553,6 +554,30 @@ static long long cordon_f64_bits(double v) { long long b; memcpy(&b, &v, 8); ret
 static double cordon_bits_f64(long long b) { double v; memcpy(&v, &b, 8); return v; }
 static long long cordon_f64_byte(double v, long long k) { unsigned char b[8]; memcpy(b, &v, 8); return (long long)b[k & 7]; }
 static double cordon_bytes_f64(long long a, long long b, long long c, long long d, long long e, long long f, long long g, long long h) { unsigned char bs[8] = {(unsigned char)a, (unsigned char)b, (unsigned char)c, (unsigned char)d, (unsigned char)e, (unsigned char)f, (unsigned char)g, (unsigned char)h}; double v; memcpy(&v, bs, 8); return v; }
+// Parallel CPU backend: row-partitioned matmul across hardware threads.
+// Per-element accumulation order (k ascending) matches the scalar path
+// exactly, so results are bit-identical — only faster.
+static vector<double> cordon_par_matmul(const vector<double>& A, const vector<long long>& ash, const vector<double>& B, const vector<long long>& bsh) {
+    long long m = ash[0], kk = ash[1], n = bsh[1];
+    vector<double> C((size_t)(m * n), 0.0);
+    unsigned hw = thread::hardware_concurrency();
+    long long threads = hw == 0 ? 1 : (long long)hw;
+    if (threads > m) threads = m;
+    if (threads < 1) threads = 1;
+    vector<thread> pool;
+    for (long long t = 0; t < threads; t++) {
+        long long r0 = m * t / threads, r1 = m * (t + 1) / threads;
+        pool.emplace_back([&, r0, r1]() {
+            for (long long i = r0; i < r1; i++)
+                for (long long k = 0; k < kk; k++) {
+                    double aik = A[(size_t)(i * kk + k)];
+                    for (long long j = 0; j < n; j++) C[(size_t)(i * n + j)] += aik * B[(size_t)(k * n + j)];
+                }
+        });
+    }
+    for (auto& th : pool) th.join();
+    return C;
+}
 )CPP";
 
 struct Codegen {
@@ -660,6 +685,7 @@ struct Codegen {
                 if (n == "args") return "Array<string>";
                 if (n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc" || n == "f64_bits" || n == "f64_byte") return "i64";
                 if (n == "bits_f64" || n == "bytes_f64") return "f64";
+                if (n == "par_matmul") return "Array<f64>";
                 if (n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "tmean" || n == "tsum") return "f64";
                 if (n == "abs") return typeOf(e.children[1]);
                 if (n == "write_file") return "bool";
@@ -777,6 +803,7 @@ struct Codegen {
         if (n == "bits_f64") return "cordon_bits_f64(" + arg(0) + ")";
         if (n == "f64_byte") return "cordon_f64_byte(" + arg(0) + ", " + arg(1) + ")";
         if (n == "bytes_f64") return "cordon_bytes_f64(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ", " + arg(4) + ", " + arg(5) + ", " + arg(6) + ", " + arg(7) + ")";
+        if (n == "par_matmul") return "cordon_par_matmul(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ")";
         if (n == "ln") return "std::log((double)(" + arg(0) + "))";
         if (n == "cos") return "std::cos((double)(" + arg(0) + "))";
         if (n == "sin") return "std::sin((double)(" + arg(0) + "))";

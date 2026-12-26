@@ -144,5 +144,19 @@ grep -q "params 28 tensors" /tmp/cmp_tied.log || { echo "FAIL - tied model shoul
 if grep -q "param wout" /tmp/cmp_tied.cmodel; then echo "FAIL - tied checkpoint contains wout"; exit 1; fi
 ok "tied embeddings: 28 tensors / 35,968 params (vs 30 / 46,528), trains and saves"
 
+# v1.2: KV-cache inference, parallel backend, int8 inference
+"$CORDON" run runtime/tensor.cor tests/backend_proofs.cor > /tmp/cordon-be.out 2>&1 || { echo "FAIL - backend proofs"; cat /tmp/cordon-be.out; exit 1; }
+grep -q "ALL BACKEND PROOFS PASSED" /tmp/cordon-be.out || { echo "FAIL - backend proofs incomplete"; cat /tmp/cordon-be.out; exit 1; }
+ok "parallel CPU backend: 300x300 matmul bit-identical to scalar reference"
+PROMPT="modula is a digital assembly layer and you own the data always"
+GC=$("$CORDON" infer --ckpt /tmp/cordon-full.cmodel --prompt "$PROMPT" --gen 40 | grep GENERATED)
+GU=$("$CORDON" infer --ckpt /tmp/cordon-full.cmodel --prompt "$PROMPT" --gen 40 --no-cache 1 | grep GENERATED)
+[ "$GC" = "$GU" ] || { echo "FAIL - KV-cache generation diverged:"; echo "cached:   $GC"; echo "uncached: $GU"; exit 1; }
+ok "KV-cache inference: greedy output identical to uncached generation"
+GI=$("$CORDON" infer --ckpt /tmp/cmp_i8.cmodel --prompt "$PROMPT" --gen 40 | grep GENERATED)
+GB=$("$CORDON" infer --ckpt /tmp/cmp_bin.cmodel --prompt "$PROMPT" --gen 40 | grep GENERATED)
+[ "$GI" = "$GB" ] || { echo "FAIL - int8 inference diverged:"; echo "int8: $GI"; echo "f64:  $GB"; exit 1; }
+ok "int8 inference: greedy output identical to the f64 model (40/40 tokens)"
+
 echo ""
 echo "ALL $PASS TESTS PASSED"

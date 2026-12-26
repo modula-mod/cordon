@@ -979,3 +979,195 @@ fn lm_load_any(path: string) -> LMLoad {
     }
     return lm_load(path);
 }
+
+// ---------------- KV-cache generation (v1.2) ----------------
+// The plain generator re-runs the full window forward for every token.
+// The cached generator processes one token at a time and keeps each
+// layer's keys/values, so a step costs O(seq) attention work instead of
+// O(seq^2) — and because every per-row computation is identical, greedy
+// output is bit-identical to the uncached path (proven in the suite).
+
+fn lm_step_cached(lm: LM, var kc: Array<Array<f64>>, var vc: Array<Array<f64>>, token: i64, pos: i64) -> Array<f64> {
+    let d: i64 = lm.width;
+    let mark: i64 = tape_mark();
+    var xrow: Array<f64> = [];
+    let emb: Array<f64> = tdata_flat(lm_get(lm, "emb"));
+    let posd: Array<f64> = tdata_flat(lm_get(lm, "pos"));
+    var j: i64 = 0;
+    while j < d {
+        push(xrow, emb[token * d + j] + posd[pos * d + j]);
+        j = j + 1;
+    }
+    var x: i64 = t_from(xrow, shape2d(1, d), false);
+    let hd: i64 = d / lm.heads;
+    let scale: f64 = 1.0 / sqrt(hd * 1.0);
+    var li: i64 = 0;
+    while li < lm.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let h: i64 = lm_ln(lm, x, p + "ln1g", p + "ln1b");
+        let q: i64 = matmul(h, lm_get(lm, p + "wq"));
+        let k: i64 = matmul(h, lm_get(lm, p + "wk"));
+        let v: i64 = matmul(h, lm_get(lm, p + "wv"));
+        let kd: Array<f64> = tdata_flat(k);
+        let vd: Array<f64> = tdata_flat(v);
+        var a1: i64 = 0;
+        while a1 < d {
+            push(kc[li], kd[a1]);
+            push(vc[li], vd[a1]);
+            a1 = a1 + 1;
+        }
+        let tcount: i64 = pos + 1;
+        let kt: i64 = t_from(kc[li], shape2d(tcount, d), false);
+        let vt: i64 = t_from(vc[li], shape2d(tcount, d), false);
+        var attn: i64 = 0;
+        var head: i64 = 0;
+        while head < lm.heads {
+            let qs: i64 = tslice_cols(q, head * hd, hd);
+            let ks: i64 = tslice_cols(kt, head * hd, hd);
+            let vs: i64 = tslice_cols(vt, head * hd, hd);
+            var scores: i64 = tmul(matmul(qs, ttranspose(ks)), tconst(scale));
+            let probs: i64 = lm_softmax_rows(scores);
+            let ah: i64 = matmul(probs, vs);
+            if head == 0 {
+                attn = ah;
+            } else {
+                attn = tconcat_cols(attn, ah);
+            }
+            head = head + 1;
+        }
+        x = tadd(x, matmul(attn, lm_get(lm, p + "wo")));
+        let h2: i64 = lm_ln(lm, x, p + "ln2g", p + "ln2b");
+        var y: i64 = tadd(matmul(h2, lm_get(lm, p + "w1")), lm_get(lm, p + "b1"));
+        y = relu(y);
+        y = tadd(matmul(y, lm_get(lm, p + "w2")), lm_get(lm, p + "b2"));
+        x = tadd(x, y);
+        li = li + 1;
+    }
+    let xf: i64 = lm_ln(lm, x, "lnfg", "lnfb");
+    var logits: i64 = 0;
+    if lm.tied == 1 {
+        logits = matmul(xf, ttranspose(lm_get(lm, "emb")));
+    } else {
+        logits = tadd(matmul(xf, lm_get(lm, "wout")), lm_get(lm, "bout"));
+    }
+    let row: Array<f64> = tdata_flat(logits);
+    tape_rewind(mark);
+    return row;
+}
+
+fn lm_generate_cached(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
+    var kc: Array<Array<f64>> = [];
+    var vc: Array<Array<f64>> = [];
+    var li: i64 = 0;
+    while li < lm.layers {
+        var e1: Array<f64> = [];
+        var e2: Array<f64> = [];
+        push(kc, e1);
+        push(vc, e2);
+        li = li + 1;
+    }
+    // context: the last min(len(prompt), seq) prompt tokens, prefilled at
+    // positions 0.. — the same window the uncached generator ends with
+    var all: Array<i64> = [];
+    var start: i64 = 0;
+    if len(prompt) > lm.seq {
+        start = len(prompt) - lm.seq;
+    }
+    var i: i64 = start;
+    while i < len(prompt) {
+        push(all, prompt[i]);
+        i = i + 1;
+    }
+    if len(all) == 0 {
+        push(all, 0);
+    }
+    var row: Array<f64> = [];
+    var pos: i64 = 0;
+    while pos < len(all) {
+        row = lm_step_cached(lm, kc, vc, all[pos], pos);
+        pos = pos + 1;
+    }
+    var out: Array<i64> = [];
+    var step: i64 = 0;
+    while step < n {
+        let next: i64 = lm_sample(row, temp);
+        push(out, next);
+        push(all, next);
+        step = step + 1;
+        if step < n {
+            if len(all) > lm.seq {
+                // window full: slide — rebuild the cache from the last
+                // seq tokens, exactly the uncached generator's window
+                var nall: Array<i64> = [];
+                var s2: i64 = len(all) - lm.seq;
+                var a4: i64 = s2;
+                while a4 < len(all) {
+                    push(nall, all[a4]);
+                    a4 = a4 + 1;
+                }
+                all = nall;
+                var li2: i64 = 0;
+                while li2 < lm.layers {
+                    var f1: Array<f64> = [];
+                    var f2: Array<f64> = [];
+                    kc[li2] = f1;
+                    vc[li2] = f2;
+                    li2 = li2 + 1;
+                }
+                pos = 0;
+                while pos < len(all) {
+                    row = lm_step_cached(lm, kc, vc, all[pos], pos);
+                    pos = pos + 1;
+                }
+            } else {
+                row = lm_step_cached(lm, kc, vc, next, len(all) - 1);
+            }
+        }
+    }
+    return out;
+}
+
+// cordon infer --ckpt <c.cmodel> --prompt "..." --gen N [--temp T] [--no-cache]
+// Loads any .cmodel (text v1, binary v2 f64, binary v2 int8 — int8
+// weights are dequantised at load, so inference runs on the compressed
+// model's weights) and generates, reporting wall time per token.
+fn lm_run_infer(a: Array<string>) {
+    let ckpt: string = flag_val(a, "--ckpt");
+    if ckpt == "" {
+        eprint("infer: --ckpt <model.cmodel> is required");
+        exit(2);
+    }
+    var prompt: string = flag_val(a, "--prompt");
+    if prompt == "" {
+        prompt = "modula is";
+    }
+    var gen_n: i64 = 40;
+    let gen_flag: string = flag_val(a, "--gen");
+    if gen_flag != "" {
+        gen_n = to_i64(gen_flag);
+    }
+    var temp: f64 = 0.0;
+    let temp_flag: string = flag_val(a, "--temp");
+    if temp_flag != "" {
+        temp = to_f64(temp_flag);
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+    let pids: Array<i64> = tok_encode(lm.tok, prompt);
+    let t0: i64 = now_ms();
+    var out: Array<i64> = [];
+    if flag_val(a, "--no-cache") == "1" {
+        out = lm_generate(lm, pids, gen_n, temp);
+        print("mode: uncached (full window forward per token)");
+    } else {
+        out = lm_generate_cached(lm, pids, gen_n, temp);
+        print("mode: kv-cache");
+    }
+    let dt: i64 = now_ms() - t0;
+    print("GENERATED: " + tok_decode(lm.tok, out));
+    var per: f64 = 0.0;
+    if gen_n > 0 {
+        per = (dt * 1.0) / (gen_n * 1.0);
+    }
+    print("infer: " + str_i64(gen_n) + " tokens in " + str_i64(dt) + " ms (" + str_f64(per) + " ms/token)");
+}
