@@ -132,22 +132,39 @@ fn chain_head(lines: Array<string>) -> string {
 
 // promoted state derived from records: returns [name, heldout] of the
 // currently promoted entry, or ["", ""] when nothing is promoted.
+// Scores come ONLY from signed PROMOTE records. The unsigned entry
+// lines are a readability cache and are never consulted for state:
+// an earlier version read a rollback target's score from its entry
+// line, so an unsigned edit could move the regression baseline
+// (external review, 2026-12-26). A rollback restores the score its
+// target's own signed PROMOTE record carries.
 fn promoted_state(lines: Array<string>) -> Array<string> {
     let recs: Array<string> = record_lines(lines);
     var out: Array<string> = [];
     var name: string = "";
     var held: string = "";
+    var pnames: Array<string> = [];
+    var phelds: Array<string> = [];
     var i: i64 = 0;
     while i < len(recs) {
-        if entry_field(recs[i], 2) == "PROMOTE" || entry_field(recs[i], 2) == "ROLLBACK" {
+        let kind: string = entry_field(recs[i], 2);
+        if kind == "PROMOTE" {
             name = kv_field(recs[i], "name");
             held = kv_field(recs[i], "heldout");
-            if entry_field(recs[i], 2) == "ROLLBACK" {
-                // rollback records carry no heldout; take it from the entry
-                let ei: i64 = find_entry(lines, name);
-                if ei >= 0 {
-                    held = entry_field(lines[ei], 3);
+            push(pnames, name);
+            push(phelds, held);
+        }
+        if kind == "ROLLBACK" {
+            name = kv_field(recs[i], "name");
+            held = "";
+            var j: i64 = len(pnames) - 1;
+            var found: i64 = 0;
+            while j >= 0 && found == 0 {
+                if pnames[j] == name {
+                    held = phelds[j];
+                    found = 1;
                 }
+                j = j - 1;
             }
         }
         i = i + 1;
@@ -155,6 +172,21 @@ fn promoted_state(lines: Array<string>) -> Array<string> {
     push(out, name);
     push(out, held);
     return out;
+}
+
+// The ckpt_sha inside the named entry's most recent signed PROMOTE
+// record, or "" when the chain holds no promotion of that name.
+fn signed_promote_sha(lines: Array<string>, name: string) -> string {
+    let recs: Array<string> = record_lines(lines);
+    var sha: string = "";
+    var i: i64 = 0;
+    while i < len(recs) {
+        if entry_field(recs[i], 2) == "PROMOTE" && kv_field(recs[i], "name") == name {
+            sha = kv_field(recs[i], "ckpt_sha");
+        }
+        i = i + 1;
+    }
+    return sha;
 }
 
 fn prev_promoted_name(lines: Array<string>, current: string) -> string {
@@ -346,11 +378,15 @@ fn govern_main() {
         if st[0] == "" {
             print("PROPOSED " + name + " heldout=" + str_f64(loss) + " (no promoted baseline yet; promotion needs a keyed human approval)");
         } else {
-            let base: f64 = to_f64(st[1]);
-            if loss < base {
-                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " BETTER than promoted " + st[0] + " (" + str_f64(base) + ") - awaiting keyed human approval");
+            if st[1] == "" {
+                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " (promoted baseline score unavailable from signed records)");
             } else {
-                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " NOT better than promoted " + st[0] + " (" + str_f64(base) + ") - promotion would be blocked as a regression");
+                let base: f64 = to_f64(st[1]);
+                if loss < base {
+                    print("PROPOSED " + name + " heldout=" + str_f64(loss) + " BETTER than promoted " + st[0] + " (" + str_f64(base) + ") - awaiting keyed human approval");
+                } else {
+                    print("PROPOSED " + name + " heldout=" + str_f64(loss) + " NOT better than promoted " + st[0] + " (" + str_f64(base) + ") - promotion would be blocked as a regression");
+                }
             }
         }
         return;
@@ -444,6 +480,10 @@ fn govern_main() {
         }
         let st: Array<string> = promoted_state(lines);
         if st[0] != "" {
+            if st[1] == "" {
+                eprint("PROMOTION BLOCKED: the promoted baseline's score cannot be established from signed records");
+                exit(1);
+            }
             let base: f64 = to_f64(st[1]);
             if !(measured < base) {
                 eprint("PROMOTION BLOCKED: candidate heldout " + str_f64(measured) + " does not beat promoted " + str_f64(base) + " (regression gate)");
@@ -488,6 +528,28 @@ fn govern_main() {
             eprint("govern rollback: no earlier promoted entry to roll back to");
             exit(1);
         }
+        // Rollback re-promotes the target's exact signed bytes: the
+        // artifact at the entry's path must still hash to the
+        // ckpt_sha inside the target's signed PROMOTE record.
+        let signed_sha: string = signed_promote_sha(lines, target);
+        if signed_sha == "" {
+            eprint("ROLLBACK BLOCKED: no signed PROMOTE record exists for '" + target + "'");
+            exit(1);
+        }
+        let ti0: i64 = find_entry(lines, target);
+        if ti0 < 0 {
+            eprint("ROLLBACK BLOCKED: no registry entry for '" + target + "'");
+            exit(1);
+        }
+        let tpath: string = entry_field(lines[ti0], 2);
+        if !file_exists(tpath) {
+            eprint("ROLLBACK BLOCKED: the rollback target's checkpoint file is missing: " + tpath);
+            exit(1);
+        }
+        if sha256(read_file(tpath)) != signed_sha {
+            eprint("ROLLBACK BLOCKED: the rollback target's bytes no longer match its signed promotion record (signed sha256 " + signed_sha + ")");
+            exit(1);
+        }
         let prev: string = chain_head(lines);
         let mac: string = hmac_sha256(key, canonical_rollback(target, approver, prev));
         let seq: i64 = len(record_lines(lines)) + 1;
@@ -518,6 +580,8 @@ fn govern_main() {
         }
         let recs: Array<string> = record_lines(lines);
         var prev: string = "GENESIS";
+        var byte_checked: i64 = 0;
+        var byte_skipped: i64 = 0;
         var i: i64 = 0;
         while i < len(recs) {
             let r: string = recs[i];
@@ -536,10 +600,32 @@ fn govern_main() {
                 print("REGISTRY TAMPERED: record " + entry_field(r, 1) + " has an invalid signature (or wrong key)");
                 exit(1);
             }
+            // The signed chain proves what was decided; this proves
+            // the artifact on disk is still the artifact that was
+            // decided about. The entry line supplies only the path
+            // (a locator); the comparison is against the signed
+            // ckpt_sha. Absent artifacts are reported as skipped,
+            // never silently passed.
+            if kind == "PROMOTE" {
+                let ei: i64 = find_entry(lines, kv_field(r, "name"));
+                var apath: string = "";
+                if ei >= 0 {
+                    apath = entry_field(lines[ei], 2);
+                }
+                if apath != "" && file_exists(apath) {
+                    if sha256(read_file(apath)) != kv_field(r, "ckpt_sha") {
+                        print("REGISTRY TAMPERED: record " + entry_field(r, 1) + " - artifact bytes at " + apath + " no longer match the signed ckpt_sha");
+                        exit(1);
+                    }
+                    byte_checked = byte_checked + 1;
+                } else {
+                    byte_skipped = byte_skipped + 1;
+                }
+            }
             prev = kv_field(r, "mac");
             i = i + 1;
         }
-        print("REGISTRY OK: " + str_i64(len(recs)) + " signed record(s), chain intact, head " + substring(prev, 0, 12) + "...");
+        print("REGISTRY OK: " + str_i64(len(recs)) + " signed record(s), chain intact, " + str_i64(byte_checked) + " artifact byte-check(s) passed, " + str_i64(byte_skipped) + " skipped (artifact absent), head " + substring(prev, 0, 12) + "...");
         return;
     }
     if cmd == "anchor" {

@@ -16,7 +16,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Zero Python** — every `.py` file from the first implementation was
   deleted (Andrei's ruling: Cordon is not Python). The only non-Cordon
   code in the repo is the frozen bootstrap seed, `bootstrap/seed.cpp`.
-- **Conformance suite** — `tests/run_tests.sh` (58 tests): bootstrap +
+- **Conformance suite** — `tests/run_tests.sh` (61 tests): bootstrap +
   fixpoint, positive checks (including the compiler checking its own
   source), exact native outputs for hello and the numeric kernel,
   6 negative programs rejected with the right diagnostics, `build`
@@ -432,3 +432,19 @@ the tree; CI runs the bootstrap fixpoint and the suite on push.
 Remaining audit items, verified with repros and queued: checker
 ergonomics (var parameters, named arguments, reassignment and
 argument type checks, break outside loops).
+
+## Governance closure — v1.8.2 (2026-12-26)
+
+Second external review, verified in source and closed: rollback
+state (promoted_state) read a rollback target's score from the
+UNSIGNED entry line, so an unsigned edit could move the regression
+baseline. Promoted state now derives only from signed PROMOTE
+records; promotion blocks when a baseline score cannot be
+established from signed records. `govern verify` additionally
+checks each promoted artifact's bytes against its signed
+ckpt_sha (absent artifacts are reported as skipped, never silently
+passed), and rollback refuses unless the target's bytes still
+match its signed promotion record. Three suite tests cover the
+forged-baseline, swapped-artifact-verify and swapped-rollback
+cases (suite 61 tests). Record format unchanged — existing
+registries remain valid.

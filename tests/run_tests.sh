@@ -171,6 +171,45 @@ fi
 grep -q "bytes changed since proposal" /tmp/cordon-gov6.err || { echo "FAIL - byte-binding block message missing"; cat /tmp/cordon-gov6.err; exit 1; }
 ok "govern v3: promotion re-measures the exact artifact - a score measured against different bytes is not evidence"
 
+# govern v3.1: the regression baseline lives in signed records only.
+# Forging the UNSIGNED entry line (base's score set to 0.5) must not
+# move it: proposing the known-better candidate must still report
+# BETTER against base's signed score.
+cp "$REG" /tmp/cordon-registry2.bak
+awk '$1=="entry" && $2=="base" {$4="0.5"} {print}' /tmp/cordon-registry2.bak > "$REG"
+"$GOV" propose --registry "$REG" --name late --ckpt /tmp/cordon-gcand.cmodel --data datasets/eval/heldout.txt > /tmp/cordon-gov7.out 2>&1 || { echo "FAIL - propose late"; cat /tmp/cordon-gov7.out; exit 1; }
+grep -q "BETTER than promoted base" /tmp/cordon-gov7.out || { echo "FAIL - baseline read from the unsigned entry line"; cat /tmp/cordon-gov7.out; cat "$REG"; exit 1; }
+cp /tmp/cordon-registry2.bak "$REG"
+ok "govern v3.1: the regression baseline comes from signed records, not the unsigned entry cache"
+
+# govern v3.1: verify checks artifact bytes against the signed
+# ckpt_sha, not just the chain. Swapping a promoted artifact's
+# bytes must turn verify red; restoring them turns it green again.
+cp /tmp/cordon-gcand.cmodel /tmp/cordon-gcand.bak
+cp /tmp/cordon-gbase.cmodel /tmp/cordon-gcand.cmodel
+if "$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt > /tmp/cordon-gov8.out 2>&1; then
+    echo "FAIL - verify passed with swapped artifact bytes"; exit 1
+fi
+grep -q "artifact bytes" /tmp/cordon-gov8.out || { echo "FAIL - verify byte-check message missing"; cat /tmp/cordon-gov8.out; exit 1; }
+cp /tmp/cordon-gcand.bak /tmp/cordon-gcand.cmodel
+"$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt | grep -q "REGISTRY OK" || { echo "FAIL - verify after byte restore"; exit 1; }
+ok "govern v3.1: verify detects artifact bytes that no longer match the signed record"
+
+# govern v3.1: rollback restores exact signed bytes only. With the
+# rollback target's file swapped, rollback must refuse; with the
+# honest bytes back, it must succeed. (State here: base promoted,
+# cand is the rollback target.)
+cp /tmp/cordon-gcand.cmodel /tmp/cordon-gcand.bak2
+cp /tmp/cordon-gbase.cmodel /tmp/cordon-gcand.cmodel
+if "$GOV" rollback --registry "$REG" --approve-by Andrei --key /tmp/cordon-key.txt 2> /tmp/cordon-gov9.err; then
+    echo "FAIL - rollback to byte-swapped target was allowed"; exit 1
+fi
+grep -q "no longer match its signed promotion record" /tmp/cordon-gov9.err || { echo "FAIL - rollback byte-binding message missing"; cat /tmp/cordon-gov9.err; exit 1; }
+cp /tmp/cordon-gcand.bak2 /tmp/cordon-gcand.cmodel
+"$GOV" rollback --registry "$REG" --approve-by Andrei --key /tmp/cordon-key.txt > /dev/null || { echo "FAIL - honest rollback after byte-binding test"; exit 1; }
+grep -q "entry cand .* promoted" "$REG" || { echo "FAIL - rollback did not restore cand"; cat "$REG"; exit 1; }
+ok "govern v3.1: rollback restores the target's exact signed bytes or refuses"
+
 # v1.6: dataset isolation + provenance chain (toolchain-enforced)
 if "$CORDON" train examples/lm_train.cor --data datasets/eval/heldout.txt --steps 5 --out /tmp/cordon-iso.cmodel 2> /tmp/cordon-iso.err; then
     echo "FAIL - training on the frozen eval corpus was allowed"; exit 1
@@ -315,11 +354,11 @@ ok "separation by construction: GAIA's module contains no promotion, approval or
 
 # MISSION-02 Extension: Intelligence Integrity — bus, doubt,
 # conflicts, budgets, recovery, revocation, genome, lab, interop,
-# adversarial tests (40 checks inside the fixture)
+# adversarial tests (46 checks inside the fixture)
 "$CORDON" build core/contracts.cor core/ledger.cor core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor core/mar.cor core/child.cor core/bus.cor core/budget.cor core/genome.cor core/lab.cor core/interop.cor tools/integrity.cor -o /tmp/cordon-integrity-bin > /dev/null || { echo "FAIL - integrity build"; exit 1; }
 /tmp/cordon-integrity-bin > /tmp/cordon-integrity.log 2>&1 || { echo "FAIL - integrity proofs"; cat /tmp/cordon-integrity.log; exit 1; }
 grep -q "ALL INTEGRITY PROOFS PASSED" /tmp/cordon-integrity.log || { echo "FAIL - integrity proofs incomplete"; cat /tmp/cordon-integrity.log; exit 1; }
-ok "MISSION-02 Extension: intelligence integrity - trustworthy when a component is wrong (40 checks)"
+ok "MISSION-02 Extension: intelligence integrity - trustworthy when a component is wrong (46 checks)"
 
 # v1.8: the Cordon-Only compliance gate (ADR-004, mission C-02)
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/compliance.cor -o /tmp/cordon-compliance > /dev/null || { echo "FAIL - compliance build"; exit 1; }
