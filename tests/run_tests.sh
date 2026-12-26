@@ -328,5 +328,34 @@ grep -q "COMPLIANCE: PASS" /tmp/cordon-compliance.log || { echo "FAIL - complian
 rm -f compliance-list.txt
 ok "compliance gate (ADR-004): no foreign implementations beyond the inventoried migration blockers"
 
+
+# MISSION-03: the One-Gigabyte Intelligence Runtime — packed
+# inference, the virtual parameter engine, retrieval reasoning
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor tools/pack.cor -o /tmp/cordon-pack > /dev/null || { echo "FAIL - pack build"; exit 1; }
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor tools/pinfer.cor -o /tmp/cordon-pinfer > /dev/null || { echo "FAIL - pinfer build"; exit 1; }
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor tools/chunkify.cor -o /tmp/cordon-chunkify > /dev/null || { echo "FAIL - chunkify build"; exit 1; }
+/tmp/cordon-pack --ckpt /tmp/cordon-gbase.cmodel --out /tmp/cordon-tiny8.cpak --bits 8 --eval datasets/eval/heldout.txt > /tmp/cordon-pack8.log 2>&1 || { echo "FAIL - pack int8"; cat /tmp/cordon-pack8.log; exit 1; }
+DEV8=$(grep "deviation:" /tmp/cordon-pack8.log | awk '{print $2}')
+python3 -c "import sys; sys.exit(0 if abs(float('$DEV8')) < 0.01 else 1)" || { echo "FAIL - int8 packed deviation too large: $DEV8"; exit 1; }
+ok "MISSION-03 packed int8: weights stay packed, deviation vs the f64 oracle $DEV8"
+/tmp/cordon-pack --ckpt /tmp/cordon-gbase.cmodel --out /tmp/cordon-tiny4.cpak --bits 4 --eval datasets/eval/heldout.txt > /tmp/cordon-pack4.log 2>&1 || { echo "FAIL - pack int4"; cat /tmp/cordon-pack4.log; exit 1; }
+DEV4=$(grep "deviation:" /tmp/cordon-pack4.log | awk '{print $2}')
+python3 -c "import sys; sys.exit(0 if abs(float('$DEV4')) < 0.10 else 1)" || { echo "FAIL - int4 packed deviation too large: $DEV4"; exit 1; }
+ok "MISSION-03 packed int4: deviation vs the f64 oracle $DEV4"
+rm -rf /tmp/cordon-tinychunks
+/tmp/cordon-chunkify --pak /tmp/cordon-tiny8.cpak --outdir /tmp/cordon-tinychunks --model tiny-60 > /dev/null || { echo "FAIL - chunkify"; exit 1; }
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor tools/pagebench.cor -o /tmp/cordon-pagebench > /dev/null || { echo "FAIL - pagebench build"; exit 1; }
+/tmp/cordon-pagebench --ckpt /tmp/cordon-gbase.cmodel --pak /tmp/cordon-tiny8.cpak --chunks /tmp/cordon-tinychunks --eval datasets/eval/heldout.txt --pinfer /tmp/cordon-pinfer > /tmp/cordon-pagebench.log 2>&1 || { echo "FAIL - pagebench"; cat /tmp/cordon-pagebench.log; exit 1; }
+grep -q "ALL PAGEBENCH PROOFS PASSED" /tmp/cordon-pagebench.log || { echo "FAIL - pagebench incomplete"; cat /tmp/cordon-pagebench.log; exit 1; }
+ok "MISSION-03 virtual parameter engine: paging, eviction determinism, pinning, corruption refusal, expert pool (18 checks)"
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor core/ledger.cor tools/reason.cor -o /tmp/cordon-reason > /dev/null || { echo "FAIL - reason build"; exit 1; }
+/tmp/cordon-reason --pak /tmp/cordon-tiny8.cpak > /tmp/cordon-reason.log 2>&1 || { echo "FAIL - reason"; cat /tmp/cordon-reason.log; exit 1; }
+grep -q "ALL REASON PROOFS PASSED" /tmp/cordon-reason.log || { echo "FAIL - reason incomplete"; cat /tmp/cordon-reason.log; exit 1; }
+ok "MISSION-03 retrieval reasoning: governed fact learned with weights untouched, UNKNOWN instead of fabrication (6 checks)"
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor core/nodus.cor tools/bench03.cor -o /tmp/cordon-bench03 > /dev/null || { echo "FAIL - bench03 build"; exit 1; }
+/tmp/cordon-bench03 --ckpt /tmp/cordon-gbase.cmodel --pak8 /tmp/cordon-tiny8.cpak --pak4 /tmp/cordon-tiny4.cpak --chunks /tmp/cordon-tinychunks --eval datasets/eval/heldout.txt --prompt "the " --pinfer /tmp/cordon-pinfer > /tmp/cordon-bench03.log 2>&1 || { echo "FAIL - bench03"; cat /tmp/cordon-bench03.log; exit 1; }
+grep -q "MISSION-03 BENCHMARK" /tmp/cordon-bench03.log || { echo "FAIL - bench03 table missing"; exit 1; }
+ok "MISSION-03 benchmark table produced (dense vs packed vs paged on identical inputs)"
+
 echo ""
 echo "ALL $PASS TESTS PASSED"

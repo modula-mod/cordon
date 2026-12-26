@@ -1,0 +1,800 @@
+// packed.cor — packed weights and packed inference
+// (CORDON-MISSION-03). The defect this fixes: the binary
+// checkpoint loader expanded quantised weights into f64 tensors,
+// so a smaller file never meant a smaller working memory.
+//
+// CPAK1 is a versioned packed representation: per-tensor int8 or
+// int4 payloads with a per-tensor scale. Weights STAY packed in
+// residency. The forward pass dequantises bounded tiles (one
+// weight row at a time, into a small scratch buffer) and never
+// materialises an f64 copy of any tensor. The reference f64 path
+// (lm.cor) remains the oracle; every packed artifact is evaluated
+// after conversion, on its own bytes.
+//
+// Residency policies share one forward implementation:
+//  - resident mode: every payload is loaded at open;
+//  - paged mode: payloads live in chunk files (core/chunks.cor)
+//    and are admitted through a bounded page cache with LRU
+//    eviction and pinning; a chunk's size and SHA-256 are
+//    validated BEFORE its bytes are admitted or executed.
+// Packed v1 covers the dense absolute-position architecture
+// (experts=0, rope=0); MoE/RoPE packed inference is future work
+// and such checkpoints are refused, loudly.
+
+struct PTensor {
+    name: string;
+    rows: i64;
+    cols: i64;
+    bits: i64;
+    scale: f64;
+    payload: string;
+    resident: bool;
+}
+
+struct PModel {
+    vocab: i64;
+    layers: i64;
+    width: i64;
+    heads: i64;
+    seq: i64;
+    tied: i64;
+    bits: i64;
+    tok: Tok;
+    tensors: Array<PTensor>;
+    chunkdir: string;
+    chunkfile: Array<string>;
+    digest: Array<string>;
+    capacity: i64;
+    cache_used: i64;
+    cache_high: i64;
+    tick: i64;
+    last_used: Array<i64>;
+    pinned: Array<bool>;
+    hits: i64;
+    misses: i64;
+    evictions: i64;
+    rejected: i64;
+    loads: i64;
+}
+
+fn pk_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+fn pk_quantise(data: Array<f64>, bits: i64) -> PTensor {
+    var mx: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(data) {
+        var av: f64 = data[i];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        i = i + 1;
+    }
+    var scale: f64 = 1.0;
+    if bits == 8 {
+        scale = mx / 127.0;
+    } else {
+        scale = mx / 7.0;
+    }
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+    var payload: string = "";
+    if bits == 8 {
+        i = 0;
+        while i < len(data) {
+            var q: i64 = pk_round(data[i] / scale);
+            if q > 127 {
+                q = 127;
+            }
+            if q < -127 {
+                q = -127;
+            }
+            payload = payload + chr(q + 128);
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while i < len(data) {
+            var q1: i64 = pk_round(data[i] / scale);
+            if q1 > 7 {
+                q1 = 7;
+            }
+            if q1 < -8 {
+                q1 = -8;
+            }
+            var q2: i64 = 0;
+            if i + 1 < len(data) {
+                q2 = pk_round(data[i + 1] / scale);
+                if q2 > 7 {
+                    q2 = 7;
+                }
+                if q2 < -8 {
+                    q2 = -8;
+                }
+            }
+            payload = payload + chr((q1 + 8) * 16 + (q2 + 8));
+            i = i + 2;
+        }
+    }
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, payload: payload, resident: true };
+}
+
+fn pk_at(pt: PTensor, idx: i64) -> f64 {
+    if pt.bits == 8 {
+        return (ord_at(pt.payload, idx) - 128) * pt.scale;
+    }
+    let byte: i64 = ord_at(pt.payload, idx / 2);
+    var nib: i64 = byte % 16;
+    if idx % 2 == 0 {
+        nib = byte / 16;
+    }
+    return (nib - 8) * pt.scale;
+}
+
+fn pk_row(pt: PTensor, r: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    var j: i64 = 0;
+    while j < pt.cols {
+        push(out, pk_at(pt, r * pt.cols + j));
+        j = j + 1;
+    }
+    return out;
+}
+
+fn pk_find(pm: PModel, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(pm.tensors) {
+        if pm.tensors[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pk_payload_len(pt: PTensor) -> i64 {
+    return len(pt.payload);
+}
+
+// ---------- residency: the page cache ----------
+
+// Read and validate one chunk file. Returns a resident PTensor;
+// on any defect (bad header, wrong size, hash mismatch) the
+// tensor comes back non-resident with an empty payload and the
+// caller must refuse it. Validation happens BEFORE admission.
+fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
+    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, payload: "", resident: false };
+    if !file_exists(path) {
+        return bad;
+    }
+    let body: string = read_file(path);
+    // header is text up to the first blank line; payload follows
+    var hdr_end: i64 = -1;
+    var i: i64 = 0;
+    while i + 1 < len(body) {
+        if ord_at(body, i) == 10 && ord_at(body, i + 1) == 10 {
+            hdr_end = i;
+            i = len(body);
+        }
+        i = i + 1;
+    }
+    if hdr_end < 0 {
+        return bad;
+    }
+    let header: string = substring(body, 0, hdr_end);
+    let payload: string = substring(body, hdr_end + 2, len(body) - hdr_end - 2);
+    let lines: Array<string> = str_split(header, 10);
+    var name: string = "";
+    var rows: i64 = 0;
+    var cols: i64 = 0;
+    var bits: i64 = 0;
+    var scale: f64 = 0.0;
+    var size: i64 = -1;
+    var digest: string = "";
+    i = 0;
+    while i < len(lines) {
+        let ws: Array<string> = str_words(lines[i]);
+        if len(ws) >= 2 && ws[0] == "tensor" {
+            name = ws[1];
+        }
+        if len(ws) >= 2 && ws[0] == "shape" {
+            rows = to_i64(ws[1]);
+            cols = to_i64(ws[2]);
+        }
+        if len(ws) >= 2 && ws[0] == "encoding" {
+            bits = to_i64(substring(ws[1], 3, len(ws[1]) - 3));
+        }
+        if len(ws) >= 2 && ws[0] == "scale" {
+            scale = to_f64(ws[1]);
+        }
+        if len(ws) >= 2 && ws[0] == "size" {
+            size = to_i64(ws[1]);
+        }
+        if len(ws) >= 2 && ws[0] == "digest" {
+            digest = ws[1];
+        }
+        i = i + 1;
+    }
+    if len(payload) != size {
+        return bad;
+    }
+    if sha256(payload) != digest || digest != want_digest {
+        return bad;
+    }
+    return PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, payload: payload, resident: true };
+}
+
+// Ensure tensor idx is resident, admitting it through the bounded
+// cache when paging. Returns false when the chunk is invalid or
+// cannot be admitted (oversized, or everything else is pinned).
+fn pk_ensure(var pm: PModel, idx: i64) -> bool {
+    if pm.tensors[idx].resident {
+        pm.hits = pm.hits + 1;
+        pm.tick = pm.tick + 1;
+        pm.last_used[idx] = pm.tick;
+        return true;
+    }
+    pm.misses = pm.misses + 1;
+    let pt: PTensor = pk_read_chunk(pm.chunkdir + "/" + pm.chunkfile[idx], pm.digest[idx]);
+    if !pt.resident {
+        pm.rejected = pm.rejected + 1;
+        return false;
+    }
+    let need: i64 = len(pt.payload);
+    if need > pm.capacity {
+        pm.rejected = pm.rejected + 1;
+        return false;
+    }
+    while pm.cache_used + need > pm.capacity {
+        // evict the least recently used unpinned resident tensor
+        var victim: i64 = -1;
+        var vi: i64 = 0;
+        while vi < len(pm.tensors) {
+            if pm.tensors[vi].resident && !pm.pinned[vi] {
+                if victim < 0 || pm.last_used[vi] < pm.last_used[victim] {
+                    victim = vi;
+                }
+            }
+            vi = vi + 1;
+        }
+        if victim < 0 {
+            pm.rejected = pm.rejected + 1;
+            return false;
+        }
+        pm.cache_used = pm.cache_used - len(pm.tensors[victim].payload);
+        var gone: PTensor = pm.tensors[victim];
+        gone.payload = "";
+        gone.resident = false;
+        pm.tensors[victim] = gone;
+        pm.evictions = pm.evictions + 1;
+    }
+    pm.tensors[idx] = pt;
+    pm.cache_used = pm.cache_used + need;
+    if pm.cache_used > pm.cache_high {
+        pm.cache_high = pm.cache_used;
+    }
+    pm.loads = pm.loads + 1;
+    pm.tick = pm.tick + 1;
+    pm.last_used[idx] = pm.tick;
+    return true;
+}
+
+fn pk_pin(var pm: PModel, name: string) {
+    let idx: i64 = pk_find(pm, name);
+    if idx >= 0 {
+        pm.pinned[idx] = true;
+    }
+}
+
+// A = n x in (flat). out = A @ W[name]. Accumulation order matches
+// the scalar reference (ascending inner index), so the ONLY
+// deviation from the f64 oracle is quantisation itself.
+fn pk_matmul(var pm: PModel, a: Array<f64>, n: i64, name: string) -> Array<f64> {
+    let idx: i64 = pk_find(pm, name);
+    if idx < 0 {
+        eprint("packed: missing tensor " + name);
+        exit(1);
+    }
+    if !pk_ensure(pm, idx) {
+        eprint("packed: tensor unavailable (chunk invalid or cache cannot admit): " + name);
+        exit(1);
+    }
+    let w: PTensor = pm.tensors[idx];
+    let inn: i64 = w.rows;
+    let out: i64 = w.cols;
+    var res: Array<f64> = zeros_arr(n * out);
+    var i: i64 = 0;
+    while i < inn {
+        let wrow: Array<f64> = pk_row(w, i);
+        var r: i64 = 0;
+        while r < n {
+            let av: f64 = a[r * inn + i];
+            if av != 0.0 {
+                var j: i64 = 0;
+                while j < out {
+                    res[r * out + j] = res[r * out + j] + av * wrow[j];
+                    j = j + 1;
+                }
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+fn pk_add_bias(var pm: PModel, a: Array<f64>, n: i64, d: i64, name: string) -> Array<f64> {
+    let idx: i64 = pk_find(pm, name);
+    if idx < 0 || !pk_ensure(pm, idx) {
+        eprint("packed: bias unavailable: " + name);
+        exit(1);
+    }
+    let brow: Array<f64> = pk_row(pm.tensors[idx], 0);
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n * d {
+        push(out, a[i] + brow[i % d]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pk_add(a: Array<f64>, b: Array<f64>) -> Array<f64> {
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(a) {
+        push(out, a[i] + b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// LayerNorm over rows of width d, matching lm_ln exactly
+// (biased variance, eps 1e-5 inside the inverse sqrt).
+fn pk_ln(var pm: PModel, x: Array<f64>, t: i64, d: i64, gname: string, bname: string) -> Array<f64> {
+    let gi: i64 = pk_find(pm, gname);
+    let bi: i64 = pk_find(pm, bname);
+    if gi < 0 || bi < 0 || !pk_ensure(pm, gi) || !pk_ensure(pm, bi) {
+        eprint("packed: layernorm params unavailable");
+        exit(1);
+    }
+    let g: Array<f64> = pk_row(pm.tensors[gi], 0);
+    let b: Array<f64> = pk_row(pm.tensors[bi], 0);
+    var out: Array<f64> = zeros_arr(t * d);
+    var r: i64 = 0;
+    while r < t {
+        var mean: f64 = 0.0;
+        var j: i64 = 0;
+        while j < d {
+            mean = mean + x[r * d + j];
+            j = j + 1;
+        }
+        mean = mean / (d * 1.0);
+        var varr: f64 = 0.0;
+        j = 0;
+        while j < d {
+            let xc: f64 = x[r * d + j] - mean;
+            varr = varr + xc * xc;
+            j = j + 1;
+        }
+        varr = varr / (d * 1.0);
+        let inv: f64 = pow(varr + 0.00001, 0.0 - 0.5);
+        j = 0;
+        while j < d {
+            out[r * d + j] = (x[r * d + j] - mean) * inv * g[j] + b[j];
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+fn pk_softmax_row(vals: Array<f64>, start: i64, n: i64) -> Array<f64> {
+    var mx: f64 = vals[start];
+    var i: i64 = 1;
+    while i < n {
+        if vals[start + i] > mx {
+            mx = vals[start + i];
+        }
+        i = i + 1;
+    }
+    var out: Array<f64> = [];
+    var sum: f64 = 0.0;
+    i = 0;
+    while i < n {
+        let e: f64 = exp2(vals[start + i] - mx);
+        push(out, e);
+        sum = sum + e;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        out[i] = out[i] / sum;
+        i = i + 1;
+    }
+    return out;
+}
+
+// The packed forward pass: the same math as lm_forward (dense,
+// absolute positions), with every weight read through pk_ensure
+// and dequantised a row at a time. Returns logits, t x vocab.
+fn pk_forward(var pm: PModel, ids: Array<i64>) -> Array<f64> {
+    let t: i64 = len(ids);
+    let d: i64 = pm.width;
+    let v: i64 = pm.vocab;
+    let ei: i64 = pk_find(pm, "emb");
+    if ei < 0 || !pk_ensure(pm, ei) {
+        eprint("packed: embedding unavailable");
+        exit(1);
+    }
+    var x: Array<f64> = zeros_arr(t * d);
+    var i: i64 = 0;
+    while i < t {
+        let row: Array<f64> = pk_row(pm.tensors[ei], ids[i]);
+        var j: i64 = 0;
+        while j < d {
+            x[i * d + j] = row[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let pi: i64 = pk_find(pm, "pos");
+    if pi >= 0 {
+        if !pk_ensure(pm, pi) {
+            eprint("packed: positions unavailable");
+            exit(1);
+        }
+        i = 0;
+        while i < t {
+            let prow: Array<f64> = pk_row(pm.tensors[pi], i);
+            var j2: i64 = 0;
+            while j2 < d {
+                x[i * d + j2] = x[i * d + j2] + prow[j2];
+                j2 = j2 + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let hd: i64 = d / pm.heads;
+    let scale: f64 = 1.0 / sqrt(hd * 1.0);
+    var li: i64 = 0;
+    while li < pm.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let h: Array<f64> = pk_ln(pm, x, t, d, p + "ln1g", p + "ln1b");
+        let q: Array<f64> = pk_matmul(pm, h, t, p + "wq");
+        let k: Array<f64> = pk_matmul(pm, h, t, p + "wk");
+        let vv: Array<f64> = pk_matmul(pm, h, t, p + "wv");
+        var attn: Array<f64> = zeros_arr(t * d);
+        var head: i64 = 0;
+        while head < pm.heads {
+            let off: i64 = head * hd;
+            var r: i64 = 0;
+            while r < t {
+                var scores: Array<f64> = [];
+                var c: i64 = 0;
+                while c < t {
+                    var s: f64 = 0.0;
+                    var e: i64 = 0;
+                    while e < hd {
+                        s = s + q[r * d + off + e] * k[c * d + off + e];
+                        e = e + 1;
+                    }
+                    s = s * scale;
+                    if c > r {
+                        s = s - 1000000000.0;
+                    }
+                    push(scores, s);
+                    c = c + 1;
+                }
+                let probs: Array<f64> = pk_softmax_row(scores, 0, t);
+                var e2: i64 = 0;
+                while e2 < hd {
+                    var acc: f64 = 0.0;
+                    var c2: i64 = 0;
+                    while c2 < t {
+                        acc = acc + probs[c2] * vv[c2 * d + off + e2];
+                        c2 = c2 + 1;
+                    }
+                    attn[r * d + off + e2] = acc;
+                    e2 = e2 + 1;
+                }
+                r = r + 1;
+            }
+            head = head + 1;
+        }
+        let attn_out: Array<f64> = pk_matmul(pm, attn, t, p + "wo");
+        x = pk_add(x, attn_out);
+        let h2: Array<f64> = pk_ln(pm, x, t, d, p + "ln2g", p + "ln2b");
+        var y: Array<f64> = pk_matmul(pm, h2, t, p + "w1");
+        y = pk_add_bias(pm, y, t, 4 * d, p + "b1");
+        i = 0;
+        while i < len(y) {
+            if y[i] < 0.0 {
+                y[i] = 0.0;
+            }
+            i = i + 1;
+        }
+        y = pk_matmul(pm, y, t, p + "w2");
+        y = pk_add_bias(pm, y, t, d, p + "b2");
+        x = pk_add(x, y);
+        li = li + 1;
+    }
+    let xf: Array<f64> = pk_ln(pm, x, t, d, "lnfg", "lnfb");
+    if pm.tied == 1 {
+        // logits = xf @ emb^T, computed row-wise from packed emb
+        if !pk_ensure(pm, ei) {
+            eprint("packed: embedding unavailable for tied head");
+            exit(1);
+        }
+        let emb: PTensor = pm.tensors[ei];
+        var logits: Array<f64> = zeros_arr(t * v);
+        var r2: i64 = 0;
+        while r2 < t {
+            var tv: i64 = 0;
+            while tv < v {
+                let erow: Array<f64> = pk_row(emb, tv);
+                var s2: f64 = 0.0;
+                var j3: i64 = 0;
+                while j3 < d {
+                    s2 = s2 + xf[r2 * d + j3] * erow[j3];
+                    j3 = j3 + 1;
+                }
+                logits[r2 * v + tv] = s2;
+                tv = tv + 1;
+            }
+            r2 = r2 + 1;
+        }
+        return logits;
+    }
+    var logits2: Array<f64> = pk_matmul(pm, xf, t, "wout");
+    logits2 = pk_add_bias(pm, logits2, t, v, "bout");
+    return logits2;
+}
+
+fn pk_window_loss(var pm: PModel, window: Array<i64>) -> f64 {
+    var inputs: Array<i64> = [];
+    var i: i64 = 0;
+    while i < pm.seq {
+        push(inputs, window[i]);
+        i = i + 1;
+    }
+    let logits: Array<f64> = pk_forward(pm, inputs);
+    var total: f64 = 0.0;
+    i = 0;
+    while i < pm.seq {
+        let probs: Array<f64> = pk_softmax_row(logits, i * pm.vocab, pm.vocab);
+        total = total - ln(probs[window[i + 1]] + 0.000000001);
+        i = i + 1;
+    }
+    return total / (pm.seq * 1.0);
+}
+
+// Mirrors lm_eval_windows exactly (same window starts), so packed
+// scores are comparable to the reference oracle's.
+fn pk_eval_windows(var pm: PModel, ids: Array<i64>, windows: i64) -> f64 {
+    var total: f64 = 0.0;
+    var w: i64 = 0;
+    let span: i64 = len(ids) - pm.seq - 1;
+    while w < windows {
+        var start: i64 = 0;
+        if span > 0 {
+            start = (w * 113) % span;
+            start = start - (start % 9);
+        }
+        var window: Array<i64> = [];
+        var i: i64 = 0;
+        while i < pm.seq + 1 {
+            push(window, ids[start + i]);
+            i = i + 1;
+        }
+        total = total + pk_window_loss(pm, window);
+        w = w + 1;
+    }
+    return total / (windows * 1.0);
+}
+
+fn pk_argmax(vals: Array<f64>, start: i64, n: i64) -> i64 {
+    var best: i64 = 0;
+    var i: i64 = 1;
+    while i < n {
+        if vals[start + i] > vals[start + best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn pk_generate(var pm: PModel, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
+    // Same sliding-window semantics as lm_generate: a seq-length
+    // window, zero-left-padded, prompt fed in, then sampled from
+    // the last position — so packed and reference generation are
+    // directly comparable token for token.
+    var window: Array<i64> = [];
+    var i: i64 = 0;
+    while i < pm.seq {
+        push(window, 0);
+        i = i + 1;
+    }
+    var p: i64 = 0;
+    while p < len(prompt) {
+        var w2: i64 = 1;
+        while w2 < pm.seq {
+            window[w2 - 1] = window[w2];
+            w2 = w2 + 1;
+        }
+        window[pm.seq - 1] = prompt[p];
+        p = p + 1;
+    }
+    var out: Array<i64> = [];
+    var step: i64 = 0;
+    while step < n {
+        let logits: Array<f64> = pk_forward(pm, window);
+        let base: i64 = (pm.seq - 1) * pm.vocab;
+        var next: i64 = 0;
+        if temp <= 0.05 {
+            next = pk_argmax(logits, base, pm.vocab);
+        } else {
+            var scaled: Array<f64> = [];
+            var j: i64 = 0;
+            while j < pm.vocab {
+                push(scaled, logits[base + j] / temp);
+                j = j + 1;
+            }
+            let probs: Array<f64> = pk_softmax_row(scaled, 0, pm.vocab);
+            let r: f64 = rand_uniform();
+            var acc: f64 = 0.0;
+            next = pm.vocab - 1;
+            j = 0;
+            while j < pm.vocab {
+                acc = acc + probs[j];
+                if r < acc {
+                    next = j;
+                    j = pm.vocab;
+                }
+                j = j + 1;
+            }
+        }
+        push(out, next);
+        var w3: i64 = 1;
+        while w3 < pm.seq {
+            window[w3 - 1] = window[w3];
+            w3 = w3 + 1;
+        }
+        window[pm.seq - 1] = next;
+        step = step + 1;
+    }
+    return out;
+}
+
+// ---------- CPAK1 serialisation ----------
+
+fn pk_from_lm(lm: LM, bits: i64) -> PModel {
+    var pm: PModel = PModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, bits: bits, tok: lm.tok, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    var i: i64 = 0;
+    while i < len(lm.params) {
+        let td: TNode = TAPE[lm.params[i]];
+        var pt: PTensor = pk_quantise(td.data, bits);
+        pt.name = lm.names[i];
+        pt.rows = td.shape[0];
+        pt.cols = 1;
+        if len(td.shape) > 1 {
+            pt.cols = td.shape[1];
+        }
+        push(pm.tensors, pt);
+        push(pm.chunkfile, "");
+        push(pm.digest, "");
+        push(pm.last_used, 0);
+        push(pm.pinned, false);
+        i = i + 1;
+    }
+    return pm;
+}
+
+fn pk_save(pm: PModel, path: string) -> bool {
+    var hdr: string = "CPAK1\n";
+    hdr = hdr + "config vocab=" + str_i64(pm.vocab) + " layers=" + str_i64(pm.layers) + " width=" + str_i64(pm.width) + " heads=" + str_i64(pm.heads) + " seq=" + str_i64(pm.seq) + " tied=" + str_i64(pm.tied) + " bits=" + str_i64(pm.bits) + "\n";
+    var m: i64 = 0;
+    while m < len(pm.tok.ma) {
+        hdr = hdr + "merge " + str_i64(pm.tok.ma[m]) + " " + str_i64(pm.tok.mb[m]) + "\n";
+        m = m + 1;
+    }
+    var payloads: string = "";
+    var i: i64 = 0;
+    while i < len(pm.tensors) {
+        let pt: PTensor = pm.tensors[i];
+        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + "\n";
+        payloads = payloads + pt.payload;
+        i = i + 1;
+    }
+    hdr = hdr + "ENDHDR\n";
+    return write_file(path, hdr + payloads);
+}
+
+fn pk_find_marker(body: string, marker: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(marker) <= len(body) {
+        if substring(body, i, len(marker)) == marker {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
+    var pm: PModel = PModel { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, bits: 8, tok: Tok { ma: [], mb: [] }, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    let lines: Array<string> = str_split(hdr, 10);
+    var off: i64 = 0;
+    var i: i64 = 0;
+    while i < len(lines) {
+        let line: string = lines[i];
+        if len(line) > 7 && substring(line, 0, 7) == "config " {
+            pm.vocab = cfg_val(line, "vocab");
+            pm.layers = cfg_val(line, "layers");
+            pm.width = cfg_val(line, "width");
+            pm.heads = cfg_val(line, "heads");
+            pm.seq = cfg_val(line, "seq");
+            pm.tied = cfg_val(line, "tied");
+            pm.bits = cfg_val(line, "bits");
+        }
+        if len(line) > 6 && substring(line, 0, 6) == "merge " {
+            let ws: Array<string> = str_words(line);
+            push(pm.tok.ma, to_i64(ws[1]));
+            push(pm.tok.mb, to_i64(ws[2]));
+        }
+        if len(line) > 7 && substring(line, 0, 7) == "tensor " {
+            let ws: Array<string> = str_words(line);
+            let plen: i64 = to_i64(ws[6]);
+            var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[2]), cols: to_i64(ws[3]), bits: to_i64(ws[4]), scale: to_f64(ws[5]), payload: substring(payload_region, off, plen), resident: true };
+            off = off + plen;
+            push(pm.tensors, pt);
+            push(pm.chunkfile, "");
+            push(pm.digest, "");
+            push(pm.last_used, 0);
+            push(pm.pinned, false);
+        }
+        i = i + 1;
+    }
+    return pm;
+}
+
+fn pk_load(path: string) -> PModel {
+    let body: string = read_file(path);
+    let pos: i64 = pk_find_marker(body, "ENDHDR\n");
+    if pos < 0 {
+        eprint("packed: not a CPAK1 file: " + path);
+        exit(1);
+    }
+    let hdr: string = substring(body, 0, pos);
+    let payloads: string = substring(body, pos + 7, len(body) - pos - 7);
+    return pk_parse_header(hdr, payloads);
+}
+
+fn pk_total_params(pm: PModel) -> i64 {
+    var t: i64 = 0;
+    var i: i64 = 0;
+    while i < len(pm.tensors) {
+        t = t + pm.tensors[i].rows * pm.tensors[i].cols;
+        i = i + 1;
+    }
+    return t;
+}
+
+fn pk_total_payload(pm: PModel) -> i64 {
+    var t: i64 = 0;
+    var i: i64 = 0;
+    while i < len(pm.tensors) {
+        t = t + len(pm.tensors[i].payload);
+        i = i + 1;
+    }
+    return t;
+}

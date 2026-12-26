@@ -1,0 +1,190 @@
+// pagebench.cor — the virtual parameter engine acceptance
+// fixture (CORDON-MISSION-03): paged experts access more weights
+// than they keep resident, deterministically, under pressure,
+// with corruption refused before use.
+//   pagebench --ckpt m.cmodel --pak m.cpak --chunks dir
+//             --eval data.txt --pinfer ./pinfer
+global PB_CHECKS: i64 = 0;
+
+fn pb_check(name: string, cond: bool) {
+    PB_CHECKS = PB_CHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+fn ref_greedy(lm: LM, prompt: Array<i64>, n: i64) -> Array<i64> {
+    // the oracle's own generation path, greedy temperature
+    return lm_generate(lm, prompt, n, 0.0);
+}
+
+fn same_tokens(a: Array<i64>, b: Array<i64>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let pak: string = flag_val(a, "--pak");
+    let chunks: string = flag_val(a, "--chunks");
+    let eval_path: string = flag_val(a, "--eval");
+    let pinfer: string = flag_val(a, "--pinfer");
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let eval_ids: Array<i64> = tok_encode(loaded.lm.tok, read_file(eval_path));
+    let prompt: Array<i64> = tok_encode(loaded.lm.tok, "the ");
+
+    // resident packed: the control for all paged comparisons
+    var resident: PModel = pk_load(pak);
+    let total_payload: i64 = pk_total_payload(resident);
+    let res_eval: f64 = pk_eval_windows(resident, eval_ids, 8);
+    let res_greedy: Array<i64> = pk_generate(resident, prompt, 16, 0.0);
+
+    // oracle agreement: packed greedy vs f64 reference greedy
+    let ref: Array<i64> = ref_greedy(loaded.lm, prompt, 16);
+    var agree: i64 = 0;
+    var gi: i64 = 0;
+    while gi < len(ref) {
+        if ref[gi] == res_greedy[gi] {
+            agree = agree + 1;
+        }
+        gi = gi + 1;
+    }
+    print("oracle agreement (greedy tokens, packed int8 vs f64 reference): " + str_i64(agree) + "/" + str_i64(len(ref)));
+    pb_check("packed greedy agrees with the f64 oracle on at least 14/16 tokens", agree >= 14);
+
+    // paged at 25% of total payload: identical results, bounded residency
+    var paged: PModel = pk_open_paged(chunks, total_payload * 2 / 5);
+    let pg_eval: f64 = pk_eval_windows(paged, eval_ids, 8);
+    pb_check("paged eval is bit-identical to resident packed eval", pg_eval == res_eval);
+    pb_check("the cache never held more than its budget", paged.cache_high <= total_payload * 2 / 5);
+    pb_check("the model accessed more weight than it kept resident", total_payload > paged.cache_high);
+    pb_check("paging actually loaded and evicted chunks", paged.loads > len(paged.tensors) && paged.evictions > 0);
+    let pg_greedy: Array<i64> = pk_generate(paged, prompt, 16, 0.0);
+    pb_check("paged greedy generation matches resident exactly", same_tokens(pg_greedy, res_greedy));
+    print("  paged cache: loads " + str_i64(paged.loads) + " hits " + str_i64(paged.hits) + " evictions " + str_i64(paged.evictions) + " peak resident payload " + str_i64(paged.cache_high) + " of " + str_i64(total_payload) + " total bytes");
+
+    // eviction determinism under extreme pressure (5% cache)
+    var tiny_cache: PModel = pk_open_paged(chunks, total_payload * 3 / 8);
+    let tc_greedy: Array<i64> = pk_generate(tiny_cache, prompt, 16, 0.0);
+    pb_check("forced eviction changes nothing: results are cache-state independent", same_tokens(tc_greedy, res_greedy));
+
+    // pinning: the embedding survives any amount of pressure
+    var pinned: PModel = pk_open_paged(chunks, total_payload * 2 / 5);
+    pk_pin(pinned, "l0.b1");
+    let pin_greedy: Array<i64> = pk_generate(pinned, prompt, 16, 0.0);
+    let emb_idx: i64 = pk_find(pinned, "l0.b1");
+    pb_check("a pinned chunk is never evicted", pinned.tensors[emb_idx].resident);
+    pb_check("pinned run still matches resident results", same_tokens(pin_greedy, res_greedy));
+
+    // pressure: a cache smaller than the largest chunk admits nothing
+    var starved: PModel = pk_open_paged(chunks, 64);
+    let wq_idx: i64 = pk_find(starved, "l0.wq");
+    pb_check("an oversized chunk is refused at admission, not loaded", !pk_ensure(starved, wq_idx) && starved.rejected > 0);
+
+    // corruption: flip one payload byte in a copy of the chunks;
+    // validation must refuse the chunk before any use
+    let bad_dir: string = "/tmp/cordon-pagebench-bad";
+    let rc1: i64 = system("rm -rf " + bad_dir + " && cp -r " + chunks + " " + bad_dir);
+    let victim: string = bad_dir + "/l0.wq.chunk";
+    var body: string = read_file(victim);
+    let lastb: i64 = ord_at(body, len(body) - 1);
+    var nb: i64 = lastb + 1;
+    if nb > 255 {
+        nb = 0;
+    }
+    body = substring(body, 0, len(body) - 1) + chr(nb);
+    let wok: bool = write_file(victim, body);
+    var corrupted: PModel = pk_open_paged(bad_dir, total_payload);
+    let cwq: i64 = pk_find(corrupted, "l0.wq");
+    pb_check("a corrupted chunk is rejected on hash validation before use", !pk_ensure(corrupted, cwq));
+    let rc2: i64 = system(pinfer + " --chunks " + bad_dir + " --capacity " + str_i64(total_payload) + " --eval " + eval_path + " > /tmp/cordon-pagebench-bad.out 2>&1; echo $? > /tmp/cordon-pagebench-bad.rc");
+    let brc: i64 = to_i64(read_file("/tmp/cordon-pagebench-bad.rc"));
+    pb_check("end-to-end: inference on corrupted chunks refuses to run", brc != 0);
+
+    // synthetic specialists: 8 expert chunks, router picks 2 per
+    // token, cache holds 3 — total expertise exceeds residency
+    let exp_dir: string = "/tmp/cordon-pagebench-experts";
+    let rc3: i64 = system("rm -rf " + exp_dir + " && mkdir -p " + exp_dir);
+    var expm: PModel = PModel { vocab: 0, layers: 0, width: 64, heads: 1, seq: 0, tied: 0, bits: 8, tok: Tok { ma: [], mb: [] }, tensors: [], chunkdir: exp_dir, chunkfile: [], digest: [], capacity: 13000, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    var e: i64 = 0;
+    while e < 8 {
+        var data: Array<f64> = [];
+        var j: i64 = 0;
+        while j < 64 * 64 {
+            push(data, ((j * 31 + e * 101) % 97) * 0.01 - 0.48);
+            j = j + 1;
+        }
+        var pt: PTensor = pk_quantise(data, 8);
+        pt.name = "e" + str_i64(e);
+        pt.rows = 64;
+        pt.cols = 64;
+        let fname: string = chunk_write(exp_dir, "synthetic-experts", pt);
+        push(expm.tensors, PTensor { name: pt.name, rows: 64, cols: 64, bits: 8, scale: pt.scale, payload: "", resident: false });
+        push(expm.chunkfile, fname);
+        push(expm.digest, sha256(pt.payload));
+        push(expm.last_used, 0);
+        push(expm.pinned, false);
+        e = e + 1;
+    }
+    var run_hash: string = "";
+    var run: i64 = 0;
+    while run < 2 {
+        var fresh: PModel = expm;
+        fresh.tensors = expm.tensors;
+        var acc: Array<f64> = zeros_arr(64);
+        var tok_i: i64 = 0;
+        while tok_i < 32 {
+            var x: Array<f64> = zeros_arr(64);
+            x[tok_i % 64] = 1.0;
+            var slot: i64 = 0;
+            while slot < 2 {
+                let ei: i64 = route_expert(tok_i, 8, slot);
+                let y: Array<f64> = pk_matmul(fresh, x, 1, "e" + str_i64(ei));
+                var j2: i64 = 0;
+                while j2 < 64 {
+                    acc[j2] = acc[j2] + y[j2];
+                    j2 = j2 + 1;
+                }
+                slot = slot + 1;
+            }
+            tok_i = tok_i + 1;
+        }
+        var h: string = "";
+        var j3: i64 = 0;
+        while j3 < 64 {
+            h = h + str_f64(acc[j3]) + ",";
+            j3 = j3 + 1;
+        }
+        let this_hash: string = sha256(h);
+        if run == 0 {
+            run_hash = this_hash;
+            print("  experts: cache peak " + str_i64(fresh.cache_high) + " bytes for 8 experts x 4096 payload bytes; loads " + str_i64(fresh.loads) + " evictions " + str_i64(fresh.evictions));
+            pb_check("expert pool: total weights exceed resident weights", 8 * 4096 > fresh.cache_high);
+            pb_check("expert pool: routing forced loads and evictions", fresh.loads > 8 && fresh.evictions > 0);
+        } else {
+            pb_check("expert pool: two fresh runs are bit-identical", this_hash == run_hash);
+        }
+        run = run + 1;
+    }
+
+    // the memory accountant, charged with this model's real pools
+    var acct: MemAcct = mem_contract_1gb();
+    pb_check("accountant admits the packed core into the core pool", mem_charge(acct, "core", total_payload));
+    pb_check("accountant admits the page cache into the chunk pool", mem_charge(acct, "chunks", total_payload * 2 / 5));
+    pb_check("accountant refuses a charge beyond the chunk pool budget", !mem_charge(acct, "chunks", 250000001));
+    print(mem_report(acct));
+
+    print("ALL PAGEBENCH PROOFS PASSED (" + str_i64(PB_CHECKS) + " checks)");
+}

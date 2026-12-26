@@ -1,0 +1,159 @@
+// bench03.cor — the MISSION-03 benchmark table: dense f64
+// reference vs packed int8 vs packed int4 vs paged experts, on
+// the same inputs, same evaluation windows, same machine. Cold
+// and warm runs are reported separately; targets are printed next
+// to measurements, and misses are reported, never hidden.
+//   bench03 --ckpt m.cmodel --pak8 m8.cpak --pak4 m4.cpak
+//           --chunks dir --eval data.txt --prompt "Alice was"
+//           --pinfer ./pinfer
+fn cpu_name() -> string {
+    if !file_exists("/proc/cpuinfo") {
+        return "unknown";
+    }
+    let lines: Array<string> = str_split(read_file("/proc/cpuinfo"), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = words_of(lines[i]);
+        if len(ws) >= 4 && ws[0] == "model" && ws[1] == "name" {
+            var name: string = "";
+            var j: i64 = 3;
+            while j < len(ws) {
+                name = name + ws[j] + " ";
+                j = j + 1;
+            }
+            return name;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(lines) {
+        let ws: Array<string> = str_words(lines[i]);
+        if len(ws) >= 3 && ws[0] == "vendor_id" {
+            return ws[2] + " x86-64 (model name not exposed by this host)";
+        }
+        i = i + 1;
+    }
+    return "unknown";
+}
+
+fn pinfer_gen_ms(pinfer: string, pak: string, prompt: string, gen: i64, outfile: string) -> i64 {
+    let rc: i64 = system(pinfer + " --pak " + pak + " --prompt \"" + prompt + "\" --gen " + str_i64(gen) + " --temp 0.8 > " + outfile + " 2>&1");
+    let body: string = read_file(outfile);
+    let lines: Array<string> = str_split(body, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = str_words(lines[i]);
+        if len(ws) >= 4 && ws[0] == "tokens" {
+            return to_i64(ws[3]);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let pak8: string = flag_val(a, "--pak8");
+    let pak4: string = flag_val(a, "--pak4");
+    let chunks: string = flag_val(a, "--chunks");
+    let eval_path: string = flag_val(a, "--eval");
+    let prompt: string = flag_val(a, "--prompt");
+    let pinfer: string = flag_val(a, "--pinfer");
+    print("MISSION-03 BENCHMARK — host: " + cpu_name());
+    print("inputs: ckpt " + ckpt + ", eval " + eval_path + " (evalproto windows x8), prompt \"" + prompt + "\"");
+
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let ids: Array<i64> = tok_encode(loaded.lm.tok, read_file(eval_path));
+    let pids: Array<i64> = tok_encode(loaded.lm.tok, prompt);
+
+    // reference f64 (the oracle)
+    var t0: i64 = now_ms();
+    let ref_eval: f64 = lm_eval_ckpt(ckpt, eval_path);
+    let ref_eval_ms: i64 = now_ms() - t0;
+    t0 = now_ms();
+    let ref_gen: Array<i64> = lm_generate(loaded.lm, pids, 40, 0.8);
+    let ref_gen_ms: i64 = now_ms() - t0;
+
+    // packed int8 resident
+    var pm8: PModel = pk_load(pak8);
+    t0 = now_ms();
+    let p8_eval: f64 = pk_eval_windows(pm8, ids, 8);
+    let p8_eval_ms: i64 = now_ms() - t0;
+    t0 = now_ms();
+    let p8_gen: Array<i64> = pk_generate(pm8, pids, 40, 0.8);
+    let p8_gen_ms: i64 = now_ms() - t0;
+
+    // packed int4 resident
+    var pm4: PModel = pk_load(pak4);
+    let p4_eval: f64 = pk_eval_windows(pm4, ids, 8);
+
+    // paged at 50% of payload
+    let total_payload: i64 = pk_total_payload(pm8);
+    var paged: PModel = pk_open_paged(chunks, total_payload / 2);
+    t0 = now_ms();
+    let pg_eval: f64 = pk_eval_windows(paged, ids, 8);
+    let pg_eval_ms: i64 = now_ms() - t0;
+
+    // p50/p95 of packed eval (7 repetitions)
+    var times: Array<i64> = [];
+    var rep: i64 = 0;
+    while rep < 7 {
+        let s: i64 = now_ms();
+        let sc: f64 = pk_eval_windows(pm8, ids, 8);
+        push(times, now_ms() - s);
+        rep = rep + 1;
+    }
+    var si: i64 = 0;
+    while si < len(times) {
+        var sj: i64 = si + 1;
+        while sj < len(times) {
+            if times[sj] < times[si] {
+                let tmp: i64 = times[si];
+                times[si] = times[sj];
+                times[sj] = tmp;
+            }
+            sj = sj + 1;
+        }
+        si = si + 1;
+    }
+
+    // cold vs warm packed generation (separate processes)
+    let cold_ms: i64 = pinfer_gen_ms(pinfer, pak8, prompt, 40, "/tmp/bench03-cold.txt");
+    let warm_ms: i64 = pinfer_gen_ms(pinfer, pak8, prompt, 40, "/tmp/bench03-warm.txt");
+    let ttft_ms: i64 = pinfer_gen_ms(pinfer, pak8, prompt, 1, "/tmp/bench03-ttft.txt");
+
+    // retrieval latency: 200 canonical lookups over 50 records
+    let rdir: string = "/tmp/bench03-retrieval";
+    let rc9: i64 = system("rm -rf " + rdir + " && mkdir -p " + rdir);
+    let rstore: string = rdir + "/nodus.txt";
+    var ri: i64 = 0;
+    while ri < 50 {
+        let k: Knowledge = Knowledge { id: "f" + str_i64(ri), subject: "subject" + str_i64(ri), predicate: "fact", object: "value" + str_i64(ri), status: "canonical", confidence_milli: 900, owner: "bench", visibility: "shared", revision: 1, prov_hash: "bench" };
+        let okb: bool = nod_append(rstore, k);
+        ri = ri + 1;
+    }
+    t0 = now_ms();
+    var qi: i64 = 0;
+    var found: i64 = 0;
+    while qi < 200 {
+        let hits: Array<Knowledge> = nod_query(rstore, "subject" + str_i64(qi % 50), "fact");
+        found = found + len(hits);
+        qi = qi + 1;
+    }
+    let retr_ms: i64 = now_ms() - t0;
+
+    print("");
+    print("path            heldout    deviation   eval ms   gen40 ms   tok/s");
+    print("f64 reference   " + str_f64(ref_eval) + "   -           " + str_i64(ref_eval_ms) + "      " + str_i64(ref_gen_ms) + "      " + str_f64(40000.0 / (ref_gen_ms * 1.0)));
+    print("packed int8     " + str_f64(p8_eval) + "   " + str_f64(p8_eval - ref_eval) + "   " + str_i64(p8_eval_ms) + "      " + str_i64(p8_gen_ms) + "      " + str_f64(40000.0 / (p8_gen_ms * 1.0)));
+    print("packed int4     " + str_f64(p4_eval) + "   " + str_f64(p4_eval - ref_eval) + "   -          -          -");
+    print("paged int8 50%  " + str_f64(pg_eval) + "   " + str_f64(pg_eval - ref_eval) + "   " + str_i64(pg_eval_ms) + "      -          -");
+    print("");
+    print("packed eval latency over 7 runs: p50 " + str_i64(times[3]) + " ms, p95 " + str_i64(times[6]) + " ms");
+    print("generation (separate process): cold " + str_i64(cold_ms) + " ms / 40 tok, warm " + str_i64(warm_ms) + " ms / 40 tok, warm time-to-first-token " + str_i64(ttft_ms) + " ms (target < 1000 ms)");
+    print("paged cache: peak resident payload " + str_i64(paged.cache_high) + " of " + str_i64(total_payload) + " bytes, loads " + str_i64(paged.loads) + ", evictions " + str_i64(paged.evictions));
+    print("retrieval: 200 canonical lookups in " + str_i64(retr_ms) + " ms total (avg " + str_f64((retr_ms * 1.0) / 200.0) + " ms, target < 100 ms per lookup), found " + str_i64(found));
+    print("process peak RSS so far (VmHWM, cumulative for this benchmark process): " + str_i64(mem_peak_rss_kb()) + " kB — per-path packed-only peaks are printed by pinfer itself");
+    print("energy: not measurable on this host (no power telemetry exposed) — reported as unmeasured, not estimated");
+}

@@ -1,0 +1,78 @@
+// reason.cor — retrieval-connected reasoning (CORDON-MISSION-03
+// section 5): the packed core answers from Nodus canonical
+// knowledge with provenance, learns a new verified fact WITHOUT
+// any weight change, and says UNKNOWN — explicitly — when
+// knowledge or the store is unavailable.
+//   reason --pak m.cpak
+global R_CHECKS: i64 = 0;
+
+fn r_check(name: string, cond: bool) {
+    R_CHECKS = R_CHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+// Ask the core. The answer is composed from canonical knowledge
+// and carries its provenance; absence of knowledge is an explicit
+// UNKNOWN, never a fabrication.
+fn ask(store: string, subject: string, predicate: string) -> string {
+    if !file_exists(store) {
+        return "UNKNOWN (knowledge store unavailable)";
+    }
+    let hits: Array<Knowledge> = nod_query(store, subject, predicate);
+    if len(hits) == 0 {
+        return "UNKNOWN (no verified knowledge)";
+    }
+    let k: Knowledge = hits[0];
+    return k.object + " [canonical knowledge " + k.id + ", owner " + k.owner + ", provenance " + k.prov_hash + "]";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let pak: string = flag_val(a, "--pak");
+    let dir: string = "/tmp/cordon-reason-fixture";
+    let rc: i64 = system("rm -rf " + dir + " && mkdir -p " + dir);
+    let store: string = dir + "/nodus.txt";
+    let gov_key: string = "governor-key-fixture";
+    let now: i64 = now_ms();
+    let pol: Policy = Policy { knowledge_min_level: 1, action_min_level: 1, policy_change_min_level: 2, decision_ttl_ms: 60000 };
+    let human: Authority = Authority { name: "Andrei", level: 2, expires_ms: now + 3600000 };
+
+    let weights_before: string = sha256(read_file(pak));
+
+    // a fact the model was never trained on, proposed and verified
+    // through the institutions (GAIA -> AKI -> Governor -> Nodus)
+    let c1: Claim = gaia_claim("z1", "zorblaxia", "capital", "qir", "gaia", 900, "");
+    let e1: Evidence = gaia_evidence("ze1", "z1", "handbook", "the gazetteer of invented lands: zorblaxia, capital qir");
+    var ev1: Array<Evidence> = [];
+    push(ev1, e1);
+    let v1: Verdict = aki_verify_claim(c1, ev1, store);
+    let d1: Decision = gov_decide(pol, gaia_propose_claim(c1, 60), v1, human, now, gov_key);
+    r_check("the new fact passes the full governance path", nod_promote(store, c1, v1, d1));
+
+    // the packed core answers from retrieval, with provenance
+    let ans: string = ask(store, "zorblaxia", "capital");
+    r_check("the core answers the new fact from canonical knowledge", ans == "qir [canonical knowledge z1, owner gaia, provenance " + v1.artifact_sha + "]");
+    print("  ask(zorblaxia, capital) -> " + ans);
+
+    // the raw model alone cannot know it: its own continuation of
+    // the same prompt contains no trace of the fact
+    var pm: PModel = pk_load(pak);
+    let pids: Array<i64> = tok_encode(pm.tok, "the capital of zorblaxia is ");
+    let raw: Array<i64> = pk_generate(pm, pids, 12, 0.0);
+    let raw_text: string = tok_decode(pm.tok, raw);
+    r_check("the fact is not in the weights (raw generation lacks it)", pk_find_marker(raw_text, "qir") < 0);
+    print("  raw model continuation: \"" + raw_text + "\" — retrieval supplied the fact, not the weights");
+
+    // unknown and unavailable both produce explicit uncertainty
+    r_check("a missing fact is UNKNOWN, not fabricated", ask(store, "atlantis", "capital") == "UNKNOWN (no verified knowledge)");
+    r_check("an unavailable store is UNKNOWN, not fabricated", ask(dir + "/no-store.txt", "zorblaxia", "capital") == "UNKNOWN (knowledge store unavailable)");
+
+    // and the model never changed
+    r_check("the model weights are byte-identical after learning the fact", sha256(read_file(pak)) == weights_before);
+
+    print("ALL REASON PROOFS PASSED (" + str_i64(R_CHECKS) + " checks)");
+}

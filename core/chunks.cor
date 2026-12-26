@@ -1,0 +1,95 @@
+// chunks.cor — content-addressed specialist chunks and the paged
+// model opener (CORDON-MISSION-03, virtual parameter engine).
+// A chunk is one packed tensor in its own file, declaring its
+// model identity, version, shape, encoding, size and SHA-256
+// digest. The manifest binds the set. The page cache in
+// runtime/packed.cor admits chunks only after size and hash
+// validation; this file produces chunks and opens paged models.
+
+fn chunk_write(dir: string, model_id: string, pt: PTensor) -> string {
+    let digest: string = sha256(pt.payload);
+    var hdr: string = "CHUNK1\n";
+    hdr = hdr + "model " + model_id + "\n";
+    hdr = hdr + "tensor " + pt.name + "\n";
+    hdr = hdr + "version 1\n";
+    hdr = hdr + "shape " + str_i64(pt.rows) + " " + str_i64(pt.cols) + "\n";
+    hdr = hdr + "encoding int" + str_i64(pt.bits) + "\n";
+    hdr = hdr + "scale " + str_f64(pt.scale) + "\n";
+    hdr = hdr + "size " + str_i64(len(pt.payload)) + "\n";
+    hdr = hdr + "digest " + digest + "\n";
+    hdr = hdr + "deps -\n";
+    hdr = hdr + "compat cpak1\n";
+    hdr = hdr + "\n";
+    let fname: string = pt.name + ".chunk";
+    let wok: bool = write_file(dir + "/" + fname, hdr + pt.payload);
+    return fname;
+}
+
+// Write a whole packed model as chunks + manifest into dir.
+fn chunkify_model(pm: PModel, dir: string, model_id: string) -> bool {
+    var man: string = "MANIFEST1\n";
+    man = man + "model " + model_id + "\n";
+    man = man + "vocab " + str_i64(pm.vocab) + "\n";
+    man = man + "layers " + str_i64(pm.layers) + "\n";
+    man = man + "width " + str_i64(pm.width) + "\n";
+    man = man + "heads " + str_i64(pm.heads) + "\n";
+    man = man + "seq " + str_i64(pm.seq) + "\n";
+    man = man + "tied " + str_i64(pm.tied) + "\n";
+    var m: i64 = 0;
+    while m < len(pm.tok.ma) {
+        man = man + "merge " + str_i64(pm.tok.ma[m]) + " " + str_i64(pm.tok.mb[m]) + "\n";
+        m = m + 1;
+    }
+    var i: i64 = 0;
+    while i < len(pm.tensors) {
+        let pt: PTensor = pm.tensors[i];
+        let fname: string = chunk_write(dir, model_id, pt);
+        man = man + "chunk " + pt.name + " " + fname + " " + str_i64(len(pt.payload)) + " " + sha256(pt.payload) + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + "\n";
+        i = i + 1;
+    }
+    return write_file(dir + "/manifest.txt", man);
+}
+
+// Open a paged model: metadata from the manifest, NO payloads
+// resident. capacity is the page cache budget in bytes.
+fn pk_open_paged(dir: string, capacity: i64) -> PModel {
+    var pm: PModel = PModel { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, bits: 8, tok: Tok { ma: [], mb: [] }, tensors: [], chunkdir: dir, chunkfile: [], digest: [], capacity: capacity, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    let body: string = read_file(dir + "/manifest.txt");
+    let lines: Array<string> = str_split(body, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = str_words(lines[i]);
+        if len(ws) >= 2 {
+            if ws[0] == "vocab" { pm.vocab = to_i64(ws[1]); }
+            if ws[0] == "layers" { pm.layers = to_i64(ws[1]); }
+            if ws[0] == "width" { pm.width = to_i64(ws[1]); }
+            if ws[0] == "heads" { pm.heads = to_i64(ws[1]); }
+            if ws[0] == "seq" { pm.seq = to_i64(ws[1]); }
+            if ws[0] == "tied" { pm.tied = to_i64(ws[1]); }
+            if ws[0] == "merge" {
+                push(pm.tok.ma, to_i64(ws[1]));
+                push(pm.tok.mb, to_i64(ws[2]));
+            }
+            if ws[0] == "chunk" {
+                var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[5]), cols: to_i64(ws[6]), bits: to_i64(ws[7]), scale: to_f64(ws[8]), payload: "", resident: false };
+                push(pm.tensors, pt);
+                push(pm.chunkfile, ws[2]);
+                push(pm.digest, ws[4]);
+                push(pm.last_used, 0);
+                push(pm.pinned, false);
+            }
+        }
+        i = i + 1;
+    }
+    return pm;
+}
+
+// The deterministic specialist router: a token's specialists are
+// a pure function of the token id — same input, same experts, on
+// every device, in every cache state.
+fn route_expert(token_id: i64, n_experts: i64, slot: i64) -> i64 {
+    if slot == 0 {
+        return token_id % n_experts;
+    }
+    return (token_id / 3 + slot) % n_experts;
+}

@@ -64,7 +64,7 @@ Requires only a C++20 compiler (g++ or clang++).
   blocked even with one, rollback built in. The engine cannot approve
   its own release.
 - **Toolchain 1.8.0** — all six phases carry acceptance evidence;
-  conformance suite 53/53 from a clean build. The f32 language model
+  conformance suite 58/58 from a clean build. The f32 language model
   (~1.8x faster training at medium scale, half the memory; the
   lifecycle trains in f32 by default) and distillation with essence
   proofs (`cordon distil` — a smaller student must prove, on the

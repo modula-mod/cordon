@@ -1,0 +1,123 @@
+// memory.cor — the native memory accountant (CORDON-MISSION-03).
+// Every resident byte in the runtime is charged to a pool with a
+// budget from the mission's memory contract. The accountant
+// reports live allocation, reserved bytes, cache occupancy and
+// high-water marks. Internal counters are necessary but NOT
+// sufficient: the benchmark also reads the kernel's own peak
+// resident figure (VmHWM in /proc/self/status) — see
+// mem_peak_rss_kb() — so the contract is checked against an
+// independent measurement.
+
+struct MemAcct {
+    pool_names: Array<string>;
+    budgets: Array<i64>;
+    used: Array<i64>;
+    high: Array<i64>;
+    rejected: i64;
+}
+
+// The mission contract (bytes), for a 1 GB total:
+//   resident reasoning core 350 MB, active chunks 250 MB,
+//   context/KV/activations 250 MB, runtime/retrieval 100 MB,
+//   emergency headroom 50 MB (never charged; it is the margin).
+fn mem_contract_1gb() -> MemAcct {
+    var m: MemAcct = MemAcct { pool_names: [], budgets: [], used: [], high: [], rejected: 0 };
+    push(m.pool_names, "core");
+    push(m.budgets, 350000000);
+    push(m.pool_names, "chunks");
+    push(m.budgets, 250000000);
+    push(m.pool_names, "context");
+    push(m.budgets, 250000000);
+    push(m.pool_names, "runtime");
+    push(m.budgets, 100000000);
+    var i: i64 = 0;
+    while i < 4 {
+        push(m.used, 0);
+        push(m.high, 0);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn mem_pool(m: MemAcct, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(m.pool_names) {
+        if m.pool_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Charge bytes to a pool. Refused (false) when the pool's budget
+// would be exceeded — callers must treat refusal as a hard stop,
+// never as a hint.
+fn mem_charge(var m: MemAcct, name: string, bytes: i64) -> bool {
+    let p: i64 = mem_pool(m, name);
+    if p < 0 {
+        m.rejected = m.rejected + 1;
+        return false;
+    }
+    if m.used[p] + bytes > m.budgets[p] {
+        m.rejected = m.rejected + 1;
+        return false;
+    }
+    m.used[p] = m.used[p] + bytes;
+    if m.used[p] > m.high[p] {
+        m.high[p] = m.used[p];
+    }
+    return true;
+}
+
+fn mem_release(var m: MemAcct, name: string, bytes: i64) {
+    let p: i64 = mem_pool(m, name);
+    if p >= 0 {
+        m.used[p] = m.used[p] - bytes;
+        if m.used[p] < 0 {
+            m.used[p] = 0;
+        }
+    }
+}
+
+fn mem_total_used(m: MemAcct) -> i64 {
+    var t: i64 = 0;
+    var i: i64 = 0;
+    while i < len(m.used) {
+        t = t + m.used[i];
+        i = i + 1;
+    }
+    return t;
+}
+
+fn mem_report(m: MemAcct) -> string {
+    var s: string = "memory accountant (budgets from the 1 GB contract):\n";
+    var i: i64 = 0;
+    while i < len(m.pool_names) {
+        s = s + "  pool " + m.pool_names[i] + ": used " + str_i64(m.used[i]) + " / budget " + str_i64(m.budgets[i]) + " (high-water " + str_i64(m.high[i]) + ")\n";
+        i = i + 1;
+    }
+    s = s + "  total charged " + str_i64(mem_total_used(m)) + " of 950000000 (plus 50000000 emergency headroom, never charged)\n";
+    s = s + "  refused charges: " + str_i64(m.rejected);
+    return s;
+}
+
+// The kernel's own accounting: peak resident set size of THIS
+// process, from /proc/self/status (VmHWM). Independent of every
+// counter above. Returns -1 where unavailable.
+fn mem_peak_rss_kb() -> i64 {
+    if !file_exists("/proc/self/status") {
+        return -1;
+    }
+    let body: string = read_file("/proc/self/status");
+    let lines: Array<string> = splitc(body, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = words_of(lines[i]);
+        if len(ws) >= 2 && ws[0] == "VmHWM:" {
+            return to_i64(ws[1]);
+        }
+        i = i + 1;
+    }
+    return -1;
+}

@@ -33,6 +33,25 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## The One-Gigabyte Intelligence Runtime — CORDON-MISSION-03 (2026-12-26)
+
+Packed inference is real: CPAK1 keeps int8/int4 weights packed
+in residency (the old loader silently expanded them to f64), the
+forward pass dequantises bounded tiles only, and every packed
+artifact is re-evaluated on its own bytes after conversion.
+Medium model: int8 deviation +0.0014 heldout at 36 tok/s (vs the
+f64 oracle's 4.0), int4 +0.090. The virtual parameter engine
+serves content-addressed chunks through a bounded page cache
+(LRU, pinning, admission control, hash+size validation before
+use): paged results are bit-identical to resident at 36–50%
+residency, corruption is refused before execution, and a
+synthetic 8-expert pool runs deterministically through a cache
+holding 3 experts. The memory accountant enforces the 1 GB
+contract's pools, checked against the kernel's VmHWM. Retrieval
+reasoning learns governed facts with weights byte-identical and
+answers UNKNOWN rather than fabricating. Full table, hashes and
+limitations: docs/MISSION-03.md (pagebench 18 checks, reason 6).
+
 ## The Native Intelligence Constitution — CORDON-MISSION-02 (2026-12-26)
 
 Six institutions as native Cordon modules under `core/`, with the

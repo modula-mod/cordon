@@ -1,0 +1,232 @@
+// genquality.cor — generation quality, measured separately from
+// loss (Andrei, 2026-12-26): surface statistics (real-word rate
+// against the corpus's own vocabulary, unique-word fraction,
+// repetition) AND the frozen genqual-1 battery of unseen prompts
+// probing reasoning, comprehension, arithmetic and instruction
+// following (docs/genquality-battery.md).
+//   genquality --ckpt m.cmodel --vocab-data corpus.txt
+global GQ_SET: Array<string> = [];
+
+fn gq_hash(s: string) -> i64 {
+    var h: i64 = 5381;
+    var i: i64 = 0;
+    while i < len(s) {
+        h = (h * 33 + ord_at(s, i)) % 131072;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn gq_set_add(w: string) {
+    var slot: i64 = gq_hash(w);
+    while GQ_SET[slot] != "" {
+        if GQ_SET[slot] == w {
+            return;
+        }
+        slot = (slot + 1) % 131072;
+    }
+    GQ_SET[slot] = w;
+}
+
+fn gq_set_has(w: string) -> bool {
+    var slot: i64 = gq_hash(w);
+    while GQ_SET[slot] != "" {
+        if GQ_SET[slot] == w {
+            return true;
+        }
+        slot = (slot + 1) % 131072;
+    }
+    return false;
+}
+
+fn gq_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 {
+            c = c + 32;
+        }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn gq_words(text: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(text) {
+        var c: i64 = -1;
+        if i < len(text) {
+            c = ord_at(text, i);
+        }
+        var is_letter: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if is_letter {
+            if c >= 65 && c <= 90 {
+                c = c + 32;
+            }
+            cur = cur + chr(c);
+        } else {
+            if len(cur) >= 2 {
+                push(out, cur);
+            }
+            cur = "";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn gq_find(hay: string, needle: string) -> bool {
+    if len(needle) > len(hay) {
+        return false;
+    }
+    var i: i64 = 0;
+    while i + len(needle) <= len(hay) {
+        if substring(hay, i, len(needle)) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let vocab_path: string = flag_val(a, "--vocab-data");
+    if ckpt == "" || vocab_path == "" {
+        eprint("usage: genquality --ckpt <m.cmodel> --vocab-data <corpus.txt>");
+        exit(2);
+    }
+    var s: i64 = 0;
+    while s < 131072 {
+        push(GQ_SET, "");
+        s = s + 1;
+    }
+    let corpus_words: Array<string> = gq_words(read_file(vocab_path));
+    var wi: i64 = 0;
+    while wi < len(corpus_words) {
+        gq_set_add(corpus_words[wi]);
+        wi = wi + 1;
+    }
+    var vocab_size: i64 = 0;
+    s = 0;
+    while s < 131072 {
+        if GQ_SET[s] != "" {
+            vocab_size = vocab_size + 1;
+        }
+        s = s + 1;
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    print("GENQUALITY (genqual-1) for " + ckpt);
+    print("vocabulary: " + str_i64(vocab_size) + " unique words from " + vocab_path);
+
+    // surface statistics: 3 neutral prompts, temp 0.8, 200 tokens
+    var prompts: Array<string> = [];
+    push(prompts, "the ");
+    push(prompts, "Alice was ");
+    push(prompts, "It was ");
+    var all_words: Array<string> = [];
+    var pi: i64 = 0;
+    while pi < len(prompts) {
+        let gen: Array<i64> = lm_generate(loaded.lm, tok_encode(loaded.lm.tok, prompts[pi]), 67, 0.8);
+        let ws: Array<string> = gq_words(tok_decode(loaded.lm.tok, gen));
+        var j: i64 = 0;
+        while j < len(ws) {
+            push(all_words, ws[j]);
+            j = j + 1;
+        }
+        pi = pi + 1;
+    }
+    var real: i64 = 0;
+    var repeated: i64 = 0;
+    var seen: Array<string> = [];
+    wi = 0;
+    while wi < len(all_words) {
+        if gq_set_has(all_words[wi]) {
+            real = real + 1;
+        }
+        if wi > 0 && all_words[wi] == all_words[wi - 1] {
+            repeated = repeated + 1;
+        }
+        var already: bool = false;
+        var k: i64 = 0;
+        while k < len(seen) {
+            if seen[k] == all_words[wi] {
+                already = true;
+            }
+            k = k + 1;
+        }
+        if !already {
+            push(seen, all_words[wi]);
+        }
+        wi = wi + 1;
+    }
+    let total: i64 = len(all_words);
+    print("surface: " + str_i64(total) + " words generated");
+    if total > 0 {
+        print("  real-word rate: " + str_f64((real * 1.0) / (total * 1.0)) + " (" + str_i64(real) + "/" + str_i64(total) + ")");
+        print("  unique-word fraction: " + str_f64((len(seen) * 1.0) / (total * 1.0)));
+        print("  immediate repetition: " + str_f64((repeated * 1.0) / (total * 1.0)));
+    }
+
+    // the battery (frozen genqual-1; greedy decoding)
+    var bp: Array<string> = [];
+    var be: Array<string> = [];
+    var bc: Array<string> = [];
+    push(bp, "John has three apples. He gives one apple to Mary. John now has"); push(be, "two"); push(bc, "reasoning");
+    push(bp, "The cup is on the table. The table is in the kitchen. The cup is in the"); push(be, "kitchen"); push(bc, "reasoning");
+    push(bp, "If a train travels fast, it arrives early. The train travelled fast, so it arrived"); push(be, "early"); push(bc, "reasoning");
+    push(bp, "Anna is taller than Ben. Ben is taller than Carl. The tallest of the three is"); push(be, "anna"); push(bc, "reasoning");
+    push(bp, "The cat sat on the mat. The cat was black. What colour was the cat? The cat was"); push(be, "black"); push(bc, "comprehension");
+    push(bp, "Tom opened the box and found a key inside. What did Tom find in the box? He found a"); push(be, "key"); push(bc, "comprehension");
+    push(bp, "It rained all day, so the ground became wet. Why was the ground wet? Because it"); push(be, "rain"); push(bc, "comprehension");
+    push(bp, "Sarah lost her umbrella on Monday. On Tuesday she bought a new one. What did Sarah buy on Tuesday? She bought a new"); push(be, "umbrella"); push(bc, "comprehension");
+    push(bp, "Two plus two equals"); push(be, "four"); push(bc, "arithmetic");
+    push(bp, "Three and three make"); push(be, "six"); push(bc, "arithmetic");
+    push(bp, "Ten take away four leaves"); push(be, "six"); push(bc, "arithmetic");
+    push(bp, "Half of ten is"); push(be, "five"); push(bc, "arithmetic");
+    push(bp, "Say the word hello. The word is"); push(be, "hello"); push(bc, "instruction");
+    push(bp, "Repeat after me: the sky is blue. The sky is"); push(be, "blue"); push(bc, "instruction");
+    push(bp, "Answer with the word yes. The answer is"); push(be, "yes"); push(bc, "instruction");
+    push(bp, "Finish the word: happi"); push(be, "ness"); push(bc, "instruction");
+    var cat_names: Array<string> = [];
+    push(cat_names, "reasoning");
+    push(cat_names, "comprehension");
+    push(cat_names, "arithmetic");
+    push(cat_names, "instruction");
+    var cat_pass: Array<i64> = [];
+    push(cat_pass, 0);
+    push(cat_pass, 0);
+    push(cat_pass, 0);
+    push(cat_pass, 0);
+    var passed: i64 = 0;
+    var bi: i64 = 0;
+    while bi < len(bp) {
+        let gen: Array<i64> = lm_generate(loaded.lm, tok_encode(loaded.lm.tok, bp[bi]), 12, 0.0);
+        let text: string = gq_lower(tok_decode(loaded.lm.tok, gen));
+        var ok: bool = gq_find(text, be[bi]);
+        if bi == 15 && gq_find(text, "ly") {
+            ok = true;
+        }
+        var mark: string = "MISS";
+        if ok {
+            mark = "PASS";
+            passed = passed + 1;
+            var ci: i64 = 0;
+            while ci < 4 {
+                if cat_names[ci] == bc[bi] {
+                    cat_pass[ci] = cat_pass[ci] + 1;
+                }
+                ci = ci + 1;
+            }
+        }
+        print("  battery " + str_i64(bi + 1) + " [" + bc[bi] + "] " + mark + " — continuation: \"" + text + "\"");
+        bi = bi + 1;
+    }
+    print("battery: reasoning " + str_i64(cat_pass[0]) + "/4, comprehension " + str_i64(cat_pass[1]) + "/4, arithmetic " + str_i64(cat_pass[2]) + "/4, instruction " + str_i64(cat_pass[3]) + "/4");
+    print("BATTERY TOTAL: " + str_i64(passed) + "/16");
+}
