@@ -27,7 +27,7 @@ pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`)
 
 ```sh
 sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
-./build/cordon version    # cordon 1.6.0 (self-hosted - written in Cordon)
+./build/cordon version    # cordon 1.7.0 (self-hosted - written in Cordon)
 ./build/cordon check examples/tiny_lm.cor
 ./build/cordon run examples/hello.cor
 ./build/cordon run examples/numeric_kernel.cor
@@ -63,8 +63,12 @@ Requires only a C++20 compiler (g++ or clang++).
   promotion blocked without a named human approver, regressions
   blocked even with one, rollback built in. The engine cannot approve
   its own release.
-- **Toolchain 1.6.0** — all six phases carry acceptance evidence;
-  conformance suite 42/42 from a clean build. The lifecycle
+- **Toolchain 1.7.0** — all six phases carry acceptance evidence;
+  conformance suite 44/44 from a clean build. The f32 language model
+  (~1.8x faster training at medium scale, half the memory; the
+  lifecycle trains in f32 by default) and distillation with essence
+  proofs (`cordon distil` — a smaller student must prove, on the
+  frozen protocol, that it kept the teacher's essence). The lifecycle
   construct (governed improvement as a language declaration),
   toolchain-enforced dataset isolation, checkpoint provenance,
   signed governance (HMAC + hash chain), frozen evaluation protocol

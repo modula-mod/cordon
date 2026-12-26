@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 CXX="${CXX:-g++}"
 command -v "$CXX" >/dev/null 2>&1 || CXX=clang++
 mkdir -p build
-cat compiler/cordon.cor runtime/tensor.cor runtime/lm.cor > build/cordon_full.cor
+cat compiler/cordon.cor runtime/tensor.cor runtime/tensor32.cor runtime/lm.cor runtime/lm32.cor > build/cordon_full.cor
 echo "== stage 0: bootstrap seed =="
 "$CXX" -std=c++20 -O3 -march=native -ffp-contract=off -o build/seed bootstrap/seed.cpp
 echo "== stage 1: seed compiles the Cordon compiler =="

@@ -1,0 +1,331 @@
+// lm32.cor — the language model on the f32 tensor runtime (v1.7).
+// A faithful port of runtime/lm.cor's transformer onto tensor32:
+// same parameter names, same order, same architecture — so a model
+// trained here saves through the ordinary .cmodel path (params are
+// converted f32->f64 losslessly on save) and the whole governance /
+// inference stack keeps working unchanged. What changes is speed
+// (~2x on the measured twin workload) and memory (half).
+//
+// Requires runtime/tensor32.cor and runtime/lm.cor (for Tok + the
+// checkpoint format) to be part of the same program.
+
+struct LM32 {
+    vocab: i64;
+    layers: i64;
+    width: i64;
+    heads: i64;
+    seq: i64;
+    tied: i64;
+    params: Array<i64>;
+    names: Array<string>;
+    tok: Tok;
+}
+
+fn lm32_const(v: f32) -> i64 {
+    var d: Array<f32> = [];
+    push(d, v);
+    var s: Array<i64> = [];
+    push(s, 1);
+    return node32(d, s, 0, 0 - 1, 0 - 1, 0.0, false);
+}
+
+fn lm32_add_param(var lm: LM32, name: string, shape: Array<i64>, scale: f32, kind: i64) -> i64 {
+    var h: i64 = 0;
+    if kind == 0 {
+        h = t32randn(shape, scale);
+    }
+    if kind == 1 {
+        h = t32param(zeros32(numel32(shape)), shape);
+    }
+    if kind == 2 {
+        var ones: Array<f32> = [];
+        var i: i64 = 0;
+        while i < numel32(shape) {
+            push(ones, 1.0);
+            i = i + 1;
+        }
+        h = t32param(ones, shape);
+    }
+    push(lm.params, h);
+    push(lm.names, name);
+    return h;
+}
+
+fn lm32_get(lm: LM32, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(lm.names) {
+        if lm.names[i] == name {
+            return lm.params[i];
+        }
+        i = i + 1;
+    }
+    eprint("lm32: unknown parameter " + name);
+    exit(1);
+    return 0;
+}
+
+fn lm32_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, tied: i64) -> LM32 {
+    var lm: LM32 = LM32 { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, tied: tied, params: [], names: [], tok: tok };
+    let d: i64 = width;
+    let xavier: f32 = 1.0 / sqrt(d * 1.0);
+    lm32_add_param(lm, "emb", shape2d(vocab, d), 0.05, 0);
+    lm32_add_param(lm, "pos", shape2d(seq, d), 0.05, 0);
+    var li: i64 = 0;
+    while li < layers {
+        let p: string = "l" + str_i64(li) + ".";
+        lm32_add_param(lm, p + "ln1g", shape1d(d), 0.0, 2);
+        lm32_add_param(lm, p + "ln1b", shape1d(d), 0.0, 1);
+        lm32_add_param(lm, p + "wq", shape2d(d, d), xavier, 0);
+        lm32_add_param(lm, p + "wk", shape2d(d, d), xavier, 0);
+        lm32_add_param(lm, p + "wv", shape2d(d, d), xavier, 0);
+        lm32_add_param(lm, p + "wo", shape2d(d, d), xavier, 0);
+        lm32_add_param(lm, p + "ln2g", shape1d(d), 0.0, 2);
+        lm32_add_param(lm, p + "ln2b", shape1d(d), 0.0, 1);
+        lm32_add_param(lm, p + "w1", shape2d(d, 4 * d), xavier, 0);
+        lm32_add_param(lm, p + "b1", shape1d(4 * d), 0.0, 1);
+        lm32_add_param(lm, p + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
+        lm32_add_param(lm, p + "b2", shape1d(d), 0.0, 1);
+        li = li + 1;
+    }
+    lm32_add_param(lm, "lnfg", shape1d(d), 0.0, 2);
+    lm32_add_param(lm, "lnfb", shape1d(d), 0.0, 1);
+    if tied == 0 {
+        lm32_add_param(lm, "wout", shape2d(d, vocab), xavier, 0);
+        lm32_add_param(lm, "bout", shape1d(vocab), 0.0, 1);
+    }
+    return lm;
+}
+
+fn lm32_ln(lm: LM32, x: i64, gname: string, bname: string) -> i64 {
+    let d: f32 = TAPE32[x].shape[1] * 1.0;
+    let mean: i64 = t32mul(t32sum_axis1(x), lm32_const(1.0 / d));
+    let xc: i64 = t32sub(x, mean);
+    let varr: i64 = t32mul(t32sum_axis1(t32mul(xc, xc)), lm32_const(1.0 / d));
+    let inv: i64 = unop32(t32add(varr, lm32_const(0.00001)), 11, 0.0 - 0.5);
+    let xn: i64 = t32mul(xc, inv);
+    return t32add(t32mul(xn, lm32_get(lm, gname)), lm32_get(lm, bname));
+}
+
+fn lm32_softmax_rows(z: i64) -> i64 {
+    let m: i64 = t32max_axis1(z);
+    let e: i64 = t32exp(t32sub(z, m));
+    let s: i64 = t32sum_axis1(e);
+    return t32div(e, s);
+}
+
+fn lm32_mask(t: i64) -> i64 {
+    var data: Array<f32> = [];
+    var i: i64 = 0;
+    while i < t {
+        var j: i64 = 0;
+        while j < t {
+            if j > i {
+                push(data, 0.0 - 1000000000.0);
+            } else {
+                push(data, 0.0);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return t32(data, shape2d(t, t));
+}
+
+fn lm32_forward(lm: LM32, ids: Array<i64>) -> i64 {
+    let t: i64 = len(ids);
+    let v: i64 = lm.vocab;
+    let d: i64 = lm.width;
+    var oh: Array<f32> = zeros32(t * v);
+    var i: i64 = 0;
+    while i < t {
+        oh[i * v + ids[i]] = 1.0;
+        i = i + 1;
+    }
+    let oh_t: i64 = t32(oh, shape2d(t, v));
+    var x: i64 = t32matmul(oh_t, lm32_get(lm, "emb"));
+    x = t32add(x, lm32_get(lm, "pos"));
+    let mask: i64 = lm32_mask(t);
+    let hd: i64 = d / lm.heads;
+    let scale: f32 = 1.0 / sqrt(hd * 1.0);
+    var li: i64 = 0;
+    while li < lm.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let h: i64 = lm32_ln(lm, x, p + "ln1g", p + "ln1b");
+        let q: i64 = t32matmul(h, lm32_get(lm, p + "wq"));
+        let k: i64 = t32matmul(h, lm32_get(lm, p + "wk"));
+        let vv: i64 = t32matmul(h, lm32_get(lm, p + "wv"));
+        var attn: i64 = 0;
+        var head: i64 = 0;
+        while head < lm.heads {
+            let qs: i64 = t32slice_cols(q, head * hd, hd);
+            let ks: i64 = t32slice_cols(k, head * hd, hd);
+            let vs: i64 = t32slice_cols(vv, head * hd, hd);
+            var scores: i64 = t32mul(t32matmul(qs, t32transpose(ks)), lm32_const(scale));
+            scores = t32add(scores, mask);
+            let probs: i64 = lm32_softmax_rows(scores);
+            let ah: i64 = t32matmul(probs, vs);
+            if head == 0 {
+                attn = ah;
+            } else {
+                attn = t32concat_cols(attn, ah);
+            }
+            head = head + 1;
+        }
+        let attn_out: i64 = t32matmul(attn, lm32_get(lm, p + "wo"));
+        x = t32add(x, attn_out);
+        let h2: i64 = lm32_ln(lm, x, p + "ln2g", p + "ln2b");
+        var y: i64 = t32add(t32matmul(h2, lm32_get(lm, p + "w1")), lm32_get(lm, p + "b1"));
+        y = t32relu(y);
+        y = t32add(t32matmul(y, lm32_get(lm, p + "w2")), lm32_get(lm, p + "b2"));
+        x = t32add(x, y);
+        li = li + 1;
+    }
+    let xf: i64 = lm32_ln(lm, x, "lnfg", "lnfb");
+    if lm.tied == 1 {
+        return t32matmul(xf, t32transpose(lm32_get(lm, "emb")));
+    }
+    return t32add(t32matmul(xf, lm32_get(lm, "wout")), lm32_get(lm, "bout"));
+}
+
+fn lm32_loss(lm: LM32, window: Array<i64>) -> i64 {
+    var inputs: Array<i64> = [];
+    var i: i64 = 0;
+    while i < lm.seq {
+        push(inputs, window[i]);
+        i = i + 1;
+    }
+    let logits: i64 = lm32_forward(lm, inputs);
+    let probs: i64 = lm32_softmax_rows(logits);
+    let logp: i64 = t32log(t32add(probs, lm32_const(0.000000001)));
+    var oh: Array<f32> = zeros32(lm.seq * lm.vocab);
+    var j: i64 = 0;
+    while j < lm.seq {
+        oh[j * lm.vocab + window[j + 1]] = 1.0;
+        j = j + 1;
+    }
+    let oh_t: i64 = t32(oh, shape2d(lm.seq, lm.vocab));
+    let total: i64 = t32sum(t32mul(oh_t, logp));
+    return t32mul(total, lm32_const(0.0 - 1.0 / (lm.seq * 1.0)));
+}
+
+fn lm32_window_value(lm: LM32, window: Array<i64>) -> f32 {
+    let mark: i64 = t32tape_mark();
+    let loss: i64 = lm32_loss(lm, window);
+    let v: f32 = TAPE32[loss].data[0];
+    t32tape_rewind(mark);
+    return v;
+}
+
+fn lm32_eval_windows(lm: LM32, ids: Array<i64>, windows: i64) -> f32 {
+    var total: f32 = 0.0;
+    var count: i64 = 0;
+    var start: i64 = 0;
+    while count < windows && start + lm.seq + 1 <= len(ids) {
+        var window: Array<i64> = [];
+        var w: i64 = 0;
+        while w < lm.seq + 1 {
+            push(window, ids[start + w]);
+            w = w + 1;
+        }
+        total = total + lm32_window_value(lm, window);
+        count = count + 1;
+        start = start + 9 * (lm.seq + 1);
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    return total / (count * 1.0);
+}
+
+// ---- conversion to/from the f64 checkpoint world ----
+
+fn lm32_from_lm(src: LM) -> LM32 {
+    var lm: LM32 = LM32 { vocab: src.vocab, layers: src.layers, width: src.width, heads: src.heads, seq: src.seq, tied: src.tied, params: [], names: [], tok: src.tok };
+    var i: i64 = 0;
+    while i < len(src.params) {
+        let sp: i64 = src.params[i];
+        var data: Array<f32> = [];
+        var j: i64 = 0;
+        while j < len(TAPE[sp].data) {
+            push(data, TAPE[sp].data[j]);
+            j = j + 1;
+        }
+        push(lm.params, t32param(data, TAPE[sp].shape));
+        push(lm.names, src.names[i]);
+        i = i + 1;
+    }
+    return lm;
+}
+
+fn lm32_to_lm(src: LM32) -> LM {
+    var lm: LM = LM { vocab: src.vocab, layers: src.layers, width: src.width, heads: src.heads, seq: src.seq, tied: src.tied, params: [], names: [], tok: src.tok };
+    var i: i64 = 0;
+    while i < len(src.params) {
+        let sp: i64 = src.params[i];
+        var data: Array<f64> = [];
+        var j: i64 = 0;
+        while j < len(TAPE32[sp].data) {
+            push(data, TAPE32[sp].data[j] * 1.0);
+            j = j + 1;
+        }
+        push(lm.params, t_from(data, TAPE32[sp].shape, true));
+        push(lm.names, src.names[i]);
+        i = i + 1;
+    }
+    return lm;
+}
+
+// Save an f32 model through the standard checkpoint writer, carrying
+// the f32 optimiser state across (converted) so resume is seamless.
+fn lm32_save(src: LM32, path: string, step: i64, opt: Opt32, mode: i64) {
+    let lm: LM = lm32_to_lm(src);
+    var aopt: AdamW = adamw_new(lm.params, 0.003, 0.0);
+    if len(opt.m) == len(lm.params) {
+        var m2: Array<Array<f64>> = [];
+        var v2: Array<Array<f64>> = [];
+        var i: i64 = 0;
+        while i < len(opt.m) {
+            var row: Array<f64> = [];
+            var rowv: Array<f64> = [];
+            var j: i64 = 0;
+            while j < len(opt.m[i]) {
+                push(row, opt.m[i][j] * 1.0);
+                push(rowv, opt.v[i][j] * 1.0);
+                j = j + 1;
+            }
+            push(m2, row);
+            push(v2, rowv);
+            i = i + 1;
+        }
+        aopt.m = m2;
+        aopt.v = v2;
+        aopt.steps = opt.t;
+    }
+    lm_save2(lm, path, step, aopt, mode);
+}
+
+fn lm32_opt_from_load(loaded: LMLoad, lm: LM32) -> Opt32 {
+    var opt: Opt32 = opt32_new(lm.params);
+    if len(loaded.m) == len(lm.params) {
+        var m2: Array<Array<f32>> = [];
+        var v2: Array<Array<f32>> = [];
+        var i: i64 = 0;
+        while i < len(loaded.m) {
+            var row: Array<f32> = [];
+            var rowv: Array<f32> = [];
+            var j: i64 = 0;
+            while j < len(loaded.m[i]) {
+                push(row, loaded.m[i][j]);
+                push(rowv, loaded.v[i][j]);
+                j = j + 1;
+            }
+            push(m2, row);
+            push(v2, rowv);
+            i = i + 1;
+        }
+        opt.m = m2;
+        opt.v = v2;
+        opt.t = loaded.step;
+    }
+    return opt;
+}

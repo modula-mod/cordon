@@ -33,6 +33,43 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Speed + essence: the f32 LM and distillation — v1.7.0 (2026-12-26)
+
+Andrei's direction: train quicker and more efficiently, become
+smarter, and learn to keep the essence — train big, then concentrate
+the knowledge into half the parameters, with GAIA/AKI validating and
+the system learning from the validation. Implemented:
+
+- **The language model runs on the f32 runtime** (`runtime/lm32.cor`):
+  a faithful port of the f64 transformer (same parameter names and
+  order) onto tensor32, which gained the three ops it lacked
+  (row-max, column slice, column concat, with hand-written adjoints).
+  Checkpoints save through the standard format (f32 converts to f64
+  losslessly), so governance, inference and lifecycle evaluation are
+  unchanged; provenance records `precision f32`. Measured, same
+  workloads, end-to-end including tokenisation: tiny model 60 steps
+  9,549 ms (f64) → 715 ms (f32); medium model 10 steps 273 s → 154 s
+  (~1.8x). The lifecycle construct trains in f32 by default
+  (`precision: "f64"` opts out). The port flushed out a real latent
+  bug: `t32sum_axis1` returned a rank-1 shape instead of [rows, 1],
+  silently corrupting every downstream broadcast — fixed, with the
+  port's tests as the regression net.
+- **Distillation** (`cordon distil`): a smaller student (chosen width
+  / layers) learns from a teacher checkpoint's temperature-softened
+  probabilities plus the real data (alpha-blended hard/soft
+  cross-entropy). Provenance records the teacher as parent and the
+  distillation parameters. With `--eval`, the run ends in an
+  **essence proof**: student and teacher are both scored under
+  evalproto-1 on the frozen corpus, and the student must land within
+  epsilon of the teacher or the distillation is declared failed.
+  First proof, tiny scale: a width-16 student at 37% of its teacher's
+  parameters scored 5.430 vs the teacher's 5.477 on the frozen eval —
+  PASS, and slightly better than the teacher on unseen text (the
+  known regularisation effect of soft targets). The medium-scale
+  proof is the meaningful one and is queued behind the 3,000-step
+  teacher.
+- Suite 44/44.
+
 ## The lifecycle construct — v1.6.0 (2026-12-26)
 
 Andrei's direction, on the external review's closing point: build

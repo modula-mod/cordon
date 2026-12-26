@@ -18,8 +18,8 @@ for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor exa
     "$CORDON" check "$f" > /dev/null || { echo "FAIL - check $f"; exit 1; }
     ok "check $f"
 done
-"$CORDON" check compiler/cordon.cor runtime/tensor.cor runtime/lm.cor > /dev/null || { echo "FAIL - check compiler source (merged)"; exit 1; }
-ok "check compiler source (cordon.cor + tensor.cor + lm.cor)"
+"$CORDON" check compiler/cordon.cor runtime/tensor.cor runtime/tensor32.cor runtime/lm.cor runtime/lm32.cor > /dev/null || { echo "FAIL - check compiler source (merged)"; exit 1; }
+ok "check compiler source (cordon.cor + tensor.cor + tensor32.cor + lm.cor + lm32.cor)"
 
 # exact example outputs (compiled to native binaries by the Cordon compiler)
 OUT=$("$CORDON" run examples/hello.cor)
@@ -227,6 +227,22 @@ GI=$("$CORDON" infer --ckpt /tmp/cmp_i8.cmodel --prompt "$PROMPT" --gen 40 | gre
 GB=$("$CORDON" infer --ckpt /tmp/cmp_bin.cmodel --prompt "$PROMPT" --gen 40 | grep GENERATED)
 [ "$GI" = "$GB" ] || { echo "FAIL - int8 inference diverged:"; echo "int8: $GI"; echo "f64:  $GB"; exit 1; }
 ok "int8 inference: greedy output identical to the f64 model (40/40 tokens)"
+
+# v1.7: f32 language model (the LM on the f32 runtime)
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-f32lm.cmodel --binary 1 --f32 1 > /tmp/cordon-f32lm.log 2>&1 || { echo "FAIL - f32 LM training"; cat /tmp/cordon-f32lm.log; exit 1; }
+grep -q "TRAIN DONE step=60" /tmp/cordon-f32lm.log || { echo "FAIL - f32 LM did not finish"; cat /tmp/cordon-f32lm.log; exit 1; }
+F32H=$(grep "TRAIN DONE" /tmp/cordon-f32lm.log | sed 's/.*heldout=//')
+awk "BEGIN { exit !($F32H < 5.0) }" || { echo "FAIL - f32 LM heldout too high: $F32H"; exit 1; }
+[ -f /tmp/cordon-f32lm.cmodel.prov ] || { echo "FAIL - f32 LM provenance missing"; exit 1; }
+grep -q "precision f32" /tmp/cordon-f32lm.cmodel.prov || { echo "FAIL - f32 provenance does not record precision"; exit 1; }
+ok "f32 language model: trains (heldout $F32H), standard checkpoint + provenance, lifecycle now defaults to it"
+
+# v1.7: distillation with an essence proof (AKI proves)
+"$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 60 --width 16 --out /tmp/cordon-student.cmodel --eval datasets/eval/heldout.txt > /tmp/cordon-distil.log 2>&1 || { echo "FAIL - distil run"; cat /tmp/cordon-distil.log; exit 1; }
+grep -q "DISTIL DONE" /tmp/cordon-distil.log || { echo "FAIL - distil incomplete"; cat /tmp/cordon-distil.log; exit 1; }
+grep -q "ESSENCE PROOF (evalproto-1)" /tmp/cordon-distil.log || { echo "FAIL - no essence proof"; cat /tmp/cordon-distil.log; exit 1; }
+grep -q "kind distillation" /tmp/cordon-student.cmodel.prov || { echo "FAIL - student provenance lacks distillation record"; exit 1; }
+ok "distillation: student trained from the teacher's soft answers, essence proof under evalproto-1, provenance records the teacher"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

@@ -2291,7 +2291,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.6.0 (self-hosted - written in Cordon; lifecycle construct, provenance, isolation)");
+        print("cordon 1.7.0 (self-hosted - written in Cordon; f32 LM, distillation with essence proofs)");
         return;
     }
     if cmd == "infer" {
@@ -2305,7 +2305,29 @@ fn main() {
         }
         let tprog: Node = load_program(a[1]);
         check_program(tprog);
-        lm_run_train(tprog, a);
+        if flag_val(a, "--f32") == "1" {
+            lm_run_train32(tprog, a);
+        } else {
+            lm_run_train(tprog, a);
+        }
+        return;
+    }
+    if cmd == "distil" {
+        // cordon distil <decl.cor> --teacher <ckpt> --data <corpus>
+        //   --steps N --out <student.cmodel> [--width W] [--layers L]
+        //   [--temp T] [--alpha A] [--eval <frozen>] [--epsilon E]
+        // Knowledge distillation (v1.7): a smaller student learns from
+        // the teacher's soft answers plus the real data. With --eval,
+        // the run ends with an ESSENCE PROOF: the student must score
+        // within epsilon of the teacher on the frozen protocol corpus,
+        // or the distillation is declared failed (AKI proves).
+        if len(a) < 2 {
+            eprint("usage: cordon distil <file.cor> --teacher <ckpt> --data <corpus> --steps N --out <student.cmodel>");
+            exit(2);
+        }
+        let dprog: Node = load_program(a[1]);
+        check_program(dprog);
+        lm_run_distil(dprog, a);
         return;
     }
     if cmd == "lifecycle" {
@@ -2692,13 +2714,20 @@ fn lm_run_lifecycle(prog: Node, a: Array<string>) {
         }
     }
     let next_path: string = "lifecycle-" + name + "-next.cmodel";
-    // TRAIN (isolation + provenance enforced inside lm_run_train)
+    // TRAIN (isolation + provenance enforced inside the train driver;
+    // f32 by default — precision: "f64" in the declaration opts out)
     var targs: Array<string> = ["train", a[1], "--data", data_path, "--steps", str_i64(steps), "--out", next_path, "--binary", "1"];
     if current != "" && file_exists(current) {
         push(targs, "--resume");
         push(targs, current);
     }
-    lm_run_train(prog, targs);
+    if decl_prop(lc_decl, "precision") == "f64" {
+        lm_run_train(prog, targs);
+    } else {
+        push(targs, "--f32");
+        push(targs, "1");
+        lm_run_train32(prog, targs);
+    }
     let loaded: LMLoad = lm_load_any(next_path);
     // EVALUATE under the frozen protocol
     let held: f64 = lm_eval_ckpt(next_path, eval_path);
@@ -2751,4 +2780,391 @@ fn lm_run_lifecycle(prog: Node, a: Array<string>) {
     }
     let wok: bool = write_file(state_path, "current " + next_path + "\nserved " + str_f64(new_served) + "\n");
     print("LIFECYCLE " + name + " cycle complete: heldout " + str_f64(held) + ", served " + str_f64(new_served));
+}
+
+// Plain-code softmax with temperature over one row of logits.
+fn softmax_row_t(logits: Array<f64>, off: i64, n: i64, temp: f64) -> Array<f32> {
+    var best: f64 = logits[off];
+    var i: i64 = 1;
+    while i < n {
+        if logits[off + i] > best {
+            best = logits[off + i];
+        }
+        i = i + 1;
+    }
+    var out: Array<f32> = [];
+    var sum: f64 = 0.0;
+    i = 0;
+    while i < n {
+        let e: f64 = exp2((logits[off + i] - best) / temp);
+        push(out, e);
+        sum = sum + e;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        out[i] = out[i] / sum;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn count_params64(lm: LM) -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < len(lm.params) {
+        total = total + len(TAPE[lm.params[i]].data);
+        i = i + 1;
+    }
+    return total;
+}
+
+fn count_params32(lm: LM32) -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < len(lm.params) {
+        total = total + len(TAPE32[lm.params[i]].data);
+        i = i + 1;
+    }
+    return total;
+}
+
+// Distillation (v1.7): train a smaller student from a teacher
+// checkpoint. Loss per window = alpha * hard cross-entropy
+// + (1 - alpha) * T^2 * soft cross-entropy against the teacher's
+// temperature-softened probabilities. The student is an LM32 (f32)
+// and saves through the standard checkpoint format with provenance
+// naming the teacher as its parent.
+fn lm_run_distil(prog: Node, a: Array<string>) {
+    let teacher_path: string = flag_val(a, "--teacher");
+    let data_path: string = flag_val(a, "--data");
+    let out: string = flag_val(a, "--out");
+    if teacher_path == "" || data_path == "" || out == "" {
+        eprint("distil: --teacher, --data and --out are required");
+        exit(1);
+    }
+    var steps: i64 = 200;
+    if flag_val(a, "--steps") != "" {
+        steps = to_i64(flag_val(a, "--steps"));
+    }
+    var temp: f64 = 2.0;
+    if flag_val(a, "--temp") != "" {
+        temp = to_f64(flag_val(a, "--temp"));
+    }
+    var alpha: f64 = 0.3;
+    if flag_val(a, "--alpha") != "" {
+        alpha = to_f64(flag_val(a, "--alpha"));
+    }
+    let corpus: string = read_file(data_path);
+    let data_sha: string = sha256(corpus);
+    if data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+        eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
+        exit(1);
+    }
+    let t0: i64 = now_ms();
+    let loaded: LMLoad = lm_load_any(teacher_path);
+    let teacher: LM = loaded.lm;
+    var swidth: i64 = teacher.width;
+    if flag_val(a, "--width") != "" {
+        swidth = to_i64(flag_val(a, "--width"));
+    }
+    var slayers: i64 = teacher.layers;
+    if flag_val(a, "--layers") != "" {
+        slayers = to_i64(flag_val(a, "--layers"));
+    }
+    if swidth % teacher.heads != 0 {
+        eprint("distil: student width must divide evenly across the teacher's head count");
+        exit(1);
+    }
+    tseed(1234);
+    RNG32S = 1234 * 2654435761 + 97;
+    var student: LM32 = lm32_init(teacher.vocab, slayers, swidth, teacher.heads, teacher.seq, teacher.tok, teacher.tied);
+    var opt: Opt32 = opt32_new(student.params);
+    let ids: Array<i64> = tok_encode(teacher.tok, corpus);
+    let tp: i64 = count_params64(teacher);
+    let sp: i64 = count_params32(student);
+    print("distil: teacher " + str_i64(tp) + " params (width " + str_i64(teacher.width) + ", layers " + str_i64(teacher.layers) + ") -> student " + str_i64(sp) + " params (width " + str_i64(swidth) + ", layers " + str_i64(slayers) + "), ratio " + str_f64(sp * 1.0 / (tp * 1.0)) + ", temp " + str_f64(temp) + ", alpha " + str_f64(alpha));
+    print("student step 0 heldout " + str_f64(lm32_eval_windows(student, ids, 8)));
+    let span: i64 = len(ids) - teacher.seq - 1;
+    var step: i64 = 0;
+    while step < steps {
+        var start: i64 = 0;
+        if span > 0 {
+            start = ftrunc(rand_uniform() * (span * 1.0));
+            if start % 9 == 0 {
+                start = start + 1;
+            }
+        }
+        var window: Array<i64> = [];
+        var w: i64 = 0;
+        while w < teacher.seq + 1 {
+            push(window, ids[start + w]);
+            w = w + 1;
+        }
+        var inputs: Array<i64> = [];
+        var wi: i64 = 0;
+        while wi < teacher.seq {
+            push(inputs, window[wi]);
+            wi = wi + 1;
+        }
+        // teacher forward (no learning): soft targets as plain data
+        let tmark: i64 = tape_mark();
+        let tlogits: i64 = lm_forward(teacher, inputs);
+        var tprobs: Array<f32> = [];
+        var r: i64 = 0;
+        while r < teacher.seq {
+            let row: Array<f32> = softmax_row_t(TAPE[tlogits].data, r * teacher.vocab, teacher.vocab, temp);
+            var c2: i64 = 0;
+            while c2 < teacher.vocab {
+                push(tprobs, row[c2]);
+                c2 = c2 + 1;
+            }
+            r = r + 1;
+        }
+        tape_rewind(tmark);
+        // student loss: alpha * hard CE + (1-alpha) * T^2 * soft CE
+        let mark: i64 = t32tape_mark();
+        let hard: i64 = lm32_loss(student, window);
+        let slogits: i64 = lm32_forward(student, inputs);
+        // temperature-scaled log-softmax, built on the tape
+        let scaled_t: i64 = t32mul(slogits, lm32_const(1.0 / temp));
+        let sprobs: i64 = lm32_softmax_rows(scaled_t);
+        let slogp: i64 = t32log(t32add(sprobs, lm32_const(0.000000001)));
+        let tconst_t: i64 = t32(tprobs, shape2d(teacher.seq, teacher.vocab));
+        let soft: i64 = t32mul(t32sum(t32mul(tconst_t, slogp)), lm32_const(0.0 - (temp * temp) / (teacher.seq * 1.0)));
+        let loss: i64 = t32add(t32mul(hard, lm32_const(alpha)), t32mul(soft, lm32_const(1.0 - alpha)));
+        let loss_val: f32 = TAPE32[loss].data[0];
+        t32backward(loss);
+        opt32_step(opt, student.params, 0.003, 0.0);
+        var pi: i64 = 0;
+        while pi < len(student.params) {
+            TAPE32[student.params[pi]].grad = zeros32(len(TAPE32[student.params[pi]].data));
+            pi = pi + 1;
+        }
+        t32tape_rewind(mark);
+        step = step + 1;
+        if step % 50 == 0 || step == steps {
+            print("distil step " + str_i64(step) + " loss " + str_f64(loss_val) + " heldout " + str_f64(lm32_eval_windows(student, ids, 8)));
+        }
+    }
+    lm32_save(student, out, steps, opt, 1);
+    print("saved " + out + " (" + str_i64(now_ms() - t0) + " ms)");
+    var prov: string = "cordon-provenance v1\n";
+    prov = prov + "ckpt_sha256 " + sha256(read_file(out)) + "\n";
+    prov = prov + "data_sha256 " + data_sha + "\n";
+    prov = prov + "data_path " + data_path + "\n";
+    prov = prov + "parent_sha256 " + sha256(read_file(teacher_path)) + "\n";
+    prov = prov + "parent_prov_sha256 NONE\n";
+    if file_exists(teacher_path + ".prov") {
+        prov = prov + "teacher_prov_sha256 " + sha256(read_file(teacher_path + ".prov")) + "\n";
+    }
+    prov = prov + "steps_this_run " + str_i64(steps) + "\n";
+    prov = prov + "total_step " + str_i64(steps) + "\n";
+    prov = prov + "model vocab=" + str_i64(student.vocab) + " layers=" + str_i64(student.layers) + " width=" + str_i64(student.width) + " heads=" + str_i64(student.heads) + " seq=" + str_i64(student.seq) + "\n";
+    prov = prov + "protocol evalproto-1\n";
+    prov = prov + "kind distillation temp=" + str_f64(temp) + " alpha=" + str_f64(alpha) + "\n";
+    prov = prov + "prov_sha256 " + sha256(prov) + "\n";
+    let prov_ok: bool = write_file(out + ".prov", prov);
+    print("provenance " + out + ".prov");
+    let eval_path: string = flag_val(a, "--eval");
+    if eval_path != "" {
+        var epsilon: f64 = 0.10;
+        if flag_val(a, "--epsilon") != "" {
+            epsilon = to_f64(flag_val(a, "--epsilon"));
+        }
+        let tscore: f64 = lm_eval_ckpt(teacher_path, eval_path);
+        let sscore: f64 = lm_eval_ckpt(out, eval_path);
+        print("ESSENCE PROOF (evalproto-1): teacher heldout " + str_f64(tscore) + ", student heldout " + str_f64(sscore) + ", gap " + str_f64(sscore - tscore) + ", epsilon " + str_f64(epsilon));
+        if sscore <= tscore + epsilon {
+            print("ESSENCE PROOF: PASS - the student kept the essence within epsilon at " + str_f64(sp * 100.0 / (tp * 1.0)) + "% of the teacher's size");
+        } else {
+            print("ESSENCE PROOF: FAIL - the student lost too much; this distillation is rejected");
+        }
+    }
+    print("DISTIL DONE");
+}
+
+// f32 training (v1.7): the same driver as lm_run_train, on the f32
+// runtime via lm32. Checkpoints are saved through the standard
+// format (f32 params convert to f64 losslessly), so governance,
+// inference and lifecycle evaluation are unchanged. Selected with
+// `cordon train ... --f32 1`; the lifecycle construct uses it by
+// default (precision: "f64" opts out).
+fn lm_run_train32(prog: Node, a: Array<string>) {
+    var model_decl: Node = prog;
+    var train_decl: Node = prog;
+    var have_model: bool = false;
+    var have_train: bool = false;
+    var di: i64 = 0;
+    while di < len(prog.children) {
+        if prog.children[di].kind == 4 && prog.children[di].text == "model" {
+            model_decl = prog.children[di];
+            have_model = true;
+        }
+        if prog.children[di].kind == 4 && prog.children[di].text == "train" {
+            train_decl = prog.children[di];
+            have_train = true;
+        }
+        di = di + 1;
+    }
+    if !have_model || !have_train {
+        eprint("train: the file must contain a model declaration and a train declaration");
+        exit(1);
+    }
+    let data_path: string = flag_val(a, "--data");
+    if data_path == "" {
+        eprint("train: --data <corpus.txt> is required");
+        exit(1);
+    }
+    let corpus: string = read_file(data_path);
+    let data_sha: string = sha256(corpus);
+    if data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+        eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
+        exit(1);
+    }
+    var steps: i64 = decl_prop_i(train_decl, "steps", 200);
+    let steps_flag: string = flag_val(a, "--steps");
+    if steps_flag != "" {
+        steps = to_i64(steps_flag);
+    }
+    let lr: f64 = decl_prop_f(train_decl, "lr", 0.003);
+    let seq: i64 = decl_prop_i(train_decl, "seq", 16);
+    let layers: i64 = decl_prop_i(model_decl, "layers", 2);
+    let width: i64 = decl_prop_i(model_decl, "width", 32);
+    let heads: i64 = decl_prop_i(model_decl, "heads", 2);
+    let vocab_target: i64 = decl_prop_i(model_decl, "vocab", 288);
+    var merges_wanted: i64 = vocab_target - 256;
+    if merges_wanted < 0 {
+        merges_wanted = 0;
+    }
+    if merges_wanted > 2048 {
+        eprint("train: vocab target too large (max 2304 = 256 bytes + 2048 merges)");
+        exit(1);
+    }
+    let out_path: string = flag_val(a, "--out");
+    var out: string = "build/lm.cmodel";
+    if out_path != "" {
+        out = out_path;
+    }
+    let resume_path: string = flag_val(a, "--resume");
+    let seed_flag: string = flag_val(a, "--seed");
+    var seed: i64 = 42;
+    if seed_flag != "" {
+        seed = to_i64(seed_flag);
+    }
+    let t0: i64 = now_ms();
+    var lm: LM32 = LM32 { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
+    var start_step: i64 = 0;
+    var opt: Opt32 = opt32_new(lm.params);
+    var ids: Array<i64> = [];
+    if resume_path != "" {
+        let loaded: LMLoad = lm_load_any(resume_path);
+        lm = lm32_from_lm(loaded.lm);
+        start_step = loaded.step;
+        ids = tok_encode(lm.tok, corpus);
+        opt = lm32_opt_from_load(loaded, lm);
+        print("resumed " + resume_path + " at step " + str_i64(start_step) + " (vocab " + str_i64(lm.vocab) + ", width " + str_i64(lm.width) + ", layers " + str_i64(lm.layers) + ") [f32]");
+    } else {
+        tseed(seed);
+        RNG32S = seed * 2654435761 + 97;
+        let tok: Tok = tok_train(corpus, merges_wanted);
+        ids = tok_encode(tok, corpus);
+        if tok_decode(tok, ids) != corpus {
+            eprint("train: tokenizer roundtrip FAILED");
+            exit(1);
+        }
+        let tied: i64 = decl_prop_i(model_decl, "tied", 0);
+        lm = lm32_init(tok_vocab(tok), layers, width, heads, seq, tok, tied);
+        opt = opt32_new(lm.params);
+        print("tokenizer: vocab " + str_i64(lm.vocab) + " (" + str_i64(len(tok.ma)) + " BPE merges), corpus " + str_i64(len(corpus)) + " bytes -> " + str_i64(len(ids)) + " tokens, roundtrip OK");
+    }
+    print("model: layers " + str_i64(lm.layers) + ", width " + str_i64(lm.width) + ", heads " + str_i64(lm.heads) + ", seq " + str_i64(lm.seq) + ", params " + str_i64(len(lm.params)) + " tensors [f32]");
+    let batch: i64 = decl_prop_i(train_decl, "batch", 4);
+    let span: i64 = len(ids) - lm.seq - 1;
+    var heldout: f32 = lm32_eval_windows(lm, ids, 8);
+    print("step " + str_i64(start_step) + " heldout " + str_f64(heldout));
+    var step: i64 = 0;
+    while step < steps {
+        let mark: i64 = t32tape_mark();
+        var total: i64 = lm32_const(0.0);
+        var b: i64 = 0;
+        while b < batch {
+            var start: i64 = 0;
+            if span > 0 {
+                start = ftrunc(rand_uniform() * (span * 1.0));
+                if start % 9 == 0 {
+                    start = start + 1;
+                }
+            }
+            var window: Array<i64> = [];
+            var w: i64 = 0;
+            while w < lm.seq + 1 {
+                push(window, ids[start + w]);
+                w = w + 1;
+            }
+            total = t32add(total, lm32_loss(lm, window));
+            b = b + 1;
+        }
+        let loss: i64 = t32mul(total, lm32_const(1.0 / (batch * 1.0)));
+        let loss_val: f32 = TAPE32[loss].data[0];
+        t32backward(loss);
+        opt32_step(opt, lm.params, lr, 0.0);
+        var pi: i64 = 0;
+        while pi < len(lm.params) {
+            TAPE32[lm.params[pi]].grad = zeros32(len(TAPE32[lm.params[pi]].data));
+            pi = pi + 1;
+        }
+        t32tape_rewind(mark);
+        step = step + 1;
+        if step % 50 == 0 || step == steps {
+            heldout = lm32_eval_windows(lm, ids, 8);
+            print("step " + str_i64(start_step + step) + " train " + str_f64(loss_val) + " heldout " + str_f64(heldout));
+        }
+    }
+    var save_mode: i64 = 0;
+    if flag_val(a, "--compress") == "int8" {
+        save_mode = 2;
+    }
+    if flag_val(a, "--compress") == "int4" {
+        save_mode = 3;
+    }
+    if flag_val(a, "--binary") == "1" {
+        save_mode = 1;
+    }
+    lm32_save(lm, out, start_step + steps, opt, save_mode);
+    print("saved " + out + " (step " + str_i64(start_step + steps) + ", " + str_i64(now_ms() - t0) + " ms) [f32]");
+    var parent_sha: string = "NONE";
+    var parent_prov_sha: string = "NONE";
+    if resume_path != "" {
+        parent_sha = sha256(read_file(resume_path));
+        if file_exists(resume_path + ".prov") {
+            parent_prov_sha = sha256(read_file(resume_path + ".prov"));
+        }
+    }
+    var prov: string = "cordon-provenance v1\n";
+    prov = prov + "ckpt_sha256 " + sha256(read_file(out)) + "\n";
+    prov = prov + "data_sha256 " + data_sha + "\n";
+    prov = prov + "data_path " + data_path + "\n";
+    prov = prov + "parent_sha256 " + parent_sha + "\n";
+    prov = prov + "parent_prov_sha256 " + parent_prov_sha + "\n";
+    prov = prov + "steps_this_run " + str_i64(steps) + "\n";
+    prov = prov + "total_step " + str_i64(start_step + steps) + "\n";
+    prov = prov + "model vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + "\n";
+    prov = prov + "protocol evalproto-1\n";
+    prov = prov + "precision f32\n";
+    prov = prov + "prov_sha256 " + sha256(prov) + "\n";
+    let prov_ok: bool = write_file(out + ".prov", prov);
+    print("provenance " + out + ".prov");
+    let gen_flag: string = flag_val(a, "--gen");
+    if gen_flag != "" {
+        var prompt: string = flag_val(a, "--prompt");
+        if prompt == "" {
+            prompt = substring(corpus, 0, 24);
+        }
+        let flm: LM = lm32_to_lm(lm);
+        let pids: Array<i64> = tok_encode(flm.tok, prompt);
+        let gen: Array<i64> = lm_generate(flm, pids, to_i64(gen_flag), 0.8);
+        print("GENERATED: " + tok_decode(flm.tok, gen));
+    }
+    print("TRAIN DONE step=" + str_i64(start_step + steps) + " heldout=" + str_f64(heldout));
 }
