@@ -36,13 +36,24 @@ test harness — and, per Andrei's decision (ADR-003), the compiler is
   scalar language (`docs/BOOTSTRAP.md`); `train`/`improve` declarations
   are checked, never executed (explicit diagnostic, Phase D).
 
-## Phase C — Differentiable tensors ◐ proven in the deleted prototype; returning in Cordon
+## Phase C — Differentiable tensors ✅ v0.4, IN CORDON (2026-12-26)
 
-> Status after the ADR-003 rewrite: Phase C passed its acceptance gate
-> in the Python prototype (below), which no longer exists. The tensor
-> runtime returns as `runtime/tensor.cor`, written in Cordon — that port
-> is the current next slice, and until it lands Phase C is *specified
-> and formerly proven*, not present. (Former record follows.)
+The tensor runtime is `runtime/tensor.cor`, written in Cordon on the
+self-hosted compiler: tensors as handles into a global autograd tape,
+broadcasting, 2-D matmul, reductions, relu/tanh/sigmoid/exp/log/pow,
+transpose/reshape, reverse-mode autograd, seeded RNG, SGD and AdamW.
+The language grew what the runtime needed: `global` declarations,
+`var` (mutable-reference) parameters, and multi-file programs.
+
+- **Acceptance, re-proven in Cordon** (`tests/tensor_proofs.cor`, run by
+  `tests/run_tests.sh`): analytic gradients match finite differences
+  (max err ~1e-10) for mul/sum, matmul+tanh, and broadcasting; AdamW
+  learns y = 3x + 2 (w = 2.9999, b = 2.0002); SGD learns y = 2x; a 2-8-1
+  tanh MLP learns XOR (outputs ≈ 0, 1, 1, 0); `tensor_kernel.cor` runs
+  on the runtime with exact output. **17/17 conformance tests pass.**
+- Known v0.4 limits: matmul is 2-D only; tensor shapes are
+  runtime-validated, not yet statically checked; the tape grows during
+  training loops (no tape freeing yet); `tdata` supports ranks 0–2.
 
 ## Phase C — Differentiable tensors ✅ v0.2 (2026-12-26, Python prototype — deleted)
 

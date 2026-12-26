@@ -46,6 +46,20 @@ check_bad "train of undeclared model" 'train Ghost { steps: 10; }' "undeclared m
 check_bad "return type mismatch" 'fn f() -> i64 { return "text"; }' "return type"
 check_bad "wrong arg count" 'fn g(a: i64) -> i64 { return a; } fn main() { let x: i64 = g(1, 2); }' "expects 1 argument"
 
+# Phase C: tensor kernel on the Cordon-written runtime (exact output)
+OUT=$("$CORDON" run runtime/tensor.cor examples/tensor_kernel.cor)
+[ "$OUT" = "A @ B = [[19.0, 22.0], [43.0, 50.0]]
+shape = [2, 2]
+sum = 134.0
+relu = [[0.0, 2.5]]" ] || { echo "FAIL - tensor kernel output: $OUT"; exit 1; }
+ok "run tensor_kernel.cor on runtime/tensor.cor (exact output)"
+
+# Phase C acceptance proofs: gradient checks vs finite differences,
+# AdamW + SGD regression, XOR MLP — all self-verifying in Cordon
+"$CORDON" run runtime/tensor.cor tests/tensor_proofs.cor > /tmp/cordon-proofs.out || { echo "FAIL - tensor proofs"; cat /tmp/cordon-proofs.out; exit 1; }
+grep -q "ALL PHASE C PROOFS PASSED" /tmp/cordon-proofs.out || { echo "FAIL - tensor proofs incomplete"; cat /tmp/cordon-proofs.out; exit 1; }
+ok "Phase C proofs (gradcheck x3, AdamW, SGD, XOR)"
+
 # build must refuse AI declarations plainly (Phase D), not fake training
 printf 'model M { width: 64; heads: 4; }\ntrain M { steps: 10; }\n' > /tmp/cordon-ai.cor
 if "$CORDON" build /tmp/cordon-ai.cor -o /tmp/cordon-ai.bin 2> /tmp/cordon-ai.err; then

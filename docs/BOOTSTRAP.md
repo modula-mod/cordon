@@ -47,14 +47,22 @@ support today:
 - Expressions: literals (incl. array literals), calls with positional and
   named arguments, indexing, field access, unary `-`/`!`, the usual
   binary operators with conventional precedence.
-- **Bootstrap semantics:** aggregate parameters (`Array<...>`, structs)
-  are passed by reference; scalars and strings by value. This is what
-  lets recursive-descent state (token stream, AST arenas, output
-  buffers) thread through calls without copying.
+- **Parameter semantics:** scalars and strings by value; aggregates
+  (`Array<...>`, structs) by const reference; a parameter declared
+  `var name: Type` is a mutable reference — explicit mutation, which is
+  what lets recursive-descent state (token stream, AST arenas, output
+  buffers) and optimizer state thread through calls without copying.
+- **Globals:** `global name: Type = <literal>;` declares a mutable
+  program-wide variable (the tensor runtime's autograd tape lives in
+  one). Initialisers are literals, evaluated at program start.
+- **Multi-file programs:** `cordon check|build|run` accept several
+  `.cor` files and merge them into one program — how
+  `runtime/tensor.cor` links into user programs.
 - String indexing yields the byte value (i64) at that position.
 - Builtins: `print`, `eprint`, `len`, `push`, `truncate`, `read_file`,
   `write_file`, `args`, `exit`, `system`, `ord_at`, `chr`, `substring`,
-  `join`, `str_i64`, `str_f64`, `to_i64`, `to_f64`, `sqrt`, `abs`.
+  `join`, `str_i64`, `str_f64`, `to_i64`, `to_f64`, `sqrt`, `abs`,
+  `pow`, `cos`, `sin`, `ln`.
 - AI declarations (`model`/`train`/`evaluate`/`improve`/`deploy`) are
   **checked** by the compiler but rejected by `build` — training
   execution is Phase D, stated plainly at the point of refusal.

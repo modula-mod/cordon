@@ -16,11 +16,12 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Zero Python** — every `.py` file from the first implementation was
   deleted (Andrei's ruling: Cordon is not Python). The only non-Cordon
   code in the repo is the frozen bootstrap seed, `bootstrap/seed.cpp`.
-- **Conformance suite** — `tests/run_tests.sh`: bootstrap + fixpoint,
-  5 positive checks (including the compiler checking its own source),
-  exact native outputs for hello and the numeric kernel, 6 negative
-  programs rejected with the right diagnostics, and `build` refusing
-  `train` declarations while naming Phase D.
+- **Conformance suite** — `tests/run_tests.sh` (17 tests): bootstrap +
+  fixpoint, positive checks (including the compiler checking its own
+  source), exact native outputs for hello and the numeric kernel,
+  6 negative programs rejected with the right diagnostics, `build`
+  refusing `train` declarations while naming Phase D, the tensor
+  kernel's exact output, and the Phase C proof program.
 
 ## Implemented and verified — Phases A+B (2026-12-26)
 
@@ -32,15 +33,20 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
-## Formerly proven, currently absent — read this plainly
+## Implemented and verified — Phase C in Cordon (2026-12-26)
 
-- **Phase C tensors** — the differentiable tensor runtime, autograd,
-  AdamW and the gradient/XOR proofs existed in the deleted Python
-  implementation and passed their acceptance gate there. They are **not
-  in the repository today**. They return as `runtime/tensor.cor`,
-  written in Cordon on the self-hosted compiler — the next slice.
-  `examples/tensor_kernel.cor` is a checked specification of that
-  surface, not a runnable program, and says so in its header.
+- **Tensor runtime written in Cordon** — `runtime/tensor.cor`: tensors
+  as handles into a global autograd tape, broadcasting, 2-D matmul,
+  reductions, unary ops, transpose/reshape, reverse-mode autograd,
+  seeded RNG, SGD + AdamW. Linked into programs by multi-file
+  compilation (`cordon run runtime/tensor.cor program.cor`).
+- **Acceptance re-proven in Cordon** — `tests/tensor_proofs.cor`:
+  gradients vs finite differences (max err ~1e-10, three checks),
+  AdamW learns y = 3x + 2, SGD learns y = 2x, 2-8-1 tanh MLP learns
+  XOR. Toolchain is now **0.4.0**; conformance suite **17/17**.
+- Language additions the runtime required: `global` declarations,
+  `var` mutable-reference parameters, multi-file programs, `pow`/`cos`/
+  `sin`/`ln` builtins.
 
 ## Proposed (specified, not implemented)
 

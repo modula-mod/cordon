@@ -86,6 +86,13 @@ bootstrap semantics documented in `docs/BOOTSTRAP.md` (aggregate
 parameters by reference; string indexing yields a byte value; struct
 literals need parentheses inside `if`/`while` conditions).
 
+v0.4 additions (driven by the Phase C runtime, `runtime/tensor.cor`):
+`global name: Type = <literal>;` declarations; `var` parameters
+(mutable references — plain aggregate parameters are const references);
+multi-file programs (several `.cor` files merge into one program);
+`pow`, `cos`, `sin`, `ln` builtins. Tensor values in v0.4 are handles
+(i64) into the runtime's autograd tape — see `runtime/tensor.cor`.
+
 `cordon build`/`run` on a program containing `train` or `improve`
 declarations **refuses with an explicit diagnostic** naming Phase D.
 Checked is not executed, and the toolchain never pretends otherwise.

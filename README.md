@@ -27,11 +27,13 @@ pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`)
 
 ```sh
 sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
-./build/cordon version    # cordon 0.3.0 (self-hosted - written in Cordon)
+./build/cordon version    # cordon 0.4.0 (self-hosted - written in Cordon)
 ./build/cordon check examples/tiny_lm.cor
 ./build/cordon run examples/hello.cor
 ./build/cordon run examples/numeric_kernel.cor
-sh tests/run_tests.sh     # the full conformance suite
+./build/cordon run runtime/tensor.cor examples/tensor_kernel.cor
+./build/cordon run runtime/tensor.cor tests/tensor_proofs.cor
+sh tests/run_tests.sh     # the full conformance suite (17 tests)
 ```
 
 Requires only a C++20 compiler (g++ or clang++).
@@ -45,11 +47,12 @@ Requires only a C++20 compiler (g++ or clang++).
   itself (fixpoint byte-identical). Hello world and the deterministic
   numeric kernel run natively; AI declarations are checked, with
   training execution honestly refused as Phase D.
-- **Phase C (differentiable tensors)** — passed its acceptance gate in
-  an earlier prototype that was deleted in the self-hosting rewrite;
-  returning as `runtime/tensor.cor`, written in Cordon. Next slice.
-- **Next after that** — Phase D: tokenizer, tiny transformer, and the
-  `train` declaration wired to a real training loop with checkpoints.
+- **Phase C (differentiable tensors)** — ✅ **in Cordon**:
+  `runtime/tensor.cor` (autograd tape, broadcasting, matmul, SGD +
+  AdamW), with its acceptance proofs re-run in Cordon — gradient checks
+  vs finite differences, both regressions, XOR.
+- **Next** — Phase D: tokenizer, tiny transformer, and the `train`
+  declaration wired to a real training loop with checkpoints.
 
 Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md) ·
@@ -60,6 +63,7 @@ Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 
 ```text
 compiler/   cordon.cor — the compiler, written in Cordon
+runtime/    tensor.cor — the Phase C tensor runtime, written in Cordon
 bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh
 examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor
 tests/      conformance suite (shell + the Cordon compiler itself)

@@ -36,7 +36,7 @@ struct Token {
 static const set<string> KEYWORDS = {
     "fn","let","var","return","if","else","while","for","in","true","false",
     "struct","enum","trait","model","train","evaluate","improve","deploy",
-    "import","from","as","break","continue"};
+    "import","from","as","break","continue","global"};
 
 vector<Token> tokenize(const string& src) {
     vector<Token> out;
@@ -154,6 +154,17 @@ struct Parser {
         Token t = peek();
         if (t.kind == "KW" && t.value == "fn") return parseFn();
         if (t.kind == "KW" && t.value == "struct") return parseStruct();
+        if (t.kind == "KW" && t.value == "global") {
+            next();
+            N g = mk("Global", t);
+            g.text = expectIdent("global name").value;
+            expectSym(":");
+            g.children.push_back(parseType());
+            expectSym("=");
+            g.children.push_back(parseExpr());
+            expectSym(";");
+            return g;
+        }
         static const set<string> AI = {"model","train","evaluate","improve","deploy"};
         if (t.kind == "KW" && AI.count(t.value)) return parseAIDecl();
         fail("expected a declaration, found '" + t.value + "'", t.line, t.col);
@@ -165,9 +176,13 @@ struct Parser {
         expectSym("(");
         if (!atSym(")")) {
             while (true) {
+                bool mut = false;
+                if (atKw("var")) { next(); mut = true; }
                 Token pname = expectIdent("parameter name");
                 expectSym(":");
                 N param = mk("Param", pname); param.text = pname.value;
+                N flag; flag.kind = "Flag"; flag.text = mut ? "1" : "0";
+                param.fields.push_back({"mutable", flag});
                 param.children.push_back(parseType());
                 fn.children.push_back(param);
                 if (atSym(",")) { next(); continue; }
@@ -537,7 +552,8 @@ static double cordon_abs(double v) { return fabs(v); }
 
 struct Codegen {
     map<string, vector<pair<string, string>>> structs; // name -> [(field, canonType)]
-    struct FnSig { vector<pair<string, string>> params; string ret; };
+    map<string, string> globals; // name -> canonType
+    struct FnSig { vector<pair<string, string>> params; vector<bool> pmuts; string ret; };
     map<string, FnSig> funcs;
     vector<map<string, string>> scopes;
     string out;
@@ -568,13 +584,15 @@ struct Codegen {
         if (c.find('<') == string::npos && c.find('[') == string::npos) return c; // struct name
         fail("type '" + c + "' is not in the Cordon-S bootstrap subset", at.line, at.col);
     }
-    // Cordon-S bootstrap semantics: aggregate parameters (Array<...>, structs)
-    // are passed by reference, so recursive-descent state (token stream,
-    // arena, output buffers) can be threaded through calls without copying.
-    // Scalars and strings are passed by value. Documented in docs/BOOTSTRAP.md.
-    string paramType(const string& canon, const N& at) {
+    // Cordon-S parameter semantics: scalars/strings by value; aggregates
+    // (Array<...>, structs) by const reference; a parameter declared with
+    // `var` is a mutable reference (explicit mutation, e.g. parser state).
+    // Documented in docs/BOOTSTRAP.md.
+    string paramType(const string& canon, bool mut, const N& at) {
         string base = cppType(canon, at);
-        if (canon.rfind("Array<", 0) == 0 || structs.count(canon)) return base + "&";
+        bool agg = canon.rfind("Array<", 0) == 0 || structs.count(canon);
+        if (mut) return base + "&";
+        if (agg) return "const " + base + "&";
         return base;
     }
     void pushScope() { scopes.push_back({}); }
@@ -636,7 +654,7 @@ struct Codegen {
                 if (n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64") return "string";
                 if (n == "args") return "Array<string>";
                 if (n == "to_i64" || n == "ord_at" || n == "system") return "i64";
-                if (n == "to_f64" || n == "sqrt" || n == "tmean" || n == "tsum") return "f64";
+                if (n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "tmean" || n == "tsum") return "f64";
                 if (n == "abs") return typeOf(e.children[1]);
                 if (n == "write_file") return "bool";
                 auto f = funcs.find(n);
@@ -746,6 +764,10 @@ struct Codegen {
         if (n == "to_i64") return "cordon_to_i64(" + arg(0) + ")";
         if (n == "to_f64") return "cordon_to_f64(" + arg(0) + ")";
         if (n == "sqrt") return "std::sqrt((double)(" + arg(0) + "))";
+        if (n == "pow") return "std::pow((double)(" + arg(0) + "), (double)(" + arg(1) + "))";
+        if (n == "ln") return "std::log((double)(" + arg(0) + "))";
+        if (n == "cos") return "std::cos((double)(" + arg(0) + "))";
+        if (n == "sin") return "std::sin((double)(" + arg(0) + "))";
         if (n == "abs") return "cordon_abs(" + arg(0) + ")";
         if (n == "tensor" || n == "matmul" || n == "relu" || n == "tsum" || n == "tmean" || n == "shape" || n == "tdata")
             fail("seed: tensor builtins are not in the Cordon-S bootstrap subset", e.line, e.col);
@@ -816,10 +838,17 @@ struct Codegen {
             } else if (d.kind == "Fn") {
                 FnSig sig; sig.ret = "void";
                 for (auto& ch : d.children) {
-                    if (ch.kind == "Param") sig.params.push_back({ch.text, canon(ch.children[0])});
+                    if (ch.kind == "Param") {
+                        sig.params.push_back({ch.text, canon(ch.children[0])});
+                        bool mut = false;
+                        for (auto& f : ch.fields) if (f.first == "mutable" && f.second.text == "1") mut = true;
+                        sig.pmuts.push_back(mut);
+                    }
                     else if (ch.kind == "ReturnType") sig.ret = canon(ch.children[0]);
                 }
                 funcs[d.text] = sig;
+            } else if (d.kind == "Global") {
+                globals[d.text] = canon(d.children[0]);
             } else if (d.kind == "AIDecl") {
                 fail("seed does not compile AI declarations ('" + d.text + "'); the Cordon compiler checks them", d.line, d.col);
             }
@@ -838,6 +867,14 @@ struct Codegen {
             for (auto& f : structs[d.text]) out += cppType(f.second, d) + " " + f.first + ";\n";
             out += "};\n";
         }
+        // globals (static, initialised at program start; literal initialisers)
+        for (auto& d : prog.children) {
+            if (d.kind != "Global") continue;
+            out += "static " + cppType(globals[d.text], d) + " " + d.text + " = " + genExpr(d.children[1], globals[d.text]) + ";\n";
+        }
+        // globals form the outermost scope for every function body
+        scopes.push_back({});
+        for (auto& g : globals) declare(g.first, g.second);
         // forward declarations
         for (auto& d : prog.children) {
             if (d.kind != "Fn") continue;
@@ -846,7 +883,7 @@ struct Codegen {
             out += cppType(sig.ret, d) + " " + fname + "(";
             for (size_t i = 0; i < sig.params.size(); i++) {
                 if (i) out += ", ";
-                out += paramType(sig.params[i].second, d) + " " + sig.params[i].first;
+                out += paramType(sig.params[i].second, sig.pmuts[i], d) + " " + sig.params[i].first;
             }
             out += ");\n";
         }
@@ -858,7 +895,7 @@ struct Codegen {
             out += cppType(sig.ret, d) + " " + fname + "(";
             for (size_t i = 0; i < sig.params.size(); i++) {
                 if (i) out += ", ";
-                out += paramType(sig.params[i].second, d) + " " + sig.params[i].first;
+                out += paramType(sig.params[i].second, sig.pmuts[i], d) + " " + sig.params[i].first;
             }
             out += ") ";
             pushScope();

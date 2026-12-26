@@ -1,0 +1,868 @@
+// Cordon tensor runtime — Phase C, written in Cordon (ADR-003).
+//
+// Differentiable tensors with reverse-mode autograd on a global tape.
+// A tensor handle is an i64 index into TAPE; every operation appends a
+// node recording its op and parents, and tbackward walks the tape in
+// reverse topological order accumulating gradients.
+//
+// Op codes: 0 leaf, 1 add, 2 sub, 3 mul, 4 div, 5 matmul, 6 relu,
+// 7 tanh, 8 sigmoid, 9 exp, 10 log, 11 pow (aux = exponent), 12 sum,
+// 13 mean, 14 transpose, 15 reshape (target in shape2), 16 neg.
+//
+// Link into a program by compiling files together:
+//   cordon build runtime/tensor.cor your_program.cor -o your_program
+// The language surface functions tensor/matmul/relu/tsum/tmean/shape/
+// tdata are defined here as ordinary Cordon functions.
+
+struct TNode {
+    data: Array<f64>;
+    shape: Array<i64>;
+    grad: Array<f64>;
+    op: i64;
+    a: i64;
+    b: i64;
+    aux: f64;
+    req: bool;
+    shape2: Array<i64>;
+}
+
+global TAPE: Array<TNode> = [];
+global RNG_STATE: i64 = 12345;
+global RNG_SPARE: f64 = 0.0;
+global RNG_HAS: i64 = 0;
+
+fn t_fail(msg: string) {
+    eprint("tensor error: " + msg);
+    exit(1);
+}
+
+fn numel(shape: Array<i64>) -> i64 {
+    var n: i64 = 1;
+    var i: i64 = 0;
+    while i < len(shape) {
+        n = n * shape[i];
+        i = i + 1;
+    }
+    return n;
+}
+
+fn zeros_arr(n: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(out, 0.0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn full_arr(n: i64, v: f64) -> Array<f64> {
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(out, v);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn strides_of(shape: Array<i64>) -> Array<i64> {
+    var st: Array<i64> = [];
+    var acc: i64 = 1;
+    var i: i64 = len(shape) - 1;
+    while i >= 0 {
+        push(st, 0);
+        i = i - 1;
+    }
+    i = len(shape) - 1;
+    while i >= 0 {
+        st[i] = acc;
+        acc = acc * shape[i];
+        i = i - 1;
+    }
+    return st;
+}
+
+fn multi_of(idx: i64, shape: Array<i64>) -> Array<i64> {
+    let st: Array<i64> = strides_of(shape);
+    var multi: Array<i64> = [];
+    var i: i64 = 0;
+    var rem: i64 = idx;
+    while i < len(shape) {
+        let coord: i64 = rem / st[i];
+        push(multi, coord);
+        rem = rem - coord * st[i];
+        i = i + 1;
+    }
+    return multi;
+}
+
+fn flat_of(multi: Array<i64>, shape: Array<i64>) -> i64 {
+    let st: Array<i64> = strides_of(shape);
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < len(shape) {
+        acc = acc + multi[i] * st[i];
+        i = i + 1;
+    }
+    return acc;
+}
+
+// Map an output multi-index to the flat index of a (possibly broadcast)
+// input: trailing alignment, size-1 dims collapse to 0.
+fn map_index(out_multi: Array<i64>, in_shape: Array<i64>) -> i64 {
+    let offset: i64 = len(out_multi) - len(in_shape);
+    var multi: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(in_shape) {
+        var coord: i64 = out_multi[offset + i];
+        if in_shape[i] == 1 {
+            coord = 0;
+        }
+        push(multi, coord);
+        i = i + 1;
+    }
+    return flat_of(multi, in_shape);
+}
+
+fn broadcast_shapes(sa: Array<i64>, sb: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    let na: i64 = len(sa);
+    let nb: i64 = len(sb);
+    var n: i64 = na;
+    if nb > n {
+        n = nb;
+    }
+    var i: i64 = 0;
+    while i < n {
+        var da: i64 = 1;
+        var db: i64 = 1;
+        if i < na {
+            da = sa[na - 1 - i];
+        }
+        if i < nb {
+            db = sb[nb - 1 - i];
+        }
+        var d: i64 = da;
+        if db > d {
+            d = db;
+        }
+        if da != db && da != 1 && db != 1 {
+            t_fail("shapes cannot broadcast");
+        }
+        push(out, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        var da2: i64 = 1;
+        var db2: i64 = 1;
+        if i < na {
+            da2 = sa[na - 1 - i];
+        }
+        if i < nb {
+            db2 = sb[nb - 1 - i];
+        }
+        var d2: i64 = da2;
+        if db2 > d2 {
+            d2 = db2;
+        }
+        out[n - 1 - i] = d2;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn broadcast_to(data: Array<f64>, shape: Array<i64>, target: Array<i64>) -> Array<f64> {
+    if len(shape) == len(target) {
+        var same: bool = true;
+        var k: i64 = 0;
+        while k < len(shape) {
+            if shape[k] != target[k] {
+                same = false;
+            }
+            k = k + 1;
+        }
+        if same {
+            return data;
+        }
+    }
+    var out: Array<f64> = [];
+    let total: i64 = numel(target);
+    var i: i64 = 0;
+    while i < total {
+        let multi: Array<i64> = multi_of(i, target);
+        let src: i64 = map_index(multi, shape);
+        push(out, data[src]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn unbroadcast(g: Array<f64>, gshape: Array<i64>, target: Array<i64>) -> Array<f64> {
+    var out: Array<f64> = zeros_arr(numel(target));
+    let total: i64 = numel(gshape);
+    var i: i64 = 0;
+    while i < total {
+        let multi: Array<i64> = multi_of(i, gshape);
+        let dst: i64 = map_index(multi, target);
+        out[dst] = out[dst] + g[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn new_node(data: Array<f64>, shape: Array<i64>, op: i64, a: i64, b: i64, aux: f64, req: bool) -> i64 {
+    let node: TNode = TNode { data: data, shape: shape, grad: zeros_arr(len(data)), op: op, a: a, b: b, aux: aux, req: req, shape2: [] };
+    push(TAPE, node);
+    return len(TAPE) - 1;
+}
+
+fn t_from(data: Array<f64>, shape: Array<i64>, req: bool) -> i64 {
+    if len(data) != numel(shape) {
+        t_fail("data length does not match shape");
+    }
+    return new_node(data, shape, 0, 0 - 1, 0 - 1, 0.0, req);
+}
+
+fn t_zeros(shape: Array<i64>, req: bool) -> i64 {
+    return t_from(zeros_arr(numel(shape)), shape, req);
+}
+
+fn t_full(shape: Array<i64>, v: f64, req: bool) -> i64 {
+    return t_from(full_arr(numel(shape), v), shape, req);
+}
+
+fn tparam(data: Array<f64>, shape: Array<i64>) -> i64 {
+    return t_from(data, shape, true);
+}
+
+fn tape_reset() {
+    truncate(TAPE, 0);
+}
+
+fn tdata_flat(t: i64) -> Array<f64> {
+    return TAPE[t].data;
+}
+
+fn tgrad(t: i64) -> Array<f64> {
+    return TAPE[t].grad;
+}
+
+fn titem(t: i64) -> f64 {
+    return TAPE[t].data[0];
+}
+
+fn tset_data(t: i64, data: Array<f64>) {
+    if len(data) != len(TAPE[t].data) {
+        t_fail("tset_data: size mismatch");
+    }
+    TAPE[t].data = data;
+}
+
+fn tzero_grad() {
+    var i: i64 = 0;
+    while i < len(TAPE) {
+        TAPE[i].grad = zeros_arr(len(TAPE[i].data));
+        i = i + 1;
+    }
+}
+
+// ---- language surface (the tensor builtins, as real Cordon functions) ----
+
+fn tensor(data: Array<Array<f64>>) -> i64 {
+    let rows: i64 = len(data);
+    var cols: i64 = 0;
+    if rows > 0 {
+        cols = len(data[0]);
+    }
+    var flat: Array<f64> = [];
+    var i: i64 = 0;
+    while i < rows {
+        if len(data[i]) != cols {
+            t_fail("tensor: ragged nested array");
+        }
+        var j: i64 = 0;
+        while j < cols {
+            push(flat, data[i][j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var shape: Array<i64> = [];
+    push(shape, rows);
+    push(shape, cols);
+    return t_from(flat, shape, false);
+}
+
+fn shape(t: i64) -> Array<i64> {
+    return TAPE[t].shape;
+}
+
+fn tdata(t: i64) -> Array<Array<f64>> {
+    let s: Array<i64> = TAPE[t].shape;
+    let d: Array<f64> = TAPE[t].data;
+    var out: Array<Array<f64>> = [];
+    if len(s) == 1 {
+        push(out, d);
+        return out;
+    }
+    if len(s) == 2 {
+        var i: i64 = 0;
+        while i < s[0] {
+            var row: Array<f64> = [];
+            var j: i64 = 0;
+            while j < s[1] {
+                push(row, d[i * s[1] + j]);
+                j = j + 1;
+            }
+            push(out, row);
+            i = i + 1;
+        }
+        return out;
+    }
+    if len(s) == 0 {
+        var single: Array<f64> = [];
+        push(single, d[0]);
+        push(out, single);
+        return out;
+    }
+    t_fail("tdata: only ranks 0-2 are supported");
+    return out;
+}
+
+// ---- forward operations ----
+
+fn binop(a: i64, b: i64, op: i64) -> i64 {
+    let sa: Array<i64> = TAPE[a].shape;
+    let sb: Array<i64> = TAPE[b].shape;
+    let out_shape: Array<i64> = broadcast_shapes(sa, sb);
+    let da: Array<f64> = broadcast_to(TAPE[a].data, sa, out_shape);
+    let db: Array<f64> = broadcast_to(TAPE[b].data, sb, out_shape);
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(da) {
+        if op == 1 {
+            push(out, da[i] + db[i]);
+        }
+        if op == 2 {
+            push(out, da[i] - db[i]);
+        }
+        if op == 3 {
+            push(out, da[i] * db[i]);
+        }
+        if op == 4 {
+            push(out, da[i] / db[i]);
+        }
+        i = i + 1;
+    }
+    let req: bool = TAPE[a].req || TAPE[b].req;
+    return new_node(out, out_shape, op, a, b, 0.0, req);
+}
+
+fn tadd(a: i64, b: i64) -> i64 {
+    return binop(a, b, 1);
+}
+
+fn tsub(a: i64, b: i64) -> i64 {
+    return binop(a, b, 2);
+}
+
+fn tmul(a: i64, b: i64) -> i64 {
+    return binop(a, b, 3);
+}
+
+fn tdiv(a: i64, b: i64) -> i64 {
+    return binop(a, b, 4);
+}
+
+fn unop(a: i64, op: i64, aux: f64) -> i64 {
+    let d: Array<f64> = TAPE[a].data;
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(d) {
+        if op == 16 {
+            push(out, 0.0 - d[i]);
+        }
+        if op == 6 {
+            if d[i] > 0.0 {
+                push(out, d[i]);
+            } else {
+                push(out, 0.0);
+            }
+        }
+        if op == 7 {
+            let e2: f64 = exp2(d[i] * 2.0);
+            push(out, (e2 - 1.0) / (e2 + 1.0));
+        }
+        if op == 8 {
+            push(out, 1.0 / (1.0 + exp2(0.0 - d[i])));
+        }
+        if op == 9 {
+            push(out, exp2(d[i]));
+        }
+        if op == 10 {
+            push(out, ln(d[i]));
+        }
+        if op == 11 {
+            push(out, pow(d[i], aux));
+        }
+        i = i + 1;
+    }
+    return new_node(out, TAPE[a].shape, op, a, 0 - 1, aux, TAPE[a].req);
+}
+
+// exp via the Cordon ln/pow builtins is not available; use pow(e, x).
+fn exp2(x: f64) -> f64 {
+    return pow(2.718281828459045, x);
+}
+
+fn tneg(a: i64) -> i64 {
+    return unop(a, 16, 0.0);
+}
+
+fn relu(a: i64) -> i64 {
+    return unop(a, 6, 0.0);
+}
+
+fn ttanh(a: i64) -> i64 {
+    return unop(a, 7, 0.0);
+}
+
+fn tsigmoid(a: i64) -> i64 {
+    return unop(a, 8, 0.0);
+}
+
+fn texp(a: i64) -> i64 {
+    return unop(a, 9, 0.0);
+}
+
+fn tlog(a: i64) -> i64 {
+    return unop(a, 10, 0.0);
+}
+
+fn tpow(a: i64, e: f64) -> i64 {
+    return unop(a, 11, e);
+}
+
+fn matmul_arr(x: Array<f64>, xs: Array<i64>, y: Array<f64>, ys: Array<i64>) -> Array<f64> {
+    if len(xs) != 2 || len(ys) != 2 {
+        t_fail("matmul: 2-D only");
+    }
+    if xs[1] != ys[0] {
+        t_fail("matmul: inner dimensions do not match");
+    }
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < xs[0] {
+        var j: i64 = 0;
+        while j < ys[1] {
+            var acc: f64 = 0.0;
+            var k: i64 = 0;
+            while k < xs[1] {
+                acc = acc + x[i * xs[1] + k] * y[k * ys[1] + j];
+                k = k + 1;
+            }
+            push(out, acc);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn transpose_arr(data: Array<f64>, s: Array<i64>) -> Array<f64> {
+    var out: Array<f64> = [];
+    var j: i64 = 0;
+    while j < s[1] {
+        var i: i64 = 0;
+        while i < s[0] {
+            push(out, data[i * s[1] + j]);
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn matmul(a: i64, b: i64) -> i64 {
+    let sa: Array<i64> = TAPE[a].shape;
+    let sb: Array<i64> = TAPE[b].shape;
+    let out: Array<f64> = matmul_arr(TAPE[a].data, sa, TAPE[b].data, sb);
+    var out_shape: Array<i64> = [];
+    push(out_shape, sa[0]);
+    push(out_shape, sb[1]);
+    let req: bool = TAPE[a].req || TAPE[b].req;
+    return new_node(out, out_shape, 5, a, b, 0.0, req);
+}
+
+fn tsum(a: i64) -> i64 {
+    let d: Array<f64> = TAPE[a].data;
+    var acc: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(d) {
+        acc = acc + d[i];
+        i = i + 1;
+    }
+    var out: Array<f64> = [];
+    push(out, acc);
+    var s: Array<i64> = [];
+    push(s, 1);
+    return new_node(out, s, 12, a, 0 - 1, 0.0, TAPE[a].req);
+}
+
+fn tmean(a: i64) -> i64 {
+    let d: Array<f64> = TAPE[a].data;
+    var acc: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(d) {
+        acc = acc + d[i];
+        i = i + 1;
+    }
+    var out: Array<f64> = [];
+    push(out, acc / (len(d) * 1.0));
+    var s: Array<i64> = [];
+    push(s, 1);
+    return new_node(out, s, 13, a, 0 - 1, 0.0, TAPE[a].req);
+}
+
+fn ttranspose(a: i64) -> i64 {
+    let s: Array<i64> = TAPE[a].shape;
+    if len(s) != 2 {
+        t_fail("transpose: 2-D only");
+    }
+    let out: Array<f64> = transpose_arr(TAPE[a].data, s);
+    var out_shape: Array<i64> = [];
+    push(out_shape, s[1]);
+    push(out_shape, s[0]);
+    return new_node(out, out_shape, 14, a, 0 - 1, 0.0, TAPE[a].req);
+}
+
+fn treshape(a: i64, new_shape: Array<i64>) -> i64 {
+    if numel(new_shape) != len(TAPE[a].data) {
+        t_fail("reshape: element count changes");
+    }
+    let t: i64 = new_node(TAPE[a].data, new_shape, 15, a, 0 - 1, 0.0, TAPE[a].req);
+    TAPE[t].shape2 = TAPE[a].shape;
+    return t;
+}
+
+// ---- backward ----
+
+fn acc_grad(t: i64, delta: Array<f64>) {
+    var g: Array<f64> = TAPE[t].grad;
+    var i: i64 = 0;
+    while i < len(g) {
+        g[i] = g[i] + delta[i];
+        i = i + 1;
+    }
+    TAPE[t].grad = g;
+}
+
+fn topo_visit(t: i64, var visited: Array<bool>, var order: Array<i64>) {
+    if visited[t] {
+        return;
+    }
+    visited[t] = true;
+    if TAPE[t].a >= 0 {
+        topo_visit(TAPE[t].a, visited, order);
+    }
+    if TAPE[t].b >= 0 {
+        topo_visit(TAPE[t].b, visited, order);
+    }
+    push(order, t);
+}
+
+fn neg_arr(x: Array<f64>) -> Array<f64> {
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(x) {
+        push(out, 0.0 - x[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tbackward(loss: i64) {
+    var visited: Array<bool> = [];
+    var i: i64 = 0;
+    while i < len(TAPE) {
+        push(visited, false);
+        i = i + 1;
+    }
+    var order: Array<i64> = [];
+    topo_visit(loss, visited, order);
+    TAPE[loss].grad = full_arr(len(TAPE[loss].data), 1.0);
+    var oi: i64 = len(order) - 1;
+    while oi >= 0 {
+        let t: i64 = order[oi];
+        let op: i64 = TAPE[t].op;
+        let g: Array<f64> = TAPE[t].grad;
+        let a: i64 = TAPE[t].a;
+        let b: i64 = TAPE[t].b;
+        if op == 1 && a >= 0 {
+            acc_grad(a, unbroadcast(g, TAPE[t].shape, TAPE[a].shape));
+            acc_grad(b, unbroadcast(g, TAPE[t].shape, TAPE[b].shape));
+        }
+        if op == 2 && a >= 0 {
+            acc_grad(a, unbroadcast(g, TAPE[t].shape, TAPE[a].shape));
+            acc_grad(b, unbroadcast(neg_arr(g), TAPE[t].shape, TAPE[b].shape));
+        }
+        if op == 3 && a >= 0 {
+            let da_bc: Array<f64> = broadcast_to(TAPE[a].data, TAPE[a].shape, TAPE[t].shape);
+            let db_bc: Array<f64> = broadcast_to(TAPE[b].data, TAPE[b].shape, TAPE[t].shape);
+            var ga: Array<f64> = [];
+            var gb: Array<f64> = [];
+            var k: i64 = 0;
+            while k < len(g) {
+                push(ga, g[k] * db_bc[k]);
+                push(gb, g[k] * da_bc[k]);
+                k = k + 1;
+            }
+            acc_grad(a, unbroadcast(ga, TAPE[t].shape, TAPE[a].shape));
+            acc_grad(b, unbroadcast(gb, TAPE[t].shape, TAPE[b].shape));
+        }
+        if op == 4 && a >= 0 {
+            let da_bc2: Array<f64> = broadcast_to(TAPE[a].data, TAPE[a].shape, TAPE[t].shape);
+            let db_bc2: Array<f64> = broadcast_to(TAPE[b].data, TAPE[b].shape, TAPE[t].shape);
+            var ga2: Array<f64> = [];
+            var gb2: Array<f64> = [];
+            var k2: i64 = 0;
+            while k2 < len(g) {
+                push(ga2, g[k2] / db_bc2[k2]);
+                push(gb2, 0.0 - g[k2] * da_bc2[k2] / (db_bc2[k2] * db_bc2[k2]));
+                k2 = k2 + 1;
+            }
+            acc_grad(a, unbroadcast(ga2, TAPE[t].shape, TAPE[a].shape));
+            acc_grad(b, unbroadcast(gb2, TAPE[t].shape, TAPE[b].shape));
+        }
+        if op == 16 && a >= 0 {
+            acc_grad(a, neg_arr(g));
+        }
+        if op == 5 && a >= 0 {
+            let ga3: Array<f64> = matmul_arr(g, TAPE[t].shape, transpose_arr(TAPE[b].data, TAPE[b].shape), swapped_shape(TAPE[b].shape));
+            let gb3: Array<f64> = matmul_arr(transpose_arr(TAPE[a].data, TAPE[a].shape), swapped_shape(TAPE[a].shape), g, TAPE[t].shape);
+            acc_grad(a, ga3);
+            acc_grad(b, gb3);
+        }
+        if op == 6 && a >= 0 {
+            var ga4: Array<f64> = [];
+            var k4: i64 = 0;
+            while k4 < len(g) {
+                if TAPE[a].data[k4] > 0.0 {
+                    push(ga4, g[k4]);
+                } else {
+                    push(ga4, 0.0);
+                }
+                k4 = k4 + 1;
+            }
+            acc_grad(a, ga4);
+        }
+        if op == 7 && a >= 0 {
+            var ga5: Array<f64> = [];
+            var k5: i64 = 0;
+            while k5 < len(g) {
+                let o: f64 = TAPE[t].data[k5];
+                push(ga5, g[k5] * (1.0 - o * o));
+                k5 = k5 + 1;
+            }
+            acc_grad(a, ga5);
+        }
+        if op == 8 && a >= 0 {
+            var ga6: Array<f64> = [];
+            var k6: i64 = 0;
+            while k6 < len(g) {
+                let o2: f64 = TAPE[t].data[k6];
+                push(ga6, g[k6] * o2 * (1.0 - o2));
+                k6 = k6 + 1;
+            }
+            acc_grad(a, ga6);
+        }
+        if op == 9 && a >= 0 {
+            var ga7: Array<f64> = [];
+            var k7: i64 = 0;
+            while k7 < len(g) {
+                push(ga7, g[k7] * TAPE[t].data[k7]);
+                k7 = k7 + 1;
+            }
+            acc_grad(a, ga7);
+        }
+        if op == 10 && a >= 0 {
+            var ga8: Array<f64> = [];
+            var k8: i64 = 0;
+            while k8 < len(g) {
+                push(ga8, g[k8] / TAPE[a].data[k8]);
+                k8 = k8 + 1;
+            }
+            acc_grad(a, ga8);
+        }
+        if op == 11 && a >= 0 {
+            var ga9: Array<f64> = [];
+            var k9: i64 = 0;
+            while k9 < len(g) {
+                push(ga9, g[k9] * TAPE[t].aux * pow(TAPE[a].data[k9], TAPE[t].aux - 1.0));
+                k9 = k9 + 1;
+            }
+            acc_grad(a, ga9);
+        }
+        if op == 12 && a >= 0 {
+            acc_grad(a, full_arr(len(TAPE[a].data), g[0]));
+        }
+        if op == 13 && a >= 0 {
+            acc_grad(a, full_arr(len(TAPE[a].data), g[0] / (len(TAPE[a].data) * 1.0)));
+        }
+        if op == 14 && a >= 0 {
+            acc_grad(a, transpose_arr(g, TAPE[t].shape));
+        }
+        if op == 15 && a >= 0 {
+            acc_grad(a, g);
+        }
+        oi = oi - 1;
+    }
+}
+
+fn swapped_shape(s: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    push(out, s[1]);
+    push(out, s[0]);
+    return out;
+}
+
+// ---- deterministic RNG (seeded; same sequence on every run) ----
+
+fn tseed(seed: i64) {
+    RNG_STATE = seed;
+    RNG_HAS = 0;
+}
+
+fn rand_uniform() -> f64 {
+    RNG_STATE = (RNG_STATE * 1103515245 + 12345) % 2147483648;
+    if RNG_STATE < 0 {
+        RNG_STATE = RNG_STATE + 2147483648;
+    }
+    return RNG_STATE * 1.0 / 2147483648.0;
+}
+
+fn randn() -> f64 {
+    if RNG_HAS == 1 {
+        RNG_HAS = 0;
+        return RNG_SPARE;
+    }
+    var u1: f64 = rand_uniform();
+    if u1 < 0.000000000001 {
+        u1 = 0.000000000001;
+    }
+    let u2: f64 = rand_uniform();
+    let r: f64 = sqrt(0.0 - 2.0 * ln(u1));
+    let theta: f64 = 2.0 * 3.141592653589793 * u2;
+    RNG_SPARE = r * sin(theta);
+    RNG_HAS = 1;
+    return r * cos(theta);
+}
+
+fn trandn(shape: Array<i64>, scale: f64, req: bool) -> i64 {
+    var data: Array<f64> = [];
+    var i: i64 = 0;
+    while i < numel(shape) {
+        push(data, randn() * scale);
+        i = i + 1;
+    }
+    return t_from(data, shape, req);
+}
+
+// ---- optimizers ----
+
+struct SGD {
+    params: Array<i64>;
+    lr: f64;
+    momentum: f64;
+    wd: f64;
+    vel: Array<Array<f64>>;
+}
+
+fn sgd_new(params: Array<i64>, lr: f64, momentum: f64, wd: f64) -> SGD {
+    var vel: Array<Array<f64>> = [];
+    var i: i64 = 0;
+    while i < len(params) {
+        push(vel, zeros_arr(len(TAPE[params[i]].data)));
+        i = i + 1;
+    }
+    let o: SGD = SGD { params: params, lr: lr, momentum: momentum, wd: wd, vel: vel };
+    return o;
+}
+
+fn sgd_step(var o: SGD) {
+    var i: i64 = 0;
+    while i < len(o.params) {
+        let t: i64 = o.params[i];
+        let data: Array<f64> = TAPE[t].data;
+        let grad: Array<f64> = TAPE[t].grad;
+        var v: Array<f64> = o.vel[i];
+        var nd: Array<f64> = [];
+        var k: i64 = 0;
+        while k < len(data) {
+            let g: f64 = grad[k] + o.wd * data[k];
+            var nv: f64 = g;
+            if o.momentum != 0.0 {
+                nv = o.momentum * v[k] + g;
+            }
+            v[k] = nv;
+            push(nd, data[k] - o.lr * nv);
+            k = k + 1;
+        }
+        o.vel[i] = v;
+        tset_data(t, nd);
+        i = i + 1;
+    }
+}
+
+struct AdamW {
+    params: Array<i64>;
+    lr: f64;
+    wd: f64;
+    steps: i64;
+    m: Array<Array<f64>>;
+    v: Array<Array<f64>>;
+}
+
+fn adamw_new(params: Array<i64>, lr: f64, wd: f64) -> AdamW {
+    var m: Array<Array<f64>> = [];
+    var v: Array<Array<f64>> = [];
+    var i: i64 = 0;
+    while i < len(params) {
+        push(m, zeros_arr(len(TAPE[params[i]].data)));
+        push(v, zeros_arr(len(TAPE[params[i]].data)));
+        i = i + 1;
+    }
+    let o: AdamW = AdamW { params: params, lr: lr, wd: wd, steps: 0, m: m, v: v };
+    return o;
+}
+
+fn adamw_step(var o: AdamW) {
+    o.steps = o.steps + 1;
+    let bc1: f64 = 1.0 - pow(0.9, o.steps * 1.0);
+    let bc2: f64 = 1.0 - pow(0.999, o.steps * 1.0);
+    var i: i64 = 0;
+    while i < len(o.params) {
+        let t: i64 = o.params[i];
+        let data: Array<f64> = TAPE[t].data;
+        let grad: Array<f64> = TAPE[t].grad;
+        var mm: Array<f64> = o.m[i];
+        var vv: Array<f64> = o.v[i];
+        var nd: Array<f64> = [];
+        var k: i64 = 0;
+        while k < len(data) {
+            let g: f64 = grad[k] + o.wd * data[k];
+            mm[k] = 0.9 * mm[k] + 0.1 * g;
+            vv[k] = 0.999 * vv[k] + 0.001 * g * g;
+            let mhat: f64 = mm[k] / bc1;
+            let vhat: f64 = vv[k] / bc2;
+            push(nd, data[k] - o.lr * mhat / (sqrt(vhat) + 0.00000001));
+            k = k + 1;
+        }
+        o.m[i] = mm;
+        o.v[i] = vv;
+        tset_data(t, nd);
+        i = i + 1;
+    }
+}
