@@ -861,7 +861,7 @@ struct Env {
 
 fn is_builtin(n: string) -> bool {
     return n == "print" || n == "len" || n == "abs" || n == "sqrt"
-        || n == "pow" || n == "cos" || n == "sin" || n == "ln"
+        || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "now_ms" || n == "ftrunc"
         || n == "tensor" || n == "matmul" || n == "relu" || n == "tsum"
         || n == "tmean" || n == "shape" || n == "tdata" || n == "titem" || n == "read_file"
         || n == "write_file" || n == "args" || n == "exit" || n == "system"
@@ -1268,6 +1268,12 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "pow" || callee.text == "cos" || callee.text == "sin" || callee.text == "ln" {
                     return "f64";
                 }
+                if callee.text == "now_ms" {
+                    return "i64";
+                }
+                if callee.text == "ftrunc" {
+                    return "i64";
+                }
                 return "";
             }
             if !in_ai {
@@ -1367,6 +1373,7 @@ fn prelude_lines() -> Array<string> {
     push(lines, "}");
     push(lines, "static long long cordon_abs(long long v) { return llabs(v); }");
     push(lines, "static double cordon_abs(double v) { return fabs(v); }");
+    push(lines, "static long long cordon_now_ms() { return (long long)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count(); }");
     return lines;
 }
 
@@ -1563,7 +1570,7 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "args" {
                 return "Array<string>";
             }
-            if n == "to_i64" || n == "ord_at" || n == "system" {
+            if n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc" {
                 return "i64";
             }
             if n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" {
@@ -1789,6 +1796,12 @@ fn gen_call(cg: Cg, e: Node) -> string {
     }
     if n == "ln" {
         return "std::log((double)(" + args[0] + "))";
+    }
+    if n == "now_ms" {
+        return "cordon_now_ms()";
+    }
+    if n == "ftrunc" {
+        return "((long long)(" + args[0] + "))";
     }
     if n == "abs" {
         return "cordon_abs(" + args[0] + ")";
@@ -2139,7 +2152,17 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 0.4.0 (self-hosted - written in Cordon; Phase C tensor runtime in Cordon)");
+        print("cordon 1.0.0 (self-hosted - written in Cordon; Phases A-F complete)");
+        return;
+    }
+    if cmd == "train" {
+        if len(a) < 2 {
+            eprint("usage: cordon train <file.cor> --data <corpus.txt> [--steps N] [--out ckpt.cmodel] [--resume ckpt.cmodel] [--gen N] [--prompt text] [--seed N]");
+            exit(2);
+        }
+        let tprog: Node = load_program(a[1]);
+        check_program(tprog);
+        lm_run_train(tprog, a);
         return;
     }
     if len(a) < 2 {
@@ -2181,4 +2204,175 @@ fn main() {
     }
     eprint("unknown command: " + cmd);
     exit(2);
+}
+// ---------------- train command (driven by the compiler CLI) ----------------
+
+fn decl_prop(decl: Node, name: string) -> string {
+    var i: i64 = 0;
+    while i < len(decl.children) {
+        if decl.children[i].kind == 5 && decl.children[i].text == name {
+            return decl.children[i].children[0].text;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn decl_prop_i(decl: Node, name: string, fallback: i64) -> i64 {
+    let v: string = decl_prop(decl, name);
+    if v == "" {
+        return fallback;
+    }
+    return to_i64(v);
+}
+
+fn decl_prop_f(decl: Node, name: string, fallback: f64) -> f64 {
+    let v: string = decl_prop(decl, name);
+    if v == "" {
+        return fallback;
+    }
+    return to_f64(v);
+}
+
+fn lm_run_train(prog: Node, a: Array<string>) {
+    var model_decl: Node = prog;
+    var train_decl: Node = prog;
+    var have_model: bool = false;
+    var have_train: bool = false;
+    var di: i64 = 0;
+    while di < len(prog.children) {
+        if prog.children[di].kind == 4 && prog.children[di].text == "model" {
+            model_decl = prog.children[di];
+            have_model = true;
+        }
+        if prog.children[di].kind == 4 && prog.children[di].text == "train" {
+            train_decl = prog.children[di];
+            have_train = true;
+        }
+        di = di + 1;
+    }
+    if !have_model || !have_train {
+        eprint("train: the file must contain a model declaration and a train declaration");
+        exit(1);
+    }
+    let data_path: string = flag_val(a, "--data");
+    if data_path == "" {
+        eprint("train: --data <corpus.txt> is required");
+        exit(1);
+    }
+    let corpus: string = read_file(data_path);
+    var steps: i64 = decl_prop_i(train_decl, "steps", 200);
+    let steps_flag: string = flag_val(a, "--steps");
+    if steps_flag != "" {
+        steps = to_i64(steps_flag);
+    }
+    let lr: f64 = decl_prop_f(train_decl, "lr", 0.003);
+    let seq: i64 = decl_prop_i(train_decl, "seq", 16);
+    let layers: i64 = decl_prop_i(model_decl, "layers", 2);
+    let width: i64 = decl_prop_i(model_decl, "width", 32);
+    let heads: i64 = decl_prop_i(model_decl, "heads", 2);
+    let vocab_target: i64 = decl_prop_i(model_decl, "vocab", 288);
+    var merges_wanted: i64 = vocab_target - 256;
+    if merges_wanted < 0 {
+        merges_wanted = 0;
+    }
+    if merges_wanted > 64 {
+        merges_wanted = 64;
+    }
+    let out_path: string = flag_val(a, "--out");
+    var out: string = "build/lm.cmodel";
+    if out_path != "" {
+        out = out_path;
+    }
+    let resume_path: string = flag_val(a, "--resume");
+    let seed_flag: string = flag_val(a, "--seed");
+    var seed: i64 = 42;
+    if seed_flag != "" {
+        seed = to_i64(seed_flag);
+    }
+    let t0: i64 = now_ms();
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
+    var start_step: i64 = 0;
+    var opt: AdamW = adamw_new(lm.params, lr, 0.0);
+    var ids: Array<i64> = [];
+    if resume_path != "" {
+        let loaded: LMLoad = lm_load(resume_path);
+        lm = loaded.lm;
+        start_step = loaded.step;
+        ids = tok_encode(lm.tok, corpus);
+        opt = adamw_new(lm.params, lr, 0.0);
+        if len(loaded.m) == len(lm.params) {
+            opt.m = loaded.m;
+            opt.v = loaded.v;
+            opt.steps = start_step;
+        }
+        print("resumed " + resume_path + " at step " + str_i64(start_step) + " (vocab " + str_i64(lm.vocab) + ", width " + str_i64(lm.width) + ", layers " + str_i64(lm.layers) + ")");
+    } else {
+        tseed(seed);
+        let tok: Tok = tok_train(corpus, merges_wanted);
+        ids = tok_encode(tok, corpus);
+        if tok_decode(tok, ids) != corpus {
+            eprint("train: tokenizer roundtrip FAILED");
+            exit(1);
+        }
+        lm = lm_init(tok_vocab(tok), layers, width, heads, seq, tok);
+        opt = adamw_new(lm.params, lr, 0.0);
+        print("tokenizer: vocab " + str_i64(lm.vocab) + " (" + str_i64(len(tok.ma)) + " BPE merges), corpus " + str_i64(len(corpus)) + " bytes -> " + str_i64(len(ids)) + " tokens, roundtrip OK");
+    }
+    print("model: layers " + str_i64(lm.layers) + ", width " + str_i64(lm.width) + ", heads " + str_i64(lm.heads) + ", seq " + str_i64(lm.seq) + ", params " + str_i64(len(lm.params)) + " tensors");
+    let batch: i64 = 4;
+    let span: i64 = len(ids) - lm.seq - 1;
+    var heldout: f64 = lm_eval_windows(lm, ids, 8);
+    print("step " + str_i64(start_step) + " heldout " + str_f64(heldout));
+    var step: i64 = 0;
+    while step < steps {
+        let mark: i64 = tape_mark();
+        var total: i64 = tconst(0.0);
+        var b: i64 = 0;
+        while b < batch {
+            var start: i64 = 0;
+            if span > 0 {
+                start = ftrunc(rand_uniform() * (span * 1.0));
+                if start % 9 == 0 {
+                    start = start + 1;
+                }
+            }
+            var window: Array<i64> = [];
+            var w: i64 = 0;
+            while w < lm.seq + 1 {
+                push(window, ids[start + w]);
+                w = w + 1;
+            }
+            total = tadd(total, lm_loss(lm, window));
+            b = b + 1;
+        }
+        let loss: i64 = tmul(total, tconst(1.0 / (batch * 1.0)));
+        let loss_val: f64 = titem(loss);
+        tbackward(loss);
+        adamw_step(opt);
+        var pi: i64 = 0;
+        while pi < len(lm.params) {
+            TAPE[lm.params[pi]].grad = zeros_arr(len(TAPE[lm.params[pi]].data));
+            pi = pi + 1;
+        }
+        tape_rewind(mark);
+        step = step + 1;
+        if step % 50 == 0 || step == steps {
+            heldout = lm_eval_windows(lm, ids, 8);
+            print("step " + str_i64(start_step + step) + " train " + str_f64(loss_val) + " heldout " + str_f64(heldout));
+        }
+    }
+    lm_save(lm, out, start_step + steps, opt);
+    print("saved " + out + " (step " + str_i64(start_step + steps) + ", " + str_i64(now_ms() - t0) + " ms)");
+    let gen_flag: string = flag_val(a, "--gen");
+    if gen_flag != "" {
+        var prompt: string = flag_val(a, "--prompt");
+        if prompt == "" {
+            prompt = substring(corpus, 0, 24);
+        }
+        let pids: Array<i64> = tok_encode(lm.tok, prompt);
+        let gen: Array<i64> = lm_generate(lm, pids, to_i64(gen_flag), 0.8);
+        print("GENERATED: " + tok_decode(lm.tok, gen));
+    }
+    print("TRAIN DONE step=" + str_i64(start_step + steps) + " heldout=" + str_f64(heldout));
 }

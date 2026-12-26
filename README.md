@@ -27,13 +27,13 @@ pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`)
 
 ```sh
 sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
-./build/cordon version    # cordon 0.4.0 (self-hosted - written in Cordon)
+./build/cordon version    # cordon 1.0.0 (self-hosted - written in Cordon)
 ./build/cordon check examples/tiny_lm.cor
 ./build/cordon run examples/hello.cor
 ./build/cordon run examples/numeric_kernel.cor
 ./build/cordon run runtime/tensor.cor examples/tensor_kernel.cor
 ./build/cordon run runtime/tensor.cor tests/tensor_proofs.cor
-sh tests/run_tests.sh     # the full conformance suite (17 tests)
+sh tests/run_tests.sh     # the full conformance suite (25 tests)
 ```
 
 Requires only a C++20 compiler (g++ or clang++).
@@ -45,14 +45,26 @@ Requires only a C++20 compiler (g++ or clang++).
 - **Phase B (minimal compiler)** — ✅ and **self-hosted**: the compiler
   is written in Cordon, compiles `.cor` to native binaries, and compiles
   itself (fixpoint byte-identical). Hello world and the deterministic
-  numeric kernel run natively; AI declarations are checked, with
-  training execution honestly refused as Phase D.
+  numeric kernel run natively; AI declarations are checked, and since
+  Phase D they execute through the dedicated `cordon train` command
+  (`cordon build` still refuses them — building is not training).
 - **Phase C (differentiable tensors)** — ✅ **in Cordon**:
   `runtime/tensor.cor` (autograd tape, broadcasting, matmul, SGD +
   AdamW), with its acceptance proofs re-run in Cordon — gradient checks
   vs finite differences, both regressions, XOR.
-- **Next** — Phase D: tokenizer, tiny transformer, and the `train`
-  declaration wired to a real training loop with checkpoints.
+- **Phase D (tiny LLM)** — ✅ **in Cordon**: `runtime/lm.cor` (BPE
+  tokenizer, decoder-only transformer), `cordon train` wiring the
+  `model`/`train` declarations to a real loop, `.cmodel` checkpoints
+  with bit-identical resume, held-out loss 6.44 → 2.73.
+- **Phase E (optimisation)** — ✅ fused kernel bit-equal to unfused at
+  1/3 the tape nodes, int8 quantisation inside its error bound, per-op
+  profiler. (No accelerator backend yet — not claimed.)
+- **Phase F (governed improvement)** — ✅ `tools/govern.cor`:
+  promotion blocked without a named human approver, regressions
+  blocked even with one, rollback built in. The engine cannot approve
+  its own release.
+- **Toolchain 1.0.0** — all six phases carry acceptance evidence;
+  conformance suite 25/25 from a clean build.
 
 Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md) ·
@@ -62,10 +74,11 @@ Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 ## Layout
 
 ```text
-compiler/   cordon.cor — the compiler, written in Cordon
-runtime/    tensor.cor — the Phase C tensor runtime, written in Cordon
+compiler/   cordon.cor — the compiler (incl. the train command), in Cordon
+runtime/    tensor.cor (Phase C) · lm.cor (Phase D tokenizer/transformer)
+tools/      govern.cor — the Phase F governance tool, in Cordon
 bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh
-examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor
+examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor · lm_train.cor
 tests/      conformance suite (shell + the Cordon compiler itself)
 docs/       charter, roadmap, bootstrap, language spec, spec map, ADRs, source specs
 ```

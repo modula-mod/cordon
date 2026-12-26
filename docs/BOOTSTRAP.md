@@ -7,7 +7,7 @@
 | Piece | What it is | Language |
 |---|---|---|
 | `bootstrap/seed.cpp` | Minimal transpiler for the Cordon-S subset → C++20. No checker, no AI declarations, clear errors outside the subset. **Frozen** except by ADR. | C++ (the only non-Cordon code in the project) |
-| `compiler/cordon.cor` | The real Cordon compiler: lexer, parser, checker, C++ code generator, CLI. | **Cordon** |
+| `compiler/cordon.cor` + `runtime/tensor.cor` + `runtime/lm.cor` | The real Cordon compiler (lexer, parser, checker, C++ code generator, CLI incl. `train`), merged with the tensor and LM runtimes into one program. | **Cordon** |
 | stage1 / stage2 / stage3 | Successive builds of the compiler (see fixpoint). | native binaries |
 
 ## Build from nothing

@@ -21,6 +21,7 @@ struct TNode {
     op: i64;
     a: i64;
     b: i64;
+    c: i64;
     aux: f64;
     req: bool;
     shape2: Array<i64>;
@@ -212,10 +213,31 @@ fn unbroadcast(g: Array<f64>, gshape: Array<i64>, target: Array<i64>) -> Array<f
     return out;
 }
 
+global PROFILE_OPS: Array<i64> = [];
+
 fn new_node(data: Array<f64>, shape: Array<i64>, op: i64, a: i64, b: i64, aux: f64, req: bool) -> i64 {
-    let node: TNode = TNode { data: data, shape: shape, grad: zeros_arr(len(data)), op: op, a: a, b: b, aux: aux, req: req, shape2: [] };
+    let node: TNode = TNode { data: data, shape: shape, grad: zeros_arr(len(data)), op: op, a: a, b: b, c: 0 - 1, aux: aux, req: req, shape2: [] };
     push(TAPE, node);
+    if len(PROFILE_OPS) == 0 {
+        var z: i64 = 0;
+        while z < 32 {
+            push(PROFILE_OPS, 0);
+            z = z + 1;
+        }
+    }
+    if op >= 0 && op < 32 {
+        PROFILE_OPS[op] = PROFILE_OPS[op] + 1;
+    }
     return len(TAPE) - 1;
+}
+
+fn trng_state() -> i64 {
+    return RNG_STATE;
+}
+
+fn trng_set(s: i64) {
+    RNG_STATE = s;
+    RNG_HAS = 0;
 }
 
 fn t_from(data: Array<f64>, shape: Array<i64>, req: bool) -> i64 {
@@ -239,6 +261,17 @@ fn tparam(data: Array<f64>, shape: Array<i64>) -> i64 {
 
 fn tape_reset() {
     truncate(TAPE, 0);
+}
+
+// Tape checkpointing: parameters are created first and live below the
+// mark; per-step graph nodes are created above it and can be rewound,
+// keeping training loops at bounded tape size.
+fn tape_mark() -> i64 {
+    return len(TAPE);
+}
+
+fn tape_rewind(mark: i64) {
+    truncate(TAPE, mark);
 }
 
 fn tdata_flat(t: i64) -> Array<f64> {
@@ -570,6 +603,9 @@ fn topo_visit(t: i64, var visited: Array<bool>, var order: Array<i64>) {
     if TAPE[t].b >= 0 {
         topo_visit(TAPE[t].b, visited, order);
     }
+    if TAPE[t].c >= 0 {
+        topo_visit(TAPE[t].c, visited, order);
+    }
     push(order, t);
 }
 
@@ -716,6 +752,88 @@ fn tbackward(loss: i64) {
         }
         if op == 15 && a >= 0 {
             acc_grad(a, g);
+        }
+        if op == 17 && a >= 0 {
+            acc_grad(a, broadcast_to(g, TAPE[t].shape, TAPE[a].shape));
+        }
+        if op == 18 && a >= 0 {
+            var ga10: Array<f64> = zeros_arr(len(TAPE[a].data));
+            let cols10: i64 = TAPE[a].shape[1];
+            var r10: i64 = 0;
+            while r10 < TAPE[a].shape[0] {
+                ga10[r10 * cols10 + TAPE[t].shape2[r10]] = ga10[r10 * cols10 + TAPE[t].shape2[r10]] + g[r10];
+                r10 = r10 + 1;
+            }
+            acc_grad(a, ga10);
+        }
+        if op == 20 && a >= 0 {
+            var ga11: Array<f64> = zeros_arr(len(TAPE[a].data));
+            let start11: i64 = TAPE[t].shape2[0];
+            let width11: i64 = TAPE[t].shape2[1];
+            let full11: i64 = TAPE[a].shape[1];
+            var r11: i64 = 0;
+            while r11 < TAPE[a].shape[0] {
+                var c11: i64 = 0;
+                while c11 < width11 {
+                    ga11[r11 * full11 + start11 + c11] = g[r11 * width11 + c11];
+                    c11 = c11 + 1;
+                }
+                r11 = r11 + 1;
+            }
+            acc_grad(a, ga11);
+        }
+        if op == 22 && a >= 0 {
+            let wa: i64 = TAPE[a].shape[1];
+            let wb: i64 = TAPE[b].shape[1];
+            let rows12: i64 = TAPE[a].shape[0];
+            var ga12: Array<f64> = [];
+            var gb12: Array<f64> = [];
+            var r12: i64 = 0;
+            while r12 < rows12 {
+                var c12: i64 = 0;
+                while c12 < wa {
+                    push(ga12, g[r12 * (wa + wb) + c12]);
+                    c12 = c12 + 1;
+                }
+                var c13: i64 = 0;
+                while c13 < wb {
+                    push(gb12, g[r12 * (wa + wb) + wa + c13]);
+                    c13 = c13 + 1;
+                }
+                r12 = r12 + 1;
+            }
+            acc_grad(a, ga12);
+            acc_grad(b, gb12);
+        }
+        if op == 21 && a >= 0 {
+            let bias: i64 = TAPE[t].c;
+            var gz: Array<f64> = [];
+            var k14: i64 = 0;
+            while k14 < len(g) {
+                if TAPE[t].data[k14] > 0.0 {
+                    push(gz, g[k14]);
+                } else {
+                    push(gz, 0.0);
+                }
+                k14 = k14 + 1;
+            }
+            let gx: Array<f64> = matmul_arr(gz, TAPE[t].shape, transpose_arr(TAPE[b].data, TAPE[b].shape), swapped_shape(TAPE[b].shape));
+            let gw: Array<f64> = matmul_arr(transpose_arr(TAPE[a].data, TAPE[a].shape), swapped_shape(TAPE[a].shape), gz, TAPE[t].shape);
+            var gbias: Array<f64> = zeros_arr(TAPE[t].shape[1]);
+            var r14: i64 = 0;
+            while r14 < TAPE[t].shape[0] {
+                var c14: i64 = 0;
+                while c14 < TAPE[t].shape[1] {
+                    gbias[c14] = gbias[c14] + gz[r14 * TAPE[t].shape[1] + c14];
+                    c14 = c14 + 1;
+                }
+                r14 = r14 + 1;
+            }
+            acc_grad(a, gx);
+            acc_grad(b, gw);
+            if bias >= 0 {
+                acc_grad(bias, gbias);
+            }
         }
         oi = oi - 1;
     }
@@ -865,4 +983,235 @@ fn adamw_step(var o: AdamW) {
         tset_data(t, nd);
         i = i + 1;
     }
+}
+
+// ---- axis / structural ops (Phase D needs), fused op + quantisation (Phase E) ----
+// Op codes: 17 sum_axis1, 18 max_axis1 (argmax in shape2), 20 slice_cols
+// (start/width in shape2), 21 fused_linear_relu (parents a=x, b=w, c=bias),
+// 22 concat_cols.
+
+fn tsum_axis1(a: i64) -> i64 {
+    let s: Array<i64> = TAPE[a].shape;
+    if len(s) != 2 {
+        t_fail("tsum_axis1: 2-D only");
+    }
+    var out: Array<f64> = [];
+    var r: i64 = 0;
+    while r < s[0] {
+        var acc: f64 = 0.0;
+        var c: i64 = 0;
+        while c < s[1] {
+            acc = acc + TAPE[a].data[r * s[1] + c];
+            c = c + 1;
+        }
+        push(out, acc);
+        r = r + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, s[0]);
+    push(os, 1);
+    return new_node(out, os, 17, a, 0 - 1, 0.0, TAPE[a].req);
+}
+
+fn tmax_axis1(a: i64) -> i64 {
+    let s: Array<i64> = TAPE[a].shape;
+    if len(s) != 2 {
+        t_fail("tmax_axis1: 2-D only");
+    }
+    var out: Array<f64> = [];
+    var argmax: Array<i64> = [];
+    var r: i64 = 0;
+    while r < s[0] {
+        var best: f64 = TAPE[a].data[r * s[1]];
+        var bi: i64 = 0;
+        var c: i64 = 1;
+        while c < s[1] {
+            if TAPE[a].data[r * s[1] + c] > best {
+                best = TAPE[a].data[r * s[1] + c];
+                bi = c;
+            }
+            c = c + 1;
+        }
+        push(out, best);
+        push(argmax, bi);
+        r = r + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, s[0]);
+    push(os, 1);
+    let t: i64 = new_node(out, os, 18, a, 0 - 1, 0.0, TAPE[a].req);
+    TAPE[t].shape2 = argmax;
+    return t;
+}
+
+fn tslice_cols(a: i64, start: i64, width: i64) -> i64 {
+    let s: Array<i64> = TAPE[a].shape;
+    if len(s) != 2 {
+        t_fail("tslice_cols: 2-D only");
+    }
+    var out: Array<f64> = [];
+    var r: i64 = 0;
+    while r < s[0] {
+        var c: i64 = 0;
+        while c < width {
+            push(out, TAPE[a].data[r * s[1] + start + c]);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, s[0]);
+    push(os, width);
+    let t: i64 = new_node(out, os, 20, a, 0 - 1, 0.0, TAPE[a].req);
+    var info: Array<i64> = [];
+    push(info, start);
+    push(info, width);
+    TAPE[t].shape2 = info;
+    return t;
+}
+
+fn tconcat_cols(a: i64, b: i64) -> i64 {
+    let sa: Array<i64> = TAPE[a].shape;
+    let sb: Array<i64> = TAPE[b].shape;
+    if len(sa) != 2 || len(sb) != 2 || sa[0] != sb[0] {
+        t_fail("tconcat_cols: row counts must match");
+    }
+    var out: Array<f64> = [];
+    var r: i64 = 0;
+    while r < sa[0] {
+        var c: i64 = 0;
+        while c < sa[1] {
+            push(out, TAPE[a].data[r * sa[1] + c]);
+            c = c + 1;
+        }
+        var c2: i64 = 0;
+        while c2 < sb[1] {
+            push(out, TAPE[b].data[r * sb[1] + c2]);
+            c2 = c2 + 1;
+        }
+        r = r + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, sa[0]);
+    push(os, sa[1] + sb[1]);
+    let req: bool = TAPE[a].req || TAPE[b].req;
+    return new_node(out, os, 22, a, b, 0.0, req);
+}
+
+fn tfused_linear_relu(x: i64, w: i64, bias: i64) -> i64 {
+    let mm: Array<f64> = matmul_arr(TAPE[x].data, TAPE[x].shape, TAPE[w].data, TAPE[w].shape);
+    let cols: i64 = TAPE[w].shape[1];
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(mm) {
+        var v: f64 = mm[i] + TAPE[bias].data[i % cols];
+        if v < 0.0 {
+            v = 0.0;
+        }
+        push(out, v);
+        i = i + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, TAPE[x].shape[0]);
+    push(os, cols);
+    var req: bool = TAPE[x].req || TAPE[w].req;
+    if TAPE[bias].req {
+        req = true;
+    }
+    let t: i64 = new_node(out, os, 21, x, w, 0.0, req);
+    TAPE[t].c = bias;
+    return t;
+}
+
+// ---- int8 quantisation (Phase E): data-level, not a tape op ----
+
+struct Quant {
+    data: Array<f64>;
+    scale: f64;
+    shape: Array<i64>;
+}
+
+fn tround(x: f64) -> f64 {
+    if x >= 0.0 {
+        return ftrunc(x + 0.5) * 1.0;
+    }
+    return ftrunc(x - 0.5) * 1.0;
+}
+
+fn tquant_int8(t: i64) -> Quant {
+    let d: Array<f64> = TAPE[t].data;
+    var maxabs: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(d) {
+        if abs(d[i]) > maxabs {
+            maxabs = abs(d[i]);
+        }
+        i = i + 1;
+    }
+    var scale: f64 = maxabs / 127.0;
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+    var q: Array<f64> = [];
+    i = 0;
+    while i < len(d) {
+        var v: f64 = tround(d[i] / scale);
+        if v > 127.0 {
+            v = 127.0;
+        }
+        if v < 0.0 - 127.0 {
+            v = 0.0 - 127.0;
+        }
+        push(q, v);
+        i = i + 1;
+    }
+    let out: Quant = Quant { data: q, scale: scale, shape: TAPE[t].shape };
+    return out;
+}
+
+fn tdequant(q: Quant) -> i64 {
+    var d: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(q.data) {
+        push(d, q.data[i] * q.scale);
+        i = i + 1;
+    }
+    return t_from(d, q.shape, false);
+}
+
+fn tprofile_report() {
+    var names: Array<string> = [];
+    push(names, "leaf");
+    push(names, "add");
+    push(names, "sub");
+    push(names, "mul");
+    push(names, "div");
+    push(names, "matmul");
+    push(names, "relu");
+    push(names, "tanh");
+    push(names, "sigmoid");
+    push(names, "exp");
+    push(names, "log");
+    push(names, "pow");
+    push(names, "sum");
+    push(names, "mean");
+    push(names, "transpose");
+    push(names, "reshape");
+    push(names, "neg");
+    push(names, "sum_axis1");
+    push(names, "max_axis1");
+    push(names, "?19");
+    push(names, "slice_cols");
+    push(names, "fused_linear_relu");
+    push(names, "concat_cols");
+    var i: i64 = 0;
+    var total: i64 = 0;
+    while i < 23 {
+        if len(PROFILE_OPS) > i && PROFILE_OPS[i] > 0 {
+            print("profile op " + names[i] + ": " + str_i64(PROFILE_OPS[i]) + " node(s)");
+            total = total + PROFILE_OPS[i];
+        }
+        i = i + 1;
+    }
+    print("profile total tape nodes: " + str_i64(total));
 }

@@ -33,6 +33,27 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Implemented and verified — Phases D, E, F in Cordon (2026-12-26) — v1.0
+
+- **Phase D (tiny LLM)** — `runtime/lm.cor`: BPE tokenizer (roundtrip
+  exact), decoder-only transformer, `cordon train` wiring the
+  `model`/`train` declarations to a real loop, `.cmodel` checkpoints
+  with bit-identical resume (proven: 80+resume+80 == uninterrupted 160,
+  same loss to the last digit, same generated text). Held-out loss
+  6.44 → 2.73 over 200 steps on the test corpus.
+- **Phase E (optimisation)** — fused linear+relu kernel bit-equal to
+  the unfused ops at 1/3 the tape nodes; int8 quantisation inside its
+  error bound at 8× less value memory; per-op profiler. No accelerator
+  backend or mixed precision yet — not claimed.
+- **Phase F (governed improvement)** — `tools/govern.cor`: registry +
+  evaluator; promotion blocked without a named human approver,
+  regressions blocked even with one, rollback restores the previous
+  promoted checkpoint. Signed lineage not yet implemented.
+- Toolchain is now **1.0.0**; conformance suite **25/25** from a clean
+  build, self-hosting fixpoint intact. The compiler program is the
+  merge of `compiler/cordon.cor` + `runtime/tensor.cor` +
+  `runtime/lm.cor`.
+
 ## Implemented and verified — Phase C in Cordon (2026-12-26)
 
 - **Tensor runtime written in Cordon** — `runtime/tensor.cor`: tensors
@@ -43,7 +64,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Acceptance re-proven in Cordon** — `tests/tensor_proofs.cor`:
   gradients vs finite differences (max err ~1e-10, three checks),
   AdamW learns y = 3x + 2, SGD learns y = 2x, 2-8-1 tanh MLP learns
-  XOR. Toolchain is now **0.4.0**; conformance suite **17/17**.
+  XOR. (Toolchain was 0.4.0 at this step; suite then 17/17.)
 - Language additions the runtime required: `global` declarations,
   `var` mutable-reference parameters, multi-file programs, `pow`/`cos`/
   `sin`/`ln` builtins.

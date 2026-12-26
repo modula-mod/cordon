@@ -14,10 +14,12 @@ ok "bootstrap build + fixpoint (stage2 == stage3)"
 CORDON=./build/cordon
 
 # positive checks
-for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor examples/tensor_kernel.cor compiler/cordon.cor; do
+for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor examples/tensor_kernel.cor examples/lm_train.cor; do
     "$CORDON" check "$f" > /dev/null || { echo "FAIL - check $f"; exit 1; }
     ok "check $f"
 done
+"$CORDON" check compiler/cordon.cor runtime/tensor.cor runtime/lm.cor > /dev/null || { echo "FAIL - check compiler source (merged)"; exit 1; }
+ok "check compiler source (cordon.cor + tensor.cor + lm.cor)"
 
 # exact example outputs (compiled to native binaries by the Cordon compiler)
 OUT=$("$CORDON" run examples/hello.cor)
@@ -67,6 +69,58 @@ if "$CORDON" build /tmp/cordon-ai.cor -o /tmp/cordon-ai.bin 2> /tmp/cordon-ai.er
 fi
 grep -q "Phase D" /tmp/cordon-ai.err || { echo "FAIL - build refusal did not name Phase D"; cat /tmp/cordon-ai.err; exit 1; }
 ok "build refuses train declarations, naming Phase D"
+
+# Phase D: tiny LM training — held-out loss must measurably decrease
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 120 --out /tmp/cordon-d1.cmodel > /tmp/cordon-d1.log 2>&1 || { echo "FAIL - Phase D training run"; cat /tmp/cordon-d1.log; exit 1; }
+grep -q "roundtrip OK" /tmp/cordon-d1.log || { echo "FAIL - tokenizer roundtrip"; exit 1; }
+H0=$(grep "step 0 heldout" /tmp/cordon-d1.log | awk '{print $4}')
+H1=$(grep "TRAIN DONE" /tmp/cordon-d1.log | sed 's/.*heldout=//')
+awk -v a="$H0" -v b="$H1" 'BEGIN { exit !(b < a - 0.5) }' || { echo "FAIL - heldout did not decrease: $H0 -> $H1"; exit 1; }
+ok "Phase D training: heldout loss $H0 -> $H1"
+
+# Phase D: checkpoint resume must reproduce the uninterrupted run exactly
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 120 --out /tmp/cordon-full.cmodel --gen 40 --prompt "modula is" > /tmp/cordon-full.log 2>&1 || { echo "FAIL - full run"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-half.cmodel > /dev/null 2>&1 || { echo "FAIL - half run"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --resume /tmp/cordon-half.cmodel --out /tmp/cordon-resumed.cmodel --gen 40 --prompt "modula is" > /tmp/cordon-resumed.log 2>&1 || { echo "FAIL - resumed run"; exit 1; }
+F=$(grep -E "TRAIN DONE|GENERATED" /tmp/cordon-full.log)
+R=$(grep -E "TRAIN DONE|GENERATED" /tmp/cordon-resumed.log)
+[ "$F" = "$R" ] || { echo "FAIL - resume diverged:"; echo "full:    $F"; echo "resumed: $R"; exit 1; }
+ok "Phase D checkpoint resume: bit-identical outcome (loss + generation)"
+
+# Phase E: fused kernel exactness, int8 quantisation bound, profiler
+"$CORDON" run runtime/tensor.cor tests/optim_proofs.cor > /tmp/cordon-e.out 2>&1 || { echo "FAIL - Phase E proofs"; cat /tmp/cordon-e.out; exit 1; }
+grep -q "ALL PHASE E PROOFS PASSED" /tmp/cordon-e.out || { echo "FAIL - Phase E proofs incomplete"; cat /tmp/cordon-e.out; exit 1; }
+grep -q "profile total tape nodes" /tmp/cordon-e.out || { echo "FAIL - profiler report missing"; exit 1; }
+ok "Phase E proofs (fused == unfused exactly, int8 quant bound, profiler)"
+
+# Phase F: governed improvement — the engine cannot promote itself
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o /tmp/cordon-govern > /dev/null || { echo "FAIL - govern build"; exit 1; }
+GOV=/tmp/cordon-govern
+REG=/tmp/cordon-registry.txt
+rm -f "$REG"
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-gbase.cmodel > /dev/null 2>&1 || { echo "FAIL - govern base training"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --resume /tmp/cordon-gbase.cmodel --out /tmp/cordon-gcand.cmodel > /dev/null 2>&1 || { echo "FAIL - govern candidate training"; exit 1; }
+"$GOV" propose --registry "$REG" --name base --ckpt /tmp/cordon-gbase.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose base"; exit 1; }
+"$GOV" promote --registry "$REG" --name base --approve-by Andrei > /dev/null || { echo "FAIL - promote base with approval"; exit 1; }
+"$GOV" propose --registry "$REG" --name cand --ckpt /tmp/cordon-gcand.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose cand"; exit 1; }
+if "$GOV" promote --registry "$REG" --name cand 2> /tmp/cordon-gov.err; then
+    echo "FAIL - promotion without human approval was allowed"; exit 1
+fi
+grep -q "PROMOTION BLOCKED" /tmp/cordon-gov.err || { echo "FAIL - block message missing"; cat /tmp/cordon-gov.err; exit 1; }
+grep -q "entry cand .* proposed" "$REG" || { echo "FAIL - blocked promotion changed the registry"; cat "$REG"; exit 1; }
+ok "Phase F: promotion without a human approver is blocked, registry untouched"
+"$GOV" promote --registry "$REG" --name cand --approve-by Andrei > /dev/null || { echo "FAIL - promote cand with approval"; exit 1; }
+grep -q "entry cand .* promoted" "$REG" || { echo "FAIL - cand not promoted"; cat "$REG"; exit 1; }
+ok "Phase F: better candidate promoted with human approval"
+"$GOV" propose --registry "$REG" --name dupe --ckpt /tmp/cordon-gbase.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose dupe"; exit 1; }
+if "$GOV" promote --registry "$REG" --name dupe --approve-by Andrei 2> /tmp/cordon-gov2.err; then
+    echo "FAIL - regression promotion was allowed"; exit 1
+fi
+grep -q "regression gate" /tmp/cordon-gov2.err || { echo "FAIL - regression block message missing"; cat /tmp/cordon-gov2.err; exit 1; }
+ok "Phase F: regression promotion blocked even with approval"
+"$GOV" rollback --registry "$REG" --approve-by Andrei > /dev/null || { echo "FAIL - rollback"; exit 1; }
+grep -q "entry base .* promoted" "$REG" || { echo "FAIL - rollback did not restore base"; cat "$REG"; exit 1; }
+ok "Phase F: rollback restores the previous promoted checkpoint"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

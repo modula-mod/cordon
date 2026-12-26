@@ -76,28 +76,51 @@ autograd, AdamW, memory accounting.
   yet — training loops live in the runtime until Phase D wires the `train`
   declaration to them.
 
-## Phase D — Tiny LLM ⬜
+## Phase D — Tiny LLM ✅ v1.0 (2026-12-26, in Cordon)
 
-First-party tokenizer, transformer blocks, training loop, checkpoints,
-autoregressive generation.
+`runtime/lm.cor`: byte-level BPE tokenizer trained on the corpus
+(64 merges, vocab 320, encode/decode roundtrip exact), a decoder-only
+transformer (pre-norm blocks, multi-head causal attention, MLP) on the
+tensor runtime, and the compiler's `cordon train` command wiring
+`model`/`train` declarations to a real training loop with `.cmodel`
+checkpoints (params + AdamW moments + RNG state + tokenizer merges)
+and autoregressive generation.
 
-- Acceptance: measurable decreasing held-out loss; reproducible checkpoint
-  resume (optimizer moments + RNG state).
+- **Acceptance met** (`tests/run_tests.sh` tests 19–20): held-out loss
+  decreases measurably (6.44 → 3.94 over 120 steps on `tests/corpus.txt`;
+  6.44 → 2.73 over 200 steps); checkpoint resume is **bit-identical** —
+  an 80+resume+80 run reproduces the uninterrupted 160-step run's final
+  loss and generated text exactly.
+- Honest limits: fixed sequence length per run; the corpus is tiny and
+  the model is tiny, so generation is word-shaped, not coherent;
+  training is single-threaded CPU (~0.16 s/step at width 32).
 
-## Phase E — Optimisation ⬜
+## Phase E — Optimisation ✅ v1.0 (2026-12-26, in Cordon)
 
-One accelerator backend, fused kernels, mixed precision, profiler,
-quantisation.
+Fused kernels, quantisation, profiler — in the tensor runtime.
+(Accelerator backend and mixed precision remain future work and are
+not claimed here.)
 
-- Acceptance: speed and memory gains **at matched model quality**.
+- **Acceptance met at matched quality** (`tests/optim_proofs.cor`):
+  `tfused_linear_relu` reproduces matmul+bias+relu **exactly** (outputs
+  and gradients bit-equal) in 1 tape node instead of 3; int8
+  quantisation stays within its scale/2 error bound (measured max err
+  0.048 vs bound 0.049) at 8× less memory on values; the profiler
+  reports tape nodes per op (`tprofile_report`). Timings are reported
+  in training output, never asserted.
 
-## Phase F — Governed improvement ⬜
+## Phase F — Governed improvement ✅ v1.0 (2026-12-26, in Cordon)
 
-Experiment registry, evaluator, native `improve` declarations, promotion
-approval, signed lineage, rollback.
+`tools/govern.cor`: experiment registry + independent evaluator over
+`.cmodel` checkpoints, built on the LM runtime.
 
-- Acceptance: candidate promotion is *blocked* on regression and on missing
-  human approval — the block is the feature.
+- **Acceptance met** (`tests/run_tests.sh` tests 22–25): propose only
+  records a measured candidate; **promotion without a named human
+  approver is blocked** and leaves the registry untouched; a better
+  candidate promotes with approval; a **regression is blocked even
+  with approval**; rollback restores the previously promoted
+  checkpoint. Signed lineage remains future work (registry is a plain
+  text ledger in v1.0) and is not claimed.
 
 ## First ten deliverables (Master Spec §20)
 
@@ -105,6 +128,5 @@ approval, signed lineage, rollback.
 type design ⬜ (Phase A remainder) · 4. Ownership and effects ⬜ ·
 5. Lexer/parser ✅ · 6. CPU compiler ◐ (interpreter reference executor;
 native codegen later) · 7. Differentiable tensor library ✅ Phase C ·
-8. AdamW training loop ◐ (optimizer proven on regression/XOR; the language
-`train` loop is Phase D) · 9. Native checkpoint format ⬜ Phase D ·
-10. Tiny transformer end-to-end benchmark ⬜ Phase D.
+8. AdamW training loop ✅ (`cordon train`) · 9. Native checkpoint format
+✅ (.cmodel v1) · 10. Tiny transformer end-to-end benchmark ✅ Phase D.

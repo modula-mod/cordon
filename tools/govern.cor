@@ -1,0 +1,204 @@
+// Cordon governance — Phase F, written in Cordon.
+// An experiment registry with a promotion gate that an improvement
+// engine cannot open by itself:
+//
+//   cordon build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o build/govern
+//   govern evaluate --ckpt <c.cmodel> --data <corpus.txt>
+//   govern propose  --registry <r.txt> --name <n> --ckpt <c.cmodel> --data <corpus.txt>
+//   govern promote  --registry <r.txt> --name <n> --approve-by <human>
+//   govern rollback --registry <r.txt> --approve-by <human>
+//
+// Registry lines: entry <name> <ckpt> <heldout> <status>
+// status: proposed | promoted | superseded | rolledback
+//
+// Rules (the charter's governed-improvement contract):
+// - propose only records a measured candidate; it promotes nothing.
+// - promote requires (a) a human approver named with --approve-by and
+//   (b) the candidate's recorded held-out loss to be strictly better
+//   than the currently promoted entry's. Missing either: blocked,
+//   registry untouched.
+// - rollback requires a human approver too, and restores the most
+//   recently superseded entry.
+
+fn reg_lines(path: string) -> Array<string> {
+    var empty: Array<string> = [];
+    if system("test -f " + path) != 0 {
+        return empty;
+    }
+    let content: string = read_file(path);
+    if len(content) == 0 {
+        return empty;
+    }
+    let lines: Array<string> = str_split(content, 10);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 0 {
+            push(out, lines[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn reg_write(path: string, lines: Array<string>) {
+    let ok: bool = write_file(path, join(lines, "\n") + "\n");
+    if !ok {
+        eprint("govern: cannot write registry " + path);
+        exit(1);
+    }
+}
+
+fn entry_field(line: string, idx: i64) -> string {
+    let words: Array<string> = str_words(line);
+    if idx < len(words) {
+        return words[idx];
+    }
+    return "";
+}
+
+fn find_entry(lines: Array<string>, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(lines) {
+        if entry_field(lines[i], 0) == "entry" && entry_field(lines[i], 1) == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn promoted_index(lines: Array<string>) -> i64 {
+    var i: i64 = 0;
+    while i < len(lines) {
+        if entry_field(lines[i], 4) == "promoted" {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn set_status(var lines: Array<string>, idx: i64, status: string) -> Array<string> {
+    let words: Array<string> = str_words(lines[idx]);
+    lines[idx] = "entry " + words[1] + " " + words[2] + " " + words[3] + " " + status;
+    return lines;
+}
+
+fn govern_main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: govern <evaluate|propose|promote|rollback> [flags]");
+        exit(2);
+    }
+    let cmd: string = a[0];
+    if cmd == "evaluate" {
+        let ckpt: string = flag_val(a, "--ckpt");
+        let data: string = flag_val(a, "--data");
+        if ckpt == "" || data == "" {
+            eprint("govern evaluate: --ckpt and --data are required");
+            exit(2);
+        }
+        let loss: f64 = lm_eval_ckpt(ckpt, data);
+        print("heldout " + str_f64(loss));
+        return;
+    }
+    if cmd == "propose" {
+        let reg: string = flag_val(a, "--registry");
+        let name: string = flag_val(a, "--name");
+        let ckpt: string = flag_val(a, "--ckpt");
+        let data: string = flag_val(a, "--data");
+        if reg == "" || name == "" || ckpt == "" || data == "" {
+            eprint("govern propose: --registry, --name, --ckpt and --data are required");
+            exit(2);
+        }
+        let loss: f64 = lm_eval_ckpt(ckpt, data);
+        var lines: Array<string> = reg_lines(reg);
+        if find_entry(lines, name) >= 0 {
+            eprint("govern propose: '" + name + "' is already in the registry");
+            exit(1);
+        }
+        push(lines, "entry " + name + " " + ckpt + " " + str_f64(loss) + " proposed");
+        reg_write(reg, lines);
+        let pi: i64 = promoted_index(lines);
+        if pi < 0 {
+            print("PROPOSED " + name + " heldout=" + str_f64(loss) + " (no promoted baseline yet; promotion still needs a human)");
+        } else {
+            let base: f64 = to_f64(entry_field(lines[pi], 3));
+            if loss < base {
+                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " BETTER than promoted " + entry_field(lines[pi], 1) + " (" + str_f64(base) + ") - awaiting human approval");
+            } else {
+                print("PROPOSED " + name + " heldout=" + str_f64(loss) + " NOT better than promoted " + entry_field(lines[pi], 1) + " (" + str_f64(base) + ") - promotion would be blocked as a regression");
+            }
+        }
+        return;
+    }
+    if cmd == "promote" {
+        let reg: string = flag_val(a, "--registry");
+        let name: string = flag_val(a, "--name");
+        let approver: string = flag_val(a, "--approve-by");
+        if approver == "" {
+            eprint("PROMOTION BLOCKED: a named human approver is required (--approve-by <name>). The improvement engine cannot approve its own release.");
+            exit(1);
+        }
+        var lines: Array<string> = reg_lines(reg);
+        let idx: i64 = find_entry(lines, name);
+        if idx < 0 {
+            eprint("govern promote: no registry entry named '" + name + "'");
+            exit(1);
+        }
+        if entry_field(lines[idx], 4) != "proposed" {
+            eprint("govern promote: '" + name + "' is not in proposed state");
+            exit(1);
+        }
+        let cand: f64 = to_f64(entry_field(lines[idx], 3));
+        let pi: i64 = promoted_index(lines);
+        if pi >= 0 {
+            let base: f64 = to_f64(entry_field(lines[pi], 3));
+            if !(cand < base) {
+                eprint("PROMOTION BLOCKED: candidate heldout " + str_f64(cand) + " does not beat promoted " + str_f64(base) + " (regression gate)");
+                exit(1);
+            }
+            lines = set_status(lines, pi, "superseded");
+        }
+        lines = set_status(lines, idx, "promoted");
+        reg_write(reg, lines);
+        print("PROMOTED " + name + " heldout=" + str_f64(cand) + " (approved by " + approver + ")");
+        return;
+    }
+    if cmd == "rollback" {
+        let reg: string = flag_val(a, "--registry");
+        let approver: string = flag_val(a, "--approve-by");
+        if approver == "" {
+            eprint("ROLLBACK BLOCKED: a named human approver is required (--approve-by <name>)");
+            exit(1);
+        }
+        var lines: Array<string> = reg_lines(reg);
+        var target: i64 = 0 - 1;
+        var i: i64 = 0;
+        while i < len(lines) {
+            if entry_field(lines[i], 4) == "superseded" {
+                target = i;
+            }
+            i = i + 1;
+        }
+        if target < 0 {
+            eprint("govern rollback: no superseded entry to roll back to");
+            exit(1);
+        }
+        let pi: i64 = promoted_index(lines);
+        if pi >= 0 {
+            lines = set_status(lines, pi, "rolledback");
+        }
+        lines = set_status(lines, target, "promoted");
+        reg_write(reg, lines);
+        print("ROLLED BACK: " + entry_field(lines[target], 1) + " is promoted again (approved by " + approver + ")");
+        return;
+    }
+    eprint("govern: unknown command " + cmd);
+    exit(2);
+}
+
+fn main() {
+    govern_main();
+}

@@ -548,6 +548,7 @@ static string cordon_join(const vector<string>& parts, const string& sep) {
 }
 static long long cordon_abs(long long v) { return llabs(v); }
 static double cordon_abs(double v) { return fabs(v); }
+static long long cordon_now_ms() { return (long long)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count(); }
 )CPP";
 
 struct Codegen {
@@ -653,7 +654,7 @@ struct Codegen {
                 if (n == "tensor" || n == "matmul" || n == "relu") fail("seed: tensor builtins are not in Cordon-S", e.line, e.col);
                 if (n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64") return "string";
                 if (n == "args") return "Array<string>";
-                if (n == "to_i64" || n == "ord_at" || n == "system") return "i64";
+                if (n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc") return "i64";
                 if (n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "tmean" || n == "tsum") return "f64";
                 if (n == "abs") return typeOf(e.children[1]);
                 if (n == "write_file") return "bool";
@@ -765,12 +766,14 @@ struct Codegen {
         if (n == "to_f64") return "cordon_to_f64(" + arg(0) + ")";
         if (n == "sqrt") return "std::sqrt((double)(" + arg(0) + "))";
         if (n == "pow") return "std::pow((double)(" + arg(0) + "), (double)(" + arg(1) + "))";
+        if (n == "now_ms") return "cordon_now_ms()";
+        if (n == "ftrunc") return "((long long)(" + arg(0) + "))";
         if (n == "ln") return "std::log((double)(" + arg(0) + "))";
         if (n == "cos") return "std::cos((double)(" + arg(0) + "))";
         if (n == "sin") return "std::sin((double)(" + arg(0) + "))";
         if (n == "abs") return "cordon_abs(" + arg(0) + ")";
-        if (n == "tensor" || n == "matmul" || n == "relu" || n == "tsum" || n == "tmean" || n == "shape" || n == "tdata")
-            fail("seed: tensor builtins are not in the Cordon-S bootstrap subset", e.line, e.col);
+        if (!funcs.count(n) && (n == "tensor" || n == "matmul" || n == "relu" || n == "tsum" || n == "tmean" || n == "shape" || n == "tdata"))
+            fail("seed: tensor builtins are not in the Cordon-S bootstrap subset (no user definition in this program)", e.line, e.col);
         // user function: apply declared parameter types as expected types
         string fname = (n == "main") ? "cordon_main" : n;
         string s = fname + "(";
