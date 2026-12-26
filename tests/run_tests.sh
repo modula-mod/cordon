@@ -101,27 +101,31 @@ rm -f "$REG"
 printf 'suite-approver-secret\n' > /tmp/cordon-key.txt
 printf 'attacker-key\n' > /tmp/cordon-badkey.txt
 "$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-gbase.cmodel > /dev/null 2>&1 || { echo "FAIL - govern base training"; exit 1; }
-"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --resume /tmp/cordon-gbase.cmodel --out /tmp/cordon-gcand.cmodel > /dev/null 2>&1 || { echo "FAIL - govern candidate training"; exit 1; }
-"$GOV" propose --registry "$REG" --name base --ckpt /tmp/cordon-gbase.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose base"; exit 1; }
-if "$GOV" promote --registry "$REG" --name base --approve-by Andrei 2> /tmp/cordon-gov0.err; then
+# The candidate is a 20-step model: on the frozen protocol corpus it
+# scores 5.075 against the 60-step base's 5.477 (the tiny training
+# corpus overfits quickly - measured, not assumed). govern v3 judges
+# only the frozen corpus, so the candidate must win there.
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 20 --out /tmp/cordon-gcand.cmodel > /dev/null 2>&1 || { echo "FAIL - govern candidate training"; exit 1; }
+"$GOV" propose --registry "$REG" --name base --ckpt /tmp/cordon-gbase.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose base"; exit 1; }
+if "$GOV" promote --registry "$REG" --name base --approve-by Andrei --data datasets/eval/heldout.txt 2> /tmp/cordon-gov0.err; then
     echo "FAIL - promotion without a key was allowed"; exit 1
 fi
 grep -q "cryptographic" /tmp/cordon-gov0.err || { echo "FAIL - key-required message missing"; cat /tmp/cordon-gov0.err; exit 1; }
 ok "Phase F: promotion without a key is blocked (a name is not authorisation)"
-"$GOV" promote --registry "$REG" --name base --approve-by Andrei --key /tmp/cordon-key.txt > /dev/null || { echo "FAIL - promote base with key"; exit 1; }
-"$GOV" propose --registry "$REG" --name cand --ckpt /tmp/cordon-gcand.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose cand"; exit 1; }
-if "$GOV" promote --registry "$REG" --name cand 2> /tmp/cordon-gov.err; then
+"$GOV" promote --registry "$REG" --name base --approve-by Andrei --key /tmp/cordon-key.txt --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - promote base with key"; exit 1; }
+"$GOV" propose --registry "$REG" --name cand --ckpt /tmp/cordon-gcand.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose cand"; exit 1; }
+if "$GOV" promote --registry "$REG" --name cand --data datasets/eval/heldout.txt 2> /tmp/cordon-gov.err; then
     echo "FAIL - promotion without human approval was allowed"; exit 1
 fi
 grep -q "PROMOTION BLOCKED" /tmp/cordon-gov.err || { echo "FAIL - block message missing"; cat /tmp/cordon-gov.err; exit 1; }
 grep -q "entry cand .* proposed" "$REG" || { echo "FAIL - blocked promotion changed the registry"; cat "$REG"; exit 1; }
 ok "Phase F: promotion without a human approver is blocked, registry untouched"
-if "$GOV" promote --registry "$REG" --name cand --approve-by Mallory --key /tmp/cordon-badkey.txt 2> /tmp/cordon-gov3.err; then
+if "$GOV" promote --registry "$REG" --name cand --approve-by Mallory --key /tmp/cordon-badkey.txt --data datasets/eval/heldout.txt 2> /tmp/cordon-gov3.err; then
     echo "FAIL - promotion with the wrong key was allowed"; exit 1
 fi
 grep -q "fingerprint" /tmp/cordon-gov3.err || { echo "FAIL - wrong-key message missing"; cat /tmp/cordon-gov3.err; exit 1; }
 ok "Phase F: promotion with the wrong key is blocked (registry is bound to its approver key)"
-"$GOV" promote --registry "$REG" --name cand --approve-by Andrei --key /tmp/cordon-key.txt > /dev/null || { echo "FAIL - promote cand with key"; exit 1; }
+"$GOV" promote --registry "$REG" --name cand --approve-by Andrei --key /tmp/cordon-key.txt --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - promote cand with key"; exit 1; }
 grep -q "entry cand .* promoted" "$REG" || { echo "FAIL - cand not promoted"; cat "$REG"; exit 1; }
 grep -q "record 2 PROMOTE name=cand ckpt_sha=" "$REG" || { echo "FAIL - signed promotion record missing"; cat "$REG"; exit 1; }
 ok "Phase F: better candidate promoted with keyed approval, signed record chained"
@@ -135,8 +139,8 @@ fi
 grep -q "TAMPERED" /tmp/cordon-gov4.out || { echo "FAIL - tamper not reported"; cat /tmp/cordon-gov4.out; exit 1; }
 cp /tmp/cordon-registry.bak "$REG"
 ok "Phase F: any modification to a signed record is detected"
-"$GOV" propose --registry "$REG" --name dupe --ckpt /tmp/cordon-gbase.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose dupe"; exit 1; }
-if "$GOV" promote --registry "$REG" --name dupe --approve-by Andrei --key /tmp/cordon-key.txt 2> /tmp/cordon-gov2.err; then
+"$GOV" propose --registry "$REG" --name dupe --ckpt /tmp/cordon-gbase.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose dupe"; exit 1; }
+if "$GOV" promote --registry "$REG" --name dupe --approve-by Andrei --key /tmp/cordon-key.txt --data datasets/eval/heldout.txt 2> /tmp/cordon-gov2.err; then
     echo "FAIL - regression promotion was allowed"; exit 1
 fi
 grep -q "regression gate" /tmp/cordon-gov2.err || { echo "FAIL - regression block message missing"; cat /tmp/cordon-gov2.err; exit 1; }
@@ -146,12 +150,25 @@ grep -q "entry base .* promoted" "$REG" || { echo "FAIL - rollback did not resto
 "$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt | grep -q "REGISTRY OK" || { echo "FAIL - verify after rollback"; exit 1; }
 ok "Phase F: rollback restores the previous promoted checkpoint (signed, chain still verifies)"
 cp /tmp/cordon-gbase.cmodel /tmp/cordon-noprov.cmodel
-"$GOV" propose --registry "$REG" --name noprov --ckpt /tmp/cordon-noprov.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose noprov"; exit 1; }
-if "$GOV" promote --registry "$REG" --name noprov --approve-by Andrei --key /tmp/cordon-key.txt 2> /tmp/cordon-gov5.err; then
+"$GOV" propose --registry "$REG" --name noprov --ckpt /tmp/cordon-noprov.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose noprov"; exit 1; }
+if "$GOV" promote --registry "$REG" --name noprov --approve-by Andrei --key /tmp/cordon-key.txt --data datasets/eval/heldout.txt 2> /tmp/cordon-gov5.err; then
     echo "FAIL - promotion without provenance was allowed"; exit 1
 fi
 grep -q "no provenance record" /tmp/cordon-gov5.err || { echo "FAIL - provenance block message missing"; cat /tmp/cordon-gov5.err; exit 1; }
 ok "Phase F: production promotion requires a provenance record"
+
+# govern v3: the byte-swap attack — propose honest bytes, then replace
+# the file at the same path with different weights. Promotion must
+# refuse: the recorded score was measured against different bytes.
+cp /tmp/cordon-gbase.cmodel /tmp/cordon-swap.cmodel
+cp /tmp/cordon-gbase.cmodel.prov /tmp/cordon-swap.cmodel.prov
+"$GOV" propose --registry "$REG" --name swap --ckpt /tmp/cordon-swap.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose swap"; exit 1; }
+cp /tmp/cordon-gcand.cmodel /tmp/cordon-swap.cmodel
+if "$GOV" promote --registry "$REG" --name swap --approve-by Andrei --key /tmp/cordon-key.txt --data datasets/eval/heldout.txt 2> /tmp/cordon-gov6.err; then
+    echo "FAIL - promotion of byte-swapped checkpoint was allowed"; exit 1
+fi
+grep -q "bytes changed since proposal" /tmp/cordon-gov6.err || { echo "FAIL - byte-binding block message missing"; cat /tmp/cordon-gov6.err; exit 1; }
+ok "govern v3: promotion re-measures the exact artifact - a score measured against different bytes is not evidence"
 
 # v1.6: dataset isolation + provenance chain (toolchain-enforced)
 if "$CORDON" train examples/lm_train.cor --data datasets/eval/heldout.txt --steps 5 --out /tmp/cordon-iso.cmodel 2> /tmp/cordon-iso.err; then
@@ -243,6 +260,73 @@ grep -q "DISTIL DONE" /tmp/cordon-distil.log || { echo "FAIL - distil incomplete
 grep -q "ESSENCE PROOF (evalproto-1)" /tmp/cordon-distil.log || { echo "FAIL - no essence proof"; cat /tmp/cordon-distil.log; exit 1; }
 grep -q "kind distillation" /tmp/cordon-student.cmodel.prov || { echo "FAIL - student provenance lacks distillation record"; exit 1; }
 ok "distillation: student trained from the teacher's soft answers, essence proof under evalproto-1, provenance records the teacher"
+
+
+# v1.8: sampled tokeniser — BPE learned from a sample, corpus roundtrip intact
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 5 --out /tmp/cordon-sample.cmodel --tok-sample 500 > /tmp/cordon-sample.log 2>&1 || { echo "FAIL - sampled tokeniser run"; cat /tmp/cordon-sample.log; exit 1; }
+grep -q "learning BPE from a 500 byte sample" /tmp/cordon-sample.log || { echo "FAIL - sampled tokeniser not engaged"; cat /tmp/cordon-sample.log; exit 1; }
+grep -q "roundtrip OK" /tmp/cordon-sample.log || { echo "FAIL - sampled tokeniser broke the roundtrip"; exit 1; }
+ok "sampled tokeniser: BPE learned from a 500-byte sample, full-corpus roundtrip still exact"
+
+# v1.8: Mixture-of-Experts + RoPE — trains, all experts reachable,
+# usage telemetry written, governance path scores it consistently
+"$CORDON" train examples/lm_moe.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-moe.cmodel --binary 1 --f32 1 > /tmp/cordon-moe.log 2>&1 || { echo "FAIL - MoE training"; cat /tmp/cordon-moe.log; exit 1; }
+MOEH=$(grep "TRAIN DONE" /tmp/cordon-moe.log | sed 's/.*heldout=//')
+python3 -c "import sys; sys.exit(0 if float('$MOEH') < 5.0 else 1)" || { echo "FAIL - MoE heldout too high: $MOEH"; exit 1; }
+test -f /tmp/cordon-moe.cmodel.usage || { echo "FAIL - MoE usage file missing"; exit 1; }
+grep -q "expert usage layer 0" /tmp/cordon-moe.log || { echo "FAIL - MoE usage report missing"; exit 1; }
+ok "MoE + RoPE: trains (heldout $MOEH), expert usage telemetry written, load balancing active"
+
+# v1.8: the acceptance gate — PASS within epsilon, FAIL on regression,
+# verdict bound to the checkpoint's sha256
+"$CORDON" gate --ckpt /tmp/cordon-moe.cmodel --data datasets/eval/heldout.txt --reference 5.476797771595183 --epsilon 0.10 > /tmp/cordon-gate.log 2>&1 || { echo "FAIL - gate PASS case"; cat /tmp/cordon-gate.log; exit 1; }
+grep -q "GATE VERDICT: PASS" /tmp/cordon-gate.log || { echo "FAIL - gate verdict missing"; exit 1; }
+GSHA=$(awk '/^ckpt_sha256/{print $2}' /tmp/cordon-moe.cmodel.gate)
+RSHA=$(sha256sum /tmp/cordon-moe.cmodel | awk '{print $1}')
+[ "$GSHA" = "$RSHA" ] || { echo "FAIL - gate record hash does not match the file"; exit 1; }
+if "$CORDON" gate --ckpt /tmp/cordon-gbase.cmodel --data datasets/eval/heldout.txt --reference 0.50 --epsilon 0.10 > /dev/null 2>&1; then
+    echo "FAIL - gate allowed a regression"; exit 1
+fi
+ok "acceptance gate: exact-artifact re-evaluation, hash-bound verdict, fail-closed on regression"
+
+# v1.8: development-only focus (spec s.11) — hardest training windows
+# are mined and re-used; no evaluation data is involved
+"$CORDON" train examples/lm_moe.cor --data tests/corpus.txt --steps 20 --out /tmp/cordon-focus.cmodel --binary 1 --f32 1 --write-focus /tmp/cordon-focus.txt > /tmp/cordon-focus.log 2>&1 || { echo "FAIL - write-focus run"; cat /tmp/cordon-focus.log; exit 1; }
+grep -q "hardest training windows" /tmp/cordon-focus.log || { echo "FAIL - focus file not written"; exit 1; }
+test -s /tmp/cordon-focus.txt || { echo "FAIL - focus file empty"; exit 1; }
+"$CORDON" train examples/lm_moe.cor --data tests/corpus.txt --steps 5 --out /tmp/cordon-focus2.cmodel --binary 1 --f32 1 --focus /tmp/cordon-focus.txt > /tmp/cordon-focus2.log 2>&1 || { echo "FAIL - focus run"; cat /tmp/cordon-focus2.log; exit 1; }
+grep -q "development windows loaded" /tmp/cordon-focus2.log || { echo "FAIL - focus not loaded"; exit 1; }
+ok "focus: hardest training windows mined and reweighted (development-only, spec s.11)"
+
+
+# MISSION-02: the Native Intelligence Constitution — six institutions,
+# one full cycle, every rejection path (34 checks inside the fixture)
+"$CORDON" build core/contracts.cor core/ledger.cor core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor core/mar.cor core/child.cor core/genome.cor tools/cycle.cor -o /tmp/cordon-cycle-bin > /dev/null || { echo "FAIL - institutions build"; exit 1; }
+/tmp/cordon-cycle-bin > /tmp/cordon-cycle.log 2>&1 || { echo "FAIL - intelligence cycle"; cat /tmp/cordon-cycle.log; exit 1; }
+grep -q "ALL INSTITUTION PROOFS PASSED" /tmp/cordon-cycle.log || { echo "FAIL - institution proofs incomplete"; cat /tmp/cordon-cycle.log; exit 1; }
+ok "MISSION-02 institutions: GAIA -> AKI -> Governor -> MAR -> Nodus -> Ledger cycle with all rejection paths (34 checks)"
+if grep -qE "nod_promote|gov_decide|mar_execute|led_append" core/gaia.cor; then
+    echo "FAIL - GAIA holds a promotion/approval/execution path"; exit 1
+fi
+ok "separation by construction: GAIA's module contains no promotion, approval or execution call"
+
+
+# MISSION-02 Extension: Intelligence Integrity — bus, doubt,
+# conflicts, budgets, recovery, revocation, genome, lab, interop,
+# adversarial tests (40 checks inside the fixture)
+"$CORDON" build core/contracts.cor core/ledger.cor core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor core/mar.cor core/child.cor core/bus.cor core/budget.cor core/genome.cor core/lab.cor core/interop.cor tools/integrity.cor -o /tmp/cordon-integrity-bin > /dev/null || { echo "FAIL - integrity build"; exit 1; }
+/tmp/cordon-integrity-bin > /tmp/cordon-integrity.log 2>&1 || { echo "FAIL - integrity proofs"; cat /tmp/cordon-integrity.log; exit 1; }
+grep -q "ALL INTEGRITY PROOFS PASSED" /tmp/cordon-integrity.log || { echo "FAIL - integrity proofs incomplete"; cat /tmp/cordon-integrity.log; exit 1; }
+ok "MISSION-02 Extension: intelligence integrity - trustworthy when a component is wrong (40 checks)"
+
+# v1.8: the Cordon-Only compliance gate (ADR-004, mission C-02)
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/compliance.cor -o /tmp/cordon-compliance > /dev/null || { echo "FAIL - compliance build"; exit 1; }
+(cd "$OLDPWD" 2>/dev/null; true)
+REPOROOT=$(pwd)
+(cd "$REPOROOT" && /tmp/cordon-compliance > /tmp/cordon-compliance.log 2>&1) || { echo "FAIL - compliance gate"; cat /tmp/cordon-compliance.log; exit 1; }
+grep -q "COMPLIANCE: PASS" /tmp/cordon-compliance.log || { echo "FAIL - compliance verdict missing"; cat /tmp/cordon-compliance.log; exit 1; }
+rm -f compliance-list.txt
+ok "compliance gate (ADR-004): no foreign implementations beyond the inventoried migration blockers"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

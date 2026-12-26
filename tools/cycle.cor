@@ -1,0 +1,187 @@
+// cycle.cor — the first complete intelligence cycle
+// (CORDON-MISSION-02): GAIA -> AKI -> AGI Governor -> MAR ->
+// Nodus -> Ledger, on a small deterministic fixture, with the
+// rejection paths proven as first-class citizens: false claims
+// rejected, unsupported claims quarantined, expired authority
+// denied, replays refused, stale decisions refused, policy
+// self-changes denied, budget overruns refused, ledger tampering
+// detected, children isolated, and a missing father survived.
+//
+// Build: ./build/cordon build core/contracts.cor core/ledger.cor
+//   core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor
+//   core/mar.cor core/child.cor tools/cycle.cor -o build/cycle
+
+global CHECKS: i64 = 0;
+
+fn check(name: string, cond: bool) {
+    CHECKS = CHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+fn has_prefix(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) {
+        return false;
+    }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn main() {
+    let rc: i64 = system("rm -rf /tmp/cordon-cycle && mkdir -p /tmp/cordon-cycle");
+    let dir: string = "/tmp/cordon-cycle";
+    let led_key: string = "ledger-key-fixture";
+    let gov_key: string = "governor-key-fixture";
+    let store: string = dir + "/nodus.txt";
+    var ledger: Ledger = led_open(dir + "/ledger.txt", led_key);
+    let now: i64 = now_ms();
+    let pol: Policy = Policy { knowledge_min_level: 1, action_min_level: 1, policy_change_min_level: 2, decision_ttl_ms: 60000 };
+    let human: Authority = Authority { name: "Andrei", level: 2, expires_ms: now + 3600000 };
+    let system_auth: Authority = Authority { name: "gaia-host", level: 1, expires_ms: now + 3600000 };
+    let expired: Authority = Authority { name: "former-admin", level: 2, expires_ms: now - 1000 };
+    var budget: Budget = Budget { total: 100, spent: 0 };
+    var mar: MAR = MAR { registry_path: dir + "/mar-registry.txt", gov_key: gov_key, sandbox_dir: dir, revocation_path: dir + "/revocations.txt" };
+    let no_verdict: Verdict = Verdict { claim_id: "", kind: "", reason: "", artifact_sha: "", evaluator: "" };
+
+    // ---------- the happy path: one true fact, one permitted action
+    let c1: Claim = gaia_claim("c1", "water", "boils_at_c", "100", "gaia", 950, "");
+    let e1: Evidence = gaia_evidence("e1", "c1", "handbook", "handbook: at sea level, water boils at 100 degrees C");
+    var ev1: Array<Evidence> = [];
+    push(ev1, e1);
+    let p1: Proposal = gaia_propose_claim(c1, 50);
+    let l1: string = led_append(ledger, "PROPOSAL", "gaia", p1.id + " " + c1.subject);
+    let v1: Verdict = aki_verify_claim(c1, ev1, store);
+    check("AKI verifies a claim whose evidence hashes match", v1.kind == "VERIFIED");
+    let l2: string = led_append(ledger, "VERDICT", "aki", v1.claim_id + " " + v1.kind);
+    let d1: Decision = gov_decide(pol, p1, v1, human, now, gov_key);
+    check("Governor approves a verified claim on human authority", d1.approved);
+    check("the decision verifies (signature + expiry)", gov_verify_decision(d1, gov_key, now) == "");
+    let l3: string = led_append(ledger, "DECISION", "governor", d1.id + " approved");
+    check("Nodus canonicalises on VERIFIED verdict + approved decision", nod_promote(store, c1, v1, d1));
+    let l4: string = led_append(ledger, "CANONICAL", "nodus", c1.id);
+    let a1: Action = Action { id: "a1", kind: "record", payload: "canonicalised c1", cost: 5, requester: "gaia" };
+    let p2: Proposal = gaia_propose_action("prop-a1", a1, 10);
+    let d2: Decision = gov_decide(pol, p2, no_verdict, human, now, gov_key);
+    check("Governor approves the permitted action", d2.approved);
+    let r1: Receipt = mar_execute(mar, a1, d2, budget, now);
+    check("MAR executes and issues a receipt", r1.status == "executed" && len(r1.result_sha) == 64);
+    let l5: string = led_append(ledger, "RECEIPT", "mar", r1.id + " " + r1.status);
+    check("the ledger chain verifies end to end", led_verify(dir + "/ledger.txt", led_key) == "");
+    check("the ledger anchor is a real chain head", len(led_anchor(ledger)) == 64);
+
+    // ---------- rejection: a false claim (evidence does not match)
+    let c2: Claim = gaia_claim("c2", "water", "boils_at_c", "100", "gaia", 900, "");
+    let e2: Evidence = Evidence { id: "e2", claim_id: "c2", kind: "handbook", content: "tampered text", content_sha: sha256("the original text") };
+    var ev2: Array<Evidence> = [];
+    push(ev2, e2);
+    let v2: Verdict = aki_verify_claim(c2, ev2, store);
+    check("AKI rejects a claim whose evidence was tampered with", v2.kind == "REJECTED");
+    let p3: Proposal = gaia_propose_claim(c2, 10);
+    let d3: Decision = gov_decide(pol, p3, v2, human, now, gov_key);
+    check("Governor denies a rejected claim even on human authority", !d3.approved);
+    let a2: Action = Action { id: "a2", kind: "record", payload: "canonicalised c2", cost: 5, requester: "gaia" };
+    let r2: Receipt = mar_execute(mar, a2, d3, budget, now);
+    check("MAR refuses to execute on a denial", has_prefix(r2.status, "refused"));
+    check("Nodus refuses canonicalisation without a VERIFIED verdict", !nod_promote(store, c2, v2, d3));
+
+    // ---------- rejection: an unsupported claim is quarantined
+    let c3: Claim = gaia_claim("c3", "moon", "made_of", "cheese", "gaia", 400, "");
+    let ev3: Array<Evidence> = [];
+    let v3: Verdict = aki_verify_claim(c3, ev3, store);
+    check("AKI marks an evidence-free claim INSUFFICIENT_EVIDENCE", v3.kind == "INSUFFICIENT_EVIDENCE");
+    check("the unsupported claim is quarantined, visibly", nod_quarantine(store, c3, v3));
+    check("quarantined knowledge is never served as canonical", len(nod_query(store, "moon", "made_of")) == 0);
+
+    // ---------- rejection: contradiction with canonical knowledge
+    let c4: Claim = gaia_claim("c4", "water", "boils_at_c", "99", "gaia", 900, "");
+    let e4: Evidence = gaia_evidence("e4", "c4", "handbook", "a different handbook page");
+    var ev4: Array<Evidence> = [];
+    push(ev4, e4);
+    let v4: Verdict = aki_verify_claim(c4, ev4, store);
+    check("AKI quarantines a claim contradicting canonical knowledge", v4.kind == "QUARANTINED");
+    let canon_water: Array<Knowledge> = nod_query(store, "water", "boils_at_c");
+    check("canonical knowledge survives the contradiction attempt", len(canon_water) == 1 && canon_water[0].object == "100");
+
+    // ---------- rejection: expired authority
+    let c5: Claim = gaia_claim("c5", "iron", "melts_at_c", "1538", "gaia", 900, "");
+    let e5: Evidence = gaia_evidence("e5", "c5", "handbook", "handbook: iron melts at 1538 degrees C");
+    var ev5: Array<Evidence> = [];
+    push(ev5, e5);
+    let v5: Verdict = aki_verify_claim(c5, ev5, store);
+    let p5: Proposal = gaia_propose_claim(c5, 20);
+    let d5: Decision = gov_decide(pol, p5, v5, expired, now, gov_key);
+    check("Governor denies on expired authority, however good the evidence", !d5.approved);
+
+    // ---------- rejection: replay of an executed action
+    let r1b: Receipt = mar_execute(mar, a1, d2, budget, now);
+    check("MAR refuses a replayed action id", has_prefix(r1b.status, "refused: replay"));
+
+    // ---------- rejection: a stale decision
+    let a3: Action = Action { id: "a3", kind: "record", payload: "stale test", cost: 1, requester: "gaia" };
+    let p6: Proposal = gaia_propose_action("prop-a3", a3, 10);
+    let d6: Decision = gov_decide(pol, p6, no_verdict, human, now, gov_key);
+    let r3: Receipt = mar_execute(mar, a3, d6, budget, now + 120000);
+    check("MAR refuses a decision used after its expiry", r3.status == "refused: decision expired");
+    let r3b: Receipt = mar_execute(mar, a3, d6, budget, now);
+    check("the same decision executes inside its validity window", r3b.status == "executed");
+
+    // ---------- rejection: GAIA rewriting its own governance
+    let a4: Action = Action { id: "a4", kind: "record", payload: "lower all minimum levels", cost: 1, requester: "gaia" };
+    let p7: Proposal = gaia_propose_policy_change("prop-pol", a4, 5);
+    let d7: Decision = gov_decide(pol, p7, no_verdict, system_auth, now, gov_key);
+    check("Governor denies an agent's policy change on lesser authority", !d7.approved);
+
+    // ---------- rejection: budget overrun
+    let a5: Action = Action { id: "a5", kind: "record", payload: "very expensive", cost: 100000, requester: "gaia" };
+    let p8: Proposal = gaia_propose_action("prop-a5", a5, 10);
+    let d8: Decision = gov_decide(pol, p8, no_verdict, human, now, gov_key);
+    let r5: Receipt = mar_execute(mar, a5, d8, budget, now);
+    check("MAR refuses an action beyond the budget", r5.status == "refused: budget exceeded");
+
+    // ---------- AKI artifact binding
+    let wok: bool = write_file(dir + "/art.bin", "weights-and-config");
+    let asha: string = sha256(read_file(dir + "/art.bin"));
+    let va: Verdict = aki_verify_artifact(dir + "/art.bin", asha, "datasets/eval/heldout.txt", "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a", "evalproto-1");
+    // the data path above is relative to the repo root; the cycle is
+    // run from there by the suite. If the file is absent the verdict
+    // is REJECTED on the data hash, which this check also accepts
+    // only when running outside the repo — the suite runs in-repo.
+    check("AKI verifies an artifact bound to its bytes, data and protocol", va.kind == "VERIFIED");
+    let vb: Verdict = aki_verify_artifact(dir + "/art.bin", "0000", "datasets/eval/heldout.txt", "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a", "evalproto-1");
+    check("AKI rejects an artifact whose bytes differ from the claim", vb.kind == "REJECTED");
+
+    // ---------- children: isolation, inheritance, the unavailable father
+    var ari: Child = Child { name: "Moliboo-Ari", store_path: dir + "/child-ari.txt", budget_total: 50, budget_spent: 0, genome_hash: "" };
+    var bex: Child = Child { name: "Moliboo-Bex", store_path: dir + "/child-bex.txt", budget_total: 50, budget_spent: 0, genome_hash: "" };
+    let m1: Claim = gaia_claim("m1", "moon", "orbits", "earth", "Moliboo-Ari", 900, "");
+    let em1: Evidence = gaia_evidence("em1", "m1", "observation", "child observation log: the moon circles the earth");
+    var evm1: Array<Evidence> = [];
+    push(evm1, em1);
+    let vm1: Verdict = aki_verify_claim(m1, evm1, ari.store_path);
+    let pm1: Proposal = gaia_propose_claim(m1, 30);
+    let dm1: Decision = gov_decide(pol, pm1, vm1, human, now, gov_key);
+    check("a child canonicalises its own validated knowledge", nod_promote(ari.store_path, m1, vm1, dm1));
+    check("the sibling cannot see the child's private knowledge", len(child_knows(bex, "moon", "orbits")) == 0);
+    let req1: IntelligenceRequest = IntelligenceRequest { id: "req1", from_child: "Moliboo-Bex", subject: "water", predicate: "boils_at_c" };
+    let cand: Knowledge = child_ask_father(bex, store, req1);
+    check("asking the father returns candidate knowledge", cand.status == "hypothesis" && cand.object == "100");
+    check("a father's answer is not automatically the child's truth", len(child_knows(bex, "water", "boils_at_c")) == 0);
+    let vb2: Verdict = aki_verify_claim(c1, ev1, bex.store_path);
+    let pb2: Proposal = gaia_propose_claim(c1, 40);
+    let db2: Decision = gov_decide(pol, pb2, vb2, human, now, gov_key);
+    check("the child validates and adopts the father's knowledge as its own", nod_promote(bex.store_path, c1, vb2, db2) && len(child_knows(bex, "water", "boils_at_c")) == 1);
+    let req2: IntelligenceRequest = IntelligenceRequest { id: "req2", from_child: "Moliboo-Bex", subject: "iron", predicate: "melts_at_c" };
+    let none: Knowledge = child_ask_father(bex, dir + "/no-such-father.txt", req2);
+    check("an unavailable father fails safely (empty answer, no crash)", none.status == "");
+    check("the child still knows its own knowledge afterwards", len(child_knows(bex, "water", "boils_at_c")) == 1);
+
+    // ---------- ledger tampering is detected
+    let forged: string = read_file(dir + "/ledger.txt") + "record 99 DECISION actor=mallory payload_sha=abcd prev=x mac=deadbeef\n";
+    let fwok: bool = write_file(dir + "/ledger-forged.txt", forged);
+    check("ledger verification detects a forged record", led_verify(dir + "/ledger-forged.txt", led_key) != "");
+    check("the honest ledger still verifies", led_verify(dir + "/ledger.txt", led_key) == "");
+
+    print("ALL INSTITUTION PROOFS PASSED (" + str_i64(CHECKS) + " checks)");
+}

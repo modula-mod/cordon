@@ -2291,7 +2291,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.7.0 (self-hosted - written in Cordon; f32 LM, distillation with essence proofs)");
+        print("cordon 1.8.0 (self-hosted - written in Cordon; MoE + RoPE, acceptance gate, govern v3, compliance gate)");
         return;
     }
     if cmd == "infer" {
@@ -2310,6 +2310,10 @@ fn main() {
         } else {
             lm_run_train(tprog, a);
         }
+        return;
+    }
+    if cmd == "gate" {
+        lm_run_gate(a);
         return;
     }
     if cmd == "distil" {
@@ -2476,7 +2480,7 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         seed = to_i64(seed_flag);
     }
     let t0: i64 = now_ms();
-    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, experts: 0, topk: 0, rope: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
     var start_step: i64 = 0;
     var opt: AdamW = adamw_new(lm.params, lr, 0.0);
     var ids: Array<i64> = [];
@@ -2494,20 +2498,39 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         print("resumed " + resume_path + " at step " + str_i64(start_step) + " (vocab " + str_i64(lm.vocab) + ", width " + str_i64(lm.width) + ", layers " + str_i64(lm.layers) + ")");
     } else {
         tseed(seed);
-        let tok: Tok = tok_train(corpus, merges_wanted);
+        var tok_text: string = corpus;
+        var sample_n: i64 = 5000000;
+        if flag_val(a, "--tok-sample") != "" {
+            sample_n = to_i64(flag_val(a, "--tok-sample"));
+        }
+        if sample_n > 0 && len(corpus) > sample_n {
+            tok_text = substring(corpus, 0, sample_n);
+            print("tokenizer: learning BPE from a " + str_i64(len(tok_text)) + " byte sample of the " + str_i64(len(corpus)) + " byte corpus (v1.8 sampled tokeniser)");
+        }
+        let tok: Tok = tok_train(tok_text, merges_wanted);
         ids = tok_encode(tok, corpus);
         if tok_decode(tok, ids) != corpus {
             eprint("train: tokenizer roundtrip FAILED");
             exit(1);
         }
         let tied: i64 = decl_prop_i(model_decl, "tied", 0);
-        lm = lm_init(tok_vocab(tok), layers, width, heads, seq, tok, tied);
+        let experts: i64 = decl_prop_i(model_decl, "experts", 0);
+        var topk: i64 = decl_prop_i(model_decl, "topk", 2);
+        if experts > 0 && topk < 1 {
+            topk = 1;
+        }
+        let rope: i64 = decl_prop_i(model_decl, "rope", 0);
+        lm = lm_init(tok_vocab(tok), layers, width, heads, seq, tok, tied, experts, topk, rope);
         opt = adamw_new(lm.params, lr, 0.0);
         print("tokenizer: vocab " + str_i64(lm.vocab) + " (" + str_i64(len(tok.ma)) + " BPE merges), corpus " + str_i64(len(corpus)) + " bytes -> " + str_i64(len(ids)) + " tokens, roundtrip OK");
     }
     print("model: layers " + str_i64(lm.layers) + ", width " + str_i64(lm.width) + ", heads " + str_i64(lm.heads) + ", seq " + str_i64(lm.seq) + ", params " + str_i64(len(lm.params)) + " tensors");
     let batch: i64 = decl_prop_i(train_decl, "batch", 4);
     let span: i64 = len(ids) - lm.seq - 1;
+    let FOCUS_STARTS: Array<i64> = focus_load(flag_val(a, "--focus"));
+    if len(FOCUS_STARTS) > 0 {
+        print("focus: " + str_i64(len(FOCUS_STARTS)) + " development windows loaded from " + flag_val(a, "--focus") + " (50% of sampling)");
+    }
     var heldout: f64 = lm_eval_windows(lm, ids, 8);
     print("step " + str_i64(start_step) + " heldout " + str_f64(heldout));
     var step: i64 = 0;
@@ -2518,9 +2541,14 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         while b < batch {
             var start: i64 = 0;
             if span > 0 {
-                start = ftrunc(rand_uniform() * (span * 1.0));
-                if start % 9 == 0 {
-                    start = start + 1;
+                let fpick: i64 = focus_pick(FOCUS_STARTS, span);
+                if fpick >= 0 {
+                    start = fpick;
+                } else {
+                    start = ftrunc(rand_uniform() * (span * 1.0));
+                    if start % 9 == 0 {
+                        start = start + 1;
+                    }
                 }
             }
             var window: Array<i64> = [];
@@ -2560,6 +2588,35 @@ fn lm_run_train(prog: Node, a: Array<string>) {
     }
     lm_save2(lm, out, start_step + steps, opt, save_mode);
     print("saved " + out + " (step " + str_i64(start_step + steps) + ", " + str_i64(now_ms() - t0) + " ms)");
+    if lm.experts > 0 {
+        // MoE utilisation report (v1.8): share of routed tokens per
+        // expert per layer, also written to <out>.usage for distil.
+        var usg: string = "";
+        var uli: i64 = 0;
+        while uli < lm.layers {
+            var row: string = "layer " + str_i64(uli) + ":";
+            var ue: i64 = 0;
+            var tot: i64 = 0;
+            var uj: i64 = 0;
+            while uj < lm.experts {
+                tot = tot + LM_USAGE[uli * lm.experts + uj];
+                uj = uj + 1;
+            }
+            while ue < lm.experts {
+                var share: f64 = 0.0;
+                if tot > 0 {
+                    share = LM_USAGE[uli * lm.experts + ue] * 100.0 / (tot * 1.0);
+                }
+                row = row + " e" + str_i64(ue) + "=" + str_i64(ftrunc(share)) + "%";
+                ue = ue + 1;
+            }
+            print("expert usage " + row);
+            usg = usg + row + "\n";
+            uli = uli + 1;
+        }
+        let uok: bool = write_file(out + ".usage", usg);
+        print("expert usage written to " + out + ".usage");
+    }
     // Provenance (v1.6): every trained checkpoint gets a sidecar
     // record binding it to its training data and its parent
     // checkpoint, hash-chained through the parents' own provenance.
@@ -2594,6 +2651,54 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         let pids: Array<i64> = tok_encode(lm.tok, prompt);
         let gen: Array<i64> = lm_generate(lm, pids, to_i64(gen_flag), 0.8);
         print("GENERATED: " + tok_decode(lm.tok, gen));
+    }
+
+    let wf64: string = flag_val(a, "--write-focus");
+    if wf64 != "" && span > 0 {
+        var scan_step: i64 = span / 20000;
+        if scan_step < 1 {
+            scan_step = 1;
+        }
+        var top_s: Array<i64> = [];
+        var top_l: Array<f64> = [];
+        var sc: i64 = 0;
+        while sc <= span {
+            if sc % 9 != 0 {
+                var wnd: Array<i64> = [];
+                var wq: i64 = 0;
+                while wq < lm.seq + 1 {
+                    push(wnd, ids[sc + wq]);
+                    wq = wq + 1;
+                }
+                let lv: f64 = lm_window_value(lm, wnd);
+                if len(top_s) < 200 {
+                    push(top_s, sc);
+                    push(top_l, lv);
+                } else {
+                    var mi: i64 = 0;
+                    var mj: i64 = 1;
+                    while mj < len(top_l) {
+                        if top_l[mj] < top_l[mi] {
+                            mi = mj;
+                        }
+                        mj = mj + 1;
+                    }
+                    if lv > top_l[mi] {
+                        top_s[mi] = sc;
+                        top_l[mi] = lv;
+                    }
+                }
+            }
+            sc = sc + scan_step;
+        }
+        var ftxt: string = "";
+        var fi: i64 = 0;
+        while fi < len(top_s) {
+            ftxt = ftxt + str_i64(top_s[fi]) + "\n";
+            fi = fi + 1;
+        }
+        let fok: bool = write_file(wf64, ftxt);
+        print("focus: wrote the " + str_i64(len(top_s)) + " hardest training windows to " + wf64 + " (development-only, spec s.11)");
     }
     print("TRAIN DONE step=" + str_i64(start_step + steps) + " heldout=" + str_f64(heldout));
 }
@@ -2782,6 +2887,46 @@ fn lm_run_lifecycle(prog: Node, a: Array<string>) {
     print("LIFECYCLE " + name + " cycle complete: heldout " + str_f64(held) + ", served " + str_f64(new_served));
 }
 
+// ---- development-only focus (v1.8; spec section 11 / mission C-09)
+// Validation may steer training ONLY through development material:
+// the trainer scans its own TRAINING corpus for the windows it finds
+// hardest and writes their starts to a focus file; a later run draws
+// half its windows from that file. Frozen-evaluation items and
+// item-level feedback never enter this mechanism.
+
+fn focus_load(path: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    if path == "" || !file_exists(path) {
+        return out;
+    }
+    let lines: Array<string> = str_split(read_file(path), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 0 {
+            push(out, to_i64(lines[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn focus_pick(focus: Array<i64>, span: i64) -> i64 {
+    if len(focus) == 0 {
+        return 0 - 1;
+    }
+    if rand_uniform() < 0.5 {
+        var s: i64 = focus[ftrunc(rand_uniform() * (len(focus) * 1.0))];
+        if s > span {
+            s = span;
+        }
+        if s % 9 == 0 {
+            s = s + 1;
+        }
+        return s;
+    }
+    return 0 - 1;
+}
+
 // Plain-code softmax with temperature over one row of logits.
 fn softmax_row_t(logits: Array<f64>, off: i64, n: i64, temp: f64) -> Array<f32> {
     var best: f64 = logits[off];
@@ -2835,6 +2980,48 @@ fn count_params32(lm: LM32) -> i64 {
 // temperature-softened probabilities. The student is an LM32 (f32)
 // and saves through the standard checkpoint format with provenance
 // naming the teacher as its parent.
+// Acceptance gate: re-evaluates one exact checkpoint on a frozen
+// corpus and binds the verdict to the checkpoint's SHA-256 in a
+// <ckpt>.gate record. PASS requires a finite score no worse than
+// reference + epsilon. Anything else - regression, NaN, missing
+// inputs - is a FAIL, and callers must retain the previous accepted
+// checkpoint. A proof that belongs to different weights than the
+// ones being advanced is not evidence.
+fn lm_run_gate(a: Array<string>) {
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data: string = flag_val(a, "--data");
+    if ckpt == "" || data == "" || flag_val(a, "--reference") == "" {
+        eprint("usage: cordon gate --ckpt <ckpt> --data <frozen corpus> --reference <score> [--epsilon <e>]");
+        exit(1);
+    }
+    var eps: f64 = 0.10;
+    if flag_val(a, "--epsilon") != "" {
+        eps = to_f64(flag_val(a, "--epsilon"));
+    }
+    let reference: f64 = to_f64(flag_val(a, "--reference"));
+    let score: f64 = lm_eval_ckpt(ckpt, data);
+    let sha: string = sha256(read_file(ckpt));
+    var verdict: string = "PASS";
+    var why: string = "within the permitted regression";
+    if score != score {
+        verdict = "FAIL";
+        why = "score is not finite";
+    }
+    if verdict == "PASS" && score > reference + eps {
+        verdict = "FAIL";
+        why = "regression beyond epsilon";
+    }
+    print("GATE ckpt " + ckpt);
+    print("GATE ckpt_sha256 " + sha);
+    print("GATE score " + str_f64(score) + " reference " + str_f64(reference) + " epsilon " + str_f64(eps));
+    print("GATE VERDICT: " + verdict + " (" + why + ")");
+    let rec: string = "cordon-gate v1\nckpt_sha256 " + sha + "\nscore " + str_f64(score) + "\nreference " + str_f64(reference) + "\nepsilon " + str_f64(eps) + "\nverdict " + verdict + "\n";
+    let wok: bool = write_file(ckpt + ".gate", rec);
+    if verdict != "PASS" {
+        exit(1);
+    }
+}
+
 fn lm_run_distil(prog: Node, a: Array<string>) {
     let teacher_path: string = flag_val(a, "--teacher");
     let data_path: string = flag_val(a, "--data");
@@ -2864,6 +3051,35 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
     let t0: i64 = now_ms();
     let loaded: LMLoad = lm_load_any(teacher_path);
     let teacher: LM = loaded.lm;
+    if teacher.experts > 0 && file_exists(teacher_path + ".usage") {
+        // MoE-aware distillation (v1.8): surface the teacher's expert
+        // utilisation. Experts under 2% are prune CANDIDATES only -
+        // spec s.08 requires ablation and rare-domain evidence before
+        // any expert is retired; utilisation alone retires nothing.
+        let ulines: Array<string> = str_split(read_file(teacher_path + ".usage"), 10);
+        print("teacher expert utilisation (from " + teacher_path + ".usage):");
+        var ui: i64 = 0;
+        while ui < len(ulines) {
+            if len(ulines[ui]) > 0 {
+                print("  " + ulines[ui]);
+                let toks: Array<string> = str_words(ulines[ui]);
+                var ti: i64 = 0;
+                while ti < len(toks) {
+                    if len(toks[ti]) > 2 && substring(toks[ti], 0, 1) == "e" {
+                        let eq: Array<string> = str_split(toks[ti], 61);
+                        if len(eq) == 2 {
+                            let pct: i64 = to_i64(substring(eq[1], 0, len(eq[1]) - 1));
+                            if pct < 2 {
+                                print("  PRUNE CANDIDATE: " + toks[ti] + " in " + toks[1] + " " + toks[2] + " (utilisation < 2% - ablation + rare-domain evidence required before retiring, spec s.08)");
+                            }
+                        }
+                    }
+                    ti = ti + 1;
+                }
+            }
+            ui = ui + 1;
+        }
+    }
     var swidth: i64 = teacher.width;
     if flag_val(a, "--width") != "" {
         swidth = to_i64(flag_val(a, "--width"));
@@ -2878,7 +3094,18 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
     }
     tseed(1234);
     RNG32S = 1234 * 2654435761 + 97;
-    var student: LM32 = lm32_init(teacher.vocab, slayers, swidth, teacher.heads, teacher.seq, teacher.tok, teacher.tied);
+    var sexperts: i64 = teacher.experts;
+    if flag_val(a, "--experts") != "" {
+        sexperts = to_i64(flag_val(a, "--experts"));
+    }
+    var stopk: i64 = teacher.topk;
+    if flag_val(a, "--topk") != "" {
+        stopk = to_i64(flag_val(a, "--topk"));
+    }
+    if sexperts > 0 && stopk < 1 {
+        stopk = 2;
+    }
+    var student: LM32 = lm32_init(teacher.vocab, slayers, swidth, teacher.heads, teacher.seq, teacher.tok, teacher.tied, sexperts, stopk, teacher.rope);
     var opt: Opt32 = opt32_new(student.params);
     let ids: Array<i64> = tok_encode(teacher.tok, corpus);
     let tp: i64 = count_params64(teacher);
@@ -3053,7 +3280,7 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
         seed = to_i64(seed_flag);
     }
     let t0: i64 = now_ms();
-    var lm: LM32 = LM32 { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
+    var lm: LM32 = LM32 { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, experts: 0, topk: 0, rope: 0, params: [], names: [], tok: Tok { ma: [], mb: [] } };
     var start_step: i64 = 0;
     var opt: Opt32 = opt32_new(lm.params);
     var ids: Array<i64> = [];
@@ -3067,20 +3294,39 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
     } else {
         tseed(seed);
         RNG32S = seed * 2654435761 + 97;
-        let tok: Tok = tok_train(corpus, merges_wanted);
+        var tok_text: string = corpus;
+        var sample_n: i64 = 5000000;
+        if flag_val(a, "--tok-sample") != "" {
+            sample_n = to_i64(flag_val(a, "--tok-sample"));
+        }
+        if sample_n > 0 && len(corpus) > sample_n {
+            tok_text = substring(corpus, 0, sample_n);
+            print("tokenizer: learning BPE from a " + str_i64(len(tok_text)) + " byte sample of the " + str_i64(len(corpus)) + " byte corpus (v1.8 sampled tokeniser)");
+        }
+        let tok: Tok = tok_train(tok_text, merges_wanted);
         ids = tok_encode(tok, corpus);
         if tok_decode(tok, ids) != corpus {
             eprint("train: tokenizer roundtrip FAILED");
             exit(1);
         }
         let tied: i64 = decl_prop_i(model_decl, "tied", 0);
-        lm = lm32_init(tok_vocab(tok), layers, width, heads, seq, tok, tied);
+        let experts: i64 = decl_prop_i(model_decl, "experts", 0);
+        var topk: i64 = decl_prop_i(model_decl, "topk", 2);
+        if experts > 0 && topk < 1 {
+            topk = 1;
+        }
+        let rope: i64 = decl_prop_i(model_decl, "rope", 0);
+        lm = lm32_init(tok_vocab(tok), layers, width, heads, seq, tok, tied, experts, topk, rope);
         opt = opt32_new(lm.params);
         print("tokenizer: vocab " + str_i64(lm.vocab) + " (" + str_i64(len(tok.ma)) + " BPE merges), corpus " + str_i64(len(corpus)) + " bytes -> " + str_i64(len(ids)) + " tokens, roundtrip OK");
     }
     print("model: layers " + str_i64(lm.layers) + ", width " + str_i64(lm.width) + ", heads " + str_i64(lm.heads) + ", seq " + str_i64(lm.seq) + ", params " + str_i64(len(lm.params)) + " tensors [f32]");
     let batch: i64 = decl_prop_i(train_decl, "batch", 4);
     let span: i64 = len(ids) - lm.seq - 1;
+    let FOCUS_STARTS: Array<i64> = focus_load(flag_val(a, "--focus"));
+    if len(FOCUS_STARTS) > 0 {
+        print("focus: " + str_i64(len(FOCUS_STARTS)) + " development windows loaded from " + flag_val(a, "--focus") + " (50% of sampling)");
+    }
     var heldout: f32 = lm32_eval_windows(lm, ids, 8);
     print("step " + str_i64(start_step) + " heldout " + str_f64(heldout));
     var step: i64 = 0;
@@ -3091,9 +3337,14 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
         while b < batch {
             var start: i64 = 0;
             if span > 0 {
-                start = ftrunc(rand_uniform() * (span * 1.0));
-                if start % 9 == 0 {
-                    start = start + 1;
+                let fpick: i64 = focus_pick(FOCUS_STARTS, span);
+                if fpick >= 0 {
+                    start = fpick;
+                } else {
+                    start = ftrunc(rand_uniform() * (span * 1.0));
+                    if start % 9 == 0 {
+                        start = start + 1;
+                    }
                 }
             }
             var window: Array<i64> = [];
@@ -3133,6 +3384,35 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
     }
     lm32_save(lm, out, start_step + steps, opt, save_mode);
     print("saved " + out + " (step " + str_i64(start_step + steps) + ", " + str_i64(now_ms() - t0) + " ms) [f32]");
+    if lm.experts > 0 {
+        // MoE utilisation report (v1.8): share of routed tokens per
+        // expert per layer, also written to <out>.usage for distil.
+        var usg: string = "";
+        var uli: i64 = 0;
+        while uli < lm.layers {
+            var row: string = "layer " + str_i64(uli) + ":";
+            var ue: i64 = 0;
+            var tot: i64 = 0;
+            var uj: i64 = 0;
+            while uj < lm.experts {
+                tot = tot + LM32_USAGE[uli * lm.experts + uj];
+                uj = uj + 1;
+            }
+            while ue < lm.experts {
+                var share: f64 = 0.0;
+                if tot > 0 {
+                    share = LM32_USAGE[uli * lm.experts + ue] * 100.0 / (tot * 1.0);
+                }
+                row = row + " e" + str_i64(ue) + "=" + str_i64(ftrunc(share)) + "%";
+                ue = ue + 1;
+            }
+            print("expert usage " + row);
+            usg = usg + row + "\n";
+            uli = uli + 1;
+        }
+        let uok: bool = write_file(out + ".usage", usg);
+        print("expert usage written to " + out + ".usage");
+    }
     var parent_sha: string = "NONE";
     var parent_prov_sha: string = "NONE";
     if resume_path != "" {
@@ -3165,6 +3445,54 @@ fn lm_run_train32(prog: Node, a: Array<string>) {
         let pids: Array<i64> = tok_encode(flm.tok, prompt);
         let gen: Array<i64> = lm_generate(flm, pids, to_i64(gen_flag), 0.8);
         print("GENERATED: " + tok_decode(flm.tok, gen));
+    }
+
+    let wf32: string = flag_val(a, "--write-focus");
+    if wf32 != "" && span > 0 {
+        var scan_step: i64 = span / 20000;
+        if scan_step < 1 {
+            scan_step = 1;
+        }
+        var top_s: Array<i64> = [];
+        var top_l: Array<f32> = [];
+        var sc: i64 = 0;
+        while sc <= span {
+            if sc % 9 != 0 {
+                var wnd: Array<i64> = [];
+                var wq: i64 = 0;
+                while wq < lm.seq + 1 {
+                    push(wnd, ids[sc + wq]);
+                    wq = wq + 1;
+                }
+                let lv: f32 = lm32_window_value(lm, wnd);
+                if len(top_s) < 200 {
+                    push(top_s, sc);
+                    push(top_l, lv);
+                } else {
+                    var mi: i64 = 0;
+                    var mj: i64 = 1;
+                    while mj < len(top_l) {
+                        if top_l[mj] < top_l[mi] {
+                            mi = mj;
+                        }
+                        mj = mj + 1;
+                    }
+                    if lv > top_l[mi] {
+                        top_s[mi] = sc;
+                        top_l[mi] = lv;
+                    }
+                }
+            }
+            sc = sc + scan_step;
+        }
+        var ftxt: string = "";
+        var fi: i64 = 0;
+        while fi < len(top_s) {
+            ftxt = ftxt + str_i64(top_s[fi]) + "\n";
+            fi = fi + 1;
+        }
+        let fok: bool = write_file(wf32, ftxt);
+        print("focus: wrote the " + str_i64(len(top_s)) + " hardest training windows to " + wf32 + " (development-only, spec s.11)");
     }
     print("TRAIN DONE step=" + str_i64(start_step + steps) + " heldout=" + str_f64(heldout));
 }

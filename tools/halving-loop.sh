@@ -81,8 +81,24 @@ for SPEC in "1 132" "2 92" "3 64"; do
   "$CORDON" train examples/lm_gen0.cor --data "$DATA" --steps 600 \
     --resume "$STUDENT" --out "$RETRAINED" --binary 1 --f32 1 >> "$LOG" 2>&1 \
     || { say "GEN $GEN: RETRAIN FAILED — loop stops"; exit 1; }
-  S_SCORE=$("$WORK/govern" evaluate --ckpt "$RETRAINED" --data "$EVAL" | grep heldout | awk '{print $2}')
-  say "GEN $GEN: retrained student frozen-eval heldout $S_SCORE (teacher was $T_SCORE)"
+  # ACCEPTANCE GATE (v1.8): the essence proof covered the DISTILLED
+  # weights; the retrained checkpoint is different weights and must
+  # prove itself. The Cordon-native gate re-evaluates the exact
+  # retrained checkpoint on the frozen corpus, binds the verdict to
+  # its SHA-256, and fails closed on regression beyond epsilon,
+  # non-finite or missing scores. Only a PASS advances the lineage.
+  if ! "$CORDON" gate --ckpt "$RETRAINED" --data "$EVAL" --reference "$T_SCORE" --epsilon "$EPSILON" >> "$LOG" 2>&1; then
+    say "GEN $GEN: ACCEPTANCE GATE FAILED for the retrained checkpoint - loop stops, current stays at the last accepted generation"
+    exit 0
+  fi
+  GATE_SHA=$(awk '/^ckpt_sha256/{print $2}' "$RETRAINED.gate")
+  REAL_SHA=$(sha256sum "$RETRAINED" | awk '{print $1}')
+  if [ "$GATE_SHA" != "$REAL_SHA" ]; then
+    say "GEN $GEN: gate record hash does not match the retrained file - loop stops"
+    exit 1
+  fi
+  S_SCORE=$(awk '/^score/{print $2}' "$RETRAINED.gate")
+  say "GEN $GEN: retrained student ACCEPTED by the gate (heldout $S_SCORE, teacher was $T_SCORE, sha256 $REAL_SHA)"
   TEACHER="$RETRAINED"
   T_SCORE="$S_SCORE"
   cp "$TEACHER" "$WORK/current.cmodel"

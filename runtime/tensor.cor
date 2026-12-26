@@ -823,6 +823,40 @@ fn tbackward(loss: i64) {
             acc_grad(a, ga12);
             acc_grad(b, gb12);
         }
+        if op == 30 && a >= 0 {
+            // gather_rows: gradient scatters back into a zero frame
+            let cols30: i64 = TAPE[a].shape[1];
+            var ga30: Array<f64> = zeros_arr(len(TAPE[a].data));
+            var r30: i64 = 0;
+            while r30 < len(TAPE[t].shape2) {
+                let src30: i64 = TAPE[t].shape2[r30];
+                var c30: i64 = 0;
+                while c30 < cols30 {
+                    ga30[src30 * cols30 + c30] = ga30[src30 * cols30 + c30] + g[r30 * cols30 + c30];
+                    c30 = c30 + 1;
+                }
+                r30 = r30 + 1;
+            }
+            acc_grad(a, ga30);
+        }
+        if op == 31 && a >= 0 {
+            // scatter_add: base gradient passes through; rows gradient
+            // is gathered back out of the output gradient
+            acc_grad(a, g);
+            let cols31: i64 = TAPE[b].shape[1];
+            var gb31: Array<f64> = zeros_arr(len(TAPE[b].data));
+            var r31: i64 = 0;
+            while r31 < len(TAPE[t].shape2) {
+                let dst31: i64 = TAPE[t].shape2[r31];
+                var c31: i64 = 0;
+                while c31 < cols31 {
+                    gb31[r31 * cols31 + c31] = g[dst31 * cols31 + c31];
+                    c31 = c31 + 1;
+                }
+                r31 = r31 + 1;
+            }
+            acc_grad(b, gb31);
+        }
         if op == 21 && a >= 0 {
             let bias: i64 = TAPE[t].c;
             var gz: Array<f64> = [];
@@ -1114,6 +1148,52 @@ fn tconcat_cols(a: i64, b: i64) -> i64 {
     push(os, sa[1] + sb[1]);
     let req: bool = TAPE[a].req || TAPE[b].req;
     return new_node(out, os, 22, a, b, 0.0, req);
+}
+
+// ---- MoE dispatch ops (v1.8): row gather + scatter-add ----
+// shape2 carries the row index list for both.
+
+fn tgather_rows(a: i64, idx: Array<i64>) -> i64 {
+    let s: Array<i64> = TAPE[a].shape;
+    var out: Array<f64> = [];
+    var r: i64 = 0;
+    while r < len(idx) {
+        var c: i64 = 0;
+        while c < s[1] {
+            push(out, TAPE[a].data[idx[r] * s[1] + c]);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    var os: Array<i64> = [];
+    push(os, len(idx));
+    push(os, s[1]);
+    let t: i64 = new_node(out, os, 30, a, 0 - 1, 0.0, TAPE[a].req);
+    TAPE[t].shape2 = idx;
+    return t;
+}
+
+fn tscatter_add(base: i64, idx: Array<i64>, rows: i64) -> i64 {
+    let s: Array<i64> = TAPE[base].shape;
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(TAPE[base].data) {
+        push(out, TAPE[base].data[i]);
+        i = i + 1;
+    }
+    var r: i64 = 0;
+    while r < len(idx) {
+        var c: i64 = 0;
+        while c < s[1] {
+            out[idx[r] * s[1] + c] = out[idx[r] * s[1] + c] + TAPE[rows].data[r * s[1] + c];
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    let req: bool = TAPE[base].req || TAPE[rows].req;
+    let t: i64 = new_node(out, s, 31, base, rows, 0.0, req);
+    TAPE[t].shape2 = idx;
+    return t;
 }
 
 fn tfused_linear_relu(x: i64, w: i64, bias: i64) -> i64 {

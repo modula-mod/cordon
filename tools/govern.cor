@@ -27,7 +27,7 @@
 //   wholesale; external anchors are what make that detectable).
 //
 // Registry v2 lines:
-//   chain v2 protocol evalproto-1
+//   chain v3 protocol evalproto-1
 //   entry <name> <ckpt> <heldout> <status> data_sha=<h> protocol=<p>
 //   record <seq> PROMOTE name=<n> ckpt_sha=<h> heldout=<v> protocol=<p> data_sha=<h> by=<who> prev=<mac|GENESIS> mac=<hmac>
 //   record <seq> ROLLBACK name=<n> by=<who> prev=<mac|GENESIS> mac=<hmac>
@@ -290,7 +290,7 @@ fn check_keyfp(var lines: Array<string>, key: string) -> Array<string> {
 }
 
 fn canonical_promote(name: string, ckpt_sha: string, held: string, protocol: string, data_sha: string, by: string, prev: string, prov_sha: string) -> string {
-    return "v2|PROMOTE|" + name + "|" + ckpt_sha + "|" + held + "|" + protocol + "|" + data_sha + "|" + by + "|" + prev + "|" + prov_sha;
+    return "v3|PROMOTE|" + name + "|" + ckpt_sha + "|" + held + "|" + protocol + "|" + data_sha + "|" + by + "|" + prev + "|" + prov_sha + "|govern-3";
 }
 
 fn canonical_rollback(name: string, by: string, prev: string) -> string {
@@ -325,17 +325,22 @@ fn govern_main() {
             eprint("govern propose: --registry, --name, --ckpt and --data are required");
             exit(2);
         }
-        let loss: f64 = lm_eval_ckpt(ckpt, data);
         let dsha: string = sha256(read_file(data));
+        if dsha != "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" {
+            eprint("govern propose: the evaluation corpus is not the frozen evalproto-1 heldout corpus (sha256 " + dsha + "). Proposals are measured only against the pinned protocol corpus; the audit corpus is never a promotion basis.");
+            exit(1);
+        }
+        let loss: f64 = lm_eval_ckpt(ckpt, data);
         var lines: Array<string> = reg_lines(reg);
         if len(lines) == 0 {
-            push(lines, "chain v2 protocol evalproto-1");
+            push(lines, "chain v3 protocol evalproto-1");
         }
         if find_entry(lines, name) >= 0 {
             eprint("govern propose: '" + name + "' is already in the registry");
             exit(1);
         }
-        push(lines, "entry " + name + " " + ckpt + " " + str_f64(loss) + " proposed data_sha=" + dsha + " protocol=evalproto-1");
+        let psha: string = sha256(read_file(ckpt));
+        push(lines, "entry " + name + " " + ckpt + " " + str_f64(loss) + " proposed data_sha=" + dsha + " protocol=evalproto-1 ckpt_sha=" + psha);
         reg_write(reg, lines);
         let st: Array<string> = promoted_state(lines);
         if st[0] == "" {
@@ -385,15 +390,66 @@ fn govern_main() {
             exit(1);
         }
         let prov_sha: string = sha256(read_file(ckpt_path + ".prov"));
+        // Byte binding (govern v3): the score in the registry was
+        // measured at proposal time against specific bytes. If the
+        // file at this path is not those exact bytes - retrained,
+        // pruned or quantised in place - the recorded score is not
+        // evidence about this artifact and promotion is blocked.
+        let ckpt_sha: string = sha256(read_file(ckpt_path));
+        let proposed_sha: string = kv_field(lines[idx], "ckpt_sha");
+        if proposed_sha == "" || ckpt_sha != proposed_sha {
+            eprint("PROMOTION BLOCKED: checkpoint bytes changed since proposal (proposed sha256 " + proposed_sha + ", current sha256 " + ckpt_sha + "). The recorded score was measured against different bytes; re-propose this exact artifact.");
+            exit(1);
+        }
+        // The provenance record must name these same bytes.
+        let prov_lines: Array<string> = str_split(read_file(ckpt_path + ".prov"), 10);
+        var prov_ckpt: string = "";
+        var pli: i64 = 0;
+        while pli < len(prov_lines) {
+            let pw: Array<string> = str_words(prov_lines[pli]);
+            if len(pw) == 2 && pw[0] == "ckpt_sha256" {
+                prov_ckpt = pw[1];
+            }
+            pli = pli + 1;
+        }
+        if prov_ckpt != ckpt_sha {
+            eprint("PROMOTION BLOCKED: the provenance record names different checkpoint bytes (prov ckpt_sha256 " + prov_ckpt + ", file sha256 " + ckpt_sha + ")");
+            exit(1);
+        }
+        // Re-measurement: promotion evaluates the exact artifact
+        // itself, on the proposal's pinned protocol corpus. A
+        // caller-supplied or stale score is never trusted.
+        let eval_path: string = flag_val(a, "--data");
+        if eval_path == "" {
+            eprint("PROMOTION BLOCKED: --data <frozen eval corpus> is required; promotion re-measures the exact artifact");
+            exit(1);
+        }
+        let eval_sha: string = sha256(read_file(eval_path));
+        if eval_sha != kv_field(lines[idx], "data_sha") {
+            eprint("PROMOTION BLOCKED: the evaluation corpus does not match the proposal's data_sha");
+            exit(1);
+        }
+        if eval_sha != "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" {
+            eprint("PROMOTION BLOCKED: promotion measurement must use the frozen evalproto-1 heldout corpus");
+            exit(1);
+        }
+        let measured: f64 = lm_eval_ckpt(ckpt_path, eval_path);
+        if measured != measured {
+            eprint("PROMOTION BLOCKED: re-measured score is not finite");
+            exit(1);
+        }
+        if measured != cand {
+            eprint("PROMOTION BLOCKED: re-measured heldout " + str_f64(measured) + " does not match the proposed score " + str_f64(cand) + " for these bytes");
+            exit(1);
+        }
         let st: Array<string> = promoted_state(lines);
         if st[0] != "" {
             let base: f64 = to_f64(st[1]);
-            if !(cand < base) {
-                eprint("PROMOTION BLOCKED: candidate heldout " + str_f64(cand) + " does not beat promoted " + str_f64(base) + " (regression gate)");
+            if !(measured < base) {
+                eprint("PROMOTION BLOCKED: candidate heldout " + str_f64(measured) + " does not beat promoted " + str_f64(base) + " (regression gate)");
                 exit(1);
             }
         }
-        let ckpt_sha: string = sha256(read_file(ckpt_path));
         let data_sha: string = kv_field(lines[idx], "data_sha");
         let protocol: string = kv_field(lines[idx], "protocol");
         let prev: string = chain_head(lines);
@@ -407,7 +463,7 @@ fn govern_main() {
             }
         }
         lines = set_status(lines, idx, "promoted");
-        push(lines, "record " + str_i64(seq) + " PROMOTE name=" + name + " ckpt_sha=" + ckpt_sha + " heldout=" + entry_field(lines[idx], 3) + " protocol=" + protocol + " data_sha=" + data_sha + " prov_sha=" + prov_sha + " by=" + approver + " prev=" + prev + " mac=" + mac);
+        push(lines, "record " + str_i64(seq) + " PROMOTE name=" + name + " ckpt_sha=" + ckpt_sha + " heldout=" + entry_field(lines[idx], 3) + " protocol=" + protocol + " data_sha=" + data_sha + " prov_sha=" + prov_sha + " evaluator=govern-3 by=" + approver + " prev=" + prev + " mac=" + mac);
         reg_write(reg, lines);
         print("PROMOTED " + name + " heldout=" + str_f64(cand) + " (keyed approval by " + approver + ", record " + str_i64(seq) + ", mac " + substring(mac, 0, 12) + "...)");
         return;

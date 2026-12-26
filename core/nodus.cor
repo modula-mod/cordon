@@ -1,0 +1,152 @@
+// nodus.cor — Nodus Core: knowledge. Typed, versioned knowledge
+// records with provenance, confidence, owner, visibility and
+// revision history. The iron rule: unverified information never
+// becomes canonical because GAIA generated it — canonicalisation
+// requires an AKI VERIFIED verdict and an approved Governor
+// decision, presented as typed artefacts.
+
+fn nod_line(k: Knowledge) -> string {
+    return "rec id=" + k.id + " status=" + k.status + " subject=" + k.subject + " predicate=" + k.predicate + " object=" + k.object + " conf=" + str_i64(k.confidence_milli) + " owner=" + k.owner + " vis=" + k.visibility + " rev=" + str_i64(k.revision) + " prov=" + k.prov_hash + "\n";
+}
+
+fn nod_parse(line: string) -> Knowledge {
+    return Knowledge { id: field_of(line, "id"), subject: field_of(line, "subject"), predicate: field_of(line, "predicate"), object: field_of(line, "object"), status: field_of(line, "status"), confidence_milli: to_i64(field_of(line, "conf")), owner: field_of(line, "owner"), visibility: field_of(line, "vis"), revision: to_i64(field_of(line, "rev")), prov_hash: field_of(line, "prov") };
+}
+
+fn nod_all(store: string) -> Array<Knowledge> {
+    // The store is append-only: a record id may appear at several
+    // revisions. Reads collapse to the highest revision per id, so
+    // history is preserved on disk while queries see current truth.
+    var out: Array<Knowledge> = [];
+    if !file_exists(store) {
+        return out;
+    }
+    let lines: Array<string> = splitc(read_file(store), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 4 {
+            let k: Knowledge = nod_parse(lines[i]);
+            var replaced: bool = false;
+            var j: i64 = 0;
+            while j < len(out) {
+                if out[j].id == k.id {
+                    if k.revision >= out[j].revision {
+                        out[j] = k;
+                    }
+                    replaced = true;
+                }
+                j = j + 1;
+            }
+            if !replaced {
+                push(out, k);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// The raw history, uncollapsed: every revision ever written.
+fn nod_history(store: string) -> Array<Knowledge> {
+    var out: Array<Knowledge> = [];
+    if !file_exists(store) {
+        return out;
+    }
+    let lines: Array<string> = splitc(read_file(store), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 4 {
+            push(out, nod_parse(lines[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Conflict coexistence (Extension item 4): a verified challenger
+// that contradicts canonical knowledge does NOT overwrite it. Both
+// records live in the store — the incumbent canonical, the
+// challenger contested — until a Governor resolution decides.
+fn nod_contest(store: string, c: Claim, v: Verdict) -> bool {
+    if v.kind != "QUARANTINED" {
+        return false;
+    }
+    let k: Knowledge = Knowledge { id: c.id, subject: c.subject, predicate: c.predicate, object: c.object, status: "contested", confidence_milli: c.confidence_milli, owner: c.proposer, visibility: "shared", revision: 1, prov_hash: v.artifact_sha };
+    return nod_append(store, k);
+}
+
+// Resolution: on an approved human-level Governor decision the
+// challenger becomes canonical and the incumbent is superseded —
+// retained in history, never silently deleted. On a denial the
+// challenger is superseded and the incumbent stands.
+fn nod_resolve(store: string, challenger: Knowledge, incumbent: Knowledge, d: Decision) -> bool {
+    if !d.approved {
+        var lose: Knowledge = challenger;
+        lose.status = "superseded";
+        lose.revision = challenger.revision + 1;
+        return nod_append(store, lose);
+    }
+    var win: Knowledge = challenger;
+    win.status = "canonical";
+    win.revision = challenger.revision + 1;
+    var old: Knowledge = incumbent;
+    old.status = "superseded";
+    old.revision = incumbent.revision + 1;
+    let ok1: bool = nod_append(store, win);
+    let ok2: bool = nod_append(store, old);
+    return ok1 && ok2;
+}
+
+fn nod_append(store: string, k: Knowledge) -> bool {
+    var body: string = "";
+    if file_exists(store) {
+        body = read_file(store);
+    }
+    return write_file(store, body + nod_line(k));
+}
+
+// Canonical knowledge only: what the store may serve as knowledge.
+fn nod_query(store: string, subject: string, predicate: string) -> Array<Knowledge> {
+    var out: Array<Knowledge> = [];
+    let all: Array<Knowledge> = nod_all(store);
+    var i: i64 = 0;
+    while i < len(all) {
+        if all[i].status == "canonical" && all[i].subject == subject && all[i].predicate == predicate {
+            push(out, all[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Canonicalisation gate. Requires: an AKI verdict of VERIFIED for
+// this exact claim, and an approved Governor decision. Anything
+// else is refused and nothing is written.
+fn nod_promote(store: string, c: Claim, v: Verdict, d: Decision) -> bool {
+    if v.kind != "VERIFIED" || v.claim_id != c.id {
+        return false;
+    }
+    if !d.approved {
+        return false;
+    }
+    let k: Knowledge = Knowledge { id: c.id, subject: c.subject, predicate: c.predicate, object: c.object, status: "canonical", confidence_milli: c.confidence_milli, owner: c.proposer, visibility: "shared", revision: 1, prov_hash: v.artifact_sha };
+    return nod_append(store, k);
+}
+
+// Quarantine: claims AKI could not verify are stored visibly as
+// quarantined — never canonical, never silently dropped.
+fn nod_quarantine(store: string, c: Claim, v: Verdict) -> bool {
+    if v.kind != "QUARANTINED" && v.kind != "INSUFFICIENT_EVIDENCE" && v.kind != "REJECTED" {
+        return false;
+    }
+    let k: Knowledge = Knowledge { id: c.id, subject: c.subject, predicate: c.predicate, object: c.object, status: "quarantined", confidence_milli: c.confidence_milli, owner: c.proposer, visibility: "shared", revision: 1, prov_hash: v.artifact_sha };
+    return nod_append(store, k);
+}
+
+// Intake: an observation or a child's candidate knowledge enters
+// as a hypothesis. Hypotheses are not knowledge.
+fn nod_hypothesis(store: string, k: Knowledge) -> bool {
+    var h: Knowledge = k;
+    h.status = "hypothesis";
+    return nod_append(store, h);
+}

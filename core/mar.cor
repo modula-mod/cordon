@@ -1,0 +1,85 @@
+// mar.cor — MAR: execution. Receives only authorised, narrowly
+// scoped action requests and produces a verifiable Receipt.
+// MAR honours a decision only when its Governor signature is
+// valid, unexpired, and bound to this exact action; every action
+// id executes at most once (replay-safe); budgets are enforced
+// before execution, not after. A proposal or an approval is not
+// proof of execution — only a Receipt is.
+
+struct MAR {
+    registry_path: string;
+    gov_key: string;
+    sandbox_dir: string;
+    revocation_path: string;
+}
+
+fn mar_already_executed(m: MAR, action_id: string) -> bool {
+    if !file_exists(m.registry_path) {
+        return false;
+    }
+    let lines: Array<string> = splitc(read_file(m.registry_path), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        if lines[i] == action_id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mar_receipt(a: Action, d: Decision, status: string, result_sha: string) -> Receipt {
+    return Receipt { id: "rcpt-" + a.id, action_id: a.id, decision_id: d.id, status: status, result_sha: result_sha };
+}
+
+fn mar_execute(var m: MAR, a: Action, d: Decision, var budget: Budget, now_ms_val: i64) -> Receipt {
+    let vfy: string = gov_verify_decision(d, m.gov_key, now_ms_val);
+    if vfy != "" {
+        return mar_receipt(a, d, "refused: " + vfy, "");
+    }
+    if gov_is_revoked(m.revocation_path, d.id) {
+        return mar_receipt(a, d, "refused: decision revoked", "");
+    }
+    if d.action_id != a.id {
+        return mar_receipt(a, d, "refused: decision is bound to a different action", "");
+    }
+    if mar_already_executed(m, a.id) {
+        return mar_receipt(a, d, "refused: replay - action already executed", "");
+    }
+    if a.cost > budget.total - budget.spent {
+        return mar_receipt(a, d, "refused: budget exceeded", "");
+    }
+    var result_sha: string = "";
+    if a.kind == "file_write" {
+        // payload: <name>:<content> — written inside the sandbox only
+        let parts: Array<string> = splitc(a.payload, 58);
+        if len(parts) != 2 || len(parts[0]) == 0 {
+            return mar_receipt(a, d, "refused: malformed file_write payload", "");
+        }
+        if !write_file(m.sandbox_dir + "/" + parts[0], parts[1]) {
+            return mar_receipt(a, d, "refused: sandbox write failed", "");
+        }
+        result_sha = sha256(parts[1]);
+    } else {
+        if a.kind == "record" {
+            var body: string = "";
+            let rp: string = m.sandbox_dir + "/records.txt";
+            if file_exists(rp) {
+                body = read_file(rp);
+            }
+            if !write_file(rp, body + a.payload + "\n") {
+                return mar_receipt(a, d, "refused: sandbox record failed", "");
+            }
+            result_sha = sha256(a.payload);
+        } else {
+            return mar_receipt(a, d, "refused: unknown action kind", "");
+        }
+    }
+    var reg: string = "";
+    if file_exists(m.registry_path) {
+        reg = read_file(m.registry_path);
+    }
+    let rok: bool = write_file(m.registry_path, reg + a.id + "\n");
+    budget.spent = budget.spent + a.cost;
+    return mar_receipt(a, d, "executed", result_sha);
+}

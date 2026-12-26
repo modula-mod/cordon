@@ -33,6 +33,80 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## The Native Intelligence Constitution — CORDON-MISSION-02 (2026-12-26)
+
+Six institutions as native Cordon modules under `core/`, with the
+design rule enforced mechanically — no component grants itself
+authority: GAIA proposes (its module contains no promotion,
+approval or execution call; the suite greps for it), AKI judges
+(VERIFIED / REJECTED / INSUFFICIENT_EVIDENCE / QUARANTINED /
+UNKNOWN), the Governor decides (signed, expiring, revocable),
+Nodus keeps knowledge by status, MAR executes exactly once
+within budget and issues receipts, Ledger remembers in a
+hash-chained, tamper-evident log. Two proof fixtures pass:
+`tools/cycle.cor` (34 checks — the full GAIA -> AKI -> Governor
+-> MAR -> Nodus -> Ledger cycle plus every rejection path) and
+`tools/integrity.cor` (40 checks — the Intelligence Bus with role
+enforcement, conflict coexistence and resolution, budget-aware
+reasoning, fault recovery, the hash-bound Genome, the sandboxed
+evolution laboratory with Pareto promotion, the interop
+contract, adversarial tests). Architecture: docs/CONSTITUTION.md.
+
+## Sparse architecture, acceptance gate, doctrine — v1.8.0 (2026-12-26)
+
+Built to Andrei's order (sampled tokeniser, MoE, RoPE, learning
+from validation, MoE-aware distillation) and to the Native
+Evolution & Essence Architecture contract (ADR-004):
+
+- **Sampled tokeniser**: BPE is learned from a corpus sample
+  (default 5 MB, `--tok-sample`) instead of the full corpus; the
+  full-corpus encode roundtrip is still verified exactly. On the
+  59 MB library this removes the ~2-hour startup the first halving
+  run paid (that run continues untouched as the dense baseline).
+- **Mixture-of-Experts**: `experts:`/`topk:` model properties;
+  per-layer router + equal-sized experts with gather/scatter tape
+  ops (30/31) in both runtimes, Switch load-balancing auxiliary
+  loss, and per-expert utilisation telemetry (stdout + `.usage`
+  file). Tiny MoE proof: held-out 3.87 in 60 steps, every expert
+  used, and the f64 governance path scores the same checkpoint
+  consistently. Distillation reads the teacher's `.usage` and
+  flags sub-2% experts as prune *candidates* — per spec s.08,
+  utilisation alone retires nothing.
+- **RoPE**: `rope: 1` replaces learned absolute positions with
+  half-split rotary embeddings in both runtimes; checkpoints carry
+  `experts/topk/rope` in their config (old checkpoints load as
+  dense absolute-position models). The KV-cache stepper serves
+  only the dense absolute-position architecture; MoE/RoPE models
+  generate through the exact full-forward path.
+- **Acceptance gate** (`cordon gate`): re-evaluates one exact
+  checkpoint on the frozen corpus and binds the verdict to its
+  SHA-256 in a `.gate` record; fail-closed on regression beyond
+  epsilon, non-finite or mismatched scores. The halving loop now
+  advances a generation only on a gate PASS — closing the hole
+  where a retrained checkpoint inherited the distilled model's
+  proof (found by external review, 2026-12-26).
+- **Govern v3**: promotion binds bytes end-to-end. Proposals
+  record the measured checkpoint's SHA-256 and are accepted only
+  against the pinned evalproto-1 heldout corpus; promotion
+  re-verifies the file's hash against the proposal, checks the
+  provenance record names the same bytes, re-measures the exact
+  artifact itself, and signs a v3 record carrying the evaluator
+  identity. A byte-swap attack test is in the suite.
+- **Development-only focus** (spec s.11): `--write-focus` mines
+  the hardest training-corpus windows; `--focus` draws half of
+  sampling from them. Frozen-evaluation items and item-level
+  feedback never enter training.
+- **Compliance gate** (ADR-004, mission C-02): `tools/compliance.cor`,
+  Cordon-authored, inventories the tree and fails the release on
+  any new foreign implementation; the four inventoried migration
+  blockers (C++ seed, C++ codegen backend, shell orchestration,
+  demo front-end) are printed on every run.
+- **CORDON-ESSENCE-20T** research programme opened
+  (`docs/research/`): three tracks (generative parameter
+  compression, virtual intelligence architecture, intelligence
+  outside weights), three metric families, compression-curve
+  method. No capability claims.
+
 ## Speed + essence: the f32 LM and distillation — v1.7.0 (2026-12-26)
 
 Andrei's direction: train quicker and more efficiently, become

@@ -1,0 +1,153 @@
+// ledger.cor — Ledger: history and evidence. An append-only,
+// hash-chained, HMAC-authenticated record of proposals, verdicts,
+// decisions, actions and lineage. Verification detects tampering;
+// records distinguish attempted from completed actions (only MAR
+// receipts with status executed evidence completion).
+//
+// Symmetric-key caveat (shared with govern v3): an HMAC proves key
+// possession. The ledger key is held by the Ledger institution
+// alone; asymmetric signatures remain the recorded future step.
+
+fn xor8_led(a: i64, b: i64) -> i64 {
+    var r: i64 = 0;
+    var bit: i64 = 1;
+    var aa: i64 = a;
+    var bb: i64 = b;
+    while bit < 256 {
+        let abit: i64 = aa % 2;
+        let bbit: i64 = bb % 2;
+        if abit != bbit {
+            r = r + bit;
+        }
+        aa = aa / 2;
+        bb = bb / 2;
+        bit = bit * 2;
+    }
+    return r;
+}
+
+
+fn hex_nib_led(c: string) -> i64 {
+    let digits: string = "0123456789abcdef";
+    var i: i64 = 0;
+    while i < 16 {
+        if substring(digits, i, 1) == c {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn hex_to_bytes_led(h: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i + 1 < len(h) {
+        out = out + chr(hex_nib_led(substring(h, i, 1)) * 16 + hex_nib_led(substring(h, i + 1, 1)));
+        i = i + 2;
+    }
+    return out;
+}
+
+// HMAC-SHA256, the same proven construction as govern v3.
+fn hmac_led(key: string, msg: string) -> string {
+    if len(key) > 64 {
+        eprint("ledger: key too long (max 64 bytes)");
+        exit(1);
+    }
+    var pad: string = key;
+    while len(pad) < 64 {
+        pad = pad + chr(0);
+    }
+    var ipad: string = "";
+    var opad: string = "";
+    var i: i64 = 0;
+    while i < 64 {
+        let b: i64 = ord_at(pad, i);
+        ipad = ipad + chr(xor8_led(b, 54));
+        opad = opad + chr(xor8_led(b, 92));
+        i = i + 1;
+    }
+    let inner_hex: string = sha256(ipad + msg);
+    return sha256(opad + hex_to_bytes_led(inner_hex));
+}
+
+struct Ledger {
+    path: string;
+    key: string;
+    head: string;
+    seq: i64;
+}
+
+fn led_open(path: string, key: string) -> Ledger {
+    var l: Ledger = Ledger { path: path, key: key, head: "GENESIS", seq: 0 };
+    if file_exists(path) {
+        let lines: Array<string> = splitc(read_file(path), 10);
+        var i: i64 = 0;
+        while i < len(lines) {
+            if len(lines[i]) > 0 {
+                l.seq = l.seq + 1;
+                l.head = field_of(lines[i], "mac");
+            }
+            i = i + 1;
+        }
+    }
+    return l;
+}
+
+fn led_append(var l: Ledger, kind: string, actor: string, payload: string) -> string {
+    let payload_sha: string = sha256(payload);
+    let seq: i64 = l.seq + 1;
+    let canon: string = "led1|" + str_i64(seq) + "|" + kind + "|" + actor + "|" + payload_sha + "|" + l.head;
+    let mac: string = hmac_led(l.key, canon);
+    let line: string = "record " + str_i64(seq) + " " + kind + " actor=" + actor + " payload_sha=" + payload_sha + " prev=" + l.head + " mac=" + mac + "\n";
+    var body: string = "";
+    if file_exists(l.path) {
+        body = read_file(l.path);
+    }
+    let wok: bool = write_file(l.path, body + line);
+    l.seq = seq;
+    l.head = mac;
+    return mac;
+}
+
+// Returns "" when the chain is intact, else a description of the
+// first defect found.
+fn led_verify(path: string, key: string) -> string {
+    if !file_exists(path) {
+        return "ledger missing";
+    }
+    let lines: Array<string> = splitc(read_file(path), 10);
+    var prev: string = "GENESIS";
+    var seq: i64 = 0;
+    var i: i64 = 0;
+    while i < len(lines) {
+        let line: string = lines[i];
+        if len(line) > 0 {
+            seq = seq + 1;
+            let ws: Array<string> = words_of(line);
+            if len(ws) < 3 || ws[0] != "record" {
+                return "malformed record at line " + str_i64(seq);
+            }
+            let kind: string = ws[2];
+            let actor: string = field_of(line, "actor");
+            let psha: string = field_of(line, "payload_sha");
+            let lprev: string = field_of(line, "prev");
+            let mac: string = field_of(line, "mac");
+            if lprev != prev {
+                return "chain broken at record " + str_i64(seq);
+            }
+            let canon: string = "led1|" + str_i64(seq) + "|" + kind + "|" + actor + "|" + psha + "|" + prev;
+            if hmac_led(key, canon) != mac {
+                return "signature invalid at record " + str_i64(seq);
+            }
+            prev = mac;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn led_anchor(l: Ledger) -> string {
+    return l.head;
+}

@@ -141,3 +141,40 @@ type design ⬜ (Phase A remainder) · 4. Ownership and effects ⬜ ·
 native codegen later) · 7. Differentiable tensor library ✅ Phase C ·
 8. AdamW training loop ✅ (`cordon train`) · 9. Native checkpoint format
 ✅ (.cmodel v1) · 10. Tiny transformer end-to-end benchmark ✅ Phase D.
+
+## Release roadmap v1.8 → v3.0 (Native Evolution & Essence Architecture, s.13)
+
+Adopted 2026-12-26 (ADR-004). Each target passes the native-language
+and research gates; release labels are planning targets.
+
+- **v1.8 Sparse — DONE (v1.8.0)**: sampled BPE, MoE top-2, load
+  balance, RoPE, telemetry, dense baseline comparison; plus the
+  acceptance gate, govern v3 byte-binding, compliance gate.
+  Context 256 is available as a declaration (RoPE models); the
+  running dense baseline keeps its frozen configuration.
+- **v1.9 Learning**: curriculum, replay, verified synthetic data,
+  development-only reweighting (focus ships in v1.8; v1.9 makes it
+  lifecycle-native), retention tests; halving loop ported to a
+  Cordon tool (ADR-004 blocker 3, first half).
+- **v2.0 Essence**: MoE-aware distillation at scale, structured
+  pruning with ablation evidence, quantisation-aware training,
+  capability fingerprints; suite runner ported to Cordon
+  (blocker 3, second half).
+- **v2.1 Accelerate**: native code generation — direct machine-code
+  emission replacing the C++ backend (blocker 2) and shrinking the
+  seed's role (blocker 1); native GPU backend feasibility (mission
+  C-11) begins in parallel from v1.9, CPU remains the reference.
+- **v2.2 Linkage**: knowledge topology, causal ablation, expert
+  relations, cross-domain transfer measurement.
+- **v2.3 Evolution**: the genome construct, expert split/merge,
+  bounded architecture search, inheritance tests.
+- **v2.4 Adaptive**: dynamic compute, grouped-query attention,
+  multi-token prediction, native speculative decoding.
+- **v3.0 Integrated**: native creation, training, evolution,
+  compression, independent certification and rollback in one
+  governed lifecycle.
+
+The CORDON-ESSENCE-20T programme (docs/research/) runs across this
+roadmap: its first milestone (shared core + specialist chunks +
+native knowledge DB under a strict memory budget, vs the dense
+control) is scheduled against v1.9/v2.0.

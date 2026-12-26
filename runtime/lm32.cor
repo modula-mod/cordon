@@ -16,10 +16,17 @@ struct LM32 {
     heads: i64;
     seq: i64;
     tied: i64;
+    experts: i64;
+    topk: i64;
+    rope: i64;
     params: Array<i64>;
     names: Array<string>;
     tok: Tok;
 }
+
+// v1.8: MoE load-balance aux node + expert usage counters (f32 tape).
+global LM32_AUX: i64 = 0 - 1;
+global LM32_USAGE: Array<i64> = [];
 
 fn lm32_const(v: f32) -> i64 {
     var d: Array<f32> = [];
@@ -64,12 +71,14 @@ fn lm32_get(lm: LM32, name: string) -> i64 {
     return 0;
 }
 
-fn lm32_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, tied: i64) -> LM32 {
-    var lm: LM32 = LM32 { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, tied: tied, params: [], names: [], tok: tok };
+fn lm32_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, tied: i64, experts: i64, topk: i64, rope: i64) -> LM32 {
+    var lm: LM32 = LM32 { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, tied: tied, experts: experts, topk: topk, rope: rope, params: [], names: [], tok: tok };
     let d: i64 = width;
     let xavier: f32 = 1.0 / sqrt(d * 1.0);
     lm32_add_param(lm, "emb", shape2d(vocab, d), 0.05, 0);
-    lm32_add_param(lm, "pos", shape2d(seq, d), 0.05, 0);
+    if rope == 0 {
+        lm32_add_param(lm, "pos", shape2d(seq, d), 0.05, 0);
+    }
     var li: i64 = 0;
     while li < layers {
         let p: string = "l" + str_i64(li) + ".";
@@ -81,10 +90,24 @@ fn lm32_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok
         lm32_add_param(lm, p + "wo", shape2d(d, d), xavier, 0);
         lm32_add_param(lm, p + "ln2g", shape1d(d), 0.0, 2);
         lm32_add_param(lm, p + "ln2b", shape1d(d), 0.0, 1);
-        lm32_add_param(lm, p + "w1", shape2d(d, 4 * d), xavier, 0);
-        lm32_add_param(lm, p + "b1", shape1d(4 * d), 0.0, 1);
-        lm32_add_param(lm, p + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
-        lm32_add_param(lm, p + "b2", shape1d(d), 0.0, 1);
+        if experts > 0 {
+            lm32_add_param(lm, p + "router", shape2d(d, experts), xavier, 0);
+            lm32_add_param(lm, p + "routerb", shape1d(experts), 0.0, 1);
+            var ei: i64 = 0;
+            while ei < experts {
+                let ep: string = p + "e" + str_i64(ei) + ".";
+                lm32_add_param(lm, ep + "w1", shape2d(d, 4 * d), xavier, 0);
+                lm32_add_param(lm, ep + "b1", shape1d(4 * d), 0.0, 1);
+                lm32_add_param(lm, ep + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
+                lm32_add_param(lm, ep + "b2", shape1d(d), 0.0, 1);
+                ei = ei + 1;
+            }
+        } else {
+            lm32_add_param(lm, p + "w1", shape2d(d, 4 * d), xavier, 0);
+            lm32_add_param(lm, p + "b1", shape1d(4 * d), 0.0, 1);
+            lm32_add_param(lm, p + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
+            lm32_add_param(lm, p + "b2", shape1d(d), 0.0, 1);
+        }
         li = li + 1;
     }
     lm32_add_param(lm, "lnfg", shape1d(d), 0.0, 2);
@@ -131,6 +154,105 @@ fn lm32_mask(t: i64) -> i64 {
     return t32(data, shape2d(t, t));
 }
 
+fn lm32_rope(x: i64, t: i64, hd: i64) -> i64 {
+    let half: i64 = hd / 2;
+    var cdata: Array<f32> = [];
+    var sdata: Array<f32> = [];
+    var pos: i64 = 0;
+    while pos < t {
+        var i: i64 = 0;
+        while i < half {
+            let freq: f64 = 1.0 / pow(10000.0, (2.0 * (i * 1.0)) / (hd * 1.0));
+            let ang: f64 = (pos * 1.0) * freq;
+            push(cdata, cos(ang));
+            push(sdata, sin(ang));
+            i = i + 1;
+        }
+        pos = pos + 1;
+    }
+    let ct: i64 = t32(cdata, shape2d(t, half));
+    let st: i64 = t32(sdata, shape2d(t, half));
+    let h1: i64 = t32slice_cols(x, 0, half);
+    let h2: i64 = t32slice_cols(x, half, half);
+    return t32concat_cols(t32sub(t32mul(h1, ct), t32mul(h2, st)), t32add(t32mul(h1, st), t32mul(h2, ct)));
+}
+
+fn lm32_mlp(lm: LM32, h: i64, p: string, t: i64, li: i64) -> i64 {
+    if lm.experts <= 0 {
+        var yd: i64 = t32add(t32matmul(h, lm32_get(lm, p + "w1")), lm32_get(lm, p + "b1"));
+        yd = t32relu(yd);
+        return t32add(t32matmul(yd, lm32_get(lm, p + "w2")), lm32_get(lm, p + "b2"));
+    }
+    let en: i64 = lm.experts;
+    let d: i64 = lm.width;
+    let rlogits: i64 = t32add(t32matmul(h, lm32_get(lm, p + "router")), lm32_get(lm, p + "routerb"));
+    let probs: i64 = lm32_softmax_rows(rlogits);
+    while len(LM32_USAGE) < lm.layers * en {
+        push(LM32_USAGE, 0);
+    }
+    var out: i64 = t32(zeros32(t * d), shape2d(t, d));
+    var counts: Array<i64> = [];
+    var e: i64 = 0;
+    while e < en {
+        push(counts, 0);
+        e = e + 1;
+    }
+    e = 0;
+    while e < en {
+        var idx: Array<i64> = [];
+        var r: i64 = 0;
+        while r < t {
+            let pe: f32 = TAPE32[probs].data[r * en + e];
+            var rank: i64 = 0;
+            var e2: i64 = 0;
+            while e2 < en {
+                let p2: f32 = TAPE32[probs].data[r * en + e2];
+                if p2 > pe || (p2 == pe && e2 < e) {
+                    rank = rank + 1;
+                }
+                e2 = e2 + 1;
+            }
+            if rank < lm.topk {
+                push(idx, r);
+            }
+            r = r + 1;
+        }
+        counts[e] = len(idx);
+        LM32_USAGE[li * en + e] = LM32_USAGE[li * en + e] + len(idx);
+        if len(idx) > 0 {
+            let ep: string = p + "e" + str_i64(e) + ".";
+            let gh: i64 = t32gather_rows(h, idx);
+            var eh: i64 = t32add(t32matmul(gh, lm32_get(lm, ep + "w1")), lm32_get(lm, ep + "b1"));
+            eh = t32relu(eh);
+            eh = t32add(t32matmul(eh, lm32_get(lm, ep + "w2")), lm32_get(lm, ep + "b2"));
+            let gp: i64 = t32gather_rows(probs, idx);
+            let gate: i64 = t32slice_cols(gp, e, 1);
+            out = t32scatter_add(out, idx, t32mul(eh, gate));
+        }
+        e = e + 1;
+    }
+    var ones: Array<f32> = [];
+    var oi: i64 = 0;
+    while oi < t {
+        push(ones, 1.0);
+        oi = oi + 1;
+    }
+    let prow: i64 = t32mul(t32matmul(t32(ones, shape2d(1, t)), probs), lm32_const(1.0 / (t * 1.0)));
+    var fdata: Array<f32> = [];
+    e = 0;
+    while e < en {
+        push(fdata, counts[e] * 1.0 / ((t * lm.topk) * 1.0));
+        e = e + 1;
+    }
+    let aux: i64 = t32mul(t32sum(t32mul(t32(fdata, shape2d(1, en)), prow)), lm32_const(en * 1.0));
+    if LM32_AUX < 0 {
+        LM32_AUX = aux;
+    } else {
+        LM32_AUX = t32add(LM32_AUX, aux);
+    }
+    return out;
+}
+
 fn lm32_forward(lm: LM32, ids: Array<i64>) -> i64 {
     let t: i64 = len(ids);
     let v: i64 = lm.vocab;
@@ -143,7 +265,10 @@ fn lm32_forward(lm: LM32, ids: Array<i64>) -> i64 {
     }
     let oh_t: i64 = t32(oh, shape2d(t, v));
     var x: i64 = t32matmul(oh_t, lm32_get(lm, "emb"));
-    x = t32add(x, lm32_get(lm, "pos"));
+    if lm.rope == 0 {
+        x = t32add(x, lm32_get(lm, "pos"));
+    }
+    LM32_AUX = 0 - 1;
     let mask: i64 = lm32_mask(t);
     let hd: i64 = d / lm.heads;
     let scale: f32 = 1.0 / sqrt(hd * 1.0);
@@ -157,9 +282,13 @@ fn lm32_forward(lm: LM32, ids: Array<i64>) -> i64 {
         var attn: i64 = 0;
         var head: i64 = 0;
         while head < lm.heads {
-            let qs: i64 = t32slice_cols(q, head * hd, hd);
-            let ks: i64 = t32slice_cols(k, head * hd, hd);
+            var qs: i64 = t32slice_cols(q, head * hd, hd);
+            var ks: i64 = t32slice_cols(k, head * hd, hd);
             let vs: i64 = t32slice_cols(vv, head * hd, hd);
+            if lm.rope == 1 {
+                qs = lm32_rope(qs, t, hd);
+                ks = lm32_rope(ks, t, hd);
+            }
             var scores: i64 = t32mul(t32matmul(qs, t32transpose(ks)), lm32_const(scale));
             scores = t32add(scores, mask);
             let probs: i64 = lm32_softmax_rows(scores);
@@ -174,9 +303,7 @@ fn lm32_forward(lm: LM32, ids: Array<i64>) -> i64 {
         let attn_out: i64 = t32matmul(attn, lm32_get(lm, p + "wo"));
         x = t32add(x, attn_out);
         let h2: i64 = lm32_ln(lm, x, p + "ln2g", p + "ln2b");
-        var y: i64 = t32add(t32matmul(h2, lm32_get(lm, p + "w1")), lm32_get(lm, p + "b1"));
-        y = t32relu(y);
-        y = t32add(t32matmul(y, lm32_get(lm, p + "w2")), lm32_get(lm, p + "b2"));
+        let y: i64 = lm32_mlp(lm, h2, p, t, li);
         x = t32add(x, y);
         li = li + 1;
     }
@@ -205,7 +332,11 @@ fn lm32_loss(lm: LM32, window: Array<i64>) -> i64 {
     }
     let oh_t: i64 = t32(oh, shape2d(lm.seq, lm.vocab));
     let total: i64 = t32sum(t32mul(oh_t, logp));
-    return t32mul(total, lm32_const(0.0 - 1.0 / (lm.seq * 1.0)));
+    var loss: i64 = t32mul(total, lm32_const(0.0 - 1.0 / (lm.seq * 1.0)));
+    if lm.experts > 0 && LM32_AUX >= 0 {
+        loss = t32add(loss, t32mul(LM32_AUX, lm32_const(0.01)));
+    }
+    return loss;
 }
 
 fn lm32_window_value(lm: LM32, window: Array<i64>) -> f32 {
@@ -240,7 +371,7 @@ fn lm32_eval_windows(lm: LM32, ids: Array<i64>, windows: i64) -> f32 {
 // ---- conversion to/from the f64 checkpoint world ----
 
 fn lm32_from_lm(src: LM) -> LM32 {
-    var lm: LM32 = LM32 { vocab: src.vocab, layers: src.layers, width: src.width, heads: src.heads, seq: src.seq, tied: src.tied, params: [], names: [], tok: src.tok };
+    var lm: LM32 = LM32 { vocab: src.vocab, layers: src.layers, width: src.width, heads: src.heads, seq: src.seq, tied: src.tied, experts: src.experts, topk: src.topk, rope: src.rope, params: [], names: [], tok: src.tok };
     var i: i64 = 0;
     while i < len(src.params) {
         let sp: i64 = src.params[i];
@@ -258,7 +389,7 @@ fn lm32_from_lm(src: LM) -> LM32 {
 }
 
 fn lm32_to_lm(src: LM32) -> LM {
-    var lm: LM = LM { vocab: src.vocab, layers: src.layers, width: src.width, heads: src.heads, seq: src.seq, tied: src.tied, params: [], names: [], tok: src.tok };
+    var lm: LM = LM { vocab: src.vocab, layers: src.layers, width: src.width, heads: src.heads, seq: src.seq, tied: src.tied, experts: src.experts, topk: src.topk, rope: src.rope, params: [], names: [], tok: src.tok };
     var i: i64 = 0;
     while i < len(src.params) {
         let sp: i64 = src.params[i];

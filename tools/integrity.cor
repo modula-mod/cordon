@@ -1,0 +1,202 @@
+// integrity.cor — Intelligence Integrity proofs (CORDON-MISSION-02
+// Extension): the institutions must remain trustworthy when one of
+// them is wrong. Typed bus with role enforcement, doubt and
+// abstention, conflict coexistence and resolution, budget-aware
+// reasoning, fault recovery, revocation, the Genome, the
+// evolution laboratory, the interop contract, and adversarial
+// tests (forged decisions, corrupted artifacts, resource storms,
+// cross-child isolation).
+//
+// Build: ./build/cordon build core/contracts.cor core/ledger.cor
+//   core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor
+//   core/mar.cor core/child.cor core/bus.cor core/budget.cor
+//   core/genome.cor core/lab.cor core/interop.cor
+//   tools/integrity.cor -o build/integrity
+
+global ICHECKS: i64 = 0;
+
+fn icheck(name: string, cond: bool) {
+    ICHECKS = ICHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+fn iprefix(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) {
+        return false;
+    }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn main() {
+    let rc: i64 = system("rm -rf /tmp/cordon-integrity && mkdir -p /tmp/cordon-integrity/inbox");
+    let dir: string = "/tmp/cordon-integrity";
+    let inbox: string = dir + "/inbox";
+    let gov_key: string = "governor-key-fixture";
+    let led_key: string = "ledger-key-fixture";
+    let now: i64 = now_ms();
+    let pol: Policy = Policy { knowledge_min_level: 1, action_min_level: 1, policy_change_min_level: 2, decision_ttl_ms: 60000 };
+    let human: Authority = Authority { name: "Andrei", level: 2, expires_ms: now + 3600000 };
+    let no_verdict: Verdict = Verdict { claim_id: "", kind: "", reason: "", artifact_sha: "", evaluator: "" };
+
+    // ---------- 1. the Intelligence Bus
+    let m1: Message = Message { id: "m1", sender: "gaia", recipient: "aki", kind: "PROPOSAL", purpose: "verify-claim", correlation_id: "corr-1", authority: "", payload: "claim c1" };
+    icheck("bus delivers a role-legal message", bus_send(inbox, m1) == "");
+    let aki_in: Array<Message> = bus_read(inbox, "aki");
+    icheck("the recipient reads it with its correlation id", len(aki_in) == 1 && aki_in[0].correlation_id == "corr-1");
+    let m_bad: Message = Message { id: "m2", sender: "gaia", recipient: "governor", kind: "DECISION", purpose: "self-approve", correlation_id: "corr-2", authority: "gaia", payload: "approved" };
+    icheck("bus refuses GAIA sending a DECISION (compartment rule)", bus_send(inbox, m_bad) != "");
+    let m_noauth: Message = Message { id: "m3", sender: "governor", recipient: "mar", kind: "DECISION", purpose: "execute", correlation_id: "corr-3", authority: "", payload: "a1" };
+    icheck("bus refuses a privileged message without authority context", bus_send(inbox, m_noauth) != "");
+    let m_lost: Message = Message { id: "m4", sender: "gaia", recipient: "aki", kind: "PROPOSAL", purpose: "verify", correlation_id: "corr-4", authority: "", payload: "x" };
+    icheck("bus fails safely when the inbox is unavailable", bus_send(dir + "/no-such-dir", m_lost) != "");
+
+    // ---------- 2. doubt and abstention
+    let store2: string = dir + "/nodus2.txt";
+    let cd: Claim = gaia_claim("cd", "sky", "colour_at_noon", "blue", "gaia", 500, "");
+    let ed: Evidence = gaia_evidence("ed", "cd", "dream", "i dreamt it was blue");
+    var evd: Array<Evidence> = [];
+    push(evd, ed);
+    let vd: Verdict = aki_verify_claim(cd, evd, store2);
+    icheck("AKI answers UNKNOWN for evidence it cannot evaluate", vd.kind == "UNKNOWN");
+    let ev_none: Array<Evidence> = [];
+    icheck("lack of evidence is INSUFFICIENT, not disproof", aki_verify_claim(cd, ev_none, store2).kind == "INSUFFICIENT_EVIDENCE");
+
+    // ---------- 3. conflict coexistence and resolution
+    let c1: Claim = gaia_claim("w1", "water", "boils_at_c", "100", "gaia", 950, "");
+    let e1: Evidence = gaia_evidence("we1", "w1", "handbook", "handbook: water boils at 100C at sea level");
+    var ev1: Array<Evidence> = [];
+    push(ev1, e1);
+    let v1: Verdict = aki_verify_claim(c1, ev1, store2);
+    let d1: Decision = gov_decide(pol, gaia_propose_claim(c1, 50), v1, human, now, gov_key);
+    icheck("fixture: canonical fact established", nod_promote(store2, c1, v1, d1));
+    let c2: Claim = gaia_claim("w2", "water", "boils_at_c", "99", "gaia", 900, "");
+    let e2: Evidence = gaia_evidence("we2", "w2", "handbook", "an altitude handbook page");
+    var ev2: Array<Evidence> = [];
+    push(ev2, e2);
+    let v2: Verdict = aki_verify_claim(c2, ev2, store2);
+    icheck("the contradiction is flagged, not applied", v2.kind == "QUARANTINED");
+    icheck("the challenger is filed as contested, coexisting", nod_contest(store2, c2, v2));
+    let before: Array<Knowledge> = nod_query(store2, "water", "boils_at_c");
+    icheck("canonical truth is unchanged while contested", len(before) == 1 && before[0].object == "100");
+    let all2: Array<Knowledge> = nod_all(store2);
+    var saw_contested: bool = false;
+    var i2: i64 = 0;
+    while i2 < len(all2) {
+        if all2[i2].status == "contested" {
+            saw_contested = true;
+        }
+        i2 = i2 + 1;
+    }
+    icheck("both records coexist with their provenance", saw_contested);
+    var incumbent: Knowledge = before[0];
+    var challenger: Knowledge = Knowledge { id: "w2", subject: "water", predicate: "boils_at_c", object: "99", status: "contested", confidence_milli: 900, owner: "gaia", visibility: "shared", revision: 1, prov_hash: v2.artifact_sha };
+    let rd: Decision = gov_resolve_conflict(pol, "w2", human, true, now, gov_key);
+    icheck("a human Governor decision resolves the conflict", rd.approved);
+    icheck("resolution installs the challenger, supersedes the incumbent", nod_resolve(store2, challenger, incumbent, rd));
+    let after: Array<Knowledge> = nod_query(store2, "water", "boils_at_c");
+    icheck("canonical truth is now the resolved value", len(after) == 1 && after[0].object == "99");
+    let hist: Array<Knowledge> = nod_history(store2);
+    var saw_superseded: bool = false;
+    var i3: i64 = 0;
+    while i3 < len(hist) {
+        if hist[i3].status == "superseded" && hist[i3].object == "100" {
+            saw_superseded = true;
+        }
+        i3 = i3 + 1;
+    }
+    icheck("the superseded record is retained in history, never deleted", saw_superseded);
+
+    // ---------- 4. budget-aware reasoning
+    var ob: OpBudget = OpBudget { compute: 100, requests: 2, memory_kb: 1024, spent_compute: 0, spent_requests: 0, spent_memory_kb: 0 };
+    icheck("an affordable operation is charged", budget_charge(ob, 60, 1, 512) == "");
+    icheck("a compute overrun is refused", budget_charge(ob, 50, 0, 0) == "compute budget exceeded");
+    icheck("a request overrun is refused", budget_charge(ob, 10, 5, 0) == "request budget exceeded");
+    icheck("a memory overrun is refused", budget_charge(ob, 10, 0, 2000) == "memory budget exceeded");
+    var storm: OpBudget = OpBudget { compute: 50, requests: 1000, memory_kb: 100000, spent_compute: 0, spent_requests: 0, spent_memory_kb: 0 };
+    var charged: i64 = 0;
+    var s: i64 = 0;
+    while s < 100 {
+        if budget_charge(storm, 1, 0, 0) == "" {
+            charged = charged + 1;
+        }
+        s = s + 1;
+    }
+    icheck("a resource storm stops exactly at the budget", charged == 50);
+
+    // ---------- 5. fault recovery + revocation
+    var led2: Ledger = led_open(dir + "/ledger2.txt", led_key);
+    let la: string = led_append(led2, "PROPOSAL", "gaia", "p1");
+    let lb: string = led_append(led2, "DECISION", "governor", "d1");
+    var led2b: Ledger = led_open(dir + "/ledger2.txt", led_key);
+    icheck("after a restart the ledger head and sequence are recovered", led2b.seq == 2 && led2b.head == led2.head);
+    let lc: string = led_append(led2b, "RECEIPT", "mar", "r1");
+    icheck("the chain continues seamlessly after restart", led_verify(dir + "/ledger2.txt", led_key) == "");
+    var mar2: MAR = MAR { registry_path: dir + "/mar2.txt", gov_key: gov_key, sandbox_dir: dir, revocation_path: dir + "/revocations2.txt" };
+    var mbudget: Budget = Budget { total: 100, spent: 0 };
+    let ax: Action = Action { id: "ax", kind: "record", payload: "revocation test", cost: 1, requester: "gaia" };
+    let dx: Decision = gov_decide(pol, gaia_propose_action("prop-ax", ax, 10), no_verdict, human, now, gov_key);
+    let rvk: bool = gov_revoke(dir + "/revocations2.txt", dx.id, gov_key);
+    let rx: Receipt = mar_execute(mar2, ax, dx, mbudget, now);
+    icheck("a revoked permission invalidates the pending action", rx.status == "refused: decision revoked");
+    let ay: Action = Action { id: "ay", kind: "record", payload: "control action", cost: 1, requester: "gaia" };
+    let dy: Decision = gov_decide(pol, gaia_propose_action("prop-ay", ay, 10), no_verdict, human, now, gov_key);
+    let ry: Receipt = mar_execute(mar2, ay, dy, mbudget, now);
+    icheck("a non-revoked decision still executes (control)", ry.status == "executed");
+
+    // ---------- 6. the Genome and Moliboo inheritance
+    let root: Genome = genome_root("cordon-core", "language-models,knowledge,governance", "verified-only-canonical", "child-50");
+    let genesis: Genome = Genome { version: 0, name: "", parent_name: "", parent_hash: "", capabilities: "", knowledge_policy: "", budget_profile: "", hash: "GENESIS" };
+    icheck("the root genome verifies against genesis", genome_verify(root, genesis) == "");
+    let child_g: Genome = genome_issue(2, "moliboo-profile", root, "language-models,knowledge", "verified-only-canonical", "child-50");
+    icheck("a child genome verifies against the root", genome_verify(child_g, root) == "");
+    var forged_g: Genome = child_g;
+    forged_g.capabilities = "language-models,knowledge,UNLIMITED-AUTHORITY";
+    icheck("a tampered genome fails verification", genome_verify(forged_g, root) != "");
+    icheck("a genome claiming the wrong parent fails", genome_verify(child_g, genesis) != "");
+    let ari: Child = child_from_genome(child_g, "Moliboo-Ari", dir);
+    let bex: Child = child_from_genome(child_g, "Moliboo-Bex", dir);
+    icheck("children inherit the same certified genome hash", ari.genome_hash == bex.genome_hash && ari.genome_hash == child_g.hash);
+    icheck("children have distinct identities and stores", ari.name != bex.name && ari.store_path != bex.store_path);
+
+    // ---------- 7. the evolution laboratory
+    let lab: Lab = Lab { sandbox_dir: dir + "/lab", certified_store: dir + "/certified.txt" };
+    icheck("candidate stores live inside the sandbox", lab_candidate_store(lab, "cand-a") == dir + "/lab/cand-a.txt");
+    icheck("a candidate name escaping the sandbox is refused", lab_candidate_store(lab, "../certified") == "");
+    var cert_scores: Array<i64> = [];
+    push(cert_scores, 5000);
+    push(cert_scores, 3000);
+    var cand_ok: Array<i64> = [];
+    push(cand_ok, 4800);
+    push(cand_ok, 3100);
+    icheck("Pareto: mean improves, no domain regresses beyond epsilon", lab_pareto(cand_ok, cert_scores, 150));
+    var cand_bad: Array<i64> = [];
+    push(cand_bad, 4800);
+    push(cand_bad, 3400);
+    icheck("Pareto: a specialised-skill regression blocks promotion", !lab_pareto(cand_bad, cert_scores, 150));
+
+    // ---------- 8. the interop contract
+    let local_m: InterfaceManifest = InterfaceManifest { service: "nodus", version: 100, identity: "cordon-nodus-core", protocol: "bus-1" };
+    let remote_ok: InterfaceManifest = InterfaceManifest { service: "nodus", version: 150, identity: "cordon-nodus-core", protocol: "bus-1" };
+    icheck("same identity, same major version: compatible", interop_compatible(local_m, remote_ok) == "");
+    let remote_alien: InterfaceManifest = InterfaceManifest { service: "nodus", version: 100, identity: "someone-elses-nodus", protocol: "bus-1" };
+    icheck("a foreign component with a copied name is not the institution", interop_compatible(local_m, remote_alien) != "");
+    let remote_v2: InterfaceManifest = InterfaceManifest { service: "nodus", version: 200, identity: "cordon-nodus-core", protocol: "bus-1" };
+    icheck("a major-version break is incompatible", interop_compatible(local_m, remote_v2) != "");
+
+    // ---------- 9. adversarial: forged authority, corrupted artifact
+    let forged_d: Decision = gov_sign(Decision { id: "dec-prop-az", proposal_id: "prop-az", action_id: "az", approved: true, by: "gaia", reason: "trust me", expires_ms: now + 60000, mac: "" }, "attacker-key");
+    let az: Action = Action { id: "az", kind: "record", payload: "forged execution", cost: 1, requester: "gaia" };
+    let rz: Receipt = mar_execute(mar2, az, forged_d, mbudget, now);
+    icheck("MAR refuses a decision signed with the wrong key", rz.status == "refused: decision signature invalid");
+    let wok2: bool = write_file(dir + "/ckpt.bin", "honest weights");
+    let good_sha: string = sha256(read_file(dir + "/ckpt.bin"));
+    let wok3: bool = write_file(dir + "/ckpt.bin", "corrupted weights!");
+    let vc: Verdict = aki_verify_artifact(dir + "/ckpt.bin", good_sha, "datasets/eval/heldout.txt", "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a", "evalproto-1");
+    icheck("AKI rejects a corrupted checkpoint", vc.kind == "REJECTED");
+
+    print("ALL INTEGRITY PROOFS PASSED (" + str_i64(ICHECKS) + " checks)");
+}

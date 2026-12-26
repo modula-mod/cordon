@@ -206,10 +206,18 @@ struct LM {
     heads: i64;
     seq: i64;
     tied: i64;
+    experts: i64;
+    topk: i64;
+    rope: i64;
     params: Array<i64>;
     names: Array<string>;
     tok: Tok;
 }
+
+// v1.8: MoE load-balance auxiliary loss node (set by lm_forward when
+// experts > 0) and plain-data expert usage counters (layer*E + e).
+global LM_AUX: i64 = 0 - 1;
+global LM_USAGE: Array<i64> = [];
 
 fn lm_add_param(var lm: LM, name: string, shape: Array<i64>, scale: f64, kind: i64) -> i64 {
     var h: i64 = 0;
@@ -254,12 +262,14 @@ fn shape1d(n: i64) -> Array<i64> {
     return s;
 }
 
-fn lm_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, tied: i64) -> LM {
-    var lm: LM = LM { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, tied: tied, params: [], names: [], tok: tok };
+fn lm_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, tied: i64, experts: i64, topk: i64, rope: i64) -> LM {
+    var lm: LM = LM { vocab: vocab, layers: layers, width: width, heads: heads, seq: seq, tied: tied, experts: experts, topk: topk, rope: rope, params: [], names: [], tok: tok };
     let d: i64 = width;
     let xavier: f64 = 1.0 / sqrt(d * 1.0);
     lm_add_param(lm, "emb", shape2d(vocab, d), 0.05, 0);
-    lm_add_param(lm, "pos", shape2d(seq, d), 0.05, 0);
+    if rope == 0 {
+        lm_add_param(lm, "pos", shape2d(seq, d), 0.05, 0);
+    }
     var li: i64 = 0;
     while li < layers {
         let p: string = "l" + str_i64(li) + ".";
@@ -271,10 +281,24 @@ fn lm_init(vocab: i64, layers: i64, width: i64, heads: i64, seq: i64, tok: Tok, 
         lm_add_param(lm, p + "wo", shape2d(d, d), xavier, 0);
         lm_add_param(lm, p + "ln2g", shape1d(d), 0.0, 2);
         lm_add_param(lm, p + "ln2b", shape1d(d), 0.0, 1);
-        lm_add_param(lm, p + "w1", shape2d(d, 4 * d), xavier, 0);
-        lm_add_param(lm, p + "b1", shape1d(4 * d), 0.0, 1);
-        lm_add_param(lm, p + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
-        lm_add_param(lm, p + "b2", shape1d(d), 0.0, 1);
+        if experts > 0 {
+            lm_add_param(lm, p + "router", shape2d(d, experts), xavier, 0);
+            lm_add_param(lm, p + "routerb", shape1d(experts), 0.0, 1);
+            var ei: i64 = 0;
+            while ei < experts {
+                let ep: string = p + "e" + str_i64(ei) + ".";
+                lm_add_param(lm, ep + "w1", shape2d(d, 4 * d), xavier, 0);
+                lm_add_param(lm, ep + "b1", shape1d(4 * d), 0.0, 1);
+                lm_add_param(lm, ep + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
+                lm_add_param(lm, ep + "b2", shape1d(d), 0.0, 1);
+                ei = ei + 1;
+            }
+        } else {
+            lm_add_param(lm, p + "w1", shape2d(d, 4 * d), xavier, 0);
+            lm_add_param(lm, p + "b1", shape1d(4 * d), 0.0, 1);
+            lm_add_param(lm, p + "w2", shape2d(4 * d, d), 1.0 / sqrt(4.0 * d), 0);
+            lm_add_param(lm, p + "b2", shape1d(d), 0.0, 1);
+        }
         li = li + 1;
     }
     lm_add_param(lm, "lnfg", shape1d(d), 0.0, 2);
@@ -329,6 +353,115 @@ fn lm_mask(t: i64) -> i64 {
     return t_from(data, shape2d(t, t), false);
 }
 
+// RoPE (v1.8): half-split rotary position embedding, applied to one
+// head's q or k block [t, hd]. cos/sin tables are plain data carried
+// as constant tensors; the rotation itself is tape arithmetic.
+fn lm_rope(x: i64, t: i64, hd: i64) -> i64 {
+    let half: i64 = hd / 2;
+    var cdata: Array<f64> = [];
+    var sdata: Array<f64> = [];
+    var pos: i64 = 0;
+    while pos < t {
+        var i: i64 = 0;
+        while i < half {
+            let freq: f64 = 1.0 / pow(10000.0, (2.0 * (i * 1.0)) / (hd * 1.0));
+            let ang: f64 = (pos * 1.0) * freq;
+            push(cdata, cos(ang));
+            push(sdata, sin(ang));
+            i = i + 1;
+        }
+        pos = pos + 1;
+    }
+    let ct: i64 = t_from(cdata, shape2d(t, half), false);
+    let st: i64 = t_from(sdata, shape2d(t, half), false);
+    let h1: i64 = tslice_cols(x, 0, half);
+    let h2: i64 = tslice_cols(x, half, half);
+    return tconcat_cols(tsub(tmul(h1, ct), tmul(h2, st)), tadd(tmul(h1, st), tmul(h2, ct)));
+}
+
+// The MLP sub-block: dense, or Mixture-of-Experts when lm.experts > 0
+// (v1.8). MoE routing is a plain-data top-k choice over the router's
+// softmax probabilities; gate values are the probabilities themselves
+// (Switch-style). A Switch load-balance auxiliary term is accumulated
+// into LM_AUX for lm_loss, and per-expert token counts accumulate
+// into LM_USAGE for utilisation reporting.
+fn lm_mlp(lm: LM, h: i64, p: string, t: i64, li: i64) -> i64 {
+    if lm.experts <= 0 {
+        var yd: i64 = tadd(matmul(h, lm_get(lm, p + "w1")), lm_get(lm, p + "b1"));
+        yd = relu(yd);
+        return tadd(matmul(yd, lm_get(lm, p + "w2")), lm_get(lm, p + "b2"));
+    }
+    let en: i64 = lm.experts;
+    let d: i64 = lm.width;
+    let rlogits: i64 = tadd(matmul(h, lm_get(lm, p + "router")), lm_get(lm, p + "routerb"));
+    let probs: i64 = lm_softmax_rows(rlogits);
+    while len(LM_USAGE) < lm.layers * en {
+        push(LM_USAGE, 0);
+    }
+    var out: i64 = t_from(zeros_arr(t * d), shape2d(t, d), false);
+    var counts: Array<i64> = [];
+    var e: i64 = 0;
+    while e < en {
+        push(counts, 0);
+        e = e + 1;
+    }
+    e = 0;
+    while e < en {
+        var idx: Array<i64> = [];
+        var r: i64 = 0;
+        while r < t {
+            let pe: f64 = TAPE[probs].data[r * en + e];
+            var rank: i64 = 0;
+            var e2: i64 = 0;
+            while e2 < en {
+                let p2: f64 = TAPE[probs].data[r * en + e2];
+                if p2 > pe || (p2 == pe && e2 < e) {
+                    rank = rank + 1;
+                }
+                e2 = e2 + 1;
+            }
+            if rank < lm.topk {
+                push(idx, r);
+            }
+            r = r + 1;
+        }
+        counts[e] = len(idx);
+        LM_USAGE[li * en + e] = LM_USAGE[li * en + e] + len(idx);
+        if len(idx) > 0 {
+            let ep: string = p + "e" + str_i64(e) + ".";
+            let gh: i64 = tgather_rows(h, idx);
+            var eh: i64 = tadd(matmul(gh, lm_get(lm, ep + "w1")), lm_get(lm, ep + "b1"));
+            eh = relu(eh);
+            eh = tadd(matmul(eh, lm_get(lm, ep + "w2")), lm_get(lm, ep + "b2"));
+            let gp: i64 = tgather_rows(probs, idx);
+            let gate: i64 = tslice_cols(gp, e, 1);
+            out = tscatter_add(out, idx, tmul(eh, gate));
+        }
+        e = e + 1;
+    }
+    // Switch load-balancing: aux = E * sum_e f_e * P_e
+    var ones: Array<f64> = [];
+    var oi: i64 = 0;
+    while oi < t {
+        push(ones, 1.0);
+        oi = oi + 1;
+    }
+    let prow: i64 = tmul(matmul(t_from(ones, shape2d(1, t), false), probs), tconst(1.0 / (t * 1.0)));
+    var fdata: Array<f64> = [];
+    e = 0;
+    while e < en {
+        push(fdata, counts[e] * 1.0 / ((t * lm.topk) * 1.0));
+        e = e + 1;
+    }
+    let aux: i64 = tmul(tsum(tmul(t_from(fdata, shape2d(1, en), false), prow)), tconst(en * 1.0));
+    if LM_AUX < 0 {
+        LM_AUX = aux;
+    } else {
+        LM_AUX = tadd(LM_AUX, aux);
+    }
+    return out;
+}
+
 fn lm_forward(lm: LM, ids: Array<i64>) -> i64 {
     let t: i64 = len(ids);
     let v: i64 = lm.vocab;
@@ -341,7 +474,10 @@ fn lm_forward(lm: LM, ids: Array<i64>) -> i64 {
     }
     let oh_t: i64 = t_from(oh, shape2d(t, v), false);
     var x: i64 = matmul(oh_t, lm_get(lm, "emb"));
-    x = tadd(x, lm_get(lm, "pos"));
+    if lm.rope == 0 {
+        x = tadd(x, lm_get(lm, "pos"));
+    }
+    LM_AUX = 0 - 1;
     let mask: i64 = lm_mask(t);
     let hd: i64 = d / lm.heads;
     let scale: f64 = 1.0 / sqrt(hd * 1.0);
@@ -355,9 +491,13 @@ fn lm_forward(lm: LM, ids: Array<i64>) -> i64 {
         var attn: i64 = 0;
         var head: i64 = 0;
         while head < lm.heads {
-            let qs: i64 = tslice_cols(q, head * hd, hd);
-            let ks: i64 = tslice_cols(k, head * hd, hd);
+            var qs: i64 = tslice_cols(q, head * hd, hd);
+            var ks: i64 = tslice_cols(k, head * hd, hd);
             let vs: i64 = tslice_cols(vv, head * hd, hd);
+            if lm.rope == 1 {
+                qs = lm_rope(qs, t, hd);
+                ks = lm_rope(ks, t, hd);
+            }
             var scores: i64 = tmul(matmul(qs, ttranspose(ks)), tconst(scale));
             scores = tadd(scores, mask);
             let probs: i64 = lm_softmax_rows(scores);
@@ -372,9 +512,7 @@ fn lm_forward(lm: LM, ids: Array<i64>) -> i64 {
         let attn_out: i64 = matmul(attn, lm_get(lm, p + "wo"));
         x = tadd(x, attn_out);
         let h2: i64 = lm_ln(lm, x, p + "ln2g", p + "ln2b");
-        var y: i64 = tadd(matmul(h2, lm_get(lm, p + "w1")), lm_get(lm, p + "b1"));
-        y = relu(y);
-        y = tadd(matmul(y, lm_get(lm, p + "w2")), lm_get(lm, p + "b2"));
+        let y: i64 = lm_mlp(lm, h2, p, t, li);
         x = tadd(x, y);
         li = li + 1;
     }
@@ -406,7 +544,11 @@ fn lm_loss(lm: LM, window: Array<i64>) -> i64 {
     }
     let oh_t: i64 = t_from(oh, shape2d(lm.seq, lm.vocab), false);
     let total: i64 = tsum(tmul(oh_t, logp));
-    return tmul(total, tconst(0.0 - 1.0 / (lm.seq * 1.0)));
+    var loss: i64 = tmul(total, tconst(0.0 - 1.0 / (lm.seq * 1.0)));
+    if lm.experts > 0 && LM_AUX >= 0 {
+        loss = tadd(loss, tmul(LM_AUX, tconst(0.01)));
+    }
+    return loss;
 }
 
 fn lm_window_value(lm: LM, window: Array<i64>) -> f64 {
@@ -447,7 +589,7 @@ fn lm_eval_windows(lm: LM, ids: Array<i64>, windows: i64) -> f64 {
 fn lm_save(lm: LM, path: string, step: i64, opt: AdamW) {
     var lines: Array<string> = [];
     push(lines, "CORDON-CMODEL 1");
-    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + " tied=" + str_i64(lm.tied));
+    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + " tied=" + str_i64(lm.tied) + " experts=" + str_i64(lm.experts) + " topk=" + str_i64(lm.topk) + " rope=" + str_i64(lm.rope));
     push(lines, "step " + str_i64(step));
     push(lines, "rng " + str_i64(trng_state()));
     var m: i64 = 0;
@@ -519,7 +661,7 @@ fn lm_load(path: string) -> LMLoad {
     var seq: i64 = 0;
     var step: i64 = 0;
     var tok: Tok = Tok { ma: [], mb: [] };
-    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: tok };
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, experts: 0, topk: 0, rope: 0, params: [], names: [], tok: tok };
     var mm: Array<Array<f64>> = [];
     var vv: Array<Array<f64>> = [];
     var li: i64 = 1;
@@ -534,6 +676,9 @@ fn lm_load(path: string) -> LMLoad {
                 heads = cfg_val(line, "heads");
                 seq = cfg_val(line, "seq");
                 lm.tied = cfg_val(line, "tied");
+                lm.experts = cfg_val(line, "experts");
+                lm.topk = cfg_val(line, "topk");
+                lm.rope = cfg_val(line, "rope");
             }
             if words[0] == "step" {
                 step = to_i64(words[1]);
@@ -779,7 +924,7 @@ fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
     }
     var lines: Array<string> = [];
     push(lines, "CORDON-CMODEL-BIN 2");
-    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + " tied=" + str_i64(lm.tied));
+    push(lines, "config vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + " tied=" + str_i64(lm.tied) + " experts=" + str_i64(lm.experts) + " topk=" + str_i64(lm.topk) + " rope=" + str_i64(lm.rope));
     push(lines, "step " + str_i64(step));
     push(lines, "rng " + str_i64(trng_state()));
     var m: i64 = 0;
@@ -903,7 +1048,7 @@ fn lm_load_bin(path: string) -> LMLoad {
     let header: string = substring(content, 0, payload_start);
     let lines: Array<string> = str_split(header, 10);
     var tok: Tok = Tok { ma: [], mb: [] };
-    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, params: [], names: [], tok: tok };
+    var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, experts: 0, topk: 0, rope: 0, params: [], names: [], tok: tok };
     var step: i64 = 0;
     var p_modes: Array<string> = [];
     var p_scales: Array<f64> = [];
@@ -921,6 +1066,9 @@ fn lm_load_bin(path: string) -> LMLoad {
                 lm.heads = cfg_val(line, "heads");
                 lm.seq = cfg_val(line, "seq");
                 lm.tied = cfg_val(line, "tied");
+                lm.experts = cfg_val(line, "experts");
+                lm.topk = cfg_val(line, "topk");
+                lm.rope = cfg_val(line, "rope");
             }
             if words[0] == "step" {
                 step = to_i64(words[1]);
@@ -1234,7 +1382,10 @@ fn lm_run_infer(a: Array<string>) {
     let pids: Array<i64> = tok_encode(lm.tok, prompt);
     let t0: i64 = now_ms();
     var out: Array<i64> = [];
-    if flag_val(a, "--no-cache") == "1" {
+    if flag_val(a, "--no-cache") == "1" || lm.experts > 0 || lm.rope == 1 {
+        // The cached stepper implements the dense absolute-position
+        // architecture only; MoE and RoPE models take the full
+        // forward path (exact, just slower per token).
         out = lm_generate(lm, pids, gen_n, temp);
         print("mode: uncached (full window forward per token)");
     } else {

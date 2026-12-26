@@ -1,0 +1,119 @@
+// governor.cor — the AGI Governor: authority. Maintains policy
+// and issues signed, expiring Decisions from independent AKI
+// evidence and presented Authority. Fail-closed on every path:
+// missing, expired or insufficient authority is a denial. An
+// agent's confidence is never an input to a decision.
+
+fn gov_decision_canon(d: Decision) -> string {
+    var ap: string = "0";
+    if d.approved {
+        ap = "1";
+    }
+    return "decision|" + d.id + "|" + d.proposal_id + "|" + d.action_id + "|" + ap + "|" + d.by + "|" + str_i64(d.expires_ms);
+}
+
+fn gov_sign(d: Decision, key: string) -> Decision {
+    var out: Decision = d;
+    out.mac = hmac_led(key, gov_decision_canon(d));
+    return out;
+}
+
+// Returns "" when the decision is authentic and unexpired, else
+// the reason it must not be honoured.
+fn gov_verify_decision(d: Decision, key: string, now_ms_val: i64) -> string {
+    if hmac_led(key, gov_decision_canon(d)) != d.mac {
+        return "decision signature invalid";
+    }
+    if now_ms_val > d.expires_ms {
+        return "decision expired";
+    }
+    if !d.approved {
+        return "decision is a denial";
+    }
+    return "";
+}
+
+fn gov_deny(proposal: Proposal, by: string, reason: string, now_ms_val: i64, key: string) -> Decision {
+    let d: Decision = Decision { id: "dec-" + proposal.id, proposal_id: proposal.id, action_id: proposal.action_id, approved: false, by: by, reason: reason, expires_ms: now_ms_val, mac: "" };
+    return gov_sign(d, key);
+}
+
+// The decision itself. Rules, in order (all fail-closed):
+// 1. authority must exist and be unexpired;
+// 2. a policy change requires the policy-change authority level —
+//    an agent proposing its own governance change with lesser
+//    authority is denied by construction;
+// 3. a knowledge proposal requires an AKI VERIFIED verdict bound
+//    to the proposal's claim;
+// 4. authority level must meet the policy minimum for the kind.
+fn gov_decide(pol: Policy, proposal: Proposal, v: Verdict, auth: Authority, now_ms_val: i64, key: string) -> Decision {
+    if auth.name == "" || now_ms_val > auth.expires_ms {
+        return gov_deny(proposal, "governor", "authority missing or expired", now_ms_val, key);
+    }
+    if proposal.kind == "policy_change" && auth.level < pol.policy_change_min_level {
+        return gov_deny(proposal, "governor", "policy changes require level " + str_i64(pol.policy_change_min_level) + " authority; an agent may not rewrite its own governance", now_ms_val, key);
+    }
+    if proposal.kind == "knowledge" {
+        if v.claim_id != proposal.claim_id || v.kind != "VERIFIED" {
+            return gov_deny(proposal, "governor", "no VERIFIED AKI verdict bound to this claim", now_ms_val, key);
+        }
+        if auth.level < pol.knowledge_min_level {
+            return gov_deny(proposal, "governor", "authority level below the knowledge minimum", now_ms_val, key);
+        }
+    }
+    if proposal.kind == "action" && auth.level < pol.action_min_level {
+        return gov_deny(proposal, "governor", "authority level below the action minimum", now_ms_val, key);
+    }
+    if proposal.kind == "policy_change" && auth.level < pol.policy_change_min_level {
+        return gov_deny(proposal, "governor", "authority level below the policy-change minimum", now_ms_val, key);
+    }
+    let d: Decision = Decision { id: "dec-" + proposal.id, proposal_id: proposal.id, action_id: proposal.action_id, approved: true, by: auth.name, reason: "approved on AKI evidence and presented authority", expires_ms: now_ms_val + pol.decision_ttl_ms, mac: "" };
+    return gov_sign(d, key);
+}
+
+// Conflict resolution is a human-level Governor act: AKI flags
+// the contradiction, Nodus holds both records, and only a signed
+// human decision settles which becomes canonical.
+fn gov_resolve_conflict(pol: Policy, challenger_id: string, auth: Authority, approve_challenger: bool, now_ms_val: i64, key: string) -> Decision {
+    let p: Proposal = Proposal { id: "resolve-" + challenger_id, kind: "policy_change", claim_id: challenger_id, action_id: "", proposer: "governor", uncertainty_milli: 0 };
+    if auth.name == "" || now_ms_val > auth.expires_ms {
+        return gov_deny(p, "governor", "authority missing or expired", now_ms_val, key);
+    }
+    if auth.level < 2 {
+        return gov_deny(p, "governor", "conflict resolution requires human authority", now_ms_val, key);
+    }
+    if !approve_challenger {
+        return gov_deny(p, "governor", "incumbent stands", now_ms_val, key);
+    }
+    let d: Decision = Decision { id: "dec-resolve-" + challenger_id, proposal_id: p.id, action_id: "", approved: true, by: auth.name, reason: "conflict resolved for the challenger", expires_ms: now_ms_val + pol.decision_ttl_ms, mac: "" };
+    return gov_sign(d, key);
+}
+
+// Revocation: a Governor may revoke a decision before it is used.
+// Revocations are authenticated records in a revocation file; MAR
+// checks it on every execution, so a revoked permission
+// invalidates pending actions immediately.
+fn gov_revoke(path: string, decision_id: string, key: string) -> bool {
+    var body: string = "";
+    if file_exists(path) {
+        body = read_file(path);
+    }
+    let mac: string = hmac_led(key, "revoke|" + decision_id);
+    return write_file(path, body + "revoked " + decision_id + " mac=" + mac + "\n");
+}
+
+fn gov_is_revoked(path: string, decision_id: string) -> bool {
+    if !file_exists(path) {
+        return false;
+    }
+    let lines: Array<string> = splitc(read_file(path), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = words_of(lines[i]);
+        if len(ws) >= 2 && ws[0] == "revoked" && ws[1] == decision_id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
