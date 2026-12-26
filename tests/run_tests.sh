@@ -145,6 +145,36 @@ ok "Phase F: regression promotion blocked even with keyed approval"
 grep -q "entry base .* promoted" "$REG" || { echo "FAIL - rollback did not restore base"; cat "$REG"; exit 1; }
 "$GOV" verify --registry "$REG" --key /tmp/cordon-key.txt | grep -q "REGISTRY OK" || { echo "FAIL - verify after rollback"; exit 1; }
 ok "Phase F: rollback restores the previous promoted checkpoint (signed, chain still verifies)"
+cp /tmp/cordon-gbase.cmodel /tmp/cordon-noprov.cmodel
+"$GOV" propose --registry "$REG" --name noprov --ckpt /tmp/cordon-noprov.cmodel --data tests/corpus.txt > /dev/null || { echo "FAIL - propose noprov"; exit 1; }
+if "$GOV" promote --registry "$REG" --name noprov --approve-by Andrei --key /tmp/cordon-key.txt 2> /tmp/cordon-gov5.err; then
+    echo "FAIL - promotion without provenance was allowed"; exit 1
+fi
+grep -q "no provenance record" /tmp/cordon-gov5.err || { echo "FAIL - provenance block message missing"; cat /tmp/cordon-gov5.err; exit 1; }
+ok "Phase F: production promotion requires a provenance record"
+
+# v1.6: dataset isolation + provenance chain (toolchain-enforced)
+if "$CORDON" train examples/lm_train.cor --data datasets/eval/heldout.txt --steps 5 --out /tmp/cordon-iso.cmodel 2> /tmp/cordon-iso.err; then
+    echo "FAIL - training on the frozen eval corpus was allowed"; exit 1
+fi
+grep -q "DATASET ISOLATION VIOLATION" /tmp/cordon-iso.err || { echo "FAIL - isolation message missing"; cat /tmp/cordon-iso.err; exit 1; }
+ok "isolation: the toolchain refuses to train on a frozen evaluation corpus"
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 20 --out /tmp/cordon-p1.cmodel > /dev/null 2>&1 || { echo "FAIL - prov train 1"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 20 --resume /tmp/cordon-p1.cmodel --out /tmp/cordon-p2.cmodel > /dev/null 2>&1 || { echo "FAIL - prov train 2"; exit 1; }
+P1SHA=$(sha256sum /tmp/cordon-p1.cmodel | awk '{print $1}')
+grep -q "parent_sha256 $P1SHA" /tmp/cordon-p2.cmodel.prov || { echo "FAIL - provenance parent chain broken"; cat /tmp/cordon-p2.cmodel.prov; exit 1; }
+grep -q "data_sha256" /tmp/cordon-p2.cmodel.prov || { echo "FAIL - provenance missing data hash"; exit 1; }
+ok "provenance: every checkpoint records its data hash and its parent's hash (chain verified)"
+
+# v1.6: the lifecycle construct — governed improvement as a declaration
+rm -f lifecycle-TinyLC.state lifecycle-TinyLC-next.cmodel /tmp/cordon-lc-serve.cmodel
+"$CORDON" lifecycle examples/lifecycle_demo.cor > /tmp/cordon-lc1.out 2>&1 || { echo "FAIL - lifecycle cycle 1"; cat /tmp/cordon-lc1.out; exit 1; }
+grep -q "LIFECYCLE TinyLC cycle complete" /tmp/cordon-lc1.out || { echo "FAIL - lifecycle cycle 1 output"; cat /tmp/cordon-lc1.out; exit 1; }
+[ -f /tmp/cordon-lc-serve.cmodel ] || { echo "FAIL - lifecycle did not publish the first (baseline) model"; exit 1; }
+"$CORDON" lifecycle examples/lifecycle_demo.cor > /tmp/cordon-lc2.out 2>&1 || { echo "FAIL - lifecycle cycle 2"; cat /tmp/cordon-lc2.out; exit 1; }
+grep -q "LIFECYCLE TinyLC cycle complete" /tmp/cordon-lc2.out || { echo "FAIL - lifecycle cycle 2 output"; cat /tmp/cordon-lc2.out; exit 1; }
+rm -f lifecycle-TinyLC.state lifecycle-TinyLC-next.cmodel lifecycle-TinyLC-next.cmodel.prov
+ok "lifecycle: two governed cycles run from a declaration (protocol verified, demo channel gated on frozen-eval improvement)"
 
 # Compression & efficiency (v1.1): binary checkpoints, int8 storage, tied embeddings
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o /tmp/cordon-govern > /dev/null || { echo "FAIL - govern build (compression)"; exit 1; }

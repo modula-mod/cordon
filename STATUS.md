@@ -33,6 +33,38 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## The lifecycle construct — v1.6.0 (2026-12-26)
+
+Andrei's direction, on the external review's closing point: build
+towards continuous improvement as a first-class language construct —
+and Cordon is the foundation the Moliboos will stand on, so this is
+the godchild's spine, not a side feature. Implemented:
+
+- **`lifecycle` declaration + `cordon lifecycle <file>`**: one
+  governed cycle from a declaration (data, eval, channel, serve /
+  registry, steps). The toolchain verifies the eval corpus IS the
+  frozen protocol corpus (hash-pinned), trains, evaluates, and
+  applies the channel policy. Demo channel: publish only on
+  frozen-eval improvement, atomically, hash-verified. Production
+  channel: only ever proposes into the governed registry —
+  promotion remains a keyed human action outside the process, by
+  construction. Demonstrated live: cycle 2 of the demo lifecycle
+  scored WORSE (4.84 vs 4.65) and the gate correctly refused to
+  publish. `examples/lifecycle_medium.cor` is the real model's
+  declaration.
+- **Dataset isolation, toolchain-enforced**: `cordon train` refuses
+  any training data whose SHA-256 matches a frozen eval corpus.
+  No flag overrides it.
+- **Provenance**: every `cordon train` writes `<ckpt>.prov` —
+  checkpoint hash, data hash, parent checkpoint hash, parent's
+  provenance hash (a hash chain through training history), steps,
+  model config, protocol. `govern promote` now REFUSES checkpoints
+  without provenance and binds the provenance hash into the signed
+  record.
+- `tools/learn_forever.cor` remains as the shell-loop generation of
+  the same idea; the lifecycle construct supersedes it.
+- Suite 42/42.
+
 ## Signed governance + frozen evaluation — v1.5.0 (2026-12-26)
 
 An external review (ChatGPT, via Andrei) of v1.3.0 found: bare-name

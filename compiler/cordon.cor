@@ -58,7 +58,7 @@ fn is_keyword(s: string) -> bool {
         || s == "else" || s == "while" || s == "for" || s == "in" || s == "true"
         || s == "false" || s == "struct" || s == "enum" || s == "trait"
         || s == "model" || s == "train" || s == "evaluate" || s == "improve"
-        || s == "deploy" || s == "import" || s == "from" || s == "as"
+        || s == "deploy" || s == "lifecycle" || s == "import" || s == "from" || s == "as"
         || s == "break" || s == "continue" || s == "global";
 }
 
@@ -312,7 +312,7 @@ fn parse_decl(var p: Parser) -> Node {
         expect_sym(p, ";");
         return g;
     }
-    if t.kind == 5 && (t.text == "model" || t.text == "train" || t.text == "evaluate" || t.text == "improve" || t.text == "deploy") {
+    if t.kind == 5 && (t.text == "model" || t.text == "train" || t.text == "evaluate" || t.text == "improve" || t.text == "deploy" || t.text == "lifecycle") {
         return parse_ai_decl(p);
     }
     fail_at(t.line, t.col, "expected a declaration, found '" + t.text + "'");
@@ -1136,7 +1136,7 @@ fn check_ai_decl(ctx: Ctx, d: Node) {
         i = i + 1;
     }
     let target: string = d.fields[0].node.text;
-    if d.text == "train" || d.text == "evaluate" || d.text == "improve" || d.text == "deploy" {
+    if d.text == "train" || d.text == "evaluate" || d.text == "improve" || d.text == "deploy" || d.text == "lifecycle" {
         if !str_in(ctx.models, target) {
             fail_at(d.line, d.col, d.text + " references undeclared model '" + target + "'");
         }
@@ -2291,7 +2291,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.5.0 (self-hosted - written in Cordon; signed governance, frozen eval protocol)");
+        print("cordon 1.6.0 (self-hosted - written in Cordon; lifecycle construct, provenance, isolation)");
         return;
     }
     if cmd == "infer" {
@@ -2306,6 +2306,16 @@ fn main() {
         let tprog: Node = load_program(a[1]);
         check_program(tprog);
         lm_run_train(tprog, a);
+        return;
+    }
+    if cmd == "lifecycle" {
+        if len(a) < 2 {
+            eprint("usage: cordon lifecycle <file.cor> — runs one governed improvement cycle from the file's lifecycle declaration");
+            exit(2);
+        }
+        let lprog: Node = load_program(a[1]);
+        check_program(lprog);
+        lm_run_lifecycle(lprog, a);
         return;
     }
     if len(a) < 2 {
@@ -2404,6 +2414,15 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         exit(1);
     }
     let corpus: string = read_file(data_path);
+    // Dataset isolation, enforced by the toolchain (v1.6): the frozen
+    // evaluation corpora of protocol evalproto-1 can never be trained
+    // on. Their hashes are pinned here and in docs/eval-protocol.md;
+    // a new protocol pins new hashes. No flag overrides this.
+    let data_sha: string = sha256(corpus);
+    if data_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || data_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+        eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
+        exit(1);
+    }
     var steps: i64 = decl_prop_i(train_decl, "steps", 200);
     let steps_flag: string = flag_val(a, "--steps");
     if steps_flag != "" {
@@ -2519,6 +2538,31 @@ fn lm_run_train(prog: Node, a: Array<string>) {
     }
     lm_save2(lm, out, start_step + steps, opt, save_mode);
     print("saved " + out + " (step " + str_i64(start_step + steps) + ", " + str_i64(now_ms() - t0) + " ms)");
+    // Provenance (v1.6): every trained checkpoint gets a sidecar
+    // record binding it to its training data and its parent
+    // checkpoint, hash-chained through the parents' own provenance.
+    // Production promotion (govern) refuses checkpoints without one.
+    var parent_sha: string = "NONE";
+    var parent_prov_sha: string = "NONE";
+    if resume_path != "" {
+        parent_sha = sha256(read_file(resume_path));
+        if file_exists(resume_path + ".prov") {
+            parent_prov_sha = sha256(read_file(resume_path + ".prov"));
+        }
+    }
+    var prov: string = "cordon-provenance v1\n";
+    prov = prov + "ckpt_sha256 " + sha256(read_file(out)) + "\n";
+    prov = prov + "data_sha256 " + data_sha + "\n";
+    prov = prov + "data_path " + data_path + "\n";
+    prov = prov + "parent_sha256 " + parent_sha + "\n";
+    prov = prov + "parent_prov_sha256 " + parent_prov_sha + "\n";
+    prov = prov + "steps_this_run " + str_i64(steps) + "\n";
+    prov = prov + "total_step " + str_i64(start_step + steps) + "\n";
+    prov = prov + "model vocab=" + str_i64(lm.vocab) + " layers=" + str_i64(lm.layers) + " width=" + str_i64(lm.width) + " heads=" + str_i64(lm.heads) + " seq=" + str_i64(lm.seq) + "\n";
+    prov = prov + "protocol evalproto-1\n";
+    prov = prov + "prov_sha256 " + sha256(prov) + "\n";
+    let prov_ok: bool = write_file(out + ".prov", prov);
+    print("provenance " + out + ".prov");
     let gen_flag: string = flag_val(a, "--gen");
     if gen_flag != "" {
         var prompt: string = flag_val(a, "--prompt");
@@ -2530,4 +2574,181 @@ fn lm_run_train(prog: Node, a: Array<string>) {
         print("GENERATED: " + tok_decode(lm.tok, gen));
     }
     print("TRAIN DONE step=" + str_i64(start_step + steps) + " heldout=" + str_f64(heldout));
+}
+
+// The lifecycle construct (v1.6): continuous improvement as a
+// first-class declaration, executed by the toolchain with the
+// charter's guarantees enforced rather than conventional:
+//   lifecycle <Model> {
+//       data: "<training corpus>";       // never the eval corpus
+//       eval: "<frozen eval corpus>";    // must hash-match the protocol
+//       channel: "demo" | "production";
+//       serve: "<demo model path>";      // demo channel
+//       registry: "<govern registry>";   // production channel
+//       govern: "build/govern";          // production channel
+//       steps: 150;
+//   }
+// One cycle: isolation check -> train (with provenance) -> evaluate
+// under the frozen protocol -> channel policy. The demo channel
+// publishes only on measured improvement, atomically, verified by
+// hash. The production channel only ever PROPOSES into the governed
+// registry; promotion stays a keyed human action outside this
+// process, by construction.
+fn lc_state_val(text: string, key: string) -> string {
+    let lines: Array<string> = str_split(text, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let w: Array<string> = str_words(lines[i]);
+        if len(w) == 2 && w[0] == key {
+            return w[1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn lm_run_lifecycle(prog: Node, a: Array<string>) {
+    var model_decl: Node = prog;
+    var train_decl: Node = prog;
+    var lc_decl: Node = prog;
+    var have_model: bool = false;
+    var have_train: bool = false;
+    var have_lc: bool = false;
+    var di: i64 = 0;
+    while di < len(prog.children) {
+        if prog.children[di].kind == 4 && prog.children[di].text == "model" {
+            model_decl = prog.children[di];
+            have_model = true;
+        }
+        if prog.children[di].kind == 4 && prog.children[di].text == "train" {
+            train_decl = prog.children[di];
+            have_train = true;
+        }
+        if prog.children[di].kind == 4 && prog.children[di].text == "lifecycle" {
+            lc_decl = prog.children[di];
+            have_lc = true;
+        }
+        di = di + 1;
+    }
+    if !have_model || !have_train || !have_lc {
+        eprint("lifecycle: the file must contain model, train and lifecycle declarations");
+        exit(1);
+    }
+    let name: string = lc_decl.fields[0].node.text;
+    var data_path: string = decl_prop(lc_decl, "data");
+    let eval_path: string = decl_prop(lc_decl, "eval");
+    var channel: string = decl_prop(lc_decl, "channel");
+    if channel == "" {
+        channel = "demo";
+    }
+    let serve_path: string = decl_prop(lc_decl, "serve");
+    let registry: string = decl_prop(lc_decl, "registry");
+    var govern_path: string = decl_prop(lc_decl, "govern");
+    if govern_path == "" {
+        govern_path = "build/govern";
+    }
+    var steps: i64 = decl_prop_i(lc_decl, "steps", 0);
+    if steps == 0 {
+        steps = decl_prop_i(train_decl, "steps", 200);
+    }
+    let steps_flag: string = flag_val(a, "--steps");
+    if steps_flag != "" {
+        steps = to_i64(steps_flag);
+    }
+    let data_flag: string = flag_val(a, "--data");
+    if data_flag != "" {
+        data_path = data_flag;
+    }
+    if data_path == "" || eval_path == "" {
+        eprint("lifecycle: data and eval properties are required");
+        exit(1);
+    }
+    if !file_exists(data_path) || !file_exists(eval_path) {
+        eprint("lifecycle: data or eval file not found");
+        exit(1);
+    }
+    // Protocol check: the eval corpus must BE the frozen protocol
+    // corpus (hash-pinned). Anything else is not evalproto-1 and
+    // scores under it would not be comparable.
+    let eval_sha: string = sha256(read_file(eval_path));
+    if eval_sha != "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" && eval_sha != "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335" {
+        eprint("lifecycle: eval file is not a frozen evalproto-1 corpus (hash " + substring(eval_sha, 0, 16) + "...). Refusing to evaluate under a moved protocol.");
+        exit(1);
+    }
+    if sha256(read_file(data_path)) == eval_sha {
+        eprint("DATASET ISOLATION VIOLATION: lifecycle data and eval are the same file.");
+        exit(1);
+    }
+    print("lifecycle " + name + ": protocol evalproto-1 verified (eval sha " + substring(eval_sha, 0, 12) + "...), channel " + channel);
+    // State
+    let state_path: string = "lifecycle-" + name + ".state";
+    var current: string = "";
+    var served: f64 = 999.0;
+    if file_exists(state_path) {
+        let st: string = read_file(state_path);
+        current = lc_state_val(st, "current");
+        if lc_state_val(st, "served") != "" {
+            served = to_f64(lc_state_val(st, "served"));
+        }
+    }
+    let next_path: string = "lifecycle-" + name + "-next.cmodel";
+    // TRAIN (isolation + provenance enforced inside lm_run_train)
+    var targs: Array<string> = ["train", a[1], "--data", data_path, "--steps", str_i64(steps), "--out", next_path, "--binary", "1"];
+    if current != "" && file_exists(current) {
+        push(targs, "--resume");
+        push(targs, current);
+    }
+    lm_run_train(prog, targs);
+    let loaded: LMLoad = lm_load_any(next_path);
+    // EVALUATE under the frozen protocol
+    let held: f64 = lm_eval_ckpt(next_path, eval_path);
+    print("lifecycle " + name + ": frozen-eval heldout " + str_f64(held) + " (served " + str_f64(served) + ", step " + str_i64(loaded.step) + ")");
+    var new_served: f64 = served;
+    if channel == "demo" {
+        if serve_path == "" {
+            eprint("lifecycle: the demo channel requires a serve property");
+            exit(1);
+        }
+        if held < served {
+            var opt2: AdamW = adamw_new(loaded.lm.params, 0.003, 0.0);
+            let tmp_path: string = serve_path + ".new";
+            lm_save2(loaded.lm, tmp_path, loaded.step, opt2, 2);
+            let want: string = sha256(read_file(tmp_path));
+            let mrc: i64 = system("mv " + tmp_path + " " + serve_path);
+            var okpub: bool = false;
+            if mrc == 0 && file_exists(serve_path) {
+                if sha256(read_file(serve_path)) == want {
+                    okpub = true;
+                }
+            }
+            if okpub {
+                new_served = held;
+                print("lifecycle " + name + ": PUBLISHED to demo (int8, hash-verified) at " + serve_path);
+            } else {
+                eprint("lifecycle: publish verification failed; previous served model preserved");
+                exit(1);
+            }
+        } else {
+            print("lifecycle " + name + ": no improvement; demo unchanged (learning continues)");
+        }
+    } else {
+        if channel == "production" {
+            if registry == "" {
+                eprint("lifecycle: the production channel requires a registry property");
+                exit(1);
+            }
+            let pname: string = name + "-s" + str_i64(loaded.step);
+            let prc: i64 = system(govern_path + " propose --registry " + registry + " --name " + pname + " --ckpt " + next_path + " --data " + eval_path);
+            if prc != 0 {
+                eprint("lifecycle: govern propose failed");
+                exit(1);
+            }
+            print("lifecycle " + name + ": PROPOSED " + pname + " into the governed registry. Promotion is a keyed human action and is never performed by this process.");
+        } else {
+            eprint("lifecycle: unknown channel '" + channel + "' (demo|production)");
+            exit(1);
+        }
+    }
+    let wok: bool = write_file(state_path, "current " + next_path + "\nserved " + str_f64(new_served) + "\n");
+    print("LIFECYCLE " + name + " cycle complete: heldout " + str_f64(held) + ", served " + str_f64(new_served));
 }
