@@ -321,6 +321,48 @@ fn check_keyfp(var lines: Array<string>, key: string) -> Array<string> {
     return lines;
 }
 
+// Full MAC-chain validation: key fingerprint, prev linkage and
+// every record's signature. Returns "" when the chain verifies, or
+// a description of the first defect. This is the same validation
+// the verify command performs; since v1.8.3 it is also a mandatory
+// precondition of promote and rollback — mutations never consume
+// records that have not been verified in the same invocation
+// (external review, 2026-12-26).
+fn verify_chain(lines: Array<string>, key: string) -> string {
+    if len(lines) > 0 {
+        let fp0: string = kv_field(lines[0], "keyfp");
+        if fp0 != "" && fp0 != sha256(key) {
+            return "key fingerprint mismatch (wrong key for this registry)";
+        }
+    }
+    let recs: Array<string> = record_lines(lines);
+    var prev: string = "GENESIS";
+    var i: i64 = 0;
+    while i < len(recs) {
+        let r: string = recs[i];
+        let kind: string = entry_field(r, 2);
+        var canon: string = "";
+        if kind == "PROMOTE" {
+            canon = canonical_promote(kv_field(r, "name"), kv_field(r, "ckpt_sha"), kv_field(r, "heldout"), kv_field(r, "protocol"), kv_field(r, "data_sha"), kv_field(r, "by"), kv_field(r, "prev"), kv_field(r, "prov_sha"));
+        } else {
+            if kind == "ROLLBACK" {
+                canon = canonical_rollback(kv_field(r, "name"), kv_field(r, "by"), kv_field(r, "prev"));
+            } else {
+                return "record " + entry_field(r, 1) + " has unknown kind '" + kind + "'";
+            }
+        }
+        if kv_field(r, "prev") != prev {
+            return "record " + entry_field(r, 1) + " breaks the hash chain";
+        }
+        if hmac_sha256(key, canon) != kv_field(r, "mac") {
+            return "record " + entry_field(r, 1) + " has an invalid signature (or wrong key)";
+        }
+        prev = kv_field(r, "mac");
+        i = i + 1;
+    }
+    return "";
+}
+
 fn canonical_promote(name: string, ckpt_sha: string, held: string, protocol: string, data_sha: string, by: string, prev: string, prov_sha: string) -> string {
     return "v3|PROMOTE|" + name + "|" + ckpt_sha + "|" + held + "|" + protocol + "|" + data_sha + "|" + by + "|" + prev + "|" + prov_sha + "|govern-3";
 }
@@ -402,6 +444,11 @@ fn govern_main() {
         let key: string = read_key(flag_val(a, "--key"));
         var lines: Array<string> = reg_lines(reg);
         lines = check_keyfp(lines, key);
+        let verr: string = verify_chain(lines, key);
+        if verr != "" {
+            eprint("PROMOTION BLOCKED: the registry does not verify: " + verr);
+            exit(1);
+        }
         let idx: i64 = find_entry(lines, name);
         if idx < 0 {
             eprint("govern promote: no registry entry named '" + name + "'");
@@ -518,6 +565,11 @@ fn govern_main() {
         let key: string = read_key(flag_val(a, "--key"));
         var lines: Array<string> = reg_lines(reg);
         lines = check_keyfp(lines, key);
+        let verr: string = verify_chain(lines, key);
+        if verr != "" {
+            eprint("ROLLBACK BLOCKED: the registry does not verify: " + verr);
+            exit(1);
+        }
         let st: Array<string> = promoted_state(lines);
         if st[0] == "" {
             eprint("govern rollback: nothing is promoted");
@@ -578,28 +630,18 @@ fn govern_main() {
                 exit(1);
             }
         }
+        let verr: string = verify_chain(lines, key);
+        if verr != "" {
+            print("REGISTRY TAMPERED: " + verr);
+            exit(1);
+        }
         let recs: Array<string> = record_lines(lines);
-        var prev: string = "GENESIS";
         var byte_checked: i64 = 0;
         var byte_skipped: i64 = 0;
         var i: i64 = 0;
         while i < len(recs) {
             let r: string = recs[i];
             let kind: string = entry_field(r, 2);
-            var canon: string = "";
-            if kind == "PROMOTE" {
-                canon = canonical_promote(kv_field(r, "name"), kv_field(r, "ckpt_sha"), kv_field(r, "heldout"), kv_field(r, "protocol"), kv_field(r, "data_sha"), kv_field(r, "by"), kv_field(r, "prev"), kv_field(r, "prov_sha"));
-            } else {
-                canon = canonical_rollback(kv_field(r, "name"), kv_field(r, "by"), kv_field(r, "prev"));
-            }
-            if kv_field(r, "prev") != prev {
-                print("REGISTRY TAMPERED: record " + entry_field(r, 1) + " breaks the hash chain");
-                exit(1);
-            }
-            if hmac_sha256(key, canon) != kv_field(r, "mac") {
-                print("REGISTRY TAMPERED: record " + entry_field(r, 1) + " has an invalid signature (or wrong key)");
-                exit(1);
-            }
             // The signed chain proves what was decided; this proves
             // the artifact on disk is still the artifact that was
             // decided about. The entry line supplies only the path
@@ -622,10 +664,9 @@ fn govern_main() {
                     byte_skipped = byte_skipped + 1;
                 }
             }
-            prev = kv_field(r, "mac");
             i = i + 1;
         }
-        print("REGISTRY OK: " + str_i64(len(recs)) + " signed record(s), chain intact, " + str_i64(byte_checked) + " artifact byte-check(s) passed, " + str_i64(byte_skipped) + " skipped (artifact absent), head " + substring(prev, 0, 12) + "...");
+        print("REGISTRY OK: " + str_i64(len(recs)) + " signed record(s), chain intact, " + str_i64(byte_checked) + " artifact byte-check(s) passed, " + str_i64(byte_skipped) + " skipped (artifact absent), head " + substring(chain_head(lines), 0, 12) + "...");
         return;
     }
     if cmd == "anchor" {

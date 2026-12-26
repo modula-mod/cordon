@@ -210,6 +210,23 @@ cp /tmp/cordon-gcand.bak2 /tmp/cordon-gcand.cmodel
 grep -q "entry cand .* promoted" "$REG" || { echo "FAIL - rollback did not restore cand"; cat "$REG"; exit 1; }
 ok "govern v3.1: rollback restores the target's exact signed bytes or refuses"
 
+# govern v3.2: mutations verify the chain before trusting it. A
+# tampered record must block BOTH promote and rollback, not just
+# the standalone verify command.
+cp "$REG" /tmp/cordon-registry3.bak
+sed -i 's/name=cand/name=mallory/' "$REG"
+"$GOV" propose --registry "$REG" --name victim --ckpt /tmp/cordon-gbase.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose victim"; exit 1; }
+if "$GOV" promote --registry "$REG" --name victim --approve-by Andrei --key /tmp/cordon-key.txt --data datasets/eval/heldout.txt 2> /tmp/cordon-gov10.err; then
+    echo "FAIL - promotion on a tampered registry was allowed"; exit 1
+fi
+grep -q "does not verify" /tmp/cordon-gov10.err || { echo "FAIL - promote chain-verification message missing"; cat /tmp/cordon-gov10.err; exit 1; }
+if "$GOV" rollback --registry "$REG" --approve-by Andrei --key /tmp/cordon-key.txt 2> /tmp/cordon-gov11.err; then
+    echo "FAIL - rollback on a tampered registry was allowed"; exit 1
+fi
+grep -q "does not verify" /tmp/cordon-gov11.err || { echo "FAIL - rollback chain-verification message missing"; cat /tmp/cordon-gov11.err; exit 1; }
+cp /tmp/cordon-registry3.bak "$REG"
+ok "govern v3.2: promote and rollback verify the signed chain before trusting it"
+
 # v1.6: dataset isolation + provenance chain (toolchain-enforced)
 if "$CORDON" train examples/lm_train.cor --data datasets/eval/heldout.txt --steps 5 --out /tmp/cordon-iso.cmodel 2> /tmp/cordon-iso.err; then
     echo "FAIL - training on the frozen eval corpus was allowed"; exit 1

@@ -16,7 +16,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Zero Python** — every `.py` file from the first implementation was
   deleted (Andrei's ruling: Cordon is not Python). The only non-Cordon
   code in the repo is the frozen bootstrap seed, `bootstrap/seed.cpp`.
-- **Conformance suite** — `tests/run_tests.sh` (61 tests): bootstrap +
+- **Conformance suite** — `tests/run_tests.sh` (62 tests): bootstrap +
   fixpoint, positive checks (including the compiler checking its own
   source), exact native outputs for hello and the numeric kernel,
   6 negative programs rejected with the right diagnostics, `build`
@@ -448,3 +448,18 @@ match its signed promotion record. Three suite tests cover the
 forged-baseline, swapped-artifact-verify and swapped-rollback
 cases (suite 61 tests). Record format unchanged — existing
 registries remain valid.
+
+## Verification before trust — v1.8.3 (2026-12-26)
+
+Third review point, verified in source and closed: promote and
+rollback checked the key fingerprint, then consumed the signed
+records without validating the MAC chain in the same invocation
+(the standalone verify command did). Both mutations now run the
+full chain validation (verify_chain: fingerprint, prev linkage,
+every signature, unknown record kinds rejected) as a mandatory
+precondition and refuse on any defect. Activation also refuses
+when the selected artifact is missing (promote's candidate check;
+rollback's target check, v1.8.2). One suite test covers
+promote+rollback on a tampered registry (suite 62 tests). With
+this, the governance hold conditions from the external audits are
+all closed in source.
