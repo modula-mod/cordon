@@ -1,26 +1,55 @@
 # Cordon - Artificial Programming | A.G.I
 
-**Cordon** is Andrei Milea's Artificial Programming / A.G.I programme.
+**Cordon** is Andrei Milea's Artificial Programming / A.G.I programme: a
+compiled, AI-native programming language and first-party toolchain for
+creating original Cordon-native models — expressing a model, its learning
+objective, dataset policy, training strategy, evaluation gates and release
+criteria in one typed, reproducible system.
 
-This is a private, foundational repository. It was created on 2026-12-26 as the home for Cordon — its architecture, research, design decisions, and implementation will be built here, mission by mission.
+> Cordon is a design-and-build programme in progress, not an existing
+> frontier system. What is implemented, verified, proposed and imagined is
+> kept distinct at all times — see [`STATUS.md`](STATUS.md).
 
-## Status
+## The boundary
 
-- Repository created — awaiting the founding brief
-- Private by default
-- No claim of achieved AGI is made in this repository — what is implemented, proven, proposed, and imagined will always be kept distinct
+The runtime loads only native `.cmodel` artifacts produced and validated by
+the Cordon toolchain. No GGUF, ONNX, PyTorch or other external pretrained
+checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`).
 
-## Principles
+## Where things stand
 
-- Truth over claims: distinguish implemented, verified, proposed, and imagined at all times
-- Decisions that matter get documented, with their reasoning
-- Build in small, verifiable missions with evidence and checkpoints
+- **Phase A (specification)** — foundations laid: charter, language v0.1,
+  roadmap, ADRs, full spec map.
+- **Phase B (minimal compiler)** — ✅ v0.1 works: lexer, parser, checker,
+  CLI and reference interpreter. Hello world and a deterministic numerical
+  kernel compile and run; 17 tests pass.
+- **Next** — Phase C: differentiable tensors (shapes, matmul, autograd,
+  AdamW, gradient checks).
 
-## Structure (initial)
+Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
+[`docs/CHARTER.md`](docs/CHARTER.md) · [`docs/LANGUAGE.md`](docs/LANGUAGE.md) ·
+[`docs/SPEC-MAP.md`](docs/SPEC-MAP.md)
 
-- `README.md` — this file
-- `docs/` — architecture, research, and decision records as they are created
+## Try it
+
+```sh
+./cordon check examples/tiny_lm.cor     # validates the model/train/evaluate declarations
+./cordon run   examples/hello.cor       # Hello from Cordon.
+./cordon run   examples/numeric_kernel.cor
+python3 -m unittest discover -s tests   # the Phase B test suite
+```
+
+## Layout
+
+```text
+compiler/   lexer, parser, AST, checker, interpreter (Phase B)
+tools/      the cordon CLI
+examples/   hello.cor · numeric_kernel.cor · tiny_lm.cor
+tests/      conformance tests for the compiler
+docs/       charter, roadmap, language spec, spec map, ADRs, source specs
+```
 
 ---
 
-*Part of the wider work around modula, Moliboo, and personal intelligence — GAIA produces · AKI proves · AGI governs.*
+*Part of the wider work around modula, Moliboo, and personal intelligence —
+GAIA produces · AKI proves · AGI governs.*

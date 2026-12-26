@@ -1,0 +1,83 @@
+# Cordon Language — v0.1 Specification
+
+*The implemented subset. Everything here is enforced by the compiler in
+`compiler/` and covered by `tests/`. Constructs the specs propose but v0.1
+does not yet implement are listed at the end, plainly.*
+
+## Files
+
+- `.cor` — Cordon source (UTF-8, indentation-independent, `//` comments)
+- `Cordon.toml` — package metadata *(format: Phase A remainder)*
+- `.cmodel` — native model bundle *(format: ch.16, Phase D)*
+- `.cmod` — compiled module *(later phase)*
+
+## Declarations
+
+```cordon
+fn name(param: Type, ...) -> Type { ... }     // function
+struct Name { field: Type; ... }              // record type
+model Name { field: value; ... }              // AI: model architecture
+train Name { property: value; ... }           // AI: training lifecycle
+evaluate Name { suite: "..."; }               // AI: evaluation gate
+improve Name { ... }                          // AI: governed improvement (Phase F)
+deploy Name { ... }                           // AI: deployment (later phase)
+```
+
+`train` / `evaluate` / `improve` / `deploy` must reference a declared
+`model`. Duplicate declarations and duplicate properties are errors.
+
+### Model field constraints (checked in v0.1)
+
+- `vocab`, `layers`, `width`, `heads` must be integer literals.
+- When both present: `width % heads == 0` (constraint `hidden % heads == 0`,
+  Master Spec §06).
+
+## Types
+
+Scalars: `i64`, `i32`, `f64`, `f32`, `bool`, `string`, `void`.
+Tensor types parse in type position — `Tensor<f32, [batch, sequence, hidden]>`
+— with symbolic dimension names; shape *execution* semantics are Phase C.
+
+## Statements
+
+`let x: T = expr;` (immutable), `var x: T = expr;` (mutable), assignment
+(`x = expr;` — error on a `let`), `return expr;`, `if cond { } else { }`,
+`while cond { }`, `break;`, `continue;`, expression statements.
+
+## Expressions
+
+Literals (int, float incl. `3e-4`, string with escapes, `true`/`false`),
+identifiers, calls with positional and named arguments
+(`adamw(lr: 3e-4)`), indexing, unary `-` / `!`, binary
+`* / % + - < <= > >= == != && ||` with conventional precedence.
+
+## Semantics enforced by the checker (v0.1)
+
+- Undefined variables and functions are errors, with file:line:col.
+- Calls to declared functions must match arity.
+- Return values must match the declared return type when inferable
+  (numeric widening i64↔f64 family is permitted).
+- `if` / `while` conditions must be `bool` when inferable.
+- String arithmetic is rejected except string `+` string.
+
+## Builtins (v0.1)
+
+`print(...)`, `len(x)`, `abs(x)`, `sqrt(x)`.
+
+## Execution (v0.1)
+
+`cordon run` executes `fn main()` with a tree-walking interpreter — the
+reference executor for Phase B. Native code generation (LLVM backend,
+Master Spec §07) is a later phase; the interpreter's job is to pin the
+language semantics down with tests before codegen exists.
+
+`cordon run` on a program containing `train` or `improve` declarations
+**refuses with an explicit diagnostic** naming Phase D/F. Checked is not
+executed, and the toolchain never pretends otherwise.
+
+## Not yet in v0.1 (spec-proposed, unimplemented)
+
+Tensor execution and autodiff (Phase C), traits/generics/effects checking,
+ownership/borrow enforcement, `@memory(...)` budget contracts, modules and
+imports, pattern matching, the REPL, formatter, LSP. Each arrives with its
+phase and its tests — or it does not arrive.
