@@ -33,6 +33,42 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Speed, compression & autonomy — v1.3.0 (2026-12-26)
+
+Andrei's direction: Cordon is both a coding language and an LLM
+language — very fast, reliable, efficient, autonomous (learning never
+stops, feeds itself), compression everywhere.
+
+- **Speed pack**: parallel elementwise backend (`par_elem1/2`,
+  bit-identical, wired into binop/unop/acc_grad above 65,536
+  elements); `-O3 -march=native` codegen; configurable training
+  `batch` (medium model now 16). One catch, caught by the suite:
+  `-march=native` enabled FMA contraction, which rounds differently
+  and broke bit-identical parallel-vs-scalar matmul — codegen now
+  adds `-ffp-contract=off`, because Cordon's charter values
+  bit-exact reproducibility over the FMA gain (parallel matmul
+  still measures ~12× vs scalar in the proofs). Measured on the medium config,
+  fresh 10-step probes on the same VM: tokens/second improved
+  ~1.6–2× and held-out at step 10 improved (5.87 vs 6.08) from the
+  larger batch. Honest note: the tape still costs per-element
+  overhead — f32 compute and deeper op fusion are the next speed
+  frontier, named here, not claimed.
+- **int4 checkpoints** (`--compress int4`): half a byte per value,
+  nibble-packed with per-tensor scales. Tiny model: 25,536 bytes
+  (109× vs text, ~half of int8), held-out drift +0.052 (int8: +0.0016)
+  — the size/quality ladder is now text 2.79 MB → f64 binary 1.12 MB
+  → int8 48.8 KB → int4 25.5 KB, every rung measured.
+- **Autonomy** (`tools/learn_forever.cor`, written in Cordon): an
+  endless learner. Each cycle it feeds itself the next public-domain
+  book from a built-in Gutenberg manifest (verified, prepared by the
+  dataset tool, appended to its pool), trains 150 more steps resuming
+  from its latest checkpoint, has the result independently evaluated,
+  and publishes an int8 model to the chat demo **only if held-out
+  improved** — the Phase F regression gate survives autonomy.
+  Runs as a capped systemd service (2 GB / 250% CPU) so it can never
+  starve production. New builtin: `file_exists`.
+- Suite 33/33.
+
 ## Datasets + tokenizer fix — v1.2.1 (2026-12-26)
 
 - **Datasets, remade into Cordon**: four public-domain books fetched

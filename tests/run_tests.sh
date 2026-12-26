@@ -139,6 +139,12 @@ E_I8=$(/tmp/cordon-govern evaluate --ckpt /tmp/cmp_i8.cmodel --data tests/corpus
 ok "binary .cmodel v2: $S_TEXT -> $S_BIN bytes, bit-identical heldout ($E_BIN)"
 awk -v a="$E_TEXT" -v b="$E_I8" 'BEGIN { d = b - a; if (d < 0) d = -d; exit !(d < 0.05) }' || { echo "FAIL - int8 heldout drift too large: $E_TEXT vs $E_I8"; exit 1; }
 ok "int8 checkpoint: $S_I8 bytes (params at 1 byte/value), heldout drift $E_TEXT -> $E_I8"
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cmp_i4.cmodel --compress int4 > /dev/null 2>&1 || { echo "FAIL - cmp int4 train"; exit 1; }
+S_I4=$(stat -c %s /tmp/cmp_i4.cmodel)
+[ "$S_I4" -lt $((S_I8 * 3 / 5)) ] || { echo "FAIL - int4 checkpoint not ~half of int8: $S_I4 vs $S_I8"; exit 1; }
+E_I4=$(/tmp/cordon-govern evaluate --ckpt /tmp/cmp_i4.cmodel --data tests/corpus.txt | awk '{print $2}')
+awk -v a="$E_TEXT" -v b="$E_I4" 'BEGIN { d = b - a; if (d < 0) d = -d; exit !(d < 0.15) }' || { echo "FAIL - int4 heldout drift too large: $E_TEXT vs $E_I4"; exit 1; }
+ok "int4 checkpoint: $S_I4 bytes (half a byte/value), heldout drift $E_TEXT -> $E_I4"
 "$CORDON" train examples/lm_tied.cor --data tests/corpus.txt --steps 60 --out /tmp/cmp_tied.cmodel > /tmp/cmp_tied.log 2>&1 || { echo "FAIL - tied training"; cat /tmp/cmp_tied.log; exit 1; }
 grep -q "params 28 tensors" /tmp/cmp_tied.log || { echo "FAIL - tied model should have 28 tensors (no wout/bout)"; cat /tmp/cmp_tied.log; exit 1; }
 if grep -q "param wout" /tmp/cmp_tied.cmodel; then echo "FAIL - tied checkpoint contains wout"; exit 1; fi

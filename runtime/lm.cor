@@ -712,6 +712,24 @@ fn flag_val(a: Array<string>, name: string) -> string {
 }
 
 
+// int4 quantiser: value -> nibble code 0..15 representing -8..7
+fn q4_of(v: f64, scale: f64) -> i64 {
+    let x: f64 = v / scale;
+    var q: i64 = 0;
+    if x >= 0.0 {
+        q = ftrunc(x + 0.5);
+    } else {
+        q = 0 - ftrunc(0.0 - x + 0.5);
+    }
+    if q > 7 {
+        q = 7;
+    }
+    if q < 0 - 8 {
+        q = 0 - 8;
+    }
+    return q + 8;
+}
+
 // ---------------- binary checkpoints (.cmodel v2) ----------------
 // Same information as v1, but the payload is raw bytes instead of
 // decimal text: f64 mode stores 8 bytes per value (vs ~20 in text);
@@ -734,7 +752,28 @@ fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
             let q: Quant = tquant_int8(lm.params[i]);
             push(scales, q.scale);
         } else {
-            push(scales, 0.0);
+            if mode == 3 {
+                // int4: scale from maxabs / 7 (levels -8..7)
+                let dd: Array<f64> = TAPE[lm.params[i]].data;
+                var mx: f64 = 0.0;
+                var mi: i64 = 0;
+                while mi < len(dd) {
+                    var av: f64 = dd[mi];
+                    if av < 0.0 {
+                        av = 0.0 - av;
+                    }
+                    if av > mx {
+                        mx = av;
+                    }
+                    mi = mi + 1;
+                }
+                if mx == 0.0 {
+                    mx = 1.0;
+                }
+                push(scales, mx / 7.0);
+            } else {
+                push(scales, 0.0);
+            }
         }
         i = i + 1;
     }
@@ -755,6 +794,9 @@ fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
         if mode == 2 {
             mode_s = "i8";
         }
+        if mode == 3 {
+            mode_s = "i4";
+        }
         push(lines, "param " + lm.names[p] + " " + str_i64(len(TAPE[h].shape)) + " " + join_i64(TAPE[h].shape) + " " + mode_s + " " + str_f64(scales[p]));
         p = p + 1;
     }
@@ -774,13 +816,25 @@ fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
     while p2 < len(lm.params) {
         let data: Array<f64> = TAPE[lm.params[p2]].data;
         var k: i64 = 0;
-        if mode == 2 {
-            let qq: Quant = tquant_int8(lm.params[p2]);
-            while k < len(qq.data) {
-                push(parts, chr(ftrunc(qq.data[k]) + 127));
-                k = k + 1;
+        if mode == 3 {
+            let sc: f64 = scales[p2];
+            while k < len(data) {
+                var q0: i64 = q4_of(data[k], sc);
+                var q1: i64 = 8;
+                if k + 1 < len(data) {
+                    q1 = q4_of(data[k + 1], sc);
+                }
+                push(parts, chr(q0 * 16 + q1));
+                k = k + 2;
             }
         } else {
+            if mode == 2 {
+                let qq: Quant = tquant_int8(lm.params[p2]);
+                while k < len(qq.data) {
+                    push(parts, chr(ftrunc(qq.data[k]) + 127));
+                    k = k + 1;
+                }
+            } else {
             while k < len(data) {
                 var b: i64 = 0;
                 while b < 8 {
@@ -788,6 +842,7 @@ fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
                     b = b + 1;
                 }
                 k = k + 1;
+            }
             }
         }
         p2 = p2 + 1;
@@ -925,7 +980,24 @@ fn lm_load_bin(path: string) -> LMLoad {
         }
         var vals: Array<f64> = [];
         var k: i64 = 0;
-        if p_modes[pi] == "i8" {
+        if p_modes[pi] == "i4" {
+            var bytes_n: i64 = (n + 1) / 2;
+            var bi: i64 = 0;
+            while bi < bytes_n {
+                let byte: i64 = ord_at(content, cur);
+                cur = cur + 1;
+                let hi: i64 = byte / 16;
+                let lo: i64 = byte - hi * 16;
+                if len(vals) < n {
+                    push(vals, (hi - 8) * 1.0 * p_scales[pi]);
+                }
+                if len(vals) < n {
+                    push(vals, (lo - 8) * 1.0 * p_scales[pi]);
+                }
+                bi = bi + 1;
+            }
+        } else {
+            if p_modes[pi] == "i8" {
             while k < n {
                 let byte: i64 = ord_at(content, cur);
                 cur = cur + 1;
@@ -938,6 +1010,7 @@ fn lm_load_bin(path: string) -> LMLoad {
                 cur = cur + 8;
                 push(vals, v);
                 k = k + 1;
+            }
             }
         }
         lm.params[pi] = tparam(vals, pshape);
