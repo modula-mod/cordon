@@ -60,9 +60,18 @@ identifiers, calls with positional and named arguments
 - `if` / `while` conditions must be `bool` when inferable.
 - String arithmetic is rejected except string `+` string.
 
-## Builtins (v0.1)
+## Builtins
 
-`print(...)`, `len(x)`, `abs(x)`, `sqrt(x)`.
+Scalars (v0.1): `print(...)`, `len(x)`, `abs(x)`, `sqrt(x)`.
+
+Tensors (v0.2, Phase C): array literals (`[1.0, 2.0]`, nested for matrices)
+build plain lists; `tensor(list)` makes a Tensor; `matmul(a, b)`,
+`relu(t)`, `tsum(t)`, `tmean(t)`, `shape(t)`, `tdata(t)` (Tensor → nested
+list). Tensor `+ - * /` delegate to the runtime's broadcast semantics.
+Shapes are validated at runtime in v0.2; static shape checking and
+language-level `backward` arrive in later slices (see ROADMAP Phase C
+limits). The full differentiable library (autograd, AdamW, SGD) lives in
+`runtime/` and is exercised directly by `tests/test_tensor.py`.
 
 ## Execution (v0.1)
 
@@ -77,7 +86,7 @@ executed, and the toolchain never pretends otherwise.
 
 ## Not yet in v0.1 (spec-proposed, unimplemented)
 
-Tensor execution and autodiff (Phase C), traits/generics/effects checking,
+Traits/generics/effects checking,
 ownership/borrow enforcement, `@memory(...)` budget contracts, modules and
 imports, pattern matching, the REPL, formatter, LSP. Each arrives with its
 phase and its tests — or it does not arrive.

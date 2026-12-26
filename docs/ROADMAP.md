@@ -30,14 +30,26 @@ test harness, tree-walking interpreter for the scalar subset.
   scoping in the checker is conservative; `train`/`improve` declarations are
   checked, never executed (explicit diagnostic, Phase D).
 
-## Phase C — Differentiable tensors ⬜ next
+## Phase C — Differentiable tensors ✅ v0.2 (2026-12-26)
 
 Tensor type with static/symbolic shapes, matmul, reductions, reverse-mode
 autograd, AdamW, memory accounting.
 
-- Acceptance: gradient checks against independent reference calculations
-  (finite differences in the test suite — Python used only as a test oracle,
-  never as a production dependency, per Master Spec §03).
+- **Acceptance: gradient checks against independent reference calculations.**
+  ✅ Proven: analytic gradients match finite differences (tol 1e-4) for
+  add/mul, matmul+tanh, broadcasting, div/log, reshape/transpose
+  (`tests/test_tensor.py`). Python is used only as the *host/test oracle*,
+  never as a production dependency of a Cordon model (Master Spec §03).
+- Also proven by training, not just gradients: AdamW learns a linear
+  regression from scratch (w→3, b→2 within 0.05), SGD likewise, and a
+  2-8-1 tanh MLP learns XOR from random init (all four outputs correct).
+- Language integration: array literals and tensor builtins (`tensor`,
+  `matmul`, `relu`, `tsum`, `tmean`, `shape`, `tdata`) make tensors
+  first-class values in `.cor` programs — `examples/tensor_kernel.cor`.
+- Known v0.2 limits: matmul is 2-D; tensor shapes are validated at runtime,
+  not yet by the static checker; language-level `backward` is not exposed
+  yet — training loops live in the runtime until Phase D wires the `train`
+  declaration to them.
 
 ## Phase D — Tiny LLM ⬜
 
@@ -67,6 +79,7 @@ approval, signed lineage, rollback.
 1. Language charter ✅ · 2. Syntax specification ✅ (v0.1) · 3. Tensor/shape
 type design ⬜ (Phase A remainder) · 4. Ownership and effects ⬜ ·
 5. Lexer/parser ✅ · 6. CPU compiler ◐ (interpreter reference executor;
-native codegen later) · 7. Differentiable tensor library ⬜ Phase C ·
-8. AdamW training loop ⬜ Phase C/D · 9. Native checkpoint format ⬜ Phase D ·
+native codegen later) · 7. Differentiable tensor library ✅ Phase C ·
+8. AdamW training loop ◐ (optimizer proven on regression/XOR; the language
+`train` loop is Phase D) · 9. Native checkpoint format ⬜ Phase D ·
 10. Tiny transformer end-to-end benchmark ⬜ Phase D.

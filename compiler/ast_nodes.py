@@ -68,6 +68,11 @@ class Call(Node):
 
 
 @dataclass
+class ArrayLit(Node):
+    elements: list = field(default_factory=list)
+
+
+@dataclass
 class Index(Node):
     target: object = None
     index: object = None

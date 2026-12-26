@@ -20,11 +20,14 @@ checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`).
 
 - **Phase A (specification)** — foundations laid: charter, language v0.1,
   roadmap, ADRs, full spec map.
-- **Phase B (minimal compiler)** — ✅ v0.1 works: lexer, parser, checker,
-  CLI and reference interpreter. Hello world and a deterministic numerical
-  kernel compile and run; 17 tests pass.
-- **Next** — Phase C: differentiable tensors (shapes, matmul, autograd,
-  AdamW, gradient checks).
+- **Phase B (minimal compiler)** — ✅ v0.1: lexer, parser, checker, CLI and
+  reference interpreter. Hello world and a deterministic numerical kernel
+  compile and run.
+- **Phase C (differentiable tensors)** — ✅ v0.2: autograd tensor runtime,
+  SGD + AdamW, gradients verified against finite differences, and real
+  training proofs (linear regression, XOR MLP). 30 tests pass.
+- **Next** — Phase D: tokenizer, tiny transformer, and the `train`
+  declaration wired to a real training loop with checkpoints.
 
 Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 [`docs/CHARTER.md`](docs/CHARTER.md) · [`docs/LANGUAGE.md`](docs/LANGUAGE.md) ·
@@ -43,9 +46,10 @@ python3 -m unittest discover -s tests   # the Phase B test suite
 
 ```text
 compiler/   lexer, parser, AST, checker, interpreter (Phase B)
+runtime/    differentiable tensors + optimizers (Phase C)
 tools/      the cordon CLI
-examples/   hello.cor · numeric_kernel.cor · tiny_lm.cor
-tests/      conformance tests for the compiler
+examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor
+tests/      compiler conformance + tensor/autograd/training proofs
 docs/       charter, roadmap, language spec, spec map, ADRs, source specs
 ```
 

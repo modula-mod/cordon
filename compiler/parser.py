@@ -330,6 +330,18 @@ class Parser:
         if t.kind == "IDENT":
             self.next()
             return A.Ident(name=t.value, line=t.line, col=t.col)
+        if self.at_sym("["):
+            open_tok = self.next()
+            elements = []
+            if not self.at_sym("]"):
+                while True:
+                    elements.append(self.parse_expr())
+                    if self.at_sym(","):
+                        self.next()
+                        continue
+                    break
+            self.expect_sym("]")
+            return A.ArrayLit(elements=elements, line=open_tok.line, col=open_tok.col)
         if self.at_sym("("):
             self.next()
             expr = self.parse_expr()

@@ -38,7 +38,7 @@ def main(argv=None):
         return 0
     cmd = argv[0]
     if cmd == "version":
-        print(f"cordon {__version__} (reference compiler, Phase B)")
+        print(f"cordon {__version__} (reference compiler, Phases B+C)")
         return 0
     if cmd not in ("check", "run", "tokens") or len(argv) != 2:
         print(USAGE)

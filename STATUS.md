@@ -4,7 +4,20 @@
 proposed and imagined — the charter's truth-over-claims rule, applied to
 ourselves.*
 
-## Implemented and verified (2026-12-26)
+## Implemented and verified — Phase C (2026-12-26)
+
+- **Differentiable tensor runtime** (`runtime/tensor.py`) — tensors with
+  shapes, broadcasting, 2-D matmul, reductions, relu/tanh/sigmoid/exp/log,
+  reverse-mode autograd, and per-tensor memory accounting (numel/nbytes).
+- **Optimizers** (`runtime/optim.py`) — SGD (momentum, weight decay) and
+  AdamW (decoupled weight decay).
+- **Acceptance evidence** — analytic gradients match finite differences
+  (tol 1e-4) across five op groups; AdamW learns y=3x+2 from scratch;
+  a 2-8-1 MLP learns XOR from random init. 30/30 tests pass.
+- **Language integration** — array literals + tensor builtins in `.cor`;
+  `examples/tensor_kernel.cor` computes A@B = [[19,22],[43,50]] exactly.
+
+## Implemented and verified — Phases A+B (2026-12-26)
 
 - **Repository** — `modula-mod/cordon`, private, founded 2026-12-26.
 - **Phase A foundations** — charter, roadmap with acceptance gates,
@@ -21,10 +34,11 @@ ourselves.*
 
 ## Proposed (specified, not implemented)
 
-Tensor execution and autodiff (Phase C), tokenizer + tiny transformer
-training (Phase D), accelerator backend and quantisation (Phase E),
-governed improvement engine (Phase F), the `.cmodel` format, native
-code generation (LLVM), REPL / formatter / LSP.
+Tokenizer + tiny transformer training wired to the `train` declaration
+(Phase D), the `.cmodel` format and checkpoint lineage (Phase D),
+accelerator backend and quantisation (Phase E), governed improvement
+engine (Phase F), native code generation (LLVM), static tensor shape
+checking in the checker, language-level `backward`, REPL / formatter / LSP.
 
 ## Imagined (long-term research hypotheses, not claims)
 

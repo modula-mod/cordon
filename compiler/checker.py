@@ -15,7 +15,11 @@ from .diagnostics import CheckError
 
 SCALARS = {"i64", "i32", "f64", "f32", "bool", "string", "void"}
 NUMERIC = {"i64", "i32", "f64", "f32"}
-BUILTINS = {"print": "void", "len": "i64", "abs": None, "sqrt": "f64"}
+BUILTINS = {"print": "void", "len": "i64", "abs": None, "sqrt": "f64",
+            # Phase C tensor builtins (runtime/tensor.py); shapes are
+            # validated at runtime in v0.2, static shape inference is later.
+            "tensor": None, "matmul": None, "relu": None, "tsum": None,
+            "tmean": None, "shape": None, "tdata": None}
 
 
 class Checker:
@@ -210,6 +214,10 @@ class Checker:
         if isinstance(expr, A.Index):
             self._check_expr(expr.target, scope, fn)
             self._check_expr(expr.index, scope, fn)
+            return None
+        if isinstance(expr, A.ArrayLit):
+            for el in expr.elements:
+                self._check_expr(el, scope, fn)
             return None
         return None
 

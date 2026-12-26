@@ -5,9 +5,14 @@ Executes fn declarations. AI declarations are NOT executed here:
 NotYetImplementedPhase with the roadmap phase named — by design.
 """
 import math
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from . import ast_nodes as A
 from .diagnostics import CordonRuntimeError, NotYetImplementedPhase
+from runtime.tensor import Tensor
 
 
 class _Return(Exception):
@@ -45,6 +50,21 @@ class Interpreter:
             return abs(args[0])
         if name == "sqrt":
             return math.sqrt(args[0])
+        # Phase C tensor builtins — thin, honest wrappers over runtime.tensor
+        if name == "tensor":
+            return Tensor(args[0])
+        if name == "matmul":
+            return args[0].matmul(args[1])
+        if name == "relu":
+            return args[0].relu()
+        if name == "tsum":
+            return args[0].sum().to_nested()
+        if name == "tmean":
+            return args[0].mean().to_nested()
+        if name == "shape":
+            return list(args[0].shape)
+        if name == "tdata":
+            return args[0].to_nested()
         fn = self.functions.get(name)
         if fn is None:
             raise CordonRuntimeError(f"call to undefined function '{name}'", 1, 1, self.filename)
@@ -59,6 +79,8 @@ class Interpreter:
 
     @staticmethod
     def _fmt(value):
+        if isinstance(value, Tensor):
+            return repr(value)
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, float) and value == int(value) and abs(value) < 1e15:
@@ -122,6 +144,14 @@ class Interpreter:
                 return bool(self._eval(expr.left, env)) or bool(self._eval(expr.right, env))
             left = self._eval(expr.left, env)
             right = self._eval(expr.right, env)
+            if isinstance(left, Tensor) or isinstance(right, Tensor):
+                ops = {"+": lambda a, b: a + b, "-": lambda a, b: a - b,
+                       "*": lambda a, b: a * b, "/": lambda a, b: a / b}
+                if expr.op not in ops:
+                    raise CordonRuntimeError(
+                        f"operator '{expr.op}' is not defined for tensors in v0.2",
+                        expr.line, expr.col, self.filename)
+                return ops[expr.op](left, right)
             return self._binary(expr.op, left, right, expr)
         if isinstance(expr, A.Unary):
             value = self._eval(expr.operand, env)
@@ -135,6 +165,8 @@ class Interpreter:
                                          expr.line, expr.col, self.filename)
             args = [self._eval(a, env) for a in expr.args]
             return self._call(expr.callee.name, args)
+        if isinstance(expr, A.ArrayLit):
+            return [self._eval(el, env) for el in expr.elements]
         if isinstance(expr, A.Index):
             target = self._eval(expr.target, env)
             return target[self._eval(expr.index, env)]
