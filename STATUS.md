@@ -33,6 +33,26 @@ charter's truth-over-claims rule, applied to ourselves.*
   (scalar language, AI-declaration checking, honest Phase D refusal)
   were carried into the Cordon-written compiler and re-proven there.
 
+## Datasets + tokenizer fix — v1.2.1 (2026-12-26)
+
+- **Datasets, remade into Cordon**: four public-domain books fetched
+  (Shakespeare; Alice; Sherlock Holmes; Pride and Prejudice) and
+  prepared by `tools/dataset.cor` itself into `datasets/prepared/`
+  (combined 2,553,185 bytes), with a dataset card
+  (`docs/datasets/english-books.md`) recording sources, licences,
+  sizes and sha256 hashes.
+- **Bug fixed — silent BPE cap**: Phase D code capped merges at 64
+  regardless of the declared vocab (a vocab-768 model silently got
+  320). Removed; the only limit left is a loud error above 2,048
+  merges. Silent caps are exactly what the charter forbids.
+- **BPE training rewritten**: pair counting was O(tokens × distinct
+  pairs); now a direct-indexed count table, O(tokens) per round.
+  Probe on the combined corpus: vocab 768 (512 merges), 1,084,104
+  tokens, roundtrip OK; held-out 7.05 → 6.08 in the first 10 steps.
+- `examples/lm_medium.cor`: ~1.0M params (768 vocab, 4 layers,
+  width 128, seq 64). Full training runs chunked via the proven
+  bit-identical resume (100-step chunks, checkpoint per chunk).
+
 ## Inference & backend pass — v1.2 (2026-12-26)
 
 - **`cordon infer`** — loads any `.cmodel` (text v1, binary f64,
