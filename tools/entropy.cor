@@ -1,0 +1,97 @@
+// entropy.cor — zero-order entropy headroom of a CPAK1 payload
+// (measurement only). For an int8 artifact the symbol stream is
+// the payload bytes; for int4 it is the nibble stream (padding
+// nibble of an odd-length tensor excluded). Reports the payload
+// size now vs the size if the stream were Huffman-coded at its
+// zero-order entropy — per-tensor histograms (what a CAP-style
+// per-block entropy layer would do) and one pooled histogram
+// (a lower bound no per-tensor coder can beat). This sizes the
+// entropy layer for weights before anyone builds it.
+//   entropy --in file.cpak
+fn ent_log2(x: f64) -> f64 {
+    return ln(x) / ln(2.0);
+}
+
+fn ent_h(counts: Array<i64>, total: i64) -> f64 {
+    var h: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(counts) {
+        if counts[i] > 0 {
+            let p: f64 = (counts[i] * 1.0) / (total * 1.0);
+            h = h - p * ent_log2(p);
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let path: string = flag_val(a, "--in");
+    if path == "" {
+        eprint("usage: entropy --in <file.cpak>");
+        exit(2);
+    }
+    let pm: PModel = pk_load(path);
+    var alpha: i64 = 256;
+    if pm.bits == 4 {
+        alpha = 16;
+    }
+    if pm.bits != 8 && pm.bits != 4 {
+        eprint("entropy: only int8/int4 payloads are measured");
+        exit(1);
+    }
+    var pooled: Array<i64> = [];
+    var z: i64 = 0;
+    while z < alpha {
+        push(pooled, 0);
+        z = z + 1;
+    }
+    var total_sym: i64 = 0;
+    var coded_bytes: f64 = 0.0;
+    var payload_bytes: i64 = 0;
+    var t: i64 = 0;
+    while t < len(pm.tensors) {
+        let pt: PTensor = pm.tensors[t];
+        let n: i64 = pt.rows * pt.cols;
+        var counts: Array<i64> = [];
+        var c: i64 = 0;
+        while c < alpha {
+            push(counts, 0);
+            c = c + 1;
+        }
+        var j: i64 = 0;
+        while j < n {
+            var sym: i64 = 0;
+            if pt.bits == 8 {
+                sym = ord_at(pt.payload, j);
+            } else {
+                let byte: i64 = ord_at(pt.payload, j / 2);
+                if j % 2 == 0 {
+                    sym = byte / 16;
+                } else {
+                    sym = byte % 16;
+                }
+            }
+            counts[sym] = counts[sym] + 1;
+            pooled[sym] = pooled[sym] + 1;
+            j = j + 1;
+        }
+        let h: f64 = ent_h(counts, n);
+        coded_bytes = coded_bytes + (n * 1.0) * h / 8.0;
+        total_sym = total_sym + n;
+        payload_bytes = payload_bytes + len(pt.payload);
+        t = t + 1;
+    }
+    let hg: f64 = ent_h(pooled, total_sym);
+    let coded_global: f64 = (total_sym * 1.0) * hg / 8.0;
+    print("entropy of " + path + " (int" + str_i64(pm.bits) + ")");
+    print("  symbols:              " + str_i64(total_sym));
+    print("  payload bytes now:    " + str_i64(payload_bytes));
+    print("  H per-tensor avg:     " + str_f64(coded_bytes * 8.0 / (total_sym * 1.0)) + " bits/symbol");
+    print("  bytes at H (per-tensor Huffman): " + str_f64(coded_bytes));
+    print("  H pooled:             " + str_f64(hg) + " bits/symbol");
+    print("  bytes at H (pooled Huffman):     " + str_f64(coded_global));
+    print("  headroom per-tensor:  " + str_f64((payload_bytes * 1.0 - coded_bytes) / (payload_bytes * 1.0) * 100.0) + " %");
+    print("  headroom pooled:      " + str_f64((payload_bytes * 1.0 - coded_global) / (payload_bytes * 1.0) * 100.0) + " %");
+}

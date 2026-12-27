@@ -3,8 +3,8 @@
 // checkpoint loader expanded quantised weights into f64 tensors,
 // so a smaller file never meant a smaller working memory.
 //
-// CPAK1 is a versioned packed representation: per-tensor int8 or
-// int4 payloads with a per-tensor scale. Weights STAY packed in
+// CPAK1 is a versioned packed representation: per-tensor int8,
+// int4, int2 or int1 payloads with a per-tensor scale. Weights STAY packed in
 // residency. The forward pass dequantises bounded tiles (one
 // weight row at a time, into a small scratch buffer) and never
 // materialises an f64 copy of any tensor. The reference f64 path
@@ -27,6 +27,7 @@ struct PTensor {
     cols: i64;
     bits: i64;
     scale: f64;
+    gsize: i64;
     payload: string;
     resident: bool;
 }
@@ -64,7 +65,26 @@ fn pk_round(v: f64) -> i64 {
     return 0 - ftrunc(0.0 - v + 0.5);
 }
 
-fn pk_quantise(data: Array<f64>, bits: i64) -> PTensor {
+// The largest positive quantisation level per width.
+fn pk_max_level(bits: i64) -> i64 {
+    if bits == 8 {
+        return 127;
+    }
+    if bits == 2 {
+        return 1;
+    }
+    if bits == 1 {
+        return 1;
+    }
+    return 7;
+}
+
+// 99.9th percentile of |w| over the tensor, gsize: 0, via a 4096-bin
+// histogram over [0, maxabs] (no sort needed; bin width is
+// maxabs/4096, ample resolution for a scale estimate). Used by
+// the "clip" scale mode: a handful of outlier weights must not
+// set the quantisation step for the whole tensor.
+fn pk_clip_abs(data: Array<f64>) -> f64 {
     var mx: f64 = 0.0;
     var i: i64 = 0;
     while i < len(data) {
@@ -77,11 +97,109 @@ fn pk_quantise(data: Array<f64>, bits: i64) -> PTensor {
         }
         i = i + 1;
     }
+    if mx == 0.0 || len(data) == 0 {
+        return mx;
+    }
+    var bins: Array<i64> = [];
+    var b: i64 = 0;
+    while b < 4096 {
+        push(bins, 0);
+        b = b + 1;
+    }
+    i = 0;
+    while i < len(data) {
+        var av2: f64 = data[i];
+        if av2 < 0.0 {
+            av2 = 0.0 - av2;
+        }
+        var idx: i64 = ftrunc(av2 / mx * 4095.0);
+        if idx > 4095 {
+            idx = 4095;
+        }
+        bins[idx] = bins[idx] + 1;
+        i = i + 1;
+    }
+    let target: f64 = 0.999 * (len(data) * 1.0);
+    var cum: i64 = 0;
+    b = 0;
+    while b < 4096 {
+        cum = cum + bins[b];
+        if cum * 1.0 >= target {
+            return (b + 1) * 1.0 * mx / 4096.0;
+        }
+        b = b + 1;
+    }
+    return mx;
+}
+
+// Quantisation conventions per width (all per-tensor, symmetric,
+// offset-stored, first element in the byte's most significant
+// bits — the order the int4 nibble path established):
+//   8 bits: clamp +-127, stored +128, scale = maxabs/127
+//   4 bits: clamp -8..7, stored +8, scale = maxabs/7
+//   2 bits: clamp -2..1, stored +2, scale = maxabs/1
+//   1 bit : the offset convention degenerates (maxabs/0), so the
+//           standard binary-weight scheme is used instead: the
+//           stored bit is 1 iff w >= 0, the dequantised value is
+//           +scale for a set bit and -scale otherwise, and the
+//           scale is mean(|w|) over the tensor — the L2-optimal
+//           scale for binary weights (it minimises the squared
+//           error between w and scale*sign(w)).
+//
+// Scale modes (smode) choose how the per-tensor scale is set;
+// dequantisation is q * scale regardless of mode, so the mode is
+// a pack-time choice only and needs no record in the CPAK header
+// (the stored scale fully determines pk_at's maths):
+//   0 maxabs: the legacy convention above (1-bit uses mean(|w|),
+//             as its offset convention degenerates).
+//   1 mean  : scale = mean(|w|) / max_level — the mean absolute
+//             weight lands on the top level; outlier-robust.
+//   2 clip  : scale = p99.9(|w|) / max_level — maxabs with the
+//             top 0.1% of magnitudes clipped away.
+fn pk_quantise(data: Array<f64>, bits: i64) -> PTensor {
+    return pk_quantise_sm(data, bits, 0);
+}
+
+fn pk_quantise_sm(data: Array<f64>, bits: i64, smode: i64) -> PTensor {
+    var mx: f64 = 0.0;
+    var sumabs: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(data) {
+        var av: f64 = data[i];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        sumabs = sumabs + av;
+        if av > mx {
+            mx = av;
+        }
+        i = i + 1;
+    }
     var scale: f64 = 1.0;
-    if bits == 8 {
-        scale = mx / 127.0;
+    if smode == 1 {
+        if len(data) > 0 {
+            scale = (sumabs / (len(data) * 1.0)) / (pk_max_level(bits) * 1.0);
+        }
     } else {
-        scale = mx / 7.0;
+        if smode == 2 {
+            scale = pk_clip_abs(data) / (pk_max_level(bits) * 1.0);
+        } else {
+            if bits == 8 {
+                scale = mx / 127.0;
+            } else {
+                if bits == 2 {
+                    scale = mx;
+                } else {
+                    if bits == 1 {
+                        if len(data) > 0 {
+                            scale = sumabs / (len(data) * 1.0);
+                        }
+                    } else {
+                        scale = mx / 7.0;
+                    }
+                }
+            }
+        }
     }
     if scale == 0.0 {
         scale = 1.0;
@@ -101,42 +219,336 @@ fn pk_quantise(data: Array<f64>, bits: i64) -> PTensor {
             i = i + 1;
         }
     } else {
-        i = 0;
-        while i < len(data) {
-            var q1: i64 = pk_round(data[i] / scale);
-            if q1 > 7 {
-                q1 = 7;
-            }
-            if q1 < -8 {
-                q1 = -8;
-            }
-            var q2: i64 = 0;
-            if i + 1 < len(data) {
-                q2 = pk_round(data[i + 1] / scale);
-                if q2 > 7 {
-                    q2 = 7;
+        if bits == 2 {
+            i = 0;
+            while i < len(data) {
+                var byte2: i64 = 0;
+                var k: i64 = 0;
+                while k < 4 {
+                    var qk: i64 = 0;
+                    if i + k < len(data) {
+                        qk = pk_round(data[i + k] / scale);
+                        if qk > 1 {
+                            qk = 1;
+                        }
+                        if qk < -2 {
+                            qk = -2;
+                        }
+                    }
+                    var place: i64 = 1;
+                    var e: i64 = 0;
+                    while e < 3 - k {
+                        place = place * 4;
+                        e = e + 1;
+                    }
+                    byte2 = byte2 + (qk + 2) * place;
+                    k = k + 1;
                 }
-                if q2 < -8 {
-                    q2 = -8;
+                payload = payload + chr(byte2);
+                i = i + 4;
+            }
+        } else {
+            if bits == 1 {
+                i = 0;
+                while i < len(data) {
+                    var byte1: i64 = 0;
+                    var k2: i64 = 0;
+                    while k2 < 8 {
+                        var bit: i64 = 0;
+                        if i + k2 < len(data) {
+                            if data[i + k2] >= 0.0 {
+                                bit = 1;
+                            }
+                        }
+                        var place2: i64 = 1;
+                        var e2: i64 = 0;
+                        while e2 < 7 - k2 {
+                            place2 = place2 * 2;
+                            e2 = e2 + 1;
+                        }
+                        byte1 = byte1 + bit * place2;
+                        k2 = k2 + 1;
+                    }
+                    payload = payload + chr(byte1);
+                    i = i + 8;
+                }
+            } else {
+                i = 0;
+                while i < len(data) {
+                    var q1: i64 = pk_round(data[i] / scale);
+                    if q1 > 7 {
+                        q1 = 7;
+                    }
+                    if q1 < -8 {
+                        q1 = -8;
+                    }
+                    var q2: i64 = 0;
+                    if i + 1 < len(data) {
+                        q2 = pk_round(data[i + 1] / scale);
+                        if q2 > 7 {
+                            q2 = 7;
+                        }
+                        if q2 < -8 {
+                            q2 = -8;
+                        }
+                    }
+                    payload = payload + chr((q1 + 8) * 16 + (q2 + 8));
+                    i = i + 2;
                 }
             }
-            payload = payload + chr((q1 + 8) * 16 + (q2 + 8));
-            i = i + 2;
         }
     }
-    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, payload: payload, resident: true };
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, gsize: 0, payload: payload, resident: true };
+}
+
+// Group-wise quantisation: consecutive groups of gsize weights
+// share one quantisation step instead of one step per tensor.
+// Per group the raw scale is the group's maxabs; with gclip > 0
+// it is capped at gclip * mean(|w|) of the group (gclip is the
+// clipping threshold, chosen on calibration data only — never on
+// the evaluation corpus); with gmean == 1 the raw scale is the
+// group's mean(|w|) instead. The step per group is raw / max_level
+// (for 1 bit the raw magnitude is itself the step). Storage:
+// payload = packed weights, then 4 bytes per group holding the
+// group's step as an int32 fixed-point fraction (x 2^31) of the
+// largest step in the tensor; that largest step is stored in the
+// tensor's scale field as the normaliser. gsize must be a
+// multiple of the elements per byte (8/bits) so no packed byte
+// straddles two groups; pack enforces this.
+fn pk_quantise_grp(data: Array<f64>, bits: i64, gsize: i64, gclip: f64, gmean: i64) -> PTensor {
+    let n: i64 = len(data);
+    var ngroups: i64 = 0;
+    if n > 0 {
+        ngroups = (n + gsize - 1) / gsize;
+    }
+    var steps: Array<f64> = [];
+    var big: f64 = 0.0;
+    var g: i64 = 0;
+    while g < ngroups {
+        let s0: i64 = g * gsize;
+        var e0: i64 = s0 + gsize;
+        if e0 > n {
+            e0 = n;
+        }
+        var gmax: f64 = 0.0;
+        var gsum: f64 = 0.0;
+        var i: i64 = s0;
+        while i < e0 {
+            var av: f64 = data[i];
+            if av < 0.0 {
+                av = 0.0 - av;
+            }
+            gsum = gsum + av;
+            if av > gmax {
+                gmax = av;
+            }
+            i = i + 1;
+        }
+        var raw: f64 = gmax;
+        if gmean == 1 && e0 > s0 {
+            raw = gsum / ((e0 - s0) * 1.0);
+        }
+        if gclip > 0.0 && e0 > s0 {
+            let cap: f64 = gclip * (gsum / ((e0 - s0) * 1.0));
+            if cap < raw {
+                raw = cap;
+            }
+        }
+        var step: f64 = raw;
+        if bits != 1 {
+            step = raw / (pk_max_level(bits) * 1.0);
+        }
+        push(steps, step);
+        if step > big {
+            big = step;
+        }
+        g = g + 1;
+    }
+    if big == 0.0 {
+        big = 1.0;
+    }
+    var payload: string = "";
+    var i2: i64 = 0;
+    if bits == 8 {
+        while i2 < n {
+            var st8: f64 = steps[i2 / gsize];
+            if st8 == 0.0 {
+                st8 = 1.0;
+            }
+            var q8: i64 = pk_round(data[i2] / st8);
+            if q8 > 127 {
+                q8 = 127;
+            }
+            if q8 < -127 {
+                q8 = -127;
+            }
+            payload = payload + chr(q8 + 128);
+            i2 = i2 + 1;
+        }
+    } else {
+        if bits == 2 {
+            while i2 < n {
+                var st2: f64 = steps[i2 / gsize];
+                if st2 == 0.0 {
+                    st2 = 1.0;
+                }
+                var byte2: i64 = 0;
+                var k: i64 = 0;
+                while k < 4 {
+                    var qk: i64 = 0;
+                    if i2 + k < n {
+                        qk = pk_round(data[i2 + k] / st2);
+                        if qk > 1 {
+                            qk = 1;
+                        }
+                        if qk < -2 {
+                            qk = -2;
+                        }
+                    }
+                    var place: i64 = 1;
+                    var e: i64 = 0;
+                    while e < 3 - k {
+                        place = place * 4;
+                        e = e + 1;
+                    }
+                    byte2 = byte2 + (qk + 2) * place;
+                    k = k + 1;
+                }
+                payload = payload + chr(byte2);
+                i2 = i2 + 4;
+            }
+        } else {
+            if bits == 1 {
+                while i2 < n {
+                    var byte1: i64 = 0;
+                    var k2: i64 = 0;
+                    while k2 < 8 {
+                        var bit: i64 = 0;
+                        if i2 + k2 < n {
+                            if data[i2 + k2] >= 0.0 {
+                                bit = 1;
+                            }
+                        }
+                        var place2: i64 = 1;
+                        var e2: i64 = 0;
+                        while e2 < 7 - k2 {
+                            place2 = place2 * 2;
+                            e2 = e2 + 1;
+                        }
+                        byte1 = byte1 + bit * place2;
+                        k2 = k2 + 1;
+                    }
+                    payload = payload + chr(byte1);
+                    i2 = i2 + 8;
+                }
+            } else {
+                while i2 < n {
+                    var st4: f64 = steps[i2 / gsize];
+                    if st4 == 0.0 {
+                        st4 = 1.0;
+                    }
+                    var q1: i64 = pk_round(data[i2] / st4);
+                    if q1 > 7 {
+                        q1 = 7;
+                    }
+                    if q1 < -8 {
+                        q1 = -8;
+                    }
+                    var q2: i64 = 0;
+                    if i2 + 1 < n {
+                        q2 = pk_round(data[i2 + 1] / st4);
+                        if q2 > 7 {
+                            q2 = 7;
+                        }
+                        if q2 < -8 {
+                            q2 = -8;
+                        }
+                    }
+                    payload = payload + chr((q1 + 8) * 16 + (q2 + 8));
+                    i2 = i2 + 2;
+                }
+            }
+        }
+    }
+    var blob: string = "";
+    g = 0;
+    while g < ngroups {
+        var u: i64 = pk_round(steps[g] / big * 2147483648.0);
+        if u > 2147483648 {
+            u = 2147483648;
+        }
+        if u < 0 {
+            u = 0;
+        }
+        blob = blob + chr(u / 16777216) + chr((u / 65536) % 256) + chr((u / 256) % 256) + chr(u % 256);
+        g = g + 1;
+    }
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: big, gsize: gsize, payload: payload + blob, resident: true };
+}
+
+// Bytes of packed weights in a tensor's payload (group scale
+// blobs, when present, live after these bytes).
+fn pk_weights_bytes(pt: PTensor) -> i64 {
+    return (pt.rows * pt.cols * pt.bits + 7) / 8;
+}
+
+// The effective quantisation step for one element. With
+// group-wise quantisation (pt.gsize > 0) the step is per group:
+// the payload carries, after the packed weights, one int32
+// fixed-point value per group — the group's step as a fraction
+// (x 2^31) of the tensor's normaliser, which is what the header
+// scale field stores in that case. See pk_quantise_grp.
+fn pk_elem_step(pt: PTensor, idx: i64) -> f64 {
+    if pt.gsize <= 0 {
+        return pt.scale;
+    }
+    let grp: i64 = idx / pt.gsize;
+    let off: i64 = pk_weights_bytes(pt) + grp * 4;
+    var u: i64 = ord_at(pt.payload, off) * 16777216
+        + ord_at(pt.payload, off + 1) * 65536
+        + ord_at(pt.payload, off + 2) * 256
+        + ord_at(pt.payload, off + 3);
+    return (u * 1.0) / 2147483648.0 * pt.scale;
 }
 
 fn pk_at(pt: PTensor, idx: i64) -> f64 {
+    let sc: f64 = pk_elem_step(pt, idx);
     if pt.bits == 8 {
-        return (ord_at(pt.payload, idx) - 128) * pt.scale;
+        return (ord_at(pt.payload, idx) - 128) * sc;
+    }
+    if pt.bits == 2 {
+        let byte2: i64 = ord_at(pt.payload, idx / 4);
+        let pos2: i64 = idx % 4;
+        var div2: i64 = 1;
+        var e: i64 = 0;
+        while e < 3 - pos2 {
+            div2 = div2 * 4;
+            e = e + 1;
+        }
+        let v2: i64 = (byte2 / div2) % 4;
+        return (v2 - 2) * sc;
+    }
+    if pt.bits == 1 {
+        let byte1: i64 = ord_at(pt.payload, idx / 8);
+        let pos1: i64 = idx % 8;
+        var div1: i64 = 1;
+        var e1: i64 = 0;
+        while e1 < 7 - pos1 {
+            div1 = div1 * 2;
+            e1 = e1 + 1;
+        }
+        let b1: i64 = (byte1 / div1) % 2;
+        if b1 == 1 {
+            return sc;
+        }
+        return 0.0 - sc;
     }
     let byte: i64 = ord_at(pt.payload, idx / 2);
     var nib: i64 = byte % 16;
     if idx % 2 == 0 {
         nib = byte / 16;
     }
-    return (nib - 8) * pt.scale;
+    return (nib - 8) * sc;
 }
 
 fn pk_row(pt: PTensor, r: i64) -> Array<f64> {
@@ -171,7 +583,7 @@ fn pk_payload_len(pt: PTensor) -> i64 {
 // tensor comes back non-resident with an empty payload and the
 // caller must refuse it. Validation happens BEFORE admission.
 fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
-    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, payload: "", resident: false };
+    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, gsize: 0, payload: "", resident: false };
     if !file_exists(path) {
         return bad;
     }
@@ -229,7 +641,7 @@ fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
     if sha256(payload) != digest || digest != want_digest {
         return bad;
     }
-    return PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, payload: payload, resident: true };
+    return PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, gsize: 0, payload: payload, resident: true };
 }
 
 // Ensure tensor idx is resident, admitting it through the bounded
@@ -678,11 +1090,37 @@ fn pk_generate(var pm: PModel, prompt: Array<i64>, n: i64, temp: f64) -> Array<i
 // ---------- CPAK1 serialisation ----------
 
 fn pk_from_lm(lm: LM, bits: i64) -> PModel {
+    return pk_from_lm_sm(lm, bits, 0);
+}
+
+fn pk_from_lm_grp(lm: LM, bits: i64, gsize: i64, gclip: f64, gmean: i64) -> PModel {
     var pm: PModel = PModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, bits: bits, tok: lm.tok, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
     var i: i64 = 0;
     while i < len(lm.params) {
         let td: TNode = TAPE[lm.params[i]];
-        var pt: PTensor = pk_quantise(td.data, bits);
+        var pt: PTensor = pk_quantise_grp(td.data, bits, gsize, gclip, gmean);
+        pt.name = lm.names[i];
+        pt.rows = td.shape[0];
+        pt.cols = 1;
+        if len(td.shape) > 1 {
+            pt.cols = td.shape[1];
+        }
+        push(pm.tensors, pt);
+        push(pm.chunkfile, "");
+        push(pm.digest, "");
+        push(pm.last_used, 0);
+        push(pm.pinned, false);
+        i = i + 1;
+    }
+    return pm;
+}
+
+fn pk_from_lm_sm(lm: LM, bits: i64, smode: i64) -> PModel {
+    var pm: PModel = PModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, bits: bits, tok: lm.tok, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    var i: i64 = 0;
+    while i < len(lm.params) {
+        let td: TNode = TAPE[lm.params[i]];
+        var pt: PTensor = pk_quantise_sm(td.data, bits, smode);
         pt.name = lm.names[i];
         pt.rows = td.shape[0];
         pt.cols = 1;
@@ -711,7 +1149,11 @@ fn pk_save(pm: PModel, path: string) -> bool {
     var i: i64 = 0;
     while i < len(pm.tensors) {
         let pt: PTensor = pm.tensors[i];
-        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + "\n";
+        var gpart: string = "";
+        if pt.gsize > 0 {
+            gpart = " g=" + str_i64(pt.gsize);
+        }
+        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + gpart + "\n";
         payloads = payloads + pt.payload;
         i = i + 1;
     }
@@ -754,7 +1196,10 @@ fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
         if len(line) > 7 && substring(line, 0, 7) == "tensor " {
             let ws: Array<string> = str_words(line);
             let plen: i64 = to_i64(ws[6]);
-            var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[2]), cols: to_i64(ws[3]), bits: to_i64(ws[4]), scale: to_f64(ws[5]), payload: substring(payload_region, off, plen), resident: true };
+            var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[2]), cols: to_i64(ws[3]), bits: to_i64(ws[4]), scale: to_f64(ws[5]), gsize: 0, payload: substring(payload_region, off, plen), resident: true };
+            if len(ws) > 7 && len(ws[7]) > 2 && substring(ws[7], 0, 2) == "g=" {
+                pt.gsize = to_i64(substring(ws[7], 2, len(ws[7]) - 2));
+            }
             off = off + plen;
             push(pm.tensors, pt);
             push(pm.chunkfile, "");

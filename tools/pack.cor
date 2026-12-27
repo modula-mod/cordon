@@ -2,7 +2,19 @@
 // artifact (MISSION-03) and EVALUATE THE PACKED BYTES on the
 // spot: a packed artifact never inherits the reference model's
 // proof. Usage:
-//   pack --ckpt in.cmodel --out out.cpak --bits 8|4 [--eval data]
+//   pack --ckpt in.cmodel --out out.cpak --bits 8|4|2|1
+//        [--scale maxabs|mean|clip] [--group N [--gclip K]]
+//        [--eval data]
+// --scale picks the per-tensor scale estimator (default maxabs,
+// the legacy convention; mean and clip are outlier-robust — see
+// pk_quantise_sm). Dequantisation is q * scale either way, so the
+// mode is a pack-time choice and is not recorded in the artifact.
+// --group N switches to group-wise quantisation: groups of N
+// consecutive weights share one step (stored in the payload as
+// int32 fixed-point fractions of a per-tensor normaliser, 4 bytes
+// per group, counted in the artifact bytes). --gclip K caps each
+// group's scale at K * mean(|w|) of the group; K must be chosen
+// on calibration data, never on the evaluation corpus.
 fn main() {
     let a: Array<string> = args();
     let ckpt: string = flag_val(a, "--ckpt");
@@ -11,8 +23,44 @@ fn main() {
     if flag_val(a, "--bits") != "" {
         bits = to_i64(flag_val(a, "--bits"));
     }
+    var group: i64 = 0;
+    if flag_val(a, "--group") != "" {
+        group = to_i64(flag_val(a, "--group"));
+    }
+    var gclip: f64 = 0.0;
+    if flag_val(a, "--gclip") != "" {
+        gclip = to_f64(flag_val(a, "--gclip"));
+    }
+    var gmean: i64 = 0;
+    if flag_val(a, "--gmean") != "" {
+        gmean = to_i64(flag_val(a, "--gmean"));
+    }
+    if group > 0 {
+        let epb: i64 = 8 / bits;
+        if group % epb != 0 {
+            eprint("pack: --group must be a multiple of the elements per byte (" + str_i64(epb) + " at " + str_i64(bits) + " bits)");
+            exit(2);
+        }
+    }
+    var smode: i64 = 0;
+    var sname: string = "maxabs";
+    let sflag: string = flag_val(a, "--scale");
+    if sflag == "mean" {
+        smode = 1;
+        sname = "mean";
+    } else {
+        if sflag == "clip" {
+            smode = 2;
+            sname = "clip";
+        } else {
+            if sflag != "" && sflag != "maxabs" {
+                eprint("pack: unknown --scale " + sflag + " (want maxabs|mean|clip)");
+                exit(2);
+            }
+        }
+    }
     if ckpt == "" || out == "" {
-        eprint("usage: pack --ckpt <in.cmodel> --out <out.cpak> --bits 8|4 [--eval <data>]");
+        eprint("usage: pack --ckpt <in.cmodel> --out <out.cpak> --bits 8|4|2|1 [--scale maxabs|mean|clip] [--eval <data>]");
         exit(2);
     }
     let loaded: LMLoad = lm_load_any(ckpt);
@@ -20,7 +68,10 @@ fn main() {
         eprint("pack: packed v1 covers the dense absolute-position architecture only; MoE/RoPE checkpoints are refused");
         exit(1);
     }
-    var pm: PModel = pk_from_lm(loaded.lm, bits);
+    var pm: PModel = pk_from_lm_sm(loaded.lm, bits, smode);
+    if group > 0 {
+        pm = pk_from_lm_grp(loaded.lm, bits, group, gclip, gmean);
+    }
     if !pk_save(pm, out) {
         eprint("pack: cannot write " + out);
         exit(1);
@@ -29,7 +80,17 @@ fn main() {
     let pak_bytes: i64 = len(read_file(out));
     print("packed " + ckpt + " -> " + out);
     print("  source checkpoint bytes: " + str_i64(src_bytes));
-    print("  packed artifact bytes:   " + str_i64(pak_bytes) + " (payload " + str_i64(pk_total_payload(pm)) + ", " + str_i64(pk_total_params(pm)) + " parameters at " + str_i64(bits) + " bits)");
+    print("  packed artifact bytes:   " + str_i64(pak_bytes) + " (payload " + str_i64(pk_total_payload(pm)) + ", " + str_i64(pk_total_params(pm)) + " parameters at " + str_i64(bits) + " bits, scale " + sname + ")");
+    if group > 0 {
+        var sbytes: i64 = 0;
+        var ti: i64 = 0;
+        while ti < len(pm.tensors) {
+            let n_t: i64 = pm.tensors[ti].rows * pm.tensors[ti].cols;
+            sbytes = sbytes + 4 * ((n_t + group - 1) / group);
+            ti = ti + 1;
+        }
+        print("  group-wise: group " + str_i64(group) + ", gclip " + str_f64(gclip) + ", gmean " + str_i64(gmean) + ", scale metadata " + str_i64(sbytes) + " bytes of the payload (int32 fixed-point, 4 B/group)");
+    }
     let eval_path: string = flag_val(a, "--eval");
     if eval_path != "" {
         let ref: f64 = lm_eval_ckpt(ckpt, eval_path);
