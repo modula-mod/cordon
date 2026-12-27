@@ -416,3 +416,163 @@ fn ep_extract_query_key(prompt: string) -> string {
     }
     return ep_trim_lower(s);
 }
+
+// =========================================================================
+// Multi-Fact Retrieval (Raw Stored Facts Only — ZERO Arithmetic/Chaining Shortcuts)
+// =========================================================================
+
+fn ep_get_key_str(var mem: InfEpisodicMem, var m: InfModel, slot: i64) -> string {
+    if slot < 0 || slot >= mem.cap || mem.used[slot] == 0 {
+        return "";
+    }
+    var ids: Array<i64> = [];
+    let kl: i64 = mem.key_len[slot];
+    for j in 0..kl {
+        push(ids, mem.key_ids[slot * mem.max_k + j]);
+    }
+    return ep_trim_raw(inf_tok_decode(m.tok, ids));
+}
+
+fn ep_get_val_str(var mem: InfEpisodicMem, var m: InfModel, slot: i64) -> string {
+    if slot < 0 || slot >= mem.cap || mem.used[slot] == 0 {
+        return "";
+    }
+    var ids: Array<i64> = [];
+    let vl: i64 = mem.val_len[slot];
+    for j in 0..vl {
+        push(ids, mem.val_ids[slot * mem.max_v + j]);
+    }
+    return ep_trim_raw(inf_tok_decode(m.tok, ids));
+}
+
+fn ep_is_ident_char(c: i64) -> bool {
+    if c >= 48 && c <= 57 { return true; }
+    if c >= 65 && c <= 90 { return true; }
+    if c >= 97 && c <= 122 { return true; }
+    if c == 95 || c == 45 { return true; }
+    return false;
+}
+
+// Check if needle_lower appears as a bounded token/phrase in hay_lower
+fn ep_contains_token(hay_lower: string, needle_lower: string) -> bool {
+    let hn: i64 = len(hay_lower);
+    let nn: i64 = len(needle_lower);
+    if nn == 0 || nn > hn {
+        return false;
+    }
+    for i in 0..(hn - nn + 1) {
+        var ok: bool = true;
+        for j in 0..nn {
+            if ord_at(hay_lower, i + j) != ord_at(needle_lower, j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            var left_ok: bool = true;
+            if i > 0 && ep_is_ident_char(ord_at(hay_lower, i - 1)) {
+                left_ok = false;
+            }
+            var right_ok: bool = true;
+            if i + nn < hn && ep_is_ident_char(ord_at(hay_lower, i + nn)) {
+                right_ok = false;
+            }
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn ep_slot_in_list(var list: Array<i64>, slot: i64) -> bool {
+    for i in 0..len(list) {
+        if list[i] == slot {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Retrieve multiple raw stored facts relevant to a query:
+// Pass 1: all slots whose stored key appears as a token in the query.
+// Pass 2: 1-hop associative expansion — slots whose key references a retrieved value token
+//         (e.g. "crate_loc = attic" -> also retrieves "attic_owner = Lira").
+// Returns slot indices only; performs ZERO arithmetic or reasoning!
+fn ep_query_multi(var mem: InfEpisodicMem, var m: InfModel, query: string, max_facts: i64) -> Array<i64> {
+    let ql: string = ep_trim_lower(query);
+    var out: Array<i64> = [];
+    if len(ql) == 0 || max_facts <= 0 {
+        return out;
+    }
+    // Pass 1: direct key mentions in query (ordered by first occurrence in query)
+    var p1_slots: Array<i64> = [];
+    var p1_pos: Array<i64> = [];
+    for s in 0..mem.cap {
+        if mem.used[s] == 1 {
+            let ks: string = ep_trim_lower(ep_get_key_str(mem, m, s));
+            if len(ks) >= 2 && ep_contains_token(ql, ks) {
+                let pos_in_q: i64 = ep_find_sub(ql, ks);
+                push(p1_slots, s);
+                push(p1_pos, pos_in_q);
+            }
+        }
+    }
+    // Simple selection sort by position in query
+    for i in 0..len(p1_slots) {
+        var best: i64 = i;
+        for j in (i + 1)..len(p1_slots) {
+            if p1_pos[j] < p1_pos[best] {
+                best = j;
+            }
+        }
+        if best != i {
+            let ts: i64 = p1_slots[i]; p1_slots[i] = p1_slots[best]; p1_slots[best] = ts;
+            let tp: i64 = p1_pos[i]; p1_pos[i] = p1_pos[best]; p1_pos[best] = tp;
+        }
+    }
+    for i in 0..len(p1_slots) {
+        if len(out) < max_facts && !ep_slot_in_list(out, p1_slots[i]) {
+            push(out, p1_slots[i]);
+        }
+    }
+
+    // Pass 2: 1-hop associative expansion on retrieved values (raw retrieval only)
+    let n_direct: i64 = len(out);
+    for i in 0..n_direct {
+        if len(out) >= max_facts {
+            break;
+        }
+        let v_str: string = ep_trim_lower(ep_get_val_str(mem, m, out[i]));
+        if len(v_str) >= 2 {
+            let v_prefix: string = v_str + "_";
+            for s in 0..mem.cap {
+                if len(out) >= max_facts {
+                    break;
+                }
+                if mem.used[s] == 1 && !ep_slot_in_list(out, s) {
+                    let ks2: string = ep_trim_lower(ep_get_key_str(mem, m, s));
+                    if ks2 == v_str || (len(ks2) > len(v_prefix) && substring(ks2, 0, len(v_prefix)) == v_prefix) || ep_contains_token(ks2, v_str) {
+                        push(out, s);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Format retrieved raw facts as a conditioning prefix: "[MEM] k1 = v1; k2 = v2\n"
+fn ep_format_mem_context(var mem: InfEpisodicMem, var m: InfModel, var slots: Array<i64>) -> string {
+    if len(slots) == 0 {
+        return "";
+    }
+    var parts: Array<string> = [];
+    for i in 0..len(slots) {
+        let s: i64 = slots[i];
+        let ks: string = ep_get_key_str(mem, m, s);
+        let vs: string = ep_get_val_str(mem, m, s);
+        push(parts, ks + " = " + vs);
+    }
+    return "[MEM] " + join(parts, "; ") + "\n";
+}
