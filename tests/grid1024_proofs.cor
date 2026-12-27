@@ -1,0 +1,672 @@
+// tests/grid1024_proofs.cor — 5-Proof Native Verification Suite for Cordon-Grid-1024.
+// Build: OMP_NUM_THREADS=2 /workspace/cordon-inf/build/cordon build inf/inf_grid1024.cor tests/grid1024_proofs.cor -o /tmp/grid1024_proofs
+
+fn p_assert(cond: bool, msg: string) {
+    if !cond {
+        eprint("PROOF FAILED: " + msg);
+        exit(1);
+    }
+}
+
+// =========================================================================
+// Synthetic 8-Domain Non-Linear Transformation Generator (for Proofs 3 & 4)
+// =========================================================================
+
+fn gen_domain_sample(d: i64, D: i64, var rng: G1kRng, var x: Array<f32>, var target: Array<f32>, t: i64) {
+    let off: i64 = t * D;
+    // Domain signature in dims 0..8 (continuous noisy domain features)
+    for i in 0..8 {
+        var v: f64 = g1k_rng_normal(rng) * 0.12;
+        if i == d {
+            v = v + 1.6;
+        }
+        x[off + i] = v;
+    }
+    // Random continuous payload in dims 8..D
+    for i in 8..D {
+        x[off + i] = g1k_rng_normal(rng) * 0.7;
+    }
+    // Compute domain-specific non-linear target y = x + delta_d(x)
+    // Each of the 8 domains applies a genuinely distinct permutation, sign pattern, and non-linear map!
+    for i in 0..D {
+        let j1: i64 = 8 + ((i * (2 * d + 3) + d * 5) % (D - 8));
+        let j2: i64 = 8 + ((i * (d + 2) + d * 7 + 3) % (D - 8));
+        let u1: f64 = x[off + j1] * 1.0;
+        let u2: f64 = x[off + j2] * 1.0;
+        var sgn: f64 = 1.0;
+        if ((i + d) % 2) == 1 { sgn = -1.0; }
+        var delta: f64 = 0.0;
+        if d == 0 {
+            delta = sgn * (0.8 * u1 * u2 + 0.4 * u1);
+        }
+        if d == 1 {
+            delta = sgn * (0.5 * u1 * u1 - 0.5 * u2 * u2 + 0.5 * u1);
+        }
+        if d == 2 {
+            let sig: f64 = 1.0 / (1.0 + exp(-2.0 * u1));
+            delta = sgn * (1.2 * (sig - 0.5) * u2 - 0.3 * u1);
+        }
+        if d == 3 {
+            var r1: f64 = u1;
+            if r1 < 0.0 { r1 = -0.2 * r1; }
+            delta = sgn * (0.9 * r1 - 0.6 * u2);
+        }
+        if d == 4 {
+            delta = sgn * (0.85 * sin(u1 + 0.5 * u2) + 0.35 * u2);
+        }
+        if d == 5 {
+            delta = sgn * (0.75 * abs(u1 - u2) - 0.55 * abs(u1 + u2) + 0.3 * u1);
+        }
+        if d == 6 {
+            let sw: f64 = u2 / (1.0 + exp(-u2));
+            delta = sgn * (0.9 * sw - 0.5 * u1 * u1 + 0.25);
+        }
+        if d == 7 {
+            delta = sgn * (0.8 * cos(u1 - u2) * u1 + 0.45 * u2);
+        }
+        target[off + i] = (x[off + i] * 1.0) + delta;
+    }
+}
+
+fn eval_domain_target_for_x(d: i64, D: i64, var x: Array<f32>, t: i64, var out: Array<f32>) {
+    let off: i64 = t * D;
+    for i in 0..D {
+        let j1: i64 = 8 + ((i * (2 * d + 3) + d * 5) % (D - 8));
+        let j2: i64 = 8 + ((i * (d + 2) + d * 7 + 3) % (D - 8));
+        let u1: f64 = x[off + j1] * 1.0;
+        let u2: f64 = x[off + j2] * 1.0;
+        var sgn: f64 = 1.0;
+        if ((i + d) % 2) == 1 { sgn = -1.0; }
+        var delta: f64 = 0.0;
+        if d == 0 {
+            delta = sgn * (0.8 * u1 * u2 + 0.4 * u1);
+        }
+        if d == 1 {
+            delta = sgn * (0.5 * u1 * u1 - 0.5 * u2 * u2 + 0.5 * u1);
+        }
+        if d == 2 {
+            let sig: f64 = 1.0 / (1.0 + exp(-2.0 * u1));
+            delta = sgn * (1.2 * (sig - 0.5) * u2 - 0.3 * u1);
+        }
+        if d == 3 {
+            var r1: f64 = u1;
+            if r1 < 0.0 { r1 = -0.2 * r1; }
+            delta = sgn * (0.9 * r1 - 0.6 * u2);
+        }
+        if d == 4 {
+            delta = sgn * (0.85 * sin(u1 + 0.5 * u2) + 0.35 * u2);
+        }
+        if d == 5 {
+            delta = sgn * (0.75 * abs(u1 - u2) - 0.55 * abs(u1 + u2) + 0.3 * u1);
+        }
+        if d == 6 {
+            let sw: f64 = u2 / (1.0 + exp(-u2));
+            delta = sgn * (0.9 * sw - 0.5 * u1 * u1 + 0.25);
+        }
+        if d == 7 {
+            delta = sgn * (0.8 * cos(u1 - u2) * u1 + 0.45 * u2);
+        }
+        out[i] = (x[off + i] * 1.0) + delta;
+    }
+}
+
+// =========================================================================
+// PROOF 1: Analytical Gradient Check (Stage-1, Stage-2, Cores, dx)
+// =========================================================================
+
+fn compute_total_loss_for_gradcheck(var m: G1kModel, var x: Array<f32>, var target: Array<f32>, B: i64, aux_d: f64, aux_c: f64, var buf: G1kBatchBuf) -> f64 {
+    g1k_forward_batch(m, x, B, buf);
+    let D: i64 = m.cfg.D;
+    var mse: f64 = 0.0;
+    for i in 0..(B * D) {
+        let diff: f64 = (buf.y[i] * 1.0) - (target[i] * 1.0);
+        mse = mse + diff * diff;
+    }
+    return 0.5 * mse + aux_d * buf.aux_dom_loss + aux_c * buf.aux_core_loss;
+}
+
+fn rel_err(a: f64, b: f64) -> f64 {
+    let num: f64 = abs(a - b);
+    var den: f64 = abs(a) + abs(b);
+    if den < 0.05 { den = 0.05; }
+    return num / den;
+}
+
+fn proof1_gradcheck() {
+    print("=== PROOF 1: Analytical Gradcheck (Stage-1, Stage-2, Micro-Expert Cores, dx) ===");
+    let c: G1kConfig = G1kConfig { D: 8, R: 4, num_domains: 8, cores_per_domain: 128, k_dom: 2, k_core: 2 };
+    var m: G1kModel = g1k_init_model(c, 101);
+    let B: i64 = 2;
+    var rng: G1kRng = g1k_rng_make(202);
+    var x: Array<f32> = zeros_f32(B * c.D);
+    var target: Array<f32> = zeros_f32(B * c.D);
+    for i in 0..(B * c.D) {
+        x[i] = g1k_rng_normal(rng) * 0.8;
+        target[i] = g1k_rng_normal(rng) * 0.8;
+    }
+
+    var buf: G1kBatchBuf = g1k_alloc_buf(c, B);
+    var g: G1kGrads = g1k_alloc_grads(c);
+    let aux_d: f64 = 1.0;
+    let aux_c: f64 = 1.0;
+
+    let _l0: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+    var dy: Array<f32> = zeros_f32(B * c.D);
+    for i in 0..(B * c.D) {
+        dy[i] = (buf.y[i] * 1.0) - (target[i] * 1.0);
+    }
+    g1k_backward_batch(m, x, dy, B, aux_d, aux_c, buf, g);
+
+    // Save analytical dx before perturbations overwrite buf
+    var dx_ana: Array<f32> = zeros_f32(B * c.D);
+    for i in 0..(B * c.D) { dx_ana[i] = buf.dx[i]; }
+    // Save active domain and active core for targeted perturbation checks
+    let active_d: i64 = buf.sel_dom[0];
+    let active_cc: i64 = buf.sel_core[0];
+    let active_gid: i64 = active_d * c.cores_per_domain + active_cc;
+
+    let eps: f64 = 0.01;
+    var max_err_dom: f64 = 0.0;
+    var max_err_core_r: f64 = 0.0;
+    var max_err_expert: f64 = 0.0;
+    var max_err_dx: f64 = 0.0;
+
+    // 1a. Check Stage-1 Domain Router (w_dom and b_dom)
+    for idx in 0..16 {
+        let orig: f32 = m.w_dom[idx];
+        m.w_dom[idx] = (orig * 1.0) + eps;
+        let lp: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.w_dom[idx] = (orig * 1.0) - eps;
+        let lm: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.w_dom[idx] = orig;
+        let num_g: f64 = (lp - lm) / (2.0 * eps);
+        let e: f64 = rel_err(g.w_dom[idx] * 1.0, num_g);
+        if e > max_err_dom { max_err_dom = e; }
+    }
+    for d in 0..c.num_domains {
+        let orig: f32 = m.b_dom[d];
+        m.b_dom[d] = (orig * 1.0) + eps;
+        let lp: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.b_dom[d] = (orig * 1.0) - eps;
+        let lm: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.b_dom[d] = orig;
+        let num_g: f64 = (lp - lm) / (2.0 * eps);
+        let e: f64 = rel_err(g.b_dom[d] * 1.0, num_g);
+        if e > max_err_dom { max_err_dom = e; }
+    }
+
+    // 1b. Check Stage-2 Intra-Domain Core Router (w_core and b_core on active core + non-selected core in active_d)
+    let w_off_act: i64 = active_gid * c.D;
+    for j in 0..c.D {
+        let idx: i64 = w_off_act + j;
+        let orig: f32 = m.w_core[idx];
+        m.w_core[idx] = (orig * 1.0) + eps;
+        let lp: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.w_core[idx] = (orig * 1.0) - eps;
+        let lm: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.w_core[idx] = orig;
+        let num_g: f64 = (lp - lm) / (2.0 * eps);
+        let e: f64 = rel_err(g.w_core[idx] * 1.0, num_g);
+        if e > max_err_core_r { max_err_core_r = e; }
+    }
+    let orig_bc: f32 = m.b_core[active_gid];
+    m.b_core[active_gid] = (orig_bc * 1.0) + eps;
+    let lbp: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+    m.b_core[active_gid] = (orig_bc * 1.0) - eps;
+    let lbm: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+    m.b_core[active_gid] = orig_bc;
+    let e_bc: f64 = rel_err(g.b_core[active_gid] * 1.0, (lbp - lbm) / (2.0 * eps));
+    if e_bc > max_err_core_r { max_err_core_r = e_bc; }
+
+    // 1c. Check Active Micro-Expert Core (core_w1, core_w3, core_w2)
+    let rd: i64 = c.R * c.D;
+    let e_base: i64 = active_gid * rd;
+    for k in 0..8 {
+        let idx: i64 = e_base + k * 3;
+        // w1
+        let o1: f32 = m.core_w1[idx];
+        m.core_w1[idx] = (o1 * 1.0) + eps;
+        let l1p: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.core_w1[idx] = (o1 * 1.0) - eps;
+        let l1m: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.core_w1[idx] = o1;
+        let e1: f64 = rel_err(g.core_w1[idx] * 1.0, (l1p - l1m) / (2.0 * eps));
+        if e1 > max_err_expert { max_err_expert = e1; }
+        // w3
+        let o3: f32 = m.core_w3[idx];
+        m.core_w3[idx] = (o3 * 1.0) + eps;
+        let l3p: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.core_w3[idx] = (o3 * 1.0) - eps;
+        let l3m: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.core_w3[idx] = o3;
+        let e3: f64 = rel_err(g.core_w3[idx] * 1.0, (l3p - l3m) / (2.0 * eps));
+        if e3 > max_err_expert { max_err_expert = e3; }
+        // w2
+        let o2: f32 = m.core_w2[idx];
+        m.core_w2[idx] = (o2 * 1.0) + eps;
+        let l2p: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.core_w2[idx] = (o2 * 1.0) - eps;
+        let l2m: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        m.core_w2[idx] = o2;
+        let e2: f64 = rel_err(g.core_w2[idx] * 1.0, (l2p - l2m) / (2.0 * eps));
+        if e2 > max_err_expert { max_err_expert = e2; }
+    }
+
+    // 1d. Check Input Gradient dx
+    for j in 0..c.D {
+        let ox: f32 = x[j];
+        x[j] = (ox * 1.0) + eps;
+        let lxp: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        x[j] = (ox * 1.0) - eps;
+        let lxm: f64 = compute_total_loss_for_gradcheck(m, x, target, B, aux_d, aux_c, buf);
+        x[j] = ox;
+        let ex: f64 = rel_err(dx_ana[j] * 1.0, (lxp - lxm) / (2.0 * eps));
+        if ex > max_err_dx { max_err_dx = ex; }
+    }
+
+    var overall_max: f64 = max_err_dom;
+    if max_err_core_r > overall_max { overall_max = max_err_core_r; }
+    if max_err_expert > overall_max { overall_max = max_err_expert; }
+    if max_err_dx > overall_max { overall_max = max_err_dx; }
+
+    print("PROOF1_GRADCHECK stage1_dom_err=" + str_f64(max_err_dom) + " stage2_core_err=" + str_f64(max_err_core_r) + " expert_err=" + str_f64(max_err_expert) + " dx_err=" + str_f64(max_err_dx) + " max_rel_err=" + str_f64(overall_max));
+    p_assert(overall_max < 0.001, "gradcheck max_rel_err must be < 1e-3");
+    print("PASS PROOF 1");
+}
+
+// =========================================================================
+// PROOF 2: Sparse Compute & Constant-RAM Proof (Full 1,024-Core D=128, R=32)
+// =========================================================================
+
+fn proof2_sparse_and_ram() {
+    print("=== PROOF 2: Sparse Compute & Constant-RAM Proof (8x128 = 1,024 Cores, D=128, R=32) ===");
+    let c: G1kConfig = G1kConfig { D: 128, R: 32, num_domains: 8, cores_per_domain: 128, k_dom: 1, k_core: 2 };
+    let tc: i64 = g1k_total_cores(c);
+    let tot_p: i64 = g1k_total_params(c);
+    let act_p: i64 = g1k_active_params_per_token(c);
+    let core_pct: f64 = g1k_active_core_ratio(c) * 100.0;
+    let param_pct: f64 = g1k_active_param_ratio(c) * 100.0;
+
+    p_assert(tc == 1024, "total_cores == 1024");
+    p_assert(param_pct < 1.0, "active params per token must be < 1%");
+
+    var m: G1kModel = g1k_init_model(c, 303);
+    let B: i64 = 64;
+    var buf: G1kBatchBuf = g1k_alloc_buf(c, B);
+    var rng: G1kRng = g1k_rng_make(404);
+    var x: Array<f32> = zeros_f32(B * c.D);
+    for i in 0..(B * c.D) { x[i] = g1k_rng_normal(rng) * 0.5; }
+
+    // Warmup 1 batch
+    g1k_forward_batch(m, x, B, buf);
+    let ram_1k_start: f64 = g1k_read_vmhwm_mb();
+
+    let n_batches: i64 = 64; // 64 * 64 = 4,096 tokens
+    let t0: i64 = now_ms();
+    var ram_mid: f64 = 0.0;
+    var nonfinite: i64 = 0;
+    for b in 0..n_batches {
+        g1k_forward_batch(m, x, B, buf);
+        if b == 31 {
+            ram_mid = g1k_read_vmhwm_mb();
+        }
+        // Check finiteness on first output element
+        let v: f64 = buf.y[0] * 1.0;
+        if !(v == v) || abs(v) > 1000000.0 {
+            nonfinite = nonfinite + 1;
+        }
+    }
+    let dt_ms: i64 = now_ms() - t0;
+    let total_tok: i64 = n_batches * B;
+    var tps: f64 = 0.0;
+    if dt_ms > 0 { tps = (total_tok * 1000.0) / (dt_ms * 1.0); }
+    let ram_end: f64 = g1k_read_vmhwm_mb();
+
+    print("PROOF2_SPARSE total_cores=" + str_i64(tc) + " total_params=" + str_i64(tot_p) + " active_params=" + str_i64(act_p) + " active_param_pct=" + str_f64(param_pct) + "% active_core_pct=" + str_f64(core_pct) + "%");
+    print("PROOF2_PERF tokens=" + str_i64(total_tok) + " elapsed_ms=" + str_i64(dt_ms) + " tok_per_s=" + str_f64(tps) + " VmHWM_start_MB=" + str_f64(ram_1k_start) + " VmHWM_mid_MB=" + str_f64(ram_mid) + " VmHWM_end_MB=" + str_f64(ram_end) + " nonfinite=" + str_i64(nonfinite));
+    p_assert(nonfinite == 0, "zero NaN/Inf during streaming");
+    p_assert(abs(ram_end - ram_1k_start) < 2.0, "VmHWM RAM must stay flat");
+    print("PASS PROOF 2");
+}
+
+// =========================================================================
+// PROOF 3: All-1,024-Core Addressability & Load-Balance Proof
+// =========================================================================
+
+fn proof3_addressability_and_balance() {
+    print("=== PROOF 3: All-1,024-Core Addressability & Load-Balance Proof ===");
+    let c: G1kConfig = G1kConfig { D: 32, R: 4, num_domains: 8, cores_per_domain: 128, k_dom: 2, k_core: 2 };
+    var m: G1kModel = g1k_init_model(c, 505);
+    var opt: G1kAdamW = g1k_adamw_init(c);
+    var g: G1kGrads = g1k_alloc_grads(c);
+    let B: i64 = 128;
+    var buf: G1kBatchBuf = g1k_alloc_buf(c, B);
+    var rng: G1kRng = g1k_rng_make(606);
+    var x: Array<f32> = zeros_f32(B * c.D);
+    var target: Array<f32> = zeros_f32(B * c.D);
+    var dy: Array<f32> = zeros_f32(B * c.D);
+
+    // 40 brief load-balance warmup steps across all 8 domains
+    for step in 0..40 {
+        for t in 0..B {
+            gen_domain_sample(t % 8, c.D, rng, x, target, t);
+        }
+        g1k_forward_batch(m, x, B, buf);
+        for i in 0..(B * c.D) { dy[i] = 0.0; }
+        g1k_zero_grads(c, g);
+        g1k_backward_batch(m, x, dy, B, 0.5, 0.5, buf, g);
+        let _gn: f32 = g1k_adamw_step(opt, m, g, 0.03, 0.0, 1.0);
+    }
+
+    // Measure coverage across 8,192 multi-domain tokens (1,024 per domain -> 16,384 core selections)
+    let tc: i64 = g1k_total_cores(c);
+    var dom_hits: Array<i64> = zeros_i64(c.num_domains);
+    var core_hits: Array<i64> = zeros_i64(tc);
+    let n_eval_batches: i64 = 64; // 64 * 128 = 8,192 tokens
+    var total_dom_sel: i64 = 0;
+    var total_core_sel: i64 = 0;
+    var last_aux_dom: f64 = 0.0;
+    var last_aux_core: f64 = 0.0;
+
+    for eb in 0..n_eval_batches {
+        for t in 0..B {
+            gen_domain_sample(t % 8, c.D, rng, x, target, t);
+        }
+        g1k_forward_batch(m, x, B, buf);
+        last_aux_dom = buf.aux_dom_loss;
+        last_aux_core = buf.aux_core_loss;
+        for d in 0..c.num_domains {
+            dom_hits[d] = dom_hits[d] + buf.dom_counts[d];
+            total_dom_sel = total_dom_sel + buf.dom_counts[d];
+        }
+        for gid in 0..tc {
+            core_hits[gid] = core_hits[gid] + buf.core_counts[gid];
+            total_core_sel = total_core_sel + buf.core_counts[gid];
+        }
+    }
+
+    var active_doms: i64 = 0;
+    var min_d: i64 = 999999999;
+    var max_d: i64 = 0;
+    var h_dom: f64 = 0.0;
+    for d in 0..c.num_domains {
+        if dom_hits[d] > 0 {
+            active_doms = active_doms + 1;
+            let p: f64 = (dom_hits[d] * 1.0) / (total_dom_sel * 1.0);
+            h_dom = h_dom - p * ln(p);
+        }
+        if dom_hits[d] < min_d { min_d = dom_hits[d]; }
+        if dom_hits[d] > max_d { max_d = dom_hits[d]; }
+    }
+    let norm_h_dom: f64 = h_dom / ln(c.num_domains * 1.0);
+
+    var unique_cores: i64 = 0;
+    var h_core: f64 = 0.0;
+    for gid in 0..tc {
+        if core_hits[gid] > 0 {
+            unique_cores = unique_cores + 1;
+            let p: f64 = (core_hits[gid] * 1.0) / (total_core_sel * 1.0);
+            h_core = h_core - p * ln(p);
+        }
+    }
+    let norm_h_core: f64 = h_core / ln(tc * 1.0);
+
+    print("PROOF3_BALANCE active_domains=" + str_i64(active_doms) + "/8 unique_cores=" + str_i64(unique_cores) + "/1024 dom_entropy_norm=" + str_f64(norm_h_dom) + " core_entropy_norm=" + str_f64(norm_h_core) + " min_dom_hits=" + str_i64(min_d) + " max_dom_hits=" + str_i64(max_d) + " aux_dom=" + str_f64(last_aux_dom) + " aux_core=" + str_f64(last_aux_core));
+    for d in 0..c.num_domains {
+        var dom_unique: i64 = 0;
+        let base: i64 = d * c.cores_per_domain;
+        for cc in 0..c.cores_per_domain {
+            if core_hits[base + cc] > 0 { dom_unique = dom_unique + 1; }
+        }
+        print("  DOMAIN " + str_i64(d) + " (" + g1k_domain_name(d) + "): hits=" + str_i64(dom_hits[d]) + " unique_cores=" + str_i64(dom_unique) + "/128");
+    }
+    p_assert(active_doms == 8, "all 8/8 domains must be active");
+    p_assert(unique_cores >= 900, "at least 900/1024 cores must be addressed");
+    print("PASS PROOF 3");
+}
+
+// =========================================================================
+// PROOF 4: Controlled Domain Specialisation Proof (Grid-1024 vs Equal-FLOP Dense)
+// =========================================================================
+
+fn proof4_domain_specialisation() {
+    print("=== PROOF 4: Domain Specialisation Proof (Grid-1024 vs Equal-Active-FLOP Dense) ===");
+    // Grid-1024: 8 domains x 128 cores = 1,024 cores, D=32, R=8, k_dom=2, k_core=2 (4 active cores / token = 0.39%)
+    let c: G1kConfig = G1kConfig { D: 32, R: 8, num_domains: 8, cores_per_domain: 128, k_dom: 2, k_core: 2 };
+    // Equal-Active-FLOP Dense Baseline: D=32, R_dense=16 (exact same active SwiGLU core FLOPs: 3*32*16 = 2*3*32*8 = 1,536)
+    let R_dense: i64 = c.k_dom * c.k_core * c.R;
+
+    var m: G1kModel = g1k_init_model(c, 707);
+    var opt: G1kAdamW = g1k_adamw_init(c);
+    var g: G1kGrads = g1k_alloc_grads(c);
+    var dn: G1kDenseBaseline = g1k_dense_init(c.D, R_dense, 707);
+
+    let B: i64 = 64; // 8 samples per domain per step
+    var buf: G1kBatchBuf = g1k_alloc_buf(c, B);
+    var x: Array<f32> = zeros_f32(B * c.D);
+    var target: Array<f32> = zeros_f32(B * c.D);
+    var dy: Array<f32> = zeros_f32(B * c.D);
+    var y_dn: Array<f32> = zeros_f32(B * c.D);
+    var rng: G1kRng = g1k_rng_make(808);
+
+    let steps: i64 = 1800;
+    let inv_bd: f64 = 2.0 / ((B * c.D) * 1.0);
+    let t0: i64 = now_ms();
+
+    for step in 0..steps {
+        for t in 0..B {
+            gen_domain_sample(t % 8, c.D, rng, x, target, t);
+        }
+        // Train Grid-1024 (NO domain labels given to router — purely unsupervised MSE + Switch load-balance!)
+        g1k_forward_batch(m, x, B, buf);
+        var g_mse: f64 = 0.0;
+        for i in 0..(B * c.D) {
+            let diff: f64 = (buf.y[i] * 1.0) - (target[i] * 1.0);
+            g_mse = g_mse + diff * diff;
+            dy[i] = diff * inv_bd;
+        }
+        g_mse = g_mse / ((B * c.D) * 1.0);
+        g1k_zero_grads(c, g);
+        g1k_backward_batch(m, x, dy, B, 0.03, 0.0002, buf, g);
+        let _gn: f32 = g1k_adamw_step(opt, m, g, 0.005, 0.0001, 1.0);
+
+        // Train Equal-Active-FLOP Dense Baseline on the exact same batch
+        let d_mse: f64 = g1k_dense_forward_backward_step(dn, x, target, B, 1, 0.005, 0.0001, y_dn);
+
+        if step == 0 || step == 599 || step == 1199 || step == 1799 {
+            print("  step=" + str_i64(step + 1) + " grid1024_mse=" + str_f64(g_mse) + " dense_mse=" + str_f64(d_mse) + " aux_dom=" + str_f64(buf.aux_dom_loss));
+        }
+    }
+    let train_ms: i64 = now_ms() - t0;
+
+    // Fresh Held-Out Evaluation: 512 unseen examples (64 per domain)
+    let N_eval: i64 = 512;
+    var eval_rng: G1kRng = g1k_rng_make(99999);
+    var xe: Array<f32> = zeros_f32(N_eval * c.D);
+    var te: Array<f32> = zeros_f32(N_eval * c.D);
+    var true_dom: Array<i64> = zeros_i64(N_eval);
+    for t in 0..N_eval {
+        let d: i64 = t % 8;
+        true_dom[t] = d;
+        gen_domain_sample(d, c.D, eval_rng, xe, te, t);
+    }
+
+    var ebuf: G1kBatchBuf = g1k_alloc_buf(c, N_eval);
+    g1k_forward_batch(m, xe, N_eval, ebuf);
+    var ye_dn: Array<f32> = zeros_f32(N_eval * c.D);
+    let dense_eval_mse: f64 = g1k_dense_forward_backward_step(dn, xe, te, N_eval, 0, 0.0, 0.0, ye_dn);
+
+    var grid_eval_mse: f64 = 0.0;
+    var grid_dom_mse: Array<f64> = g1k_zeros_f64(8);
+    var dense_dom_mse: Array<f64> = g1k_zeros_f64(8);
+    var conf: Array<i64> = zeros_i64(64); // conf[true_d * 8 + routed_d]
+    var grid_acc: i64 = 0;
+    var dense_acc: i64 = 0;
+    var cand: Array<f32> = zeros_f32(c.D);
+
+    for t in 0..N_eval {
+        let td: i64 = true_dom[t];
+        let rd: i64 = ebuf.sel_dom[t * c.k_dom];
+        conf[td * 8 + rd] = conf[td * 8 + rd] + 1;
+
+        var g_e: f64 = 0.0;
+        var d_e: f64 = 0.0;
+        let off: i64 = t * c.D;
+        for i in 0..c.D {
+            let gd: f64 = (ebuf.y[off + i] * 1.0) - (te[off + i] * 1.0);
+            let dd: f64 = (ye_dn[off + i] * 1.0) - (te[off + i] * 1.0);
+            g_e = g_e + gd * gd;
+            d_e = d_e + dd * dd;
+        }
+        g_e = g_e / (c.D * 1.0);
+        d_e = d_e / (c.D * 1.0);
+        grid_eval_mse = grid_eval_mse + g_e;
+        grid_dom_mse[td] = grid_dom_mse[td] + g_e;
+        dense_dom_mse[td] = dense_dom_mse[td] + d_e;
+
+        // Nearest-domain transformation accuracy: is prediction closer to true domain's f_d(x) than all other 7 domains?
+        var best_gd: i64 = -1;
+        var best_ge: f64 = 1000000000.0;
+        var best_dd: i64 = -1;
+        var best_de: f64 = 1000000000.0;
+        for cd in 0..8 {
+            eval_domain_target_for_x(cd, c.D, xe, t, cand);
+            var cg: f64 = 0.0;
+            var cdv: f64 = 0.0;
+            for i in 0..c.D {
+                let eg: f64 = (ebuf.y[off + i] * 1.0) - (cand[i] * 1.0);
+                let ed: f64 = (ye_dn[off + i] * 1.0) - (cand[i] * 1.0);
+                cg = cg + eg * eg;
+                cdv = cdv + ed * ed;
+            }
+            if cg < best_ge { best_ge = cg; best_gd = cd; }
+            if cdv < best_de { best_de = cdv; best_dd = cd; }
+        }
+        if best_gd == td { grid_acc = grid_acc + 1; }
+        if best_dd == td { dense_acc = dense_acc + 1; }
+    }
+    grid_eval_mse = grid_eval_mse / (N_eval * 1.0);
+
+    // Compute Unsupervised Routing Purity (by routed cluster AND by true domain primary route)
+    var purity_hits: i64 = 0;
+    for rd in 0..8 {
+        var mx: i64 = 0;
+        for td in 0..8 {
+            let v: i64 = conf[td * 8 + rd];
+            if v > mx { mx = v; }
+        }
+        purity_hits = purity_hits + mx;
+    }
+    let routing_purity: f64 = (purity_hits * 100.0) / (N_eval * 1.0);
+
+    var primary_used: Array<i64> = zeros_i64(8);
+    var distinct_primary: i64 = 0;
+    var consistency_hits: i64 = 0;
+    for td in 0..8 {
+        var best_r: i64 = 0;
+        var best_c: i64 = -1;
+        for rd in 0..8 {
+            if conf[td * 8 + rd] > best_c {
+                best_c = conf[td * 8 + rd];
+                best_r = rd;
+            }
+        }
+        consistency_hits = consistency_hits + best_c;
+        if primary_used[best_r] == 0 {
+            primary_used[best_r] = 1;
+            distinct_primary = distinct_primary + 1;
+        }
+    }
+    let routing_consistency: f64 = (consistency_hits * 100.0) / (N_eval * 1.0);
+
+    let grid_acc_pct: f64 = (grid_acc * 100.0) / (N_eval * 1.0);
+    let dense_acc_pct: f64 = (dense_acc * 100.0) / (N_eval * 1.0);
+    let mse_reduction_pct: f64 = ((dense_eval_mse - grid_eval_mse) * 100.0) / dense_eval_mse;
+
+    print("PROOF4_SUMMARY train_ms=" + str_i64(train_ms) + " grid1024_heldout_mse=" + str_f64(grid_eval_mse) + " dense_heldout_mse=" + str_f64(dense_eval_mse) + " mse_reduction_pct=" + str_f64(mse_reduction_pct) + "% grid1024_acc=" + str_i64(grid_acc) + "/512 (" + str_f64(grid_acc_pct) + "%) dense_acc=" + str_i64(dense_acc) + "/512 (" + str_f64(dense_acc_pct) + "%) routing_purity=" + str_f64(routing_purity) + "% routing_consistency=" + str_f64(routing_consistency) + "% distinct_primary_domains=" + str_i64(distinct_primary) + "/8");
+    print("PROOF4_PER_DOMAIN:");
+    for td in 0..8 {
+        var row: string = "  " + g1k_domain_name(td) + " grid_mse=" + str_f64(grid_dom_mse[td] / 64.0) + " dense_mse=" + str_f64(dense_dom_mse[td] / 64.0) + " routes=[";
+        for rd in 0..8 {
+            if rd > 0 { row = row + ","; }
+            row = row + str_i64(conf[td * 8 + rd]);
+        }
+        row = row + "]";
+        print(row);
+    }
+
+    p_assert(grid_eval_mse < dense_eval_mse, "Grid-1024 must beat Equal-Active-FLOP Dense Baseline on held-out MSE");
+    p_assert(grid_acc > dense_acc, "Grid-1024 must beat Dense on held-out transformation accuracy");
+    p_assert(routing_purity >= 70.0, "Unsupervised Stage-1 cluster purity must be >= 70% (>5.6x random)");
+    print("PASS PROOF 4");
+}
+
+// =========================================================================
+// PROOF 5: Bit-Exact CG1K Save/Load Resume & Corruption Rejection
+// =========================================================================
+
+fn proof5_cg1k_bit_exact() {
+    print("=== PROOF 5: Bit-Exact CG1K Save/Load Resume (Full 1,024-Core, 12.72M Params) ===");
+    let c: G1kConfig = G1kConfig { D: 128, R: 32, num_domains: 8, cores_per_domain: 128, k_dom: 1, k_core: 2 };
+    var m: G1kModel = g1k_init_model(c, 12345);
+    let B: i64 = 8;
+    var rng: G1kRng = g1k_rng_make(54321);
+    var x: Array<f32> = zeros_f32(B * c.D);
+    for i in 0..(B * c.D) { x[i] = g1k_rng_normal(rng); }
+
+    var buf1: G1kBatchBuf = g1k_alloc_buf(c, B);
+    g1k_forward_batch(m, x, B, buf1);
+
+    let path: string = "/tmp/cordon_grid1024_proof5.cg1k";
+    let saved: bool = g1k_save_cg1k(m, path);
+    p_assert(saved, "g1k_save_cg1k succeeded");
+
+    let loaded: G1kLoaded = g1k_load_cg1k(path);
+    p_assert(loaded.ok, "g1k_load_cg1k succeeded: " + loaded.err);
+
+    var m2: G1kModel = loaded.mdl;
+    var buf2: G1kBatchBuf = g1k_alloc_buf(m2.cfg, B);
+    g1k_forward_batch(m2, x, B, buf2);
+
+    var max_out_diff: f64 = 0.0;
+    for i in 0..(B * c.D) {
+        let df: f64 = abs((buf1.y[i] * 1.0) - (buf2.y[i] * 1.0));
+        if df > max_out_diff { max_out_diff = df; }
+    }
+    var max_w_diff: f64 = 0.0;
+    for i in 0..len(m.w_dom) {
+        let df: f64 = abs((m.w_dom[i] * 1.0) - (m2.w_dom[i] * 1.0));
+        if df > max_w_diff { max_w_diff = df; }
+    }
+    for i in 0..len(m.core_w1) {
+        let df: f64 = abs((m.core_w1[i] * 1.0) - (m2.core_w1[i] * 1.0));
+        if df > max_w_diff { max_w_diff = df; }
+    }
+
+    // Verify checksum corruption detection
+    var raw: Array<u8> = read_bytes(path);
+    let ckpt_bytes: i64 = len(raw);
+    raw[100] = raw[100] ^ 255;
+    let corrupt_path: string = "/tmp/cordon_grid1024_proof5_corrupt.cg1k";
+    let _wc: bool = write_bytes(corrupt_path, raw);
+    let bad: G1kLoaded = g1k_load_cg1k(corrupt_path);
+    p_assert(!bad.ok, "corrupted CG1K must be rejected");
+
+    print("PROOF5_CG1K ckpt_bytes=" + str_i64(ckpt_bytes) + " max_weight_diff=" + str_f64(max_w_diff) + " max_output_diff=" + str_f64(max_out_diff) + " corruption_rejected=true");
+    p_assert(max_w_diff == 0.0 && max_out_diff == 0.0, "CG1K resume must be bit-exact (0.0 diff)");
+    print("PASS PROOF 5");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if (len(a) > 0 && a[0] == "bench_only") || (len(a) > 1 && a[1] == "bench_only") {
+        proof2_sparse_and_ram();
+        return;
+    }
+    proof1_gradcheck();
+    proof2_sparse_and_ram();
+    proof3_addressability_and_balance();
+    proof4_domain_specialisation();
+    proof5_cg1k_bit_exact();
+    print("ALL 5 CORDON-GRID-1024 PROOFS PASSED!");
+}

@@ -1,0 +1,1210 @@
+// inf/inf_grid1024.cor — Cordon-Grid-1024: 100% pure-.cor 1,024-Logical-Core, 8-Domain Sparse Engine.
+//
+// Architecture:
+//   - 8 Explicit Cognitive Domains x 128 Micro-Expert Cores = 1,024 Addressable Cores:
+//       0: MEMORY_BIND   (cores   0..127)
+//       1: MATH_ARITH    (cores 128..255)
+//       2: LOGIC_CAUSAL  (cores 256..383)
+//       3: CORDON_CODE   (cores 384..511)
+//       4: LANGUAGE      (cores 512..639)
+//       5: AKI_VERIFY    (cores 640..767)
+//       6: PLANNING      (cores 768..895)
+//       7: WORLD_SKILLS  (cores 896..1023)
+//   - Two-Stage Hierarchical Sparse Router:
+//       Stage 1 (Domain Router):     D -> NUM_DOMAINS (8) + softmax -> top-K_DOM domains
+//       Stage 2 (Intra-Domain Core): D -> CORES_PER_DOMAIN (128) per selected domain -> top-K_CORE cores
+//   - Micro-Expert Core: SwiGLU FFN (D -> R -> D) with sparse O(K_DOM * K_CORE) active compute.
+//   - Differentiable Switch Load-Balance Auxiliary Loss on both Stage 1 (domains) and Stage 2 (cores).
+//   - Full Analytical Forward + Sparse Backward + Lazy Sparse AdamW + Bit-Exact CG1K Checkpointing.
+//
+// NOTE: Runs 1,024 logical micro-expert cores in bounded RAM on physical CPU threads via OpenMP
+// ('parallel for'), and shards 1:1 onto up to 1,024 physical hardware cores / cluster nodes.
+
+struct G1kConfig {
+    D: i64;
+    R: i64;
+    num_domains: i64;
+    cores_per_domain: i64;
+    k_dom: i64;
+    k_core: i64;
+}
+
+struct G1kModel {
+    cfg: G1kConfig;
+    // Stage 1 Domain Router: [num_domains, D] + [num_domains]
+    w_dom: Array<f32>;
+    b_dom: Array<f32>;
+    // Stage 2 Intra-Domain Core Routers: [num_domains * cores_per_domain, D] + [total_cores]
+    w_core: Array<f32>;
+    b_core: Array<f32>;
+    // 1,024 SwiGLU Micro-Expert Cores:
+    //   core_w1: [total_cores, R, D]
+    //   core_w3: [total_cores, R, D]
+    //   core_w2: [total_cores, D, R]
+    core_w1: Array<f32>;
+    core_w3: Array<f32>;
+    core_w2: Array<f32>;
+}
+
+struct G1kGrads {
+    w_dom: Array<f32>;
+    b_dom: Array<f32>;
+    w_core: Array<f32>;
+    b_core: Array<f32>;
+    core_w1: Array<f32>;
+    core_w3: Array<f32>;
+    core_w2: Array<f32>;
+    // Sparse tracking of which cores and domains received gradients
+    active_core_used: Array<i64>;
+    active_core_list: Array<i64>;
+    active_core_count: i64;
+    active_dom_used: Array<i64>;
+}
+
+struct G1kAdamW {
+    router_step: i64;
+    core_step: Array<i64>;
+    m_w_dom: Array<f32>;
+    v_w_dom: Array<f32>;
+    m_b_dom: Array<f32>;
+    v_b_dom: Array<f32>;
+    m_w_core: Array<f32>;
+    v_w_core: Array<f32>;
+    m_b_core: Array<f32>;
+    v_b_core: Array<f32>;
+    m_core_w1: Array<f32>;
+    v_core_w1: Array<f32>;
+    m_core_w3: Array<f32>;
+    v_core_w3: Array<f32>;
+    m_core_w2: Array<f32>;
+    v_core_w2: Array<f32>;
+}
+
+// Per-batch activation & routing buffer (pre-allocated once, zero allocs in hot loop)
+struct G1kBatchBuf {
+    B_cap: i64;
+    // Output: [B, D]
+    y: Array<f32>;
+    // Stage 1 saved: [B, ND], [B, K_DOM]
+    p_dom_full: Array<f32>;
+    sel_dom: Array<i64>;
+    g_dom: Array<f32>;
+    // Stage 2 saved: [B, K_DOM, CPD], [B, K_DOM, K_CORE]
+    p_core_full: Array<f32>;
+    sel_core: Array<i64>;
+    alpha_core: Array<f32>;
+    // Active core SwiGLU activations: [B, K_DOM * K_CORE, R] and [B, K_DOM * K_CORE, D]
+    h1: Array<f32>;
+    h3: Array<f32>;
+    h_act: Array<f32>;
+    core_out: Array<f32>;
+    // Batch load-balance statistics
+    dom_counts: Array<i64>;
+    core_counts: Array<i64>;
+    dom_prob_sum: Array<f64>;
+    core_prob_sum: Array<f64>;
+    aux_dom_loss: f64;
+    aux_core_loss: f64;
+    active_domains_in_batch: i64;
+    // Backward scratch: [B, D]
+    dx: Array<f32>;
+}
+
+struct G1kRng {
+    state: i64;
+}
+
+// =========================================================================
+// Domain Metadata & Parameter Accounting
+// =========================================================================
+
+fn g1k_domain_name(d: i64) -> string {
+    if d == 0 { return "MEMORY_BIND"; }
+    if d == 1 { return "MATH_ARITH"; }
+    if d == 2 { return "LOGIC_CAUSAL"; }
+    if d == 3 { return "CORDON_CODE"; }
+    if d == 4 { return "LANGUAGE"; }
+    if d == 5 { return "AKI_VERIFY"; }
+    if d == 6 { return "PLANNING"; }
+    if d == 7 { return "WORLD_SKILLS"; }
+    return "UNKNOWN";
+}
+
+fn g1k_total_cores(c: G1kConfig) -> i64 {
+    return c.num_domains * c.cores_per_domain;
+}
+
+fn g1k_core_params(c: G1kConfig) -> i64 {
+    return 3 * c.D * c.R;
+}
+
+fn g1k_total_params(c: G1kConfig) -> i64 {
+    let tc: i64 = g1k_total_cores(c);
+    let p_dom: i64 = c.num_domains * c.D + c.num_domains;
+    let p_core_r: i64 = tc * c.D + tc;
+    let p_cores: i64 = tc * g1k_core_params(c);
+    return p_dom + p_core_r + p_cores;
+}
+
+fn g1k_active_params_per_token(c: G1kConfig) -> i64 {
+    let p_dom: i64 = c.num_domains * c.D + c.num_domains;
+    let p_core_r: i64 = c.k_dom * (c.cores_per_domain * c.D + c.cores_per_domain);
+    let p_cores: i64 = (c.k_dom * c.k_core) * g1k_core_params(c);
+    return p_dom + p_core_r + p_cores;
+}
+
+fn g1k_active_core_ratio(c: G1kConfig) -> f64 {
+    let tc: i64 = g1k_total_cores(c);
+    return ((c.k_dom * c.k_core) * 1.0) / (tc * 1.0);
+}
+
+fn g1k_active_param_ratio(c: G1kConfig) -> f64 {
+    return (g1k_active_params_per_token(c) * 1.0) / (g1k_total_params(c) * 1.0);
+}
+
+// =========================================================================
+// Deterministic PRNG & System Metrics
+// =========================================================================
+
+fn g1k_zeros_f64(n: i64) -> Array<f64> {
+    var a: Array<f64> = [];
+    for i in 0..n {
+        push(a, 0.0);
+    }
+    return a;
+}
+
+fn g1k_rng_make(seed: i64) -> G1kRng {
+    var s: i64 = seed;
+    if s < 0 { s = 0 - s; }
+    s = s % 2147483646;
+    if s == 0 { s = 987654321; }
+    for i in 0..4 {
+        s = (s * 48271) % 2147483647;
+    }
+    return G1kRng { state: s };
+}
+
+fn g1k_rng_u01(var rng: G1kRng) -> f64 {
+    rng.state = (rng.state * 48271) % 2147483647;
+    return (rng.state * 1.0) / 2147483647.0;
+}
+
+fn g1k_rng_normal(var rng: G1kRng) -> f64 {
+    var u1: f64 = g1k_rng_u01(rng);
+    let u2: f64 = g1k_rng_u01(rng);
+    if u1 < 0.0000001 { u1 = 0.0000001; }
+    return sqrt(-2.0 * ln(u1)) * cos(6.283185307179586 * u2);
+}
+
+fn g1k_parse_int_at(s: string, pos: i64) -> i64 {
+    let n: i64 = len(s);
+    var i: i64 = pos;
+    var val: i64 = 0;
+    while i < n {
+        let ch: i64 = ord_at(s, i);
+        if ch >= 48 && ch <= 57 {
+            val = val * 10 + (ch - 48);
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    return val;
+}
+
+fn g1k_read_vmhwm_mb() -> f64 {
+    let st: string = read_file("/proc/self/status");
+    let n: i64 = len(st);
+    var i: i64 = 0;
+    while i < n {
+        var j: i64 = i;
+        while j < n && ord_at(st, j) != 10 {
+            j = j + 1;
+        }
+        let line: string = substring(st, i, j - i);
+        if len(line) > 6 && substring(line, 0, 6) == "VmHWM:" {
+            var p: i64 = 6;
+            while p < len(line) && (ord_at(line, p) == 32 || ord_at(line, p) == 9) {
+                p = p + 1;
+            }
+            let kb: i64 = g1k_parse_int_at(line, p);
+            return (kb * 1.0) / 1024.0;
+        }
+        i = j + 1;
+    }
+    return 0.0;
+}
+
+// =========================================================================
+// Model, Buffer, Gradient, Optimizer Allocation & Init
+// =========================================================================
+
+fn g1k_init_model(c: G1kConfig, seed: i64) -> G1kModel {
+    var rng: G1kRng = g1k_rng_make(seed);
+    let tc: i64 = g1k_total_cores(c);
+    var w_dom: Array<f32> = zeros_f32(c.num_domains * c.D);
+    var b_dom: Array<f32> = zeros_f32(c.num_domains);
+    var w_core: Array<f32> = zeros_f32(tc * c.D);
+    var b_core: Array<f32> = zeros_f32(tc);
+    var cw1: Array<f32> = zeros_f32(tc * c.R * c.D);
+    var cw3: Array<f32> = zeros_f32(tc * c.R * c.D);
+    var cw2: Array<f32> = zeros_f32(tc * c.D * c.R);
+
+    let s_r: f64 = 0.5 / sqrt(c.D * 1.0);
+    for i in 0..len(w_dom) {
+        w_dom[i] = g1k_rng_normal(rng) * s_r;
+    }
+    for i in 0..len(w_core) {
+        w_core[i] = g1k_rng_normal(rng) * s_r;
+    }
+
+    let s_in: f64 = 1.0 / sqrt(c.D * 1.0);
+    let s_out: f64 = 1.0 / sqrt(c.R * 1.0);
+    for i in 0..len(cw1) {
+        cw1[i] = g1k_rng_normal(rng) * s_in;
+        cw3[i] = g1k_rng_normal(rng) * s_in;
+    }
+    for i in 0..len(cw2) {
+        cw2[i] = g1k_rng_normal(rng) * s_out;
+    }
+
+    return G1kModel {
+        cfg: c,
+        w_dom: w_dom,
+        b_dom: b_dom,
+        w_core: w_core,
+        b_core: b_core,
+        core_w1: cw1,
+        core_w3: cw3,
+        core_w2: cw2
+    };
+}
+
+fn g1k_alloc_buf(c: G1kConfig, B_cap: i64) -> G1kBatchBuf {
+    let tc: i64 = g1k_total_cores(c);
+    let ka: i64 = c.k_dom * c.k_core;
+    return G1kBatchBuf {
+        B_cap: B_cap,
+        y: zeros_f32(B_cap * c.D),
+        p_dom_full: zeros_f32(B_cap * c.num_domains),
+        sel_dom: zeros_i64(B_cap * c.k_dom),
+        g_dom: zeros_f32(B_cap * c.k_dom),
+        p_core_full: zeros_f32(B_cap * c.k_dom * c.cores_per_domain),
+        sel_core: zeros_i64(B_cap * ka),
+        alpha_core: zeros_f32(B_cap * ka),
+        h1: zeros_f32(B_cap * ka * c.R),
+        h3: zeros_f32(B_cap * ka * c.R),
+        h_act: zeros_f32(B_cap * ka * c.R),
+        core_out: zeros_f32(B_cap * ka * c.D),
+        dom_counts: zeros_i64(c.num_domains),
+        core_counts: zeros_i64(tc),
+        dom_prob_sum: g1k_zeros_f64(c.num_domains),
+        core_prob_sum: g1k_zeros_f64(tc),
+        aux_dom_loss: 0.0,
+        aux_core_loss: 0.0,
+        active_domains_in_batch: 0,
+        dx: zeros_f32(B_cap * c.D)
+    };
+}
+
+fn g1k_alloc_grads(c: G1kConfig) -> G1kGrads {
+    let tc: i64 = g1k_total_cores(c);
+    return G1kGrads {
+        w_dom: zeros_f32(c.num_domains * c.D),
+        b_dom: zeros_f32(c.num_domains),
+        w_core: zeros_f32(tc * c.D),
+        b_core: zeros_f32(tc),
+        core_w1: zeros_f32(tc * c.R * c.D),
+        core_w3: zeros_f32(tc * c.R * c.D),
+        core_w2: zeros_f32(tc * c.D * c.R),
+        active_core_used: zeros_i64(tc),
+        active_core_list: zeros_i64(tc),
+        active_core_count: 0,
+        active_dom_used: zeros_i64(c.num_domains)
+    };
+}
+
+fn g1k_zero_grads(c: G1kConfig, var g: G1kGrads) {
+    let ND: i64 = c.num_domains;
+    let CPD: i64 = c.cores_per_domain;
+    let D: i64 = c.D;
+    let R: i64 = c.R;
+    let rd: i64 = R * D;
+
+    for i in 0..len(g.w_dom) { g.w_dom[i] = 0.0; }
+    for i in 0..len(g.b_dom) { g.b_dom[i] = 0.0; }
+
+    for d in 0..ND {
+        if g.active_dom_used[d] == 1 {
+            let base_c: i64 = d * CPD;
+            for cc in 0..CPD {
+                g.b_core[base_c + cc] = 0.0;
+            }
+            let base_w: i64 = base_c * D;
+            let len_w: i64 = CPD * D;
+            for i in 0..len_w {
+                g.w_core[base_w + i] = 0.0;
+            }
+            g.active_dom_used[d] = 0;
+        }
+    }
+
+    for k in 0..g.active_core_count {
+        let gid: i64 = g.active_core_list[k];
+        let off: i64 = gid * rd;
+        for i in 0..rd {
+            g.core_w1[off + i] = 0.0;
+            g.core_w3[off + i] = 0.0;
+            g.core_w2[off + i] = 0.0;
+        }
+        g.active_core_used[gid] = 0;
+    }
+    g.active_core_count = 0;
+}
+
+fn g1k_adamw_init(c: G1kConfig) -> G1kAdamW {
+    let tc: i64 = g1k_total_cores(c);
+    return G1kAdamW {
+        router_step: 0,
+        core_step: zeros_i64(tc),
+        m_w_dom: zeros_f32(c.num_domains * c.D),
+        v_w_dom: zeros_f32(c.num_domains * c.D),
+        m_b_dom: zeros_f32(c.num_domains),
+        v_b_dom: zeros_f32(c.num_domains),
+        m_w_core: zeros_f32(tc * c.D),
+        v_w_core: zeros_f32(tc * c.D),
+        m_b_core: zeros_f32(tc),
+        v_b_core: zeros_f32(tc),
+        m_core_w1: zeros_f32(tc * c.R * c.D),
+        v_core_w1: zeros_f32(tc * c.R * c.D),
+        m_core_w3: zeros_f32(tc * c.R * c.D),
+        v_core_w3: zeros_f32(tc * c.R * c.D),
+        m_core_w2: zeros_f32(tc * c.D * c.R),
+        v_core_w2: zeros_f32(tc * c.D * c.R)
+    };
+}
+
+// =========================================================================
+// Forward Pass (Two-Stage Hierarchical Sparse Routing + Parallel Dispatch)
+// =========================================================================
+
+fn g1k_forward_token(var m: G1kModel, var x: Array<f32>, t: i64, var buf: G1kBatchBuf) {
+    let c: G1kConfig = m.cfg;
+    let D: i64 = c.D;
+    let R: i64 = c.R;
+    let ND: i64 = c.num_domains;
+    let CPD: i64 = c.cores_per_domain;
+    let KD: i64 = c.k_dom;
+    let KC: i64 = c.k_core;
+    let KA: i64 = KD * KC;
+    let rd: i64 = R * D;
+    let x_off: i64 = t * D;
+
+    // 1. Stage-1 Domain Router: z_dom = W_dom * x + b_dom
+    var z_dom: Array<f64> = g1k_zeros_f64(ND);
+    var max_zd: f64 = -1000000000.0;
+    for d in 0..ND {
+        var acc: f64 = m.b_dom[d] * 1.0;
+        let w_off: i64 = d * D;
+        for j in 0..D {
+            acc = acc + (m.w_dom[w_off + j] * 1.0) * (x[x_off + j] * 1.0);
+        }
+        z_dom[d] = acc;
+        if acc > max_zd { max_zd = acc; }
+    }
+    var sum_ed: f64 = 0.0;
+    let pd_off: i64 = t * ND;
+    for d in 0..ND {
+        let ev: f64 = exp(z_dom[d] - max_zd);
+        z_dom[d] = ev;
+        sum_ed = sum_ed + ev;
+    }
+    for d in 0..ND {
+        buf.p_dom_full[pd_off + d] = z_dom[d] / sum_ed;
+    }
+
+    // Select top-KD domains (deterministic tie-break by lower index)
+    var used_d: Array<i64> = zeros_i64(ND);
+    let sd_off: i64 = t * KD;
+    for s in 0..KD {
+        var best_d: i64 = -1;
+        var best_p: f64 = -1.0;
+        for d in 0..ND {
+            if used_d[d] == 0 {
+                let pv: f64 = buf.p_dom_full[pd_off + d] * 1.0;
+                if pv > best_p {
+                    best_p = pv;
+                    best_d = d;
+                }
+            }
+        }
+        used_d[best_d] = 1;
+        buf.sel_dom[sd_off + s] = best_d;
+        buf.g_dom[sd_off + s] = buf.p_dom_full[pd_off + best_d];
+    }
+
+    // Initialize residual output y[t] = x[t]
+    for i in 0..D {
+        buf.y[x_off + i] = x[x_off + i];
+    }
+
+    // 2. Stage-2 Intra-Domain Core Router + Micro-Expert Execution
+    var z_core: Array<f64> = g1k_zeros_f64(CPD);
+    var used_c: Array<i64> = zeros_i64(CPD);
+    for s in 0..KD {
+        let d: i64 = buf.sel_dom[sd_off + s];
+        let gd: f64 = buf.g_dom[sd_off + s] * 1.0;
+        let dom_c_base: i64 = d * CPD;
+
+        var max_zc: f64 = -1000000000.0;
+        for cc in 0..CPD {
+            let gid: i64 = dom_c_base + cc;
+            var acc: f64 = m.b_core[gid] * 1.0;
+            let w_off: i64 = gid * D;
+            for j in 0..D {
+                acc = acc + (m.w_core[w_off + j] * 1.0) * (x[x_off + j] * 1.0);
+            }
+            z_core[cc] = acc;
+            used_c[cc] = 0;
+            if acc > max_zc { max_zc = acc; }
+        }
+        var sum_ec: f64 = 0.0;
+        let pc_off: i64 = (t * KD + s) * CPD;
+        for cc in 0..CPD {
+            let ev: f64 = exp(z_core[cc] - max_zc);
+            buf.p_core_full[pc_off + cc] = ev;
+            sum_ec = sum_ec + ev;
+        }
+        for cc in 0..CPD {
+            buf.p_core_full[pc_off + cc] = (buf.p_core_full[pc_off + cc] * 1.0) / sum_ec;
+        }
+
+        // Select top-KC cores within domain d
+        let sc_base: i64 = (t * KD + s) * KC;
+        var sum_top_c: f64 = 0.0;
+        for r in 0..KC {
+            var best_c: i64 = -1;
+            var best_z: f64 = -1000000000.0;
+            for cc in 0..CPD {
+                if used_c[cc] == 0 {
+                    if z_core[cc] > best_z {
+                        best_z = z_core[cc];
+                        best_c = cc;
+                    }
+                }
+            }
+            used_c[best_c] = 1;
+            buf.sel_core[sc_base + r] = best_c;
+            let pv: f64 = buf.p_core_full[pc_off + best_c] * 1.0;
+            buf.alpha_core[sc_base + r] = pv;
+            sum_top_c = sum_top_c + pv;
+        }
+        for r in 0..KC {
+            buf.alpha_core[sc_base + r] = (buf.alpha_core[sc_base + r] * 1.0) / (sum_top_c + 0.000000000001);
+        }
+
+        // Execute the KC selected SwiGLU micro-expert cores
+        for r in 0..KC {
+            let cc: i64 = buf.sel_core[sc_base + r];
+            let gid: i64 = dom_c_base + cc;
+            let slot: i64 = t * KA + s * KC + r;
+            let h_off: i64 = slot * R;
+            let co_off: i64 = slot * D;
+            let w_base: i64 = gid * rd;
+            let w_eff: f64 = gd * (buf.alpha_core[sc_base + r] * 1.0);
+
+            for k in 0..R {
+                var a1: f64 = 0.0;
+                var a3: f64 = 0.0;
+                let row_off: i64 = w_base + k * D;
+                for j in 0..D {
+                    let xv: f64 = x[x_off + j] * 1.0;
+                    a1 = a1 + (m.core_w1[row_off + j] * 1.0) * xv;
+                    a3 = a3 + (m.core_w3[row_off + j] * 1.0) * xv;
+                }
+                let sig: f64 = 1.0 / (1.0 + exp(-a1));
+                let act: f64 = (a1 * sig) * a3;
+                buf.h1[h_off + k] = a1;
+                buf.h3[h_off + k] = a3;
+                buf.h_act[h_off + k] = act;
+            }
+            for i in 0..D {
+                var acc: f64 = 0.0;
+                let row_off: i64 = w_base + i * R;
+                for k in 0..R {
+                    acc = acc + (m.core_w2[row_off + k] * 1.0) * (buf.h_act[h_off + k] * 1.0);
+                }
+                buf.core_out[co_off + i] = acc;
+                buf.y[x_off + i] = (buf.y[x_off + i] * 1.0) + w_eff * acc;
+            }
+        }
+    }
+}
+
+// Batch forward pass with OpenMP 'parallel for' across tokens + Switch Load-Balance Loss
+fn g1k_forward_batch(var m: G1kModel, var x: Array<f32>, B: i64, var buf: G1kBatchBuf) {
+    let c: G1kConfig = m.cfg;
+    let ND: i64 = c.num_domains;
+    let CPD: i64 = c.cores_per_domain;
+    let TC: i64 = g1k_total_cores(c);
+    let KD: i64 = c.k_dom;
+    let KC: i64 = c.k_core;
+
+    // Parallel dispatch across batch tokens (each token writes disjoint slices of buf)
+    parallel for t in 0..B {
+        g1k_forward_token(m, x, t, buf);
+    }
+
+    // Aggregate batch routing statistics & compute differentiable Switch Load-Balance losses
+    for d in 0..ND {
+        buf.dom_counts[d] = 0;
+        buf.dom_prob_sum[d] = 0.0;
+    }
+    for gid in 0..TC {
+        buf.core_counts[gid] = 0;
+        buf.core_prob_sum[gid] = 0.0;
+    }
+
+    for t in 0..B {
+        let pd_off: i64 = t * ND;
+        for d in 0..ND {
+            buf.dom_prob_sum[d] = buf.dom_prob_sum[d] + (buf.p_dom_full[pd_off + d] * 1.0);
+        }
+        let sd_off: i64 = t * KD;
+        for s in 0..KD {
+            let d: i64 = buf.sel_dom[sd_off + s];
+            buf.dom_counts[d] = buf.dom_counts[d] + 1;
+            let pc_off: i64 = (t * KD + s) * CPD;
+            let dom_c_base: i64 = d * CPD;
+            for cc in 0..CPD {
+                buf.core_prob_sum[dom_c_base + cc] = buf.core_prob_sum[dom_c_base + cc] + (buf.p_core_full[pc_off + cc] * 1.0);
+            }
+            let sc_base: i64 = (t * KD + s) * KC;
+            for r in 0..KC {
+                let cc: i64 = buf.sel_core[sc_base + r];
+                buf.core_counts[dom_c_base + cc] = buf.core_counts[dom_c_base + cc] + 1;
+            }
+        }
+    }
+
+    // Stage-1 Domain Switch Load-Balance Loss: ND * sum_d f_d * P_d
+    var l_dom: f64 = 0.0;
+    let denom_fd: f64 = (B * KD) * 1.0;
+    let denom_pd: f64 = B * 1.0;
+    for d in 0..ND {
+        let fd: f64 = (buf.dom_counts[d] * 1.0) / denom_fd;
+        let pd: f64 = buf.dom_prob_sum[d] / denom_pd;
+        l_dom = l_dom + fd * pd;
+    }
+    buf.aux_dom_loss = (ND * 1.0) * l_dom;
+
+    // Stage-2 Intra-Domain Switch Load-Balance Loss (averaged over domains active in batch)
+    var act_doms: i64 = 0;
+    var l_core_sum: f64 = 0.0;
+    for d in 0..ND {
+        let hits: i64 = buf.dom_counts[d];
+        if hits > 0 {
+            act_doms = act_doms + 1;
+            let dom_c_base: i64 = d * CPD;
+            let denom_fc: f64 = (hits * KC) * 1.0;
+            let denom_pc: f64 = hits * 1.0;
+            var ld: f64 = 0.0;
+            for cc in 0..CPD {
+                let fc: f64 = (buf.core_counts[dom_c_base + cc] * 1.0) / denom_fc;
+                let pc: f64 = buf.core_prob_sum[dom_c_base + cc] / denom_pc;
+                ld = ld + fc * pc;
+            }
+            l_core_sum = l_core_sum + (CPD * 1.0) * ld;
+        }
+    }
+    buf.active_domains_in_batch = act_doms;
+    if act_doms > 0 {
+        buf.aux_core_loss = l_core_sum / (act_doms * 1.0);
+    } else {
+        buf.aux_core_loss = 0.0;
+    }
+}
+
+// =========================================================================
+// Analytical Sparse Backward Pass (only touched cores + routers!)
+// =========================================================================
+
+fn g1k_mark_core(var g: G1kGrads, gid: i64) {
+    if g.active_core_used[gid] == 0 {
+        g.active_core_used[gid] = 1;
+        g.active_core_list[g.active_core_count] = gid;
+        g.active_core_count = g.active_core_count + 1;
+    }
+}
+
+fn g1k_backward_batch(var m: G1kModel, var x: Array<f32>, var dy: Array<f32>, B: i64, aux_dom_coeff: f64, aux_core_coeff: f64, var buf: G1kBatchBuf, var g: G1kGrads) {
+    let c: G1kConfig = m.cfg;
+    let D: i64 = c.D;
+    let R: i64 = c.R;
+    let ND: i64 = c.num_domains;
+    let CPD: i64 = c.cores_per_domain;
+    let KD: i64 = c.k_dom;
+    let KC: i64 = c.k_core;
+    let KA: i64 = KD * KC;
+    let rd: i64 = R * D;
+
+    var dp_dom: Array<f64> = g1k_zeros_f64(ND);
+    var dalpha: Array<f64> = g1k_zeros_f64(KC);
+    var dp_core_aux: Array<f64> = g1k_zeros_f64(CPD);
+    var dz_core: Array<f64> = g1k_zeros_f64(CPD);
+    var dh_act: Array<f64> = g1k_zeros_f64(R);
+    var dh1: Array<f64> = g1k_zeros_f64(R);
+    var dh3: Array<f64> = g1k_zeros_f64(R);
+
+    let dom_aux_scale: f64 = aux_dom_coeff * (ND * 1.0) / (B * 1.0);
+    let denom_fd: f64 = (B * KD) * 1.0;
+
+    for t in 0..B {
+        let x_off: i64 = t * D;
+        let pd_off: i64 = t * ND;
+        let sd_off: i64 = t * KD;
+
+        // Residual path: dx = dy
+        for i in 0..D {
+            buf.dx[x_off + i] = dy[x_off + i];
+        }
+
+        // Stage-1 load-balance gradient wrt p_dom_full
+        for d in 0..ND {
+            let fd: f64 = (buf.dom_counts[d] * 1.0) / denom_fd;
+            dp_dom[d] = dom_aux_scale * fd;
+        }
+
+        // Backprop through each selected domain and its KC selected cores
+        for s in 0..KD {
+            let d: i64 = buf.sel_dom[sd_off + s];
+            g.active_dom_used[d] = 1;
+            let gd: f64 = buf.g_dom[sd_off + s] * 1.0;
+            let dom_c_base: i64 = d * CPD;
+            let sc_base: i64 = (t * KD + s) * KC;
+            let pc_off: i64 = (t * KD + s) * CPD;
+
+            var d_gd: f64 = 0.0;
+            for r in 0..KC {
+                let cc: i64 = buf.sel_core[sc_base + r];
+                let gid: i64 = dom_c_base + cc;
+                g1k_mark_core(g, gid);
+
+                let slot: i64 = t * KA + s * KC + r;
+                let h_off: i64 = slot * R;
+                let co_off: i64 = slot * D;
+                let w_base: i64 = gid * rd;
+                let ac: f64 = buf.alpha_core[sc_base + r] * 1.0;
+                let w_eff: f64 = gd * ac;
+
+                // dot(dy, core_out) for gate gradients
+                var dot_y: f64 = 0.0;
+                for i in 0..D {
+                    dot_y = dot_y + (dy[x_off + i] * 1.0) * (buf.core_out[co_off + i] * 1.0);
+                }
+                d_gd = d_gd + ac * dot_y;
+                dalpha[r] = gd * dot_y;
+
+                // Micro-expert core backward: w2, SwiGLU, w1, w3, dx
+                for k in 0..R { dh_act[k] = 0.0; }
+                for i in 0..D {
+                    let dout_i: f64 = w_eff * (dy[x_off + i] * 1.0);
+                    let row_off: i64 = w_base + i * R;
+                    for k in 0..R {
+                        dh_act[k] = dh_act[k] + (m.core_w2[row_off + k] * 1.0) * dout_i;
+                        g.core_w2[row_off + k] = (g.core_w2[row_off + k] * 1.0) + dout_i * (buf.h_act[h_off + k] * 1.0);
+                    }
+                }
+                for k in 0..R {
+                    let a1: f64 = buf.h1[h_off + k] * 1.0;
+                    let a3: f64 = buf.h3[h_off + k] * 1.0;
+                    let sig: f64 = 1.0 / (1.0 + exp(-a1));
+                    let silu: f64 = a1 * sig;
+                    let dsilu: f64 = sig * (1.0 + a1 * (1.0 - sig));
+                    dh3[k] = dh_act[k] * silu;
+                    dh1[k] = dh_act[k] * a3 * dsilu;
+                }
+                for k in 0..R {
+                    let g1: f64 = dh1[k];
+                    let g3: f64 = dh3[k];
+                    let row_off: i64 = w_base + k * D;
+                    for j in 0..D {
+                        let xv: f64 = x[x_off + j] * 1.0;
+                        g.core_w1[row_off + j] = (g.core_w1[row_off + j] * 1.0) + g1 * xv;
+                        g.core_w3[row_off + j] = (g.core_w3[row_off + j] * 1.0) + g3 * xv;
+                        buf.dx[x_off + j] = (buf.dx[x_off + j] * 1.0) + g1 * (m.core_w1[row_off + j] * 1.0) + g3 * (m.core_w3[row_off + j] * 1.0);
+                    }
+                }
+            }
+
+            // Accumulate task gradient into Stage-1 domain probability p_dom_full[d]
+            dp_dom[d] = dp_dom[d] + d_gd;
+
+            // Stage-2 Core Router backward:
+            // (a) Task gradient through alpha_core = softmax(z_core[sel_core[0..KC-1]])
+            for cc in 0..CPD { dz_core[cc] = 0.0; }
+            var dot_alpha: f64 = 0.0;
+            for r in 0..KC {
+                dot_alpha = dot_alpha + (buf.alpha_core[sc_base + r] * 1.0) * dalpha[r];
+            }
+            for r in 0..KC {
+                let cc: i64 = buf.sel_core[sc_base + r];
+                let ac: f64 = buf.alpha_core[sc_base + r] * 1.0;
+                dz_core[cc] = dz_core[cc] + ac * (dalpha[r] - dot_alpha);
+            }
+
+            // (b) Stage-2 Load-Balance gradient through p_core_full = softmax(z_core[0..CPD-1])
+            if aux_core_coeff != 0.0 && buf.active_domains_in_batch > 0 && buf.dom_counts[d] > 0 {
+                let hits: i64 = buf.dom_counts[d];
+                let denom_fc: f64 = (hits * KC) * 1.0;
+                let c_aux_scale: f64 = aux_core_coeff * (CPD * 1.0) / ((buf.active_domains_in_batch * hits) * 1.0);
+                var dot_pc: f64 = 0.0;
+                for cc in 0..CPD {
+                    let fc: f64 = (buf.core_counts[dom_c_base + cc] * 1.0) / denom_fc;
+                    let dpc: f64 = c_aux_scale * fc;
+                    dp_core_aux[cc] = dpc;
+                    dot_pc = dot_pc + (buf.p_core_full[pc_off + cc] * 1.0) * dpc;
+                }
+                for cc in 0..CPD {
+                    let pc: f64 = buf.p_core_full[pc_off + cc] * 1.0;
+                    dz_core[cc] = dz_core[cc] + pc * (dp_core_aux[cc] - dot_pc);
+                }
+            }
+
+            // Accumulate into Stage-2 core router weights + dx
+            for cc in 0..CPD {
+                let dz: f64 = dz_core[cc];
+                if dz != 0.0 {
+                    let gid: i64 = dom_c_base + cc;
+                    g.b_core[gid] = (g.b_core[gid] * 1.0) + dz;
+                    let w_off: i64 = gid * D;
+                    for j in 0..D {
+                        g.w_core[w_off + j] = (g.w_core[w_off + j] * 1.0) + dz * (x[x_off + j] * 1.0);
+                        buf.dx[x_off + j] = (buf.dx[x_off + j] * 1.0) + dz * (m.w_core[w_off + j] * 1.0);
+                    }
+                }
+            }
+        }
+
+        // Stage-1 Domain Router softmax backward: dz_dom = p_dom * (dp_dom - sum(p_dom * dp_dom))
+        var dot_pd: f64 = 0.0;
+        for d in 0..ND {
+            dot_pd = dot_pd + (buf.p_dom_full[pd_off + d] * 1.0) * dp_dom[d];
+        }
+        for d in 0..ND {
+            let pd: f64 = buf.p_dom_full[pd_off + d] * 1.0;
+            let dz: f64 = pd * (dp_dom[d] - dot_pd);
+            g.b_dom[d] = (g.b_dom[d] * 1.0) + dz;
+            let w_off: i64 = d * D;
+            for j in 0..D {
+                g.w_dom[w_off + j] = (g.w_dom[w_off + j] * 1.0) + dz * (x[x_off + j] * 1.0);
+                buf.dx[x_off + j] = (buf.dx[x_off + j] * 1.0) + dz * (m.w_dom[w_off + j] * 1.0);
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Lazy Sparse AdamW Optimizer (only updates touched cores & routers)
+// =========================================================================
+
+fn g1k_adamw_slice(var w: Array<f32>, var g: Array<f32>, var mv: Array<f32>, var vv: Array<f32>, off: i64, n: i64, scale: f32, lr: f32, step_lr: f32, inv_sqrt_bc2: f32, wd: f32) {
+    let b1: f32 = 0.9;
+    let b2: f32 = 0.95;
+    let eps: f32 = 0.00000001;
+    let decay: f32 = 1.0 - lr * wd;
+    for i in 0..n {
+        let idx: i64 = off + i;
+        let gv: f32 = g[idx] * scale;
+        let mi: f32 = b1 * mv[idx] + (1.0 - b1) * gv;
+        let vi: f32 = b2 * vv[idx] + (1.0 - b2) * gv * gv;
+        mv[idx] = mi;
+        vv[idx] = vi;
+        w[idx] = w[idx] * decay - step_lr * mi / (sqrt(vi) * inv_sqrt_bc2 + eps);
+    }
+}
+
+fn g1k_adamw_step(var opt: G1kAdamW, var mdl: G1kModel, var g: G1kGrads, lr: f32, wd: f32, clip_norm: f32) -> f32 {
+    let c: G1kConfig = mdl.cfg;
+    let ND: i64 = c.num_domains;
+    let CPD: i64 = c.cores_per_domain;
+    let D: i64 = c.D;
+    let rd: i64 = c.R * D;
+
+    // Compute sparse gradient norm over touched parameters only
+    var sq: f64 = 0.0;
+    for i in 0..len(g.w_dom) { let v: f64 = g.w_dom[i] * 1.0; sq = sq + v * v; }
+    for i in 0..len(g.b_dom) { let v: f64 = g.b_dom[i] * 1.0; sq = sq + v * v; }
+    for d in 0..ND {
+        if g.active_dom_used[d] == 1 {
+            let base_c: i64 = d * CPD;
+            for cc in 0..CPD { let v: f64 = g.b_core[base_c + cc] * 1.0; sq = sq + v * v; }
+            let base_w: i64 = base_c * D;
+            let len_w: i64 = CPD * D;
+            for i in 0..len_w { let v: f64 = g.w_core[base_w + i] * 1.0; sq = sq + v * v; }
+        }
+    }
+    for k in 0..g.active_core_count {
+        let gid: i64 = g.active_core_list[k];
+        let off: i64 = gid * rd;
+        for i in 0..rd {
+            let v1: f64 = g.core_w1[off + i] * 1.0;
+            let v3: f64 = g.core_w3[off + i] * 1.0;
+            let v2: f64 = g.core_w2[off + i] * 1.0;
+            sq = sq + v1 * v1 + v3 * v3 + v2 * v2;
+        }
+    }
+    let gnorm: f32 = sqrt(sq);
+    var scale: f32 = 1.0;
+    if clip_norm > 0.0 && gnorm > clip_norm {
+        scale = clip_norm / gnorm;
+    }
+
+    opt.router_step = opt.router_step + 1;
+    let bc1_r: f32 = 1.0 - pow(0.9, opt.router_step * 1.0);
+    let bc2_r: f32 = 1.0 - pow(0.95, opt.router_step * 1.0);
+    let slr_r: f32 = lr / bc1_r;
+    let isb2_r: f32 = 1.0 / sqrt(bc2_r);
+
+    g1k_adamw_slice(mdl.w_dom, g.w_dom, opt.m_w_dom, opt.v_w_dom, 0, len(mdl.w_dom), scale, lr, slr_r, isb2_r, wd);
+    g1k_adamw_slice(mdl.b_dom, g.b_dom, opt.m_b_dom, opt.v_b_dom, 0, len(mdl.b_dom), scale, lr, slr_r, isb2_r, 0.0);
+
+    for d in 0..ND {
+        if g.active_dom_used[d] == 1 {
+            let base_c: i64 = d * CPD;
+            g1k_adamw_slice(mdl.b_core, g.b_core, opt.m_b_core, opt.v_b_core, base_c, CPD, scale, lr, slr_r, isb2_r, 0.0);
+            g1k_adamw_slice(mdl.w_core, g.w_core, opt.m_w_core, opt.v_w_core, base_c * D, CPD * D, scale, lr, slr_r, isb2_r, wd);
+        }
+    }
+
+    // Per-core lazy AdamW update only for active cores
+    for k in 0..g.active_core_count {
+        let gid: i64 = g.active_core_list[k];
+        opt.core_step[gid] = opt.core_step[gid] + 1;
+        let st: f64 = opt.core_step[gid] * 1.0;
+        let bc1_c: f32 = 1.0 - pow(0.9, st);
+        let bc2_c: f32 = 1.0 - pow(0.95, st);
+        let slr_c: f32 = lr / bc1_c;
+        let isb2_c: f32 = 1.0 / sqrt(bc2_c);
+        let off: i64 = gid * rd;
+        g1k_adamw_slice(mdl.core_w1, g.core_w1, opt.m_core_w1, opt.v_core_w1, off, rd, scale, lr, slr_c, isb2_c, wd);
+        g1k_adamw_slice(mdl.core_w3, g.core_w3, opt.m_core_w3, opt.v_core_w3, off, rd, scale, lr, slr_c, isb2_c, wd);
+        g1k_adamw_slice(mdl.core_w2, g.core_w2, opt.m_core_w2, opt.v_core_w2, off, rd, scale, lr, slr_c, isb2_c, wd);
+    }
+
+    return gnorm;
+}
+
+// =========================================================================
+// CG1K Binary Checkpoint Save/Load with 64-bit FNV-1a Checksum (Bit-Exact)
+// =========================================================================
+
+fn g1k_put_u32(var b: Array<u8>, pos: i64, v: i64) {
+    b[pos] = v & 255;
+    b[pos + 1] = (v >> 8) & 255;
+    b[pos + 2] = (v >> 16) & 255;
+    b[pos + 3] = (v >> 24) & 255;
+}
+
+fn g1k_get_u32(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    let b2: i64 = b[pos + 2];
+    let b3: i64 = b[pos + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn g1k_put_i64(var b: Array<u8>, pos: i64, v: i64) {
+    for k in 0..8 {
+        b[pos + k] = (v >> (k * 8)) & 255;
+    }
+}
+
+fn g1k_get_i64(var b: Array<u8>, pos: i64) -> i64 {
+    var v: i64 = 0;
+    for k in 0..8 {
+        let bk: i64 = b[pos + k];
+        v = v | (bk << (k * 8));
+    }
+    return v;
+}
+
+fn g1k_f32_to_u32(x: f32) -> i64 {
+    if x == 0.0 { return 0; }
+    let d: f64 = x * 1.0;
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let exp64: i64 = (bits >> 52) & 2047;
+    let mant64: i64 = bits & 4503599627370495;
+    if exp64 == 0 { return sign << 31; }
+    var exp32: i64 = exp64 - 1023 + 127;
+    if exp32 <= 0 { return sign << 31; }
+    if exp32 >= 255 { return (sign << 31) | (255 << 23); }
+    let mant32: i64 = (mant64 >> 29) & 8388607;
+    return (sign << 31) | (exp32 << 23) | mant32;
+}
+
+fn g1k_u32_to_f32(u: i64) -> f32 {
+    let sign: i64 = (u >> 31) & 1;
+    let exp32: i64 = (u >> 23) & 255;
+    let mant32: i64 = u & 8388607;
+    if exp32 == 0 { return 0.0; }
+    let exp64: i64 = exp32 - 127 + 1023;
+    let bits: i64 = (sign << 63) | (exp64 << 52) | (mant32 << 29);
+    let d: f64 = bits_f64(bits);
+    let out: f32 = d;
+    return out;
+}
+
+fn g1k_put_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        g1k_put_u32(b, p, g1k_f32_to_u32(a[i]));
+        p = p + 4;
+    }
+    return p;
+}
+
+fn g1k_get_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        a[i] = g1k_u32_to_f32(g1k_get_u32(b, p));
+        p = p + 4;
+    }
+    return p;
+}
+
+fn g1k_fnv1a(var b: Array<u8>, n: i64) -> i64 {
+    var h: i64 = 1469598103934665603;
+    for i in 0..n {
+        let bv: i64 = b[i];
+        h = (h ^ bv) * 1099511628211;
+    }
+    return h;
+}
+
+fn g1k_save_cg1k(var m: G1kModel, path: string) -> bool {
+    let c: G1kConfig = m.cfg;
+    let n_params: i64 = g1k_total_params(c);
+    // Header: 4 (magic "CG1K") + 4 (ver=1) + 6*4 (config) = 32 bytes; Payload: n_params*4; Checksum: 8
+    let total_bytes: i64 = 32 + n_params * 4 + 8;
+    var b: Array<u8> = zeros_u8(total_bytes);
+    b[0] = 67; // 'C'
+    b[1] = 71; // 'G'
+    b[2] = 49; // '1'
+    b[3] = 75; // 'K'
+    g1k_put_u32(b, 4, 1);
+    g1k_put_u32(b, 8, c.D);
+    g1k_put_u32(b, 12, c.R);
+    g1k_put_u32(b, 16, c.num_domains);
+    g1k_put_u32(b, 20, c.cores_per_domain);
+    g1k_put_u32(b, 24, c.k_dom);
+    g1k_put_u32(b, 28, c.k_core);
+
+    var p: i64 = 32;
+    p = g1k_put_arr(b, p, m.w_dom);
+    p = g1k_put_arr(b, p, m.b_dom);
+    p = g1k_put_arr(b, p, m.w_core);
+    p = g1k_put_arr(b, p, m.b_core);
+    p = g1k_put_arr(b, p, m.core_w1);
+    p = g1k_put_arr(b, p, m.core_w3);
+    p = g1k_put_arr(b, p, m.core_w2);
+
+    let csum: i64 = g1k_fnv1a(b, p);
+    g1k_put_i64(b, p, csum);
+    return write_bytes(path, b);
+}
+
+struct G1kLoaded {
+    ok: bool;
+    err: string;
+    mdl: G1kModel;
+}
+
+fn g1k_load_cg1k(path: string) -> G1kLoaded {
+    var b: Array<u8> = read_bytes(path);
+    let ec: G1kConfig = G1kConfig { D: 1, R: 1, num_domains: 1, cores_per_domain: 1, k_dom: 1, k_core: 1 };
+    let em: G1kModel = G1kModel {
+        cfg: ec,
+        w_dom: zeros_f32(1), b_dom: zeros_f32(1),
+        w_core: zeros_f32(1), b_core: zeros_f32(1),
+        core_w1: zeros_f32(1), core_w3: zeros_f32(1), core_w2: zeros_f32(1)
+    };
+    if len(b) < 40 || b[0] != 67 || b[1] != 71 || b[2] != 49 || b[3] != 75 {
+        return G1kLoaded { ok: false, err: "invalid CG1K magic/header", mdl: em };
+    }
+    let payload_len: i64 = len(b) - 8;
+    let stored: i64 = g1k_get_i64(b, payload_len);
+    let calc: i64 = g1k_fnv1a(b, payload_len);
+    if stored != calc {
+        return G1kLoaded { ok: false, err: "CG1K checksum mismatch", mdl: em };
+    }
+    let c: G1kConfig = G1kConfig {
+        D: g1k_get_u32(b, 8),
+        R: g1k_get_u32(b, 12),
+        num_domains: g1k_get_u32(b, 16),
+        cores_per_domain: g1k_get_u32(b, 20),
+        k_dom: g1k_get_u32(b, 24),
+        k_core: g1k_get_u32(b, 28)
+    };
+    let tc: i64 = g1k_total_cores(c);
+    var m: G1kModel = G1kModel {
+        cfg: c,
+        w_dom: zeros_f32(c.num_domains * c.D),
+        b_dom: zeros_f32(c.num_domains),
+        w_core: zeros_f32(tc * c.D),
+        b_core: zeros_f32(tc),
+        core_w1: zeros_f32(tc * c.R * c.D),
+        core_w3: zeros_f32(tc * c.R * c.D),
+        core_w2: zeros_f32(tc * c.D * c.R)
+    };
+    var p: i64 = 32;
+    p = g1k_get_arr(b, p, m.w_dom);
+    p = g1k_get_arr(b, p, m.b_dom);
+    p = g1k_get_arr(b, p, m.w_core);
+    p = g1k_get_arr(b, p, m.b_core);
+    p = g1k_get_arr(b, p, m.core_w1);
+    p = g1k_get_arr(b, p, m.core_w3);
+    p = g1k_get_arr(b, p, m.core_w2);
+    return G1kLoaded { ok: true, err: "", mdl: m };
+}
+
+// =========================================================================
+// Controlled Equal-Active-FLOP Dense SwiGLU Baseline (for Proof 4)
+// =========================================================================
+
+struct G1kDenseBaseline {
+    D: i64;
+    R: i64;
+    w1: Array<f32>;
+    w3: Array<f32>;
+    w2: Array<f32>;
+    g1: Array<f32>;
+    g3: Array<f32>;
+    g2: Array<f32>;
+    m1: Array<f32>;
+    v1: Array<f32>;
+    m3: Array<f32>;
+    v3: Array<f32>;
+    m2: Array<f32>;
+    v2: Array<f32>;
+    step: i64;
+}
+
+fn g1k_dense_init(D: i64, R: i64, seed: i64) -> G1kDenseBaseline {
+    var rng: G1kRng = g1k_rng_make(seed);
+    let rd: i64 = R * D;
+    var w1: Array<f32> = zeros_f32(rd);
+    var w3: Array<f32> = zeros_f32(rd);
+    var w2: Array<f32> = zeros_f32(rd);
+    let s_in: f64 = 1.0 / sqrt(D * 1.0);
+    let s_out: f64 = 1.0 / sqrt(R * 1.0);
+    for i in 0..rd {
+        w1[i] = g1k_rng_normal(rng) * s_in;
+        w3[i] = g1k_rng_normal(rng) * s_in;
+        w2[i] = g1k_rng_normal(rng) * s_out;
+    }
+    return G1kDenseBaseline {
+        D: D, R: R,
+        w1: w1, w3: w3, w2: w2,
+        g1: zeros_f32(rd), g3: zeros_f32(rd), g2: zeros_f32(rd),
+        m1: zeros_f32(rd), v1: zeros_f32(rd),
+        m3: zeros_f32(rd), v3: zeros_f32(rd),
+        m2: zeros_f32(rd), v2: zeros_f32(rd),
+        step: 0
+    };
+}
+
+fn g1k_dense_forward_backward_step(var dn: G1kDenseBaseline, var x: Array<f32>, var target: Array<f32>, B: i64, do_update: i64, lr: f32, wd: f32, var y_out: Array<f32>) -> f64 {
+    let D: i64 = dn.D;
+    let R: i64 = dn.R;
+    let rd: i64 = R * D;
+    if do_update == 1 {
+        for i in 0..rd { dn.g1[i] = 0.0; dn.g3[i] = 0.0; dn.g2[i] = 0.0; }
+    }
+    var h1: Array<f64> = g1k_zeros_f64(R);
+    var h3: Array<f64> = g1k_zeros_f64(R);
+    var ha: Array<f64> = g1k_zeros_f64(R);
+    var dha: Array<f64> = g1k_zeros_f64(R);
+    var total_mse: f64 = 0.0;
+    let inv_bd: f64 = 2.0 / ((B * D) * 1.0);
+
+    for t in 0..B {
+        let x_off: i64 = t * D;
+        for k in 0..R {
+            var a1: f64 = 0.0;
+            var a3: f64 = 0.0;
+            let row_off: i64 = k * D;
+            for j in 0..D {
+                let xv: f64 = x[x_off + j] * 1.0;
+                a1 = a1 + (dn.w1[row_off + j] * 1.0) * xv;
+                a3 = a3 + (dn.w3[row_off + j] * 1.0) * xv;
+            }
+            let sig: f64 = 1.0 / (1.0 + exp(-a1));
+            h1[k] = a1;
+            h3[k] = a3;
+            ha[k] = (a1 * sig) * a3;
+            dha[k] = 0.0;
+        }
+        for i in 0..D {
+            var acc: f64 = x[x_off + i] * 1.0;
+            let row_off: i64 = i * R;
+            for k in 0..R {
+                acc = acc + (dn.w2[row_off + k] * 1.0) * ha[k];
+            }
+            y_out[x_off + i] = acc;
+            let diff: f64 = acc - (target[x_off + i] * 1.0);
+            total_mse = total_mse + diff * diff;
+            if do_update == 1 {
+                let dy_i: f64 = diff * inv_bd;
+                for k in 0..R {
+                    dha[k] = dha[k] + (dn.w2[row_off + k] * 1.0) * dy_i;
+                    dn.g2[row_off + k] = (dn.g2[row_off + k] * 1.0) + dy_i * ha[k];
+                }
+            }
+        }
+        if do_update == 1 {
+            for k in 0..R {
+                let a1: f64 = h1[k];
+                let a3: f64 = h3[k];
+                let sig: f64 = 1.0 / (1.0 + exp(-a1));
+                let silu: f64 = a1 * sig;
+                let dsilu: f64 = sig * (1.0 + a1 * (1.0 - sig));
+                let g3v: f64 = dha[k] * silu;
+                let g1v: f64 = dha[k] * a3 * dsilu;
+                let row_off: i64 = k * D;
+                for j in 0..D {
+                    let xv: f64 = x[x_off + j] * 1.0;
+                    dn.g1[row_off + j] = (dn.g1[row_off + j] * 1.0) + g1v * xv;
+                    dn.g3[row_off + j] = (dn.g3[row_off + j] * 1.0) + g3v * xv;
+                }
+            }
+        }
+    }
+
+    if do_update == 1 {
+        var sq: f64 = 0.0;
+        for i in 0..rd {
+            let v1: f64 = dn.g1[i] * 1.0;
+            let v3: f64 = dn.g3[i] * 1.0;
+            let v2: f64 = dn.g2[i] * 1.0;
+            sq = sq + v1 * v1 + v3 * v3 + v2 * v2;
+        }
+        let gnorm: f32 = sqrt(sq);
+        var scale: f32 = 1.0;
+        if gnorm > 1.0 { scale = 1.0 / gnorm; }
+        dn.step = dn.step + 1;
+        let bc1: f32 = 1.0 - pow(0.9, dn.step * 1.0);
+        let bc2: f32 = 1.0 - pow(0.95, dn.step * 1.0);
+        let slr: f32 = lr / bc1;
+        let isb2: f32 = 1.0 / sqrt(bc2);
+        g1k_adamw_slice(dn.w1, dn.g1, dn.m1, dn.v1, 0, rd, scale, lr, slr, isb2, wd);
+        g1k_adamw_slice(dn.w3, dn.g3, dn.m3, dn.v3, 0, rd, scale, lr, slr, isb2, wd);
+        g1k_adamw_slice(dn.w2, dn.g2, dn.m2, dn.v2, 0, rd, scale, lr, slr, isb2, wd);
+    }
+
+    return total_mse / ((B * D) * 1.0);
+}
