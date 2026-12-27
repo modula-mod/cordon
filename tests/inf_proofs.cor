@@ -1,0 +1,134 @@
+// tests/inf_proofs.cor — Standalone native .cor proof suite for Cordon-Inf.
+// Compile: ./build/cordon build inf/inf_core.cor inf/inf_memory.cor inf/inf_ckpt.cor tests/inf_proofs.cor -o /tmp/inf_proofs
+
+fn proof_assert(cond: bool, msg: string) {
+    if !cond {
+        eprint("PROOF FAILED: " + msg);
+        exit(1);
+    }
+}
+
+fn proof_rope_high_pos() {
+    // Verify analytical RoPE works cleanly at pos = 100,000 and 1,000,000 with zero table and preserves L2 norm!
+    let H: i64 = 4;
+    let HD: i64 = 16;
+    let inv_freq: Array<f32> = inf_build_rope_inv_freq(HD);
+    var v: Array<f32> = zeros_f32(H * HD);
+    for i in 0..(H * HD) {
+        v[i] = ((i % 7) - 3) * 0.25;
+    }
+    var norm0: f64 = 0.0;
+    for i in 0..(H * HD) { norm0 = norm0 + (v[i] * 1.0) * (v[i] * 1.0); }
+    inf_rope_apply_pos(v, 0, 1000000, inv_freq, H, HD, 1.0);
+    var norm1: f64 = 0.0;
+    for i in 0..(H * HD) { norm1 = norm1 + (v[i] * 1.0) * (v[i] * 1.0); }
+    proof_assert(abs(norm0 - norm1) < 0.0001, "RoPE norm preservation at pos=1,000,000");
+    // Inverse rotation recovers original vector
+    inf_rope_apply_pos(v, 0, 1000000, inv_freq, H, HD, -1.0);
+    var max_err: f64 = 0.0;
+    for i in 0..(H * HD) {
+        let orig: f64 = ((i % 7) - 3) * 0.25;
+        let e: f64 = abs((v[i] * 1.0) - orig);
+        if e > max_err { max_err = e; }
+    }
+    proof_assert(max_err < 0.0001, "RoPE inverse recovery at pos=1,000,000");
+    print("PASS proof_rope_high_pos (pos=1,000,000, max_err=" + str_f64(max_err) + ")");
+}
+
+fn proof_step_vs_chunk_equivalence() {
+    let c: InfConfig = InfConfig { V: 32, L: 4, D: 16, H: 4, MLP: 32, W: 5 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 77);
+    var seq: Array<i64> = [3, 11, 2, 19, 7, 25, 1, 14, 8, 29, 4, 17, 6, 22, 9, 13];
+    // Run chunked (2 chunks of 8 tokens, carrying state across chunks and wrapping W=5!)
+    var st_c: InfStreamState = inf_alloc_state(c);
+    var buf: InfBuf = inf_alloc_buf(c, 8);
+    let _l1: f64 = inf_forward_chunk(m, seq, 0, 1, 0, 8, st_c, buf);
+    let _l2: f64 = inf_forward_chunk(m, seq, 8, 9, 0, 8, st_c, buf);
+
+    // Run single-token streaming for all 16 tokens
+    var st_s: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    for i in 0..16 {
+        inf_step_token(m, seq[i], st_s, sc);
+    }
+    var max_diff: f64 = 0.0;
+    let last_off: i64 = 7 * c.V;
+    for v in 0..c.V {
+        let df: f64 = abs((sc.logits[v] * 1.0) - (buf.logits[last_off + v] * 1.0));
+        if df > max_diff { max_diff = df; }
+    }
+    proof_assert(st_c.stream_pos == 16 && st_s.stream_pos == 16, "stream_pos == 16");
+    proof_assert(max_diff < 0.0001, "step vs multi-chunk equivalence");
+    print("PASS proof_step_vs_chunk_equivalence (max_logit_diff=" + str_f64(max_diff) + ")");
+}
+
+fn proof_cinf_resume_and_corruption() {
+    let c: InfConfig = InfConfig { V: 32, L: 2, D: 16, H: 4, MLP: 32, W: 6 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 99);
+    var st: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    var mem: InfEpisodicMem = ep_alloc(32);
+    for t in 0..10 {
+        inf_step_token(m, (t * 5 + 1) % 32, st, sc);
+    }
+    ep_put_binding(mem, m, "nexus key", "4242-OK", 10);
+
+    let p: string = "/tmp/cordon-inf-proof.cinf";
+    proof_assert(inf_save_cinf(m, st, 1, mem, 1, p), "save CINF");
+    var ld: InfLoaded = inf_load_cinf(p);
+    proof_assert(ld.ok && ld.has_state == 1 && ld.has_mem == 1, "load CINF");
+    proof_assert(ld.state.stream_pos == 10, "restored stream_pos == 10");
+
+    // Verify bit-exact continuation
+    var sc2: InfStepScratch = inf_alloc_step_scratch(c);
+    inf_step_token(m, 17, st, sc);
+    inf_step_token(ld.mdl, 17, ld.state, sc2);
+    var diff: f64 = 0.0;
+    for v in 0..c.V {
+        let df: f64 = abs((sc.logits[v] * 1.0) - (sc2.logits[v] * 1.0));
+        if df > diff { diff = df; }
+    }
+    proof_assert(diff == 0.0, "bit-exact mid-stream resume");
+
+    // Verify episodic memory survived round-trip
+    let slot: i64 = ep_query_key(ld.mem, ld.mdl, "nexus key");
+    proof_assert(slot >= 0, "episodic memory restored");
+    let val_str: string = inf_tok_decode(ld.mdl.tok, ep_get_val_ids(ld.mem, slot));
+    proof_assert(val_str == "4242-OK", "episodic value exact match");
+
+    // Corrupt 1 byte and verify checksum rejects it
+    var raw: Array<u8> = read_bytes(p);
+    raw[60] = (raw[60] + 1) & 255;
+    let p_bad: string = "/tmp/cordon-inf-proof-corrupt.cinf";
+    let _w: bool = write_bytes(p_bad, raw);
+    var ld_bad: InfLoaded = inf_load_cinf(p_bad);
+    proof_assert(!ld_bad.ok, "corrupted CINF rejected by checksum");
+    print("PASS proof_cinf_resume_and_corruption (resume_diff=0.0, corruption_rejected=true)");
+}
+
+fn proof_episodic_bounded_and_100k() {
+    let c: InfConfig = InfConfig { V: 256, L: 2, D: 16, H: 4, MLP: 32, W: 8 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 55);
+    var mem: InfEpisodicMem = ep_alloc(16);
+    // Insert 50 bindings into a 16-slot bounded bank -> count stays <= 16
+    for i in 0..50 {
+        ep_put_binding(mem, m, "key_" + str_i64(i), "val_" + str_i64(i), i * 2500);
+    }
+    proof_assert(mem.count == 16, "episodic bank strictly bounded at cap=16");
+    let s49: i64 = ep_query_key(mem, m, "key_49");
+    proof_assert(s49 >= 0, "latest binding retrieved at pos=122,500");
+    let v49: string = inf_tok_decode(m.tok, ep_get_val_ids(mem, s49));
+    proof_assert(v49 == "val_49", "exact value match at pos=122,500");
+    print("PASS proof_episodic_bounded_and_100k (cap=16, count=16, pos=122500 retrieved=val_49)");
+}
+
+fn main() {
+    proof_rope_high_pos();
+    proof_step_vs_chunk_equivalence();
+    proof_cinf_resume_and_corruption();
+    proof_episodic_bounded_and_100k();
+    print("ALL_INF_PROOFS_PASSED");
+}

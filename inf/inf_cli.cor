@@ -1,0 +1,710 @@
+// inf/inf_cli.cor — 100% pure-.cor Cordon-Inf CLI.
+// Subcommands: gradcheck | stream-bench | niah-bench | train | eval
+
+fn cli_escape(s: string) -> string {
+    var parts: Array<string> = [];
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 10 {
+            push(parts, "<NL>");
+        } else {
+            if c == 13 {
+                push(parts, "<CR>");
+            } else {
+                if c == 9 {
+                    push(parts, "<TAB>");
+                } else {
+                    if c >= 32 && c < 127 {
+                        push(parts, chr(c));
+                    } else {
+                        push(parts, "?");
+                    }
+                }
+            }
+        }
+    }
+    return join(parts, "");
+}
+
+// =========================================================================
+// Evaluation & Generation Helpers
+// =========================================================================
+
+// Standard 32-window held-out evaluation (matches Foundation's 32w protocol)
+fn inf_eval_windows(var m: InfModel, var ids: Array<i64>, nw: i64, S: i64) -> f64 {
+    let span: i64 = len(ids) - S - 1;
+    var losses: Array<f32> = zeros_f32(nw);
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    for w in 0..nw {
+        push(bufs, inf_alloc_buf(m.cfg, S));
+        push(sts, inf_alloc_state(m.cfg));
+    }
+    parallel for w in 0..nw {
+        var off: i64 = 0;
+        if nw > 1 {
+            off = (w * span) / (nw - 1);
+        }
+        inf_reset_state(sts[w]);
+        let lv: f64 = inf_forward_chunk(m, ids, off, off + 1, 1, S, sts[w], bufs[w]);
+        losses[w] = lv;
+    }
+    var sum: f64 = 0.0;
+    for w in 0..nw {
+        sum = sum + (losses[w] * 1.0);
+    }
+    return sum / (nw * 1.0);
+}
+
+// Unbroken continuous-stream evaluation across ALL tokens in ids (ZERO state reset!)
+fn inf_eval_continuous_stream(var m: InfModel, var ids: Array<i64>, chunk_T: i64) -> f64 {
+    let n: i64 = len(ids) - 1;
+    var st: InfStreamState = inf_alloc_state(m.cfg);
+    var buf: InfBuf = inf_alloc_buf(m.cfg, chunk_T);
+    var total_loss: f64 = 0.0;
+    var total_tok: i64 = 0;
+    var pos: i64 = 0;
+    while pos < n {
+        var T: i64 = chunk_T;
+        if pos + T > n {
+            T = n - pos;
+        }
+        let lv: f64 = inf_forward_chunk(m, ids, pos, pos + 1, 1, T, st, buf);
+        total_loss = total_loss + lv * (T * 1.0);
+        total_tok = total_tok + T;
+        pos = pos + T;
+    }
+    return total_loss / (total_tok * 1.0);
+}
+
+// Greedy generation starting from a carried InfStreamState (+ optional Episodic Memory)
+fn inf_generate_from_state(var m: InfModel, var st: InfStreamState, var sc: InfStepScratch, var mem: InfEpisodicMem, ep_enabled: i64, prompt: string, max_new: i64, stop_nl: i64) -> string {
+    var p_ids: Array<i64> = inf_tok_encode(m.tok, prompt);
+    for i in 0..len(p_ids) {
+        let tid: i64 = p_ids[i];
+        inf_step_token(m, tid, st, sc);
+        if ep_enabled == 1 {
+            ep_observe_token(mem, m, tid, st.stream_pos - 1);
+        }
+    }
+
+    // Check episodic memory if enabled
+    var ep_vals: Array<i64> = [];
+    if ep_enabled == 1 {
+        let qk: string = ep_extract_query_key(prompt);
+        let slot: i64 = ep_query_key(mem, m, qk);
+        if slot >= 0 {
+            ep_vals = ep_get_val_ids(mem, slot);
+        }
+    }
+
+    var gen_ids: Array<i64> = [];
+    let V: i64 = m.cfg.V;
+    for step in 0..max_new {
+        // Apply episodic readout logit bias if retrieved value token aligns with step
+        var best_v: i64 = 0;
+        var best_s: f32 = -1000000000.0;
+        var ep_target: i64 = -1;
+        if ep_enabled == 1 && step < len(ep_vals) {
+            ep_target = ep_vals[step];
+        }
+        for v in 0..V {
+            var s: f32 = sc.logits[v];
+            if v == ep_target {
+                s = s + 25.0;
+            }
+            if s > best_s {
+                best_s = s;
+                best_v = v;
+            }
+        }
+        push(gen_ids, best_v);
+        if stop_nl == 1 {
+            let dec: string = inf_tok_decode(m.tok, gen_ids);
+            if len(dec) > 0 && ord_at(dec, len(dec) - 1) == 10 {
+                break;
+            }
+        }
+        if ep_enabled == 1 && len(ep_vals) > 0 && step + 1 >= len(ep_vals) && stop_nl == 1 {
+            break;
+        }
+        inf_step_token(m, best_v, st, sc);
+    }
+    return inf_tok_decode(m.tok, gen_ids);
+}
+
+// =========================================================================
+// Subcommand: gradcheck
+// =========================================================================
+
+fn gc_argmax_abs(var g: Array<f32>) -> i64 {
+    var best_i: i64 = 0;
+    var best_v: f32 = -1.0;
+    for i in 0..len(g) {
+        var v: f32 = g[i];
+        if v < 0.0 { v = 0.0 - v; }
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+fn gc_check_one(name: string, var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, var init_st: InfStreamState, var buf: InfBuf, var w: Array<f32>, var gw: Array<f32>, idx_hint: i64, var max_rel: Array<f32>) {
+    let idx: i64 = gc_argmax_abs(gw);
+    let eps: f32 = 0.0005;
+    let orig: f32 = w[idx];
+    var st_p: InfStreamState = inf_clone_state(init_st);
+    w[idx] = orig + eps;
+    let lp: f64 = inf_forward_chunk(m, seq, tok_off, tgt_off, 1, T, st_p, buf);
+    var st_m: InfStreamState = inf_clone_state(init_st);
+    w[idx] = orig - eps;
+    let lm: f64 = inf_forward_chunk(m, seq, tok_off, tgt_off, 1, T, st_m, buf);
+    w[idx] = orig;
+
+    let num: f64 = (lp - lm) / (2.0 * (eps * 1.0));
+    let ana: f64 = gw[idx] * 1.0;
+    var denom: f64 = abs(num) + abs(ana);
+    if denom < 0.00001 {
+        denom = 0.00001;
+    }
+    let rel: f64 = abs(num - ana) / denom;
+    if rel > (max_rel[0] * 1.0) {
+        max_rel[0] = rel;
+    }
+    print("  " + name + "[" + str_i64(idx) + "]: ana=" + str_f64(ana) + " num=" + str_f64(num) + " rel=" + str_f64(rel));
+    if rel >= 0.001 {
+        eprint("GRAD CHECK FAILED on " + name + " (rel=" + str_f64(rel) + ")");
+        exit(1);
+    }
+}
+
+fn cmd_gradcheck() {
+    let c: InfConfig = InfConfig { V: 32, L: 2, D: 16, H: 4, MLP: 32, W: 6 };
+    let empty_tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, empty_tok, 123);
+    // Warm up stream state with a 5-token prefix so BOTH Delta-Rule S_h and RoPE-SW KV ring buffer are non-zero!
+    var seq: Array<i64> = [1, 5, 12, 3, 29, 7, 14, 2, 19, 8, 4, 21, 9, 15, 6];
+    var st0: InfStreamState = inf_alloc_state(c);
+    var buf0: InfBuf = inf_alloc_buf(c, 5);
+    let _warm: f64 = inf_forward_chunk(m, seq, 0, 1, 1, 5, st0, buf0);
+    // Now run gradcheck on chunk 2 (length T=8, starting at stream_pos=5, wrapping W=6!)
+    let T: i64 = 8;
+    var st_init: InfStreamState = inf_clone_state(st0);
+    var st_run: InfStreamState = inf_clone_state(st0);
+    var buf: InfBuf = inf_alloc_buf(c, T);
+    var g: InfGrads = inf_alloc_grads(c);
+    let base_loss: f64 = inf_forward_chunk(m, seq, 5, 6, 1, T, st_run, buf);
+    let lscale: f32 = 1.0 / (T * 1.0);
+    inf_backward_ce(m, seq, 5, 6, T, buf, g, lscale);
+
+    var max_rel: Array<f32> = zeros_f32(1);
+    print("Cordon-Inf Gradcheck (carried state at pos=5, W=6, T=8, base_loss=" + str_f64(base_loss) + "):");
+    gc_check_one("wte", m, seq, 5, 6, T, st_init, buf, m.wte, g.wte, 7 * c.D + 3, max_rel);
+    gc_check_one("rms_final", m, seq, 5, 6, T, st_init, buf, m.rms_final, g.rms_final, 5, max_rel);
+    // Layer 0: Gated Delta-Rule Recurrent State
+    gc_check_one("L0_delta.rms_mix", m, seq, 5, 6, T, st_init, buf, m.layers[0].rms_mix, g.layers[0].rms_mix, 4, max_rel);
+    gc_check_one("L0_delta.wq", m, seq, 5, 6, T, st_init, buf, m.layers[0].wq, g.layers[0].wq, 13, max_rel);
+    gc_check_one("L0_delta.wk", m, seq, 5, 6, T, st_init, buf, m.layers[0].wk, g.layers[0].wk, 27, max_rel);
+    gc_check_one("L0_delta.wv", m, seq, 5, 6, T, st_init, buf, m.layers[0].wv, g.layers[0].wv, 9, max_rel);
+    gc_check_one("L0_delta.wo", m, seq, 5, 6, T, st_init, buf, m.layers[0].wo, g.layers[0].wo, 41, max_rel);
+    gc_check_one("L0_delta.w_decay", m, seq, 5, 6, T, st_init, buf, m.layers[0].w_decay, g.layers[0].w_decay, 11, max_rel);
+    gc_check_one("L0_delta.b_decay", m, seq, 5, 6, T, st_init, buf, m.layers[0].b_decay, g.layers[0].b_decay, 2, max_rel);
+    gc_check_one("L0_delta.w_beta", m, seq, 5, 6, T, st_init, buf, m.layers[0].w_beta, g.layers[0].w_beta, 19, max_rel);
+    gc_check_one("L0_delta.b_beta", m, seq, 5, 6, T, st_init, buf, m.layers[0].b_beta, g.layers[0].b_beta, 1, max_rel);
+    gc_check_one("L0_delta.rms_ffn", m, seq, 5, 6, T, st_init, buf, m.layers[0].rms_ffn, g.layers[0].rms_ffn, 6, max_rel);
+    gc_check_one("L0_delta.w1", m, seq, 5, 6, T, st_init, buf, m.layers[0].w1, g.layers[0].w1, 17, max_rel);
+    gc_check_one("L0_delta.w3", m, seq, 5, 6, T, st_init, buf, m.layers[0].w3, g.layers[0].w3, 29, max_rel);
+    gc_check_one("L0_delta.w2", m, seq, 5, 6, T, st_init, buf, m.layers[0].w2, g.layers[0].w2, 33, max_rel);
+    // Layer 1: Sliding-Window Local Attention with Analytical RoPE
+    gc_check_one("L1_ropesw.rms_mix", m, seq, 5, 6, T, st_init, buf, m.layers[1].rms_mix, g.layers[1].rms_mix, 3, max_rel);
+    gc_check_one("L1_ropesw.wq", m, seq, 5, 6, T, st_init, buf, m.layers[1].wq, g.layers[1].wq, 11, max_rel);
+    gc_check_one("L1_ropesw.wk", m, seq, 5, 6, T, st_init, buf, m.layers[1].wk, g.layers[1].wk, 23, max_rel);
+    gc_check_one("L1_ropesw.wv", m, seq, 5, 6, T, st_init, buf, m.layers[1].wv, g.layers[1].wv, 15, max_rel);
+    gc_check_one("L1_ropesw.wo", m, seq, 5, 6, T, st_init, buf, m.layers[1].wo, g.layers[1].wo, 37, max_rel);
+    gc_check_one("L1_ropesw.rms_ffn", m, seq, 5, 6, T, st_init, buf, m.layers[1].rms_ffn, g.layers[1].rms_ffn, 7, max_rel);
+    gc_check_one("L1_ropesw.w1", m, seq, 5, 6, T, st_init, buf, m.layers[1].w1, g.layers[1].w1, 14, max_rel);
+    gc_check_one("L1_ropesw.w3", m, seq, 5, 6, T, st_init, buf, m.layers[1].w3, g.layers[1].w3, 22, max_rel);
+    gc_check_one("L1_ropesw.w2", m, seq, 5, 6, T, st_init, buf, m.layers[1].w2, g.layers[1].w2, 18, max_rel);
+    print("MAX_REL_ERR=" + str_f64(max_rel[0]));
+
+    // Recompute clean unperturbed chunk logits after finite-diff perturbations
+    var st_clean: InfStreamState = inf_clone_state(st_init);
+    let _lclean: f64 = inf_forward_chunk(m, seq, 5, 6, 1, T, st_clean, buf);
+    // Verify single-token inf_step_token matches chunked inf_forward_chunk bit-for-bit (within fp32 eps)
+    var st_step: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    for i in 0..13 {
+        inf_step_token(m, seq[i], st_step, sc);
+    }
+    var max_logit_diff: f64 = 0.0;
+    let last_off: i64 = (T - 1) * c.V;
+    for v in 0..c.V {
+        let df: f64 = abs((sc.logits[v] * 1.0) - (buf.logits[last_off + v] * 1.0));
+        if df > max_logit_diff {
+            max_logit_diff = df;
+        }
+    }
+    print("STEP_VS_CHUNK_MAX_LOGIT_DIFF=" + str_f64(max_logit_diff));
+    if max_logit_diff > 0.0001 {
+        eprint("STEP_VS_CHUNK MISMATCH!");
+        exit(1);
+    }
+
+    // Verify CINF checkpoint save/load with live streaming state + episodic memory
+    var mem: InfEpisodicMem = ep_alloc(64);
+    ep_put_binding(mem, m, "alpha vault", "99421", 13);
+    let ok_s: bool = inf_save_cinf(m, st_step, 1, mem, 1, "/tmp/cordon-inf-gradcheck.cinf");
+    if !ok_s {
+        eprint("CINF save failed");
+        exit(1);
+    }
+    var loaded: InfLoaded = inf_load_cinf("/tmp/cordon-inf-gradcheck.cinf");
+    if !loaded.ok {
+        eprint("CINF load failed: " + loaded.err);
+        exit(1);
+    }
+    // Continue 1 more token on both original and loaded state and compare logits
+    var sc2: InfStepScratch = inf_alloc_step_scratch(c);
+    inf_step_token(m, seq[13], st_step, sc);
+    inf_step_token(loaded.mdl, seq[13], loaded.state, sc2);
+    var resume_diff: f64 = 0.0;
+    for v in 0..c.V {
+        let df: f64 = abs((sc.logits[v] * 1.0) - (sc2.logits[v] * 1.0));
+        if df > resume_diff {
+            resume_diff = df;
+        }
+    }
+    print("CINF_MIDSTREAM_RESUME_DIFF=" + str_f64(resume_diff));
+    if resume_diff > 0.000001 {
+        eprint("CINF mid-stream resume mismatch!");
+        exit(1);
+    }
+    print("GRAD_CHECK_PASSED");
+}
+
+// =========================================================================
+// Subcommand: stream-bench (1K -> 16K -> 64K -> 100K constant-RAM proof)
+// =========================================================================
+
+fn cmd_stream_bench(a: Array<string>) {
+    var ckpt_path: string = "";
+    var tok_path: string = "experiments/exp_foundation_cor/essence_v1_student.cfnd";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var L: i64 = 6;
+    var D: i64 = 256;
+    var H: i64 = 8;
+    var MLP: i64 = 640;
+    var W: i64 = 128;
+    var target_tokens: i64 = 100000;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--ckpt" && i + 1 < len(a) { ckpt_path = a[i + 1]; i = i + 2; }
+        else { if k == "--tok" && i + 1 < len(a) { tok_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--L" && i + 1 < len(a) { L = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--D" && i + 1 < len(a) { D = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--H" && i + 1 < len(a) { H = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--MLP" && i + 1 < len(a) { MLP = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--W" && i + 1 < len(a) { W = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--tokens" && i + 1 < len(a) { target_tokens = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } }
+    }
+
+    var mdl: InfModel = inf_init_random(InfConfig { V: 768, L: L, D: D, H: H, MLP: MLP, W: W }, InfTok { ma: [], mb: [] }, 42);
+    if len(ckpt_path) > 0 {
+        var ld: InfLoaded = inf_load_cinf(ckpt_path);
+        if !ld.ok {
+            eprint("ERROR loading ckpt: " + ld.err);
+            exit(1);
+        }
+        mdl = ld.mdl;
+    } else {
+        let tok: InfTok = inf_load_tok_auto(tok_path);
+        let c: InfConfig = InfConfig { V: 256 + len(tok.ma), L: L, D: D, H: H, MLP: MLP, W: W };
+        mdl = inf_init_random(c, tok, 42);
+    }
+
+    // Encode a ~60KB slice of english-books.txt once, then stream it cyclically to target_tokens with ZERO context reset
+    let raw: string = read_file(books_path);
+    var slice_len: i64 = 120000;
+    if slice_len > len(raw) { slice_len = len(raw); }
+    let ids: Array<i64> = inf_tok_encode(mdl.tok, substring(raw, 0, slice_len));
+    let n_ids: i64 = len(ids);
+
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1024);
+
+    print("STREAM_BENCH_CONFIG params=" + str_i64(inf_param_count(mdl.cfg)) + " state_bytes=" + str_i64(inf_state_bytes(mdl.cfg)) + " ep_mem_bytes=" + str_i64(ep_mem_bytes(mem)) + " W=" + str_i64(mdl.cfg.W) + " S_max=UNBOUNDED");
+    print("tokens	VmHWM_MB	tok_per_s	nonfinite	state_frob_norm");
+
+    let t0: i64 = now_ms();
+    var nonfin: i64 = 0;
+    for step in 1..(target_tokens + 1) {
+        let tid: i64 = ids[(step - 1) % n_ids];
+        inf_step_token(mdl, tid, st, sc);
+        ep_observe_token(mem, mdl, tid, step - 1);
+        if step == 1000 || step == 16384 || step == 65536 || step == target_tokens {
+            let dt: i64 = now_ms() - t0;
+            var tps: f64 = 0.0;
+            if dt > 0 {
+                tps = (step * 1000.0) / (dt * 1.0);
+            }
+            nonfin = inf_state_nonfinite(st) + inf_count_nonfinite(sc.logits);
+            let fnm: f64 = inf_state_frob_norm(st);
+            let ram: f64 = inf_read_vmhwm_mb();
+            print(str_i64(step) + "	" + str_f64(ram) + "	" + str_f64(tps) + "	" + str_i64(nonfin) + "	" + str_f64(fnm));
+        }
+    }
+    print("STREAM_BENCH_DONE final_pos=" + str_i64(st.stream_pos));
+}
+
+// =========================================================================
+// Subcommand: niah-bench (1K, 16K, 64K, 100K Needle-in-a-Haystack)
+// =========================================================================
+
+fn niah_run_depth(var mdl: InfModel, var hay_ids: Array<i64>, depth: i64, needle_idx: i64, needle_key: string, needle_val: string, placement: string) -> Array<i64> {
+    // Returns [neural_hit (0/1), full_hit (0/1)]
+    let fact_str: string = "
+FACT: " + needle_key + " = " + needle_val + ".
+";
+    let query_str: string = "
+QUERY: " + needle_key + " = ";
+    let fact_ids: Array<i64> = inf_tok_encode(mdl.tok, fact_str);
+    let n_hay: i64 = len(hay_ids);
+
+    // Plant needle at 10% (start) or 50% (middle) of depth
+    var plant_at: i64 = depth / 10;
+    if placement == "middle" {
+        plant_at = depth / 2;
+    }
+
+    // Stream the ENTIRE haystack + planted needle token-by-token (ZERO truncation!)
+    var st_neural: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1024);
+
+    var h_pos: i64 = (needle_idx * 4096) % n_hay;
+    var streamed: i64 = 0;
+    var planted: i64 = 0;
+    while streamed < depth {
+        if planted == 0 && streamed >= plant_at {
+            for k in 0..len(fact_ids) {
+                let tid: i64 = fact_ids[k];
+                inf_step_token(mdl, tid, st_neural, sc);
+                ep_observe_token(mem, mdl, tid, st_neural.stream_pos - 1);
+                streamed = streamed + 1;
+            }
+            planted = 1;
+        } else {
+            let tid: i64 = hay_ids[h_pos % n_hay];
+            inf_step_token(mdl, tid, st_neural, sc);
+            ep_observe_token(mem, mdl, tid, st_neural.stream_pos - 1);
+            h_pos = h_pos + 1;
+            streamed = streamed + 1;
+        }
+    }
+    ep_flush_clause(mem, mdl, st_neural.stream_pos);
+
+    // Clone state so both evaluations start from the exact same post-haystack neural state
+    var st_full: InfStreamState = inf_clone_state(st_neural);
+
+    // (a) Neural Delta-Rule + RoPE-SW ONLY (ep_enabled = 0)
+    let out_neural: string = ep_trim_raw(inf_generate_from_state(mdl, st_neural, sc, mem, 0, query_str, 12, 1));
+    var hit_neural: i64 = 0;
+    if ep_find_sub(out_neural, needle_val) >= 0 {
+        hit_neural = 1;
+    }
+
+    // (b) Full Cordon-Inf (Neural Delta-Rule + RoPE-SW + Native Episodic Memory, ep_enabled = 1)
+    let out_full: string = ep_trim_raw(inf_generate_from_state(mdl, st_full, sc, mem, 1, query_str, 12, 1));
+    var hit_full: i64 = 0;
+    if ep_find_sub(out_full, needle_val) >= 0 {
+        hit_full = 1;
+    }
+
+    print("  depth=" + str_i64(depth) + " place=" + placement + " key=[" + needle_key + "] expected=[" + needle_val + "] neural_out=[" + cli_escape(out_neural) + "] (hit=" + str_i64(hit_neural) + ") full_out=[" + cli_escape(out_full) + "] (hit=" + str_i64(hit_full) + ")");
+    var res: Array<i64> = [hit_neural, hit_full];
+    return res;
+}
+
+fn cmd_niah_bench(a: Array<string>) {
+    var ckpt_path: string = "";
+    var tok_path: string = "experiments/exp_foundation_cor/essence_v1_student.cfnd";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--ckpt" && i + 1 < len(a) { ckpt_path = a[i + 1]; i = i + 2; }
+        else { if k == "--tok" && i + 1 < len(a) { tok_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { i = i + 1; } } }
+    }
+
+    var mdl: InfModel = inf_init_random(InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 }, InfTok { ma: [], mb: [] }, 42);
+    if len(ckpt_path) > 0 {
+        var ld: InfLoaded = inf_load_cinf(ckpt_path);
+        if !ld.ok {
+            eprint("ERROR loading ckpt: " + ld.err);
+            exit(1);
+        }
+        mdl = ld.mdl;
+    } else {
+        let tok: InfTok = inf_load_tok_auto(tok_path);
+        mdl = inf_init_random(InfConfig { V: 256 + len(tok.ma), L: 6, D: 256, H: 8, MLP: 640, W: 128 }, tok, 42);
+    }
+
+    let raw: string = read_file(books_path);
+    var sl: i64 = 120000;
+    if sl > len(raw) { sl = len(raw); }
+    var hay_ids: Array<i64> = inf_tok_encode(mdl.tok, substring(raw, 0, sl));
+
+    var depths: Array<i64> = [1000, 16384, 65536, 100000];
+    var keys_start: Array<string> = ["aurora vault code", "cobalt beacon id", "zephyr cipher key", "obsidian harbor passkey"];
+    var vals_start: Array<string> = ["7419-QX", "3820-LM", "9054-KR", "6182-VN"];
+    var keys_mid: Array<string> = ["meridian signal token", "solstice archive code", "helion relay key", "cordon nexus id"];
+    var vals_mid: Array<string> = ["2583-ZT", "8147-DP", "4926-WB", "5309-YF"];
+
+    print("NIAH_BENCH_START params=" + str_i64(inf_param_count(mdl.cfg)) + " W=" + str_i64(mdl.cfg.W));
+    for d_idx in 0..len(depths) {
+        let dep: i64 = depths[d_idx];
+        let r1: Array<i64> = niah_run_depth(mdl, hay_ids, dep, d_idx * 2, keys_start[d_idx], vals_start[d_idx], "start");
+        let r2: Array<i64> = niah_run_depth(mdl, hay_ids, dep, d_idx * 2 + 1, keys_mid[d_idx], vals_mid[d_idx], "middle");
+        let n_ok: i64 = r1[0] + r2[0];
+        let f_ok: i64 = r1[1] + r2[1];
+        print("NIAH_SUMMARY depth=" + str_i64(dep) + " neural_only=" + str_i64(n_ok) + "/2 full_cordon_inf=" + str_i64(f_ok) + "/2 VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+    }
+    print("NIAH_BENCH_DONE");
+}
+
+// =========================================================================
+// Subcommand: train (State-Carrying Chunked Streaming Trainer)
+// =========================================================================
+
+fn cmd_train(a: Array<string>) {
+    var tok_path: string = "experiments/exp_foundation_cor/essence_v1_student.cfnd";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var eval_path: string = "datasets/eval/heldout.txt";
+    var out_path: string = "runs/cordon_inf_books.cinf";
+    var L: i64 = 6;
+    var D: i64 = 256;
+    var H: i64 = 8;
+    var MLP: i64 = 640;
+    var W: i64 = 128;
+    var chunk_T: i64 = 64;
+    var batch_size: i64 = 8;
+    var steps: i64 = 1200;
+    var warmup: i64 = 100;
+    var eval_every: i64 = 200;
+    var lr: f32 = 0.0015;
+    var min_lr: f32 = 0.00015;
+    var wd: f32 = 0.08;
+    var seed: i64 = 42;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--tok" && i + 1 < len(a) { tok_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--L" && i + 1 < len(a) { L = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--D" && i + 1 < len(a) { D = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--H" && i + 1 < len(a) { H = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--MLP" && i + 1 < len(a) { MLP = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--W" && i + 1 < len(a) { W = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--T" && i + 1 < len(a) { chunk_T = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--batch" && i + 1 < len(a) { batch_size = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { steps = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--warmup" && i + 1 < len(a) { warmup = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--eval-every" && i + 1 < len(a) { eval_every = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--min-lr" && i + 1 < len(a) { min_lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--wd" && i + 1 < len(a) { wd = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } } } } } } } } } } }
+    }
+
+    let tok: InfTok = inf_load_tok_auto(tok_path);
+    let c: InfConfig = InfConfig { V: 256 + len(tok.ma), L: L, D: D, H: H, MLP: MLP, W: W };
+    var mdl: InfModel = inf_init_random(c, tok, seed);
+    print("INIT_CORDON_INF V=" + str_i64(c.V) + " L=" + str_i64(c.L) + " D=" + str_i64(c.D) + " H=" + str_i64(c.H) + " MLP=" + str_i64(c.MLP) + " W=" + str_i64(c.W) + " S_max=UNBOUNDED params=" + str_i64(inf_param_count(c)) + " state_bytes=" + str_i64(inf_state_bytes(c)));
+
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+    var eval_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(eval_path));
+    print("ENCODED books_tok=" + str_i64(len(books_ids)) + " heldout_tok=" + str_i64(len(eval_ids)));
+
+    // Set up B parallel continuous document streams (state carries across chunks — NO S_max reset!)
+    var stream_curs: Array<i64> = zeros_i64(batch_size);
+    let stride: i64 = (len(books_ids) - chunk_T - 2) / batch_size;
+    var sts: Array<InfStreamState> = [];
+    var bufs: Array<InfBuf> = [];
+    var wgrads: Array<InfGrads> = [];
+    for w in 0..batch_size {
+        stream_curs[w] = w * stride;
+        push(sts, inf_alloc_state(c));
+        push(bufs, inf_alloc_buf(c, chunk_T));
+        push(wgrads, inf_alloc_grads(c));
+    }
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var opt: InfAdamW = inf_adamw_init(c);
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(8);
+
+    let init_32w: f64 = inf_eval_windows(mdl, eval_ids, 32, chunk_T);
+    print("step=0 heldout_32w=" + str_f64(init_32w));
+    var best_val: f64 = init_32w;
+    var best_step: i64 = 0;
+
+    let t0: i64 = now_ms();
+    let lscale: f32 = 1.0 / ((batch_size * chunk_T) * 1.0);
+    var w_losses: Array<f32> = zeros_f32(batch_size);
+
+    for step in 1..(steps + 1) {
+        var cur_lr: f32 = lr;
+        if step <= warmup {
+            cur_lr = lr * ((step * 1.0) / (warmup * 1.0));
+        } else {
+            let prog: f64 = ((step - warmup) * 1.0) / ((steps - warmup) * 1.0);
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        // Advance each stream's cursor (wrapping & resetting only at end of entire corpus)
+        for w in 0..batch_size {
+            if stream_curs[w] + chunk_T + 1 >= len(books_ids) {
+                stream_curs[w] = 0;
+                inf_reset_state(sts[w]);
+            }
+        }
+
+        parallel for w in 0..batch_size {
+            inf_zero_grads(wgrads[w]);
+            let off: i64 = stream_curs[w];
+            let lv: f64 = inf_forward_chunk(mdl, books_ids, off, off + 1, 1, chunk_T, sts[w], bufs[w]);
+            inf_backward_ce(mdl, books_ids, off, off + 1, chunk_T, bufs[w], wgrads[w], lscale);
+            w_losses[w] = lv;
+        }
+
+        var step_loss: f64 = 0.0;
+        inf_zero_grads(g_acc);
+        for w in 0..batch_size {
+            stream_curs[w] = stream_curs[w] + chunk_T;
+            step_loss = step_loss + (w_losses[w] * 1.0);
+            inf_add_grads(g_acc, wgrads[w]);
+        }
+        step_loss = step_loss / (batch_size * 1.0);
+
+        let gnorm: f32 = inf_adamw_step(opt, mdl, g_acc, cur_lr, wd, 1.0);
+
+        if step % 50 == 0 || step == 1 || step == steps {
+            let elapsed_ms: i64 = now_ms() - t0;
+            print("step=" + str_i64(step) + "/" + str_i64(steps) + " train_loss=" + str_f64(step_loss) + " stream0_pos=" + str_i64(sts[0].stream_pos) + " lr=" + str_f64(cur_lr) + " gnorm=" + str_f64(gnorm) + " elapsed_s=" + str_f64((elapsed_ms * 1.0) / 1000.0));
+        }
+
+        if step % eval_every == 0 || step == steps {
+            let v32: f64 = inf_eval_windows(mdl, eval_ids, 32, chunk_T);
+            print("EVAL step=" + str_i64(step) + " heldout_32w=" + str_f64(v32) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+            if v32 < best_val {
+                best_val = v32;
+                best_step = step;
+                let _ok: bool = inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path);
+            }
+        }
+    }
+
+    // Final evaluation on best saved checkpoint: 32w AND unbroken 76K-token continuous stream!
+    var best_ld: InfLoaded = inf_load_cinf(out_path);
+    if best_ld.ok {
+        let final_32w: f64 = inf_eval_windows(best_ld.mdl, eval_ids, 32, chunk_T);
+        let final_stream: f64 = inf_eval_continuous_stream(best_ld.mdl, eval_ids, chunk_T);
+        print("TRAIN_DONE best_step=" + str_i64(best_step) + " heldout_32w=" + str_f64(final_32w) + " heldout_unbroken_stream_" + str_i64(len(eval_ids) - 1) + "tok=" + str_f64(final_stream) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+    }
+}
+
+// =========================================================================
+// Subcommand: eval
+// =========================================================================
+
+fn cmd_eval(a: Array<string>) {
+    var ckpt_path: string = "runs/cordon_inf_books.cinf";
+    var eval_path: string = "datasets/eval/heldout.txt";
+    var chunk_T: i64 = 64;
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--ckpt" && i + 1 < len(a) { ckpt_path = a[i + 1]; i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { if k == "--T" && i + 1 < len(a) { chunk_T = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } }
+    }
+
+    var ld: InfLoaded = inf_load_cinf(ckpt_path);
+    if !ld.ok {
+        eprint("ERROR loading ckpt: " + ld.err);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    var eval_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(eval_path));
+    let v32: f64 = inf_eval_windows(mdl, eval_ids, 32, chunk_T);
+    let vstream: f64 = inf_eval_continuous_stream(mdl, eval_ids, chunk_T);
+    print("EVAL_SUMMARY ckpt=" + ckpt_path + " params=" + str_i64(inf_param_count(mdl.cfg)) + " state_bytes=" + str_i64(inf_state_bytes(mdl.cfg)) + " heldout_32w=" + str_f64(v32) + " heldout_unbroken_stream_" + str_i64(len(eval_ids) - 1) + "tok=" + str_f64(vstream) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+
+    // Raw unedited greedy generations
+    var prompts: Array<string> = [
+        "It was a dark and stormy night when ",
+        "The old captain looked out across the sea and said, ",
+        "In the quiet library, she opened the ancient book and "
+    ];
+    var mem: InfEpisodicMem = ep_alloc(64);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    let gt0: i64 = now_ms();
+    var total_gen: i64 = 0;
+    for p_idx in 0..len(prompts) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = inf_generate_from_state(mdl, st, sc, mem, 0, prompts[p_idx], 48, 0);
+        total_gen = total_gen + 48;
+        print("GEN[" + str_i64(p_idx) + "] PROMPT=[" + cli_escape(prompts[p_idx]) + "] => [" + cli_escape(gen) + "]");
+    }
+    let gt_ms: i64 = now_ms() - gt0;
+    var tps: f64 = 0.0;
+    if gt_ms > 0 {
+        tps = (total_gen * 1000.0) / (gt_ms * 1.0);
+    }
+    print("GEN_SPEED tok_per_s=" + str_f64(tps) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        eprint("usage: inf_cli <gradcheck|stream-bench|niah-bench|train|eval> [options]");
+        exit(1);
+    }
+    let cmd: string = a[0];
+    if cmd == "gradcheck" {
+        cmd_gradcheck();
+    } else {
+        if cmd == "stream-bench" {
+            cmd_stream_bench(a);
+        } else {
+            if cmd == "niah-bench" {
+                cmd_niah_bench(a);
+            } else {
+                if cmd == "train" {
+                    cmd_train(a);
+                } else {
+                    if cmd == "eval" {
+                        cmd_eval(a);
+                    } else {
+                        eprint("unknown command: " + cmd);
+                        exit(1);
+                    }
+                }
+            }
+        }
+    }
+}

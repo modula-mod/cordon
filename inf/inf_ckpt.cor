@@ -1,0 +1,351 @@
+// inf/inf_ckpt.cor — Durable CINF Binary Checkpoint Format with 64-bit Integrity Checksum.
+//
+// Supports saving/loading:
+//   - InfConfig (V, L, D, H, MLP, W — zero S_max!)
+//   - BPE-768 merge table (InfTok)
+//   - All InfModel weights (IEEE-754 f32)
+//   - Optional InfStreamState (stream_pos, Delta-Rule S matrices, RoPE-SW KV ring buffers)
+//   - Optional InfEpisodicMem (active slots for mid-stream pause/resume)
+//   - Trailing 64-bit FNV-1a integrity checksum verified on every load.
+
+fn cinf_put_u32(var b: Array<u8>, pos: i64, v: i64) {
+    b[pos] = v & 255;
+    b[pos + 1] = (v >> 8) & 255;
+    b[pos + 2] = (v >> 16) & 255;
+    b[pos + 3] = (v >> 24) & 255;
+}
+
+fn cinf_get_u32(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    let b2: i64 = b[pos + 2];
+    let b3: i64 = b[pos + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn cinf_put_i64(var b: Array<u8>, pos: i64, v: i64) {
+    for k in 0..8 {
+        b[pos + k] = (v >> (k * 8)) & 255;
+    }
+}
+
+fn cinf_get_i64(var b: Array<u8>, pos: i64) -> i64 {
+    var v: i64 = 0;
+    for k in 0..8 {
+        let bk: i64 = b[pos + k];
+        v = v | (bk << (k * 8));
+    }
+    return v;
+}
+
+fn cinf_f32_to_u32(x: f32) -> i64 {
+    if x == 0.0 {
+        return 0;
+    }
+    let d: f64 = x * 1.0;
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let exp64: i64 = (bits >> 52) & 2047;
+    let mant64: i64 = bits & 4503599627370495;
+    if exp64 == 0 {
+        return sign << 31;
+    }
+    var exp32: i64 = exp64 - 1023 + 127;
+    if exp32 <= 0 {
+        return sign << 31;
+    }
+    if exp32 >= 255 {
+        return (sign << 31) | (255 << 23);
+    }
+    let mant32: i64 = (mant64 >> 29) & 8388607;
+    return (sign << 31) | (exp32 << 23) | mant32;
+}
+
+fn cinf_u32_to_f32(u: i64) -> f32 {
+    let sign: i64 = (u >> 31) & 1;
+    let exp32: i64 = (u >> 23) & 255;
+    let mant32: i64 = u & 8388607;
+    if exp32 == 0 {
+        return 0.0;
+    }
+    let exp64: i64 = exp32 - 127 + 1023;
+    let bits: i64 = (sign << 63) | (exp64 << 52) | (mant32 << 29);
+    let d: f64 = bits_f64(bits);
+    let out: f32 = d;
+    return out;
+}
+
+fn cinf_put_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        cinf_put_u32(b, p, cinf_f32_to_u32(a[i]));
+        p = p + 4;
+    }
+    return p;
+}
+
+fn cinf_get_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        a[i] = cinf_u32_to_f32(cinf_get_u32(b, p));
+        p = p + 4;
+    }
+    return p;
+}
+
+fn cinf_fnv1a_bytes(var b: Array<u8>, n: i64) -> i64 {
+    var h: i64 = 1469598103934665603;
+    for i in 0..n {
+        let bv: i64 = b[i];
+        h = (h ^ bv) * 1099511628211;
+    }
+    return h;
+}
+
+fn inf_save_cinf(var m: InfModel, var st: InfStreamState, save_state: i64, var mem: InfEpisodicMem, save_mem: i64, path: string) -> bool {
+    let c: InfConfig = m.cfg;
+    let nm: i64 = len(m.tok.ma);
+    let np: i64 = inf_param_count(c);
+    var total_bytes: i64 = 44 + nm * 8 + np * 4 + 8; // header(44) + merges + weights + checksum(8)
+    if save_state == 1 {
+        total_bytes = total_bytes + inf_state_bytes(c);
+    }
+    var n_active: i64 = 0;
+    if save_mem == 1 {
+        for s in 0..mem.cap {
+            if mem.used[s] == 1 {
+                n_active = n_active + 1;
+            }
+        }
+        // mem header (16 bytes: cap, n_active) + per slot: hash(8)+pos(8)+kl(4)+vl(4)+k_ids(max_k*4)+v_ids(max_v*4)+proj(d_mem*4)
+        total_bytes = total_bytes + 16 + n_active * (24 + mem.max_k * 4 + mem.max_v * 4 + mem.d_mem * 4);
+    }
+
+    var b: Array<u8> = zeros_u8(total_bytes);
+    // Magic "CINF"
+    b[0] = 67; b[1] = 73; b[2] = 78; b[3] = 70;
+    cinf_put_u32(b, 4, 1); // version 1
+    cinf_put_u32(b, 8, c.V);
+    cinf_put_u32(b, 12, c.L);
+    cinf_put_u32(b, 16, c.D);
+    cinf_put_u32(b, 20, c.H);
+    cinf_put_u32(b, 24, c.MLP);
+    cinf_put_u32(b, 28, c.W);
+    cinf_put_u32(b, 32, nm);
+    cinf_put_u32(b, 36, save_state);
+    cinf_put_u32(b, 40, save_mem);
+
+    var p: i64 = 44;
+    for i in 0..nm {
+        cinf_put_u32(b, p, m.tok.ma[i]);
+        cinf_put_u32(b, p + 4, m.tok.mb[i]);
+        p = p + 8;
+    }
+
+    p = cinf_put_arr(b, p, m.wte);
+    for l in 0..c.L {
+        p = cinf_put_arr(b, p, m.layers[l].rms_mix);
+        p = cinf_put_arr(b, p, m.layers[l].wq);
+        p = cinf_put_arr(b, p, m.layers[l].wk);
+        p = cinf_put_arr(b, p, m.layers[l].wv);
+        p = cinf_put_arr(b, p, m.layers[l].wo);
+        if m.layers[l].kind == 0 {
+            p = cinf_put_arr(b, p, m.layers[l].w_decay);
+            p = cinf_put_arr(b, p, m.layers[l].b_decay);
+            p = cinf_put_arr(b, p, m.layers[l].w_beta);
+            p = cinf_put_arr(b, p, m.layers[l].b_beta);
+        }
+        p = cinf_put_arr(b, p, m.layers[l].rms_ffn);
+        p = cinf_put_arr(b, p, m.layers[l].w1);
+        p = cinf_put_arr(b, p, m.layers[l].w3);
+        p = cinf_put_arr(b, p, m.layers[l].w2);
+    }
+    p = cinf_put_arr(b, p, m.rms_final);
+
+    if save_state == 1 {
+        cinf_put_i64(b, p, st.stream_pos);
+        p = p + 8;
+        for l in 0..c.L {
+            if st.layers[l].kind == 0 {
+                p = cinf_put_arr(b, p, st.layers[l].S);
+            } else {
+                cinf_put_i64(b, p, st.layers[l].kv_len);
+                p = p + 8;
+                p = cinf_put_arr(b, p, st.layers[l].kv_k);
+                p = cinf_put_arr(b, p, st.layers[l].kv_v);
+            }
+        }
+    }
+
+    if save_mem == 1 {
+        cinf_put_i64(b, p, mem.cap);
+        cinf_put_i64(b, p + 8, n_active);
+        p = p + 16;
+        for s in 0..mem.cap {
+            if mem.used[s] == 1 {
+                cinf_put_i64(b, p, mem.key_hash[s]); p = p + 8;
+                cinf_put_i64(b, p, mem.pos[s]); p = p + 8;
+                cinf_put_u32(b, p, mem.key_len[s]); p = p + 4;
+                cinf_put_u32(b, p, mem.val_len[s]); p = p + 4;
+                for j in 0..mem.max_k {
+                    cinf_put_u32(b, p, mem.key_ids[s * mem.max_k + j]);
+                    p = p + 4;
+                }
+                for j in 0..mem.max_v {
+                    cinf_put_u32(b, p, mem.val_ids[s * mem.max_v + j]);
+                    p = p + 4;
+                }
+                for j in 0..mem.d_mem {
+                    cinf_put_u32(b, p, cinf_f32_to_u32(mem.proj_key[s * mem.d_mem + j]));
+                    p = p + 4;
+                }
+            }
+        }
+    }
+
+    let csum: i64 = cinf_fnv1a_bytes(b, p);
+    cinf_put_i64(b, p, csum);
+    return write_bytes(path, b);
+}
+
+struct InfLoaded {
+    ok: bool;
+    err: string;
+    mdl: InfModel;
+    has_state: i64;
+    state: InfStreamState;
+    has_mem: i64;
+    mem: InfEpisodicMem;
+}
+
+fn inf_load_cinf(path: string) -> InfLoaded {
+    var b: Array<u8> = read_bytes(path);
+    let empty_cfg: InfConfig = InfConfig { V: 1, L: 0, D: 1, H: 1, MLP: 1, W: 1 };
+    let empty_tok: InfTok = InfTok { ma: [], mb: [] };
+    let empty_m: InfModel = InfModel {
+        cfg: empty_cfg,
+        tok: empty_tok,
+        wte: zeros_f32(1),
+        layers: [],
+        rms_final: zeros_f32(1),
+        rope_inv_freq: zeros_f32(1)
+    };
+    let empty_st: InfStreamState = InfStreamState { stream_pos: 0, layers: [] };
+    let empty_mem: InfEpisodicMem = ep_alloc(1);
+
+    if len(b) < 52 || b[0] != 67 || b[1] != 73 || b[2] != 78 || b[3] != 70 {
+        return InfLoaded { ok: false, err: "invalid CINF magic/header", mdl: empty_m, has_state: 0, state: empty_st, has_mem: 0, mem: empty_mem };
+    }
+    let payload_len: i64 = len(b) - 8;
+    let stored_csum: i64 = cinf_get_i64(b, payload_len);
+    let calc_csum: i64 = cinf_fnv1a_bytes(b, payload_len);
+    if stored_csum != calc_csum {
+        return InfLoaded { ok: false, err: "CINF checksum mismatch (corrupted checkpoint)", mdl: empty_m, has_state: 0, state: empty_st, has_mem: 0, mem: empty_mem };
+    }
+
+    let c: InfConfig = InfConfig {
+        V: cinf_get_u32(b, 8),
+        L: cinf_get_u32(b, 12),
+        D: cinf_get_u32(b, 16),
+        H: cinf_get_u32(b, 20),
+        MLP: cinf_get_u32(b, 24),
+        W: cinf_get_u32(b, 28)
+    };
+    let nm: i64 = cinf_get_u32(b, 32);
+    let has_state: i64 = cinf_get_u32(b, 36);
+    let has_mem: i64 = cinf_get_u32(b, 40);
+
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 44;
+    for i in 0..nm {
+        ma[i] = cinf_get_u32(b, p);
+        mb[i] = cinf_get_u32(b, p + 4);
+        p = p + 8;
+    }
+
+    var wte: Array<f32> = zeros_f32(c.V * c.D);
+    p = cinf_get_arr(b, p, wte);
+    var ls: Array<InfLayer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var lw: InfLayer = inf_alloc_layer(knd, c.D, c.H, c.MLP, 0);
+        p = cinf_get_arr(b, p, lw.rms_mix);
+        p = cinf_get_arr(b, p, lw.wq);
+        p = cinf_get_arr(b, p, lw.wk);
+        p = cinf_get_arr(b, p, lw.wv);
+        p = cinf_get_arr(b, p, lw.wo);
+        if knd == 0 {
+            p = cinf_get_arr(b, p, lw.w_decay);
+            p = cinf_get_arr(b, p, lw.b_decay);
+            p = cinf_get_arr(b, p, lw.w_beta);
+            p = cinf_get_arr(b, p, lw.b_beta);
+        }
+        p = cinf_get_arr(b, p, lw.rms_ffn);
+        p = cinf_get_arr(b, p, lw.w1);
+        p = cinf_get_arr(b, p, lw.w3);
+        p = cinf_get_arr(b, p, lw.w2);
+        push(ls, lw);
+    }
+    var rf: Array<f32> = zeros_f32(c.D);
+    p = cinf_get_arr(b, p, rf);
+
+    let HD: i64 = c.D / c.H;
+    var mdl: InfModel = InfModel {
+        cfg: c,
+        tok: InfTok { ma: ma, mb: mb },
+        wte: wte,
+        layers: ls,
+        rms_final: rf,
+        rope_inv_freq: inf_build_rope_inv_freq(HD)
+    };
+
+    var st: InfStreamState = inf_alloc_state(c);
+    if has_state == 1 {
+        st.stream_pos = cinf_get_i64(b, p);
+        p = p + 8;
+        for l in 0..c.L {
+            if st.layers[l].kind == 0 {
+                p = cinf_get_arr(b, p, st.layers[l].S);
+            } else {
+                st.layers[l].kv_len = cinf_get_i64(b, p);
+                p = p + 8;
+                p = cinf_get_arr(b, p, st.layers[l].kv_k);
+                p = cinf_get_arr(b, p, st.layers[l].kv_v);
+            }
+        }
+    }
+
+    var mem: InfEpisodicMem = ep_alloc(1024);
+    if has_mem == 1 {
+        let mcap: i64 = cinf_get_i64(b, p);
+        let n_act: i64 = cinf_get_i64(b, p + 8);
+        p = p + 16;
+        mem = ep_alloc(mcap);
+        for s in 0..n_act {
+            mem.used[s] = 1;
+            mem.key_hash[s] = cinf_get_i64(b, p); p = p + 8;
+            mem.pos[s] = cinf_get_i64(b, p); p = p + 8;
+            mem.key_len[s] = cinf_get_u32(b, p); p = p + 4;
+            mem.val_len[s] = cinf_get_u32(b, p); p = p + 4;
+            for j in 0..mem.max_k {
+                mem.key_ids[s * mem.max_k + j] = cinf_get_u32(b, p);
+                p = p + 4;
+            }
+            for j in 0..mem.max_v {
+                mem.val_ids[s * mem.max_v + j] = cinf_get_u32(b, p);
+                p = p + 4;
+            }
+            for j in 0..mem.d_mem {
+                mem.proj_key[s * mem.d_mem + j] = cinf_u32_to_f32(cinf_get_u32(b, p));
+                p = p + 4;
+            }
+        }
+        mem.count = n_act;
+        mem.write_cursor = n_act;
+    }
+
+    return InfLoaded { ok: true, err: "", mdl: mdl, has_state: has_state, state: st, has_mem: has_mem, mem: mem };
+}
