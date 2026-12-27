@@ -93,7 +93,7 @@ Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 
 ```text
 compiler/   cordon.cor — the compiler (incl. train / distil / gate / lifecycle), in Cordon
-runtime/    tensor.cor · tensor32.cor · lm.cor · lm32.cor · packed.cor · packedvq.cor · media.cor
+runtime/    tensor.cor · tensor32.cor · lm.cor · lm32.cor · packed.cor · packedvq.cor · media.cor · c1000.cor
 core/       Constitution institutions (GAIA, AKI, Governor, Nodus, MAR, Ledger, …)
 tools/      govern.cor and the rest of the first-party toolchain, in Cordon
 bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh

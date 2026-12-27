@@ -4,6 +4,14 @@
 separates what is implemented, verified, proposed and imagined — the
 charter's truth-over-claims rule, applied to ourselves.*
 
+## Native `.c1000` ultra-dense format (2026-12-27)
+
+C1K1 is a first-party Cordon format, written 100% in Cordon
+(`.cor`): range-coded low-rank tied factors, native `(x @ A) @ B`
+inference, dense materialization as the equivalence oracle,
+measured VmHWM, n-gram controls, and an unseen reasoning harness.
+See `docs/C1000.md`.
+
 ## Implemented and verified — self-hosting (2026-12-26)
 
 - **The Cordon compiler is written in Cordon** — `compiler/cordon.cor`

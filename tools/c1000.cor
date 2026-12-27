@@ -1,0 +1,797 @@
+// c1000.cor — CLI for the native .c1000 format.
+//   c1000 train --data corpus.txt --out m.c1000 [--eval heldout.txt]
+//               [--steps N] [--V n] [--L n] [--D n] [--H n] [--MLP n] [--S n]
+//               [--remb n] [--rpos n] [--rattn n] [--rmlp n] [--radapt n]
+//               [--nlev 3|5] [--tok ckpt.cmodel] [--batch n] [--lr x] [--seed n]
+//   c1000 eval --ckpt m.c1000 --data heldout.txt [--windows 8] [--dense 1]
+//   c1000 infer --ckpt m.c1000 --prompt text [--gen n] [--temp t]
+//   c1000 ram --ckpt m.c1000 --data heldout.txt --mode native|dense
+//   c1000 equiv --ckpt m.c1000 --data heldout.txt
+//   c1000 ngram --train corpus.txt --eval heldout.txt [--windows 8]
+//   c1000 reason --ckpt m.c1000|.cmodel [--train corpus.txt]
+//   c1000 prove
+//
+// Fresh-process decoding: every command loads the artifact from disk
+// in this process; nothing is inherited from a trainer.
+
+fn c1k_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn c1k_flag_i(a: Array<string>, name: string, fallback: i64) -> i64 {
+    let v: string = c1k_flag(a, name);
+    if v == "" {
+        return fallback;
+    }
+    return to_i64(v);
+}
+
+fn c1k_flag_f(a: Array<string>, name: string, fallback: f64) -> f64 {
+    let v: string = c1k_flag(a, name);
+    if v == "" {
+        return fallback;
+    }
+    return to_f64(v);
+}
+
+fn c1k_has_flag(a: Array<string>, name: string) -> bool {
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn c1k_cmd_train(a: Array<string>) {
+    var data: string = c1k_flag(a, "--data");
+    if data == "" {
+        data = "datasets/prepared/english-books.txt";
+    }
+    var outp: string = c1k_flag(a, "--out");
+    if outp == "" {
+        c1k_fail("train: --out is required");
+    }
+    var evalp: string = c1k_flag(a, "--eval");
+    if evalp == "" {
+        evalp = "datasets/eval/heldout.txt";
+    }
+    var V: i64 = c1k_flag_i(a, "--V", 256);
+    let tokp: string = c1k_flag(a, "--tok");
+    if tokp != "" {
+        let tok: C1kTok = c1k_tok_from_cmodel(tokp);
+        V = 256 + len(tok.ma);
+    }
+    var tc: C1kTrainCfg = C1kTrainCfg {
+        arch: C1kCfg {
+            V: V,
+            L: c1k_flag_i(a, "--L", 2),
+            D: c1k_flag_i(a, "--D", 32),
+            H: c1k_flag_i(a, "--H", 4),
+            MLP: c1k_flag_i(a, "--MLP", 64),
+            S: c1k_flag_i(a, "--S", 32)
+        },
+        out_path: outp,
+        tok_cmodel: tokp,
+        train_path: data,
+        eval_path: evalp,
+        n_levels: c1k_flag_i(a, "--nlev", 5),
+        bout_levels: c1k_flag_i(a, "--blev", 15),
+        r_emb: c1k_flag_i(a, "--remb", 8),
+        r_pos: c1k_flag_i(a, "--rpos", 2),
+        r_attn: c1k_flag_i(a, "--rattn", 4),
+        r_mlp: c1k_flag_i(a, "--rmlp", 4),
+        r_adapt: c1k_flag_i(a, "--radapt", 0),
+        sin_pos: true,
+        steps: c1k_flag_i(a, "--steps", 40),
+        batch: c1k_flag_i(a, "--batch", 2),
+        lr: c1k_flag_f(a, "--lr", 0.003),
+        wd: 0.0001,
+        seed: c1k_flag_i(a, "--seed", 42),
+        qat_frac: c1k_flag_f(a, "--qat-frac", 0.45)
+    };
+    if c1k_flag(a, "--sin-pos") == "0" {
+        tc.sin_pos = false;
+    }
+    c1k_train(tc);
+}
+
+fn c1k_cmd_eval(a: Array<string>) {
+    let ckpt: string = c1k_flag(a, "--ckpt");
+    var data: string = c1k_flag(a, "--data");
+    if data == "" {
+        data = "datasets/eval/heldout.txt";
+    }
+    if ckpt == "" {
+        c1k_fail("eval: --ckpt is required");
+    }
+    let art: C1kArt = c1k_load(ckpt);
+    let ids: Array<i64> = c1k_tok_encode(art.tok, read_file(data));
+    var nw: i64 = c1k_flag_i(a, "--windows", 8);
+    let dense: bool = c1k_flag(a, "--dense") == "1";
+    let loss: f64 = c1k_eval_windows(art, ids, nw, dense);
+    let bytes: i64 = len(read_file(ckpt));
+    let lp: i64 = c1k_logical_params(art.cfg);
+    print("FILE " + ckpt);
+    print("ARCH V=" + str_i64(art.cfg.V) + " L=" + str_i64(art.cfg.L) + " D=" + str_i64(art.cfg.D) + " H=" + str_i64(art.cfg.H) + " MLP=" + str_i64(art.cfg.MLP) + " S=" + str_i64(art.cfg.S));
+    print("LOGICAL_PARAMS " + str_i64(lp));
+    print("STAT_BYTES " + str_i64(bytes));
+    print("TOTAL_PPB " + str_f64((lp * 1.0) / (bytes * 1.0)));
+    print("EVAL_TOKENS " + str_i64(len(ids)));
+    print("EVAL" + str_i64(nw) + " " + str_f64(loss));
+    var mode: string = "native";
+    if dense {
+        mode = "dense";
+    }
+    print("MODE " + mode);
+    print("PEAK_RSS_KB " + str_i64(c1k_peak_rss_kb()));
+}
+
+fn c1k_cmd_infer(a: Array<string>) {
+    let ckpt: string = c1k_flag(a, "--ckpt");
+    if ckpt == "" {
+        c1k_fail("infer: --ckpt is required");
+    }
+    var prompt: string = c1k_flag(a, "--prompt");
+    if prompt == "" {
+        prompt = "The ";
+    }
+    let n: i64 = c1k_flag_i(a, "--gen", 40);
+    let temp: f64 = c1k_flag_f(a, "--temp", 0.0);
+    let art: C1kArt = c1k_load(ckpt);
+    let text: string = c1k_generate(art, prompt, n, temp, 30, 42);
+    print("GENERATED " + text);
+    print("PEAK_RSS_KB " + str_i64(c1k_peak_rss_kb()));
+}
+
+fn c1k_cmd_ram(a: Array<string>) {
+    let ckpt: string = c1k_flag(a, "--ckpt");
+    var data: string = c1k_flag(a, "--data");
+    if data == "" {
+        data = "datasets/eval/heldout.txt";
+    }
+    var mode: string = c1k_flag(a, "--mode");
+    if mode == "" {
+        mode = "native";
+    }
+    let art: C1kArt = c1k_load(ckpt);
+    let ids: Array<i64> = c1k_tok_encode(art.tok, read_file(data));
+    let dense: bool = mode == "dense";
+    let loss: f64 = c1k_eval_windows(art, ids, 8, dense);
+    print("RAM_MODE " + mode);
+    print("EVAL8 " + str_f64(loss));
+    print("PEAK_RSS_KB " + str_i64(c1k_peak_rss_kb()));
+    print("STAT_BYTES " + str_i64(len(read_file(ckpt))));
+    print("LOGICAL_PARAMS " + str_i64(c1k_logical_params(art.cfg)));
+}
+
+fn c1k_cmd_equiv(a: Array<string>) {
+    let ckpt: string = c1k_flag(a, "--ckpt");
+    var data: string = c1k_flag(a, "--data");
+    if data == "" {
+        data = "tests/corpus.txt";
+    }
+    let art: C1kArt = c1k_load(ckpt);
+    let ids: Array<i64> = c1k_tok_encode(art.tok, read_file(data));
+    var span: i64 = len(ids) - art.cfg.S - 1;
+    if span < 1 {
+        c1k_fail("eval corpus shorter than one window");
+    }
+    var st: i64 = 0;
+    let win: Array<i64> = c1k_window_at(ids, st, art.cfg.S);
+    var lg_n: Array<f64> = [];
+    var lg_d: Array<f64> = [];
+    let ln: f64 = c1k_forward_native(art, win, lg_n, true);
+    let dense: C1kDense = c1k_materialize(art);
+    let ld: f64 = c1k_forward_dense(dense, win, lg_d, true);
+    var mx: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(lg_n) {
+        var d: f64 = lg_n[i] - lg_d[i];
+        if d < 0.0 {
+            d = 0.0 - d;
+        }
+        if d > mx {
+            mx = d;
+        }
+        i = i + 1;
+    }
+    let loss_n: f64 = c1k_eval_windows(art, ids, 8, false);
+    let loss_d: f64 = c1k_eval_windows(art, ids, 8, true);
+    var ldiff: f64 = loss_n - loss_d;
+    if ldiff < 0.0 {
+        ldiff = 0.0 - ldiff;
+    }
+    print("NATIVE_LOSS " + str_f64(ln));
+    print("DENSE_LOSS " + str_f64(ld));
+    print("MAX_LOGIT_DIFF " + str_f64(mx));
+    print("EVAL8_NATIVE " + str_f64(loss_n));
+    print("EVAL8_DENSE " + str_f64(loss_d));
+    print("EVAL8_ABS_DIFF " + str_f64(ldiff));
+    if mx > 0.0001 {
+        print("EQUIV FAIL logit");
+        exit(1);
+    }
+    if ldiff > 0.000000001 && ln != ld {
+        // losses from independent windows; require tight match
+        if ldiff > 0.000001 {
+            print("EQUIV FAIL loss");
+            exit(1);
+        }
+    }
+    if loss_n == loss_d {
+        print("LOSS_MATCH exact");
+    } else {
+        print("LOSS_MATCH tight");
+    }
+    print("EQUIV OK");
+}
+
+// ---------------- n-gram control ----------------
+
+fn c1k_bytes_of(text: string) -> Array<i64> {
+    var ids: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(text) {
+        push(ids, ord_at(text, i));
+        i = i + 1;
+    }
+    return ids;
+}
+
+fn c1k_ngram_eval_windows(ids: Array<i64>, S: i64, nw: i64, kind: i64, uni: Array<f64>, bi: Array<f64>, tri: Array<f64>, four: Array<f64>, bi_ctx: Array<f64>, tri_ctx: Array<f64>, four_ctx: Array<f64>) -> f64 {
+    var span: i64 = len(ids) - S - 1;
+    if span < 1 {
+        span = 1;
+    }
+    var tot: f64 = 0.0;
+    var w: i64 = 0;
+    while w < nw {
+        var st: i64 = (w * 113) % span;
+        st = st - (st % 9);
+        var ws: f64 = 0.0;
+        var t: i64 = 0;
+        while t < S {
+            let tgt: i64 = ids[st + t + 1];
+            var p: f64 = 1.0 / 256.0;
+            if kind == 0 {
+                p = 1.0 / 256.0;
+            } else {
+                if kind == 1 {
+                    p = uni[tgt];
+                } else {
+                    // interpolated 4-gram: 0.4 four + 0.3 tri + 0.2 bi + 0.1 uni
+                    var p1: f64 = uni[tgt];
+                    var p2: f64 = p1;
+                    var p3: f64 = p1;
+                    var p4: f64 = p1;
+                    if st + t >= 1 {
+                        let a: i64 = ids[st + t];
+                        let c2: f64 = bi_ctx[a];
+                        if c2 > 0.0 {
+                            p2 = bi[a * 256 + tgt] / c2;
+                        }
+                    }
+                    if st + t >= 2 {
+                        let a: i64 = ids[st + t - 1];
+                        let b: i64 = ids[st + t];
+                        let key: i64 = a * 256 + b;
+                        let c3: f64 = tri_ctx[key];
+                        if c3 > 0.0 {
+                            p3 = tri[key * 256 + tgt] / c3;
+                        }
+                    }
+                    if st + t >= 3 {
+                        let a: i64 = ids[st + t - 2];
+                        let b: i64 = ids[st + t - 1];
+                        let c: i64 = ids[st + t];
+                        let key: i64 = (a * 256 + b) * 256 + c;
+                        // 4-gram table is hashed into 1<<20 buckets to stay bounded
+                        let slot: i64 = key % 65536;
+                        let c4: f64 = four_ctx[slot];
+                        if c4 > 0.0 {
+                            p4 = four[slot * 256 + tgt] / c4;
+                        }
+                    }
+                    p = 0.1 * p1 + 0.2 * p2 + 0.3 * p3 + 0.4 * p4;
+                    if kind == 2 {
+                        p = 0.3 * p1 + 0.7 * p2;
+                    }
+                    if kind == 3 {
+                        p = 0.2 * p1 + 0.3 * p2 + 0.5 * p3;
+                    }
+                }
+            }
+            ws = ws + (0.0 - ln(p + 0.000000001));
+            t = t + 1;
+        }
+        tot = tot + ws / (S * 1.0);
+        w = w + 1;
+    }
+    return tot / (nw * 1.0);
+}
+
+fn c1k_cmd_ngram(a: Array<string>) {
+    var train_path: string = c1k_flag(a, "--train");
+    if train_path == "" {
+        train_path = "datasets/prepared/english-books.txt";
+    }
+    var eval_path: string = c1k_flag(a, "--eval");
+    if eval_path == "" {
+        eval_path = "datasets/eval/heldout.txt";
+    }
+    let nw: i64 = c1k_flag_i(a, "--windows", 8);
+    let tr: Array<i64> = c1k_bytes_of(read_file(train_path));
+    let ev: Array<i64> = c1k_bytes_of(read_file(eval_path));
+    var uni_c: Array<f64> = [];
+    var i: i64 = 0;
+    while i < 256 {
+        push(uni_c, 1.0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(tr) {
+        uni_c[tr[i]] = uni_c[tr[i]] + 1.0;
+        i = i + 1;
+    }
+    var uni_tot: f64 = 0.0;
+    i = 0;
+    while i < 256 {
+        uni_tot = uni_tot + uni_c[i];
+        i = i + 1;
+    }
+    var uni: Array<f64> = [];
+    i = 0;
+    while i < 256 {
+        push(uni, uni_c[i] / uni_tot);
+        i = i + 1;
+    }
+    // add-1 bigram
+    var bi: Array<f64> = c1k_zeros_f(256 * 256);
+    var bi_ctx: Array<f64> = c1k_zeros_f(256);
+    i = 0;
+    while i < 256 * 256 {
+        bi[i] = 1.0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 256 {
+        bi_ctx[i] = 256.0;
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(tr) {
+        let a0: i64 = tr[i - 1];
+        let b0: i64 = tr[i];
+        bi[a0 * 256 + b0] = bi[a0 * 256 + b0] + 1.0;
+        bi_ctx[a0] = bi_ctx[a0] + 1.0;
+        i = i + 1;
+    }
+    // add-1 trigram over 256^2 contexts
+    var tri: Array<f64> = c1k_zeros_f(256 * 256 * 256);
+    var tri_ctx: Array<f64> = c1k_zeros_f(256 * 256);
+    i = 0;
+    while i < 256 * 256 * 256 {
+        tri[i] = 1.0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 256 * 256 {
+        tri_ctx[i] = 256.0;
+        i = i + 1;
+    }
+    i = 2;
+    while i < len(tr) {
+        let key: i64 = tr[i - 2] * 256 + tr[i - 1];
+        tri[key * 256 + tr[i]] = tri[key * 256 + tr[i]] + 1.0;
+        tri_ctx[key] = tri_ctx[key] + 1.0;
+        i = i + 1;
+    }
+    // hashed 4-gram, add-1, 2^16 buckets (bounded RAM)
+    let NB: i64 = 65536;
+    var four: Array<f64> = c1k_zeros_f(NB * 256);
+    var four_ctx: Array<f64> = c1k_zeros_f(NB);
+    i = 0;
+    while i < NB {
+        four_ctx[i] = 256.0;
+        var j: i64 = 0;
+        while j < 256 {
+            four[i * 256 + j] = 1.0;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 3;
+    while i < len(tr) {
+        let key: i64 = ((tr[i - 3] * 256 + tr[i - 2]) * 256 + tr[i - 1]) % NB;
+        four[key * 256 + tr[i]] = four[key * 256 + tr[i]] + 1.0;
+        four_ctx[key] = four_ctx[key] + 1.0;
+        i = i + 1;
+    }
+    let S: i64 = 64;
+    print("BYTE_RANDOM " + str_f64(ln(256.0)));
+    print("BYTE_UNIGRAM_8W " + str_f64(c1k_ngram_eval_windows(ev, S, nw, 1, uni, bi, tri, four, bi_ctx, tri_ctx, four_ctx)));
+    print("BYTE_BIGRAM_8W " + str_f64(c1k_ngram_eval_windows(ev, S, nw, 2, uni, bi, tri, four, bi_ctx, tri_ctx, four_ctx)));
+    print("BYTE_TRIGRAM_8W " + str_f64(c1k_ngram_eval_windows(ev, S, nw, 3, uni, bi, tri, four, bi_ctx, tri_ctx, four_ctx)));
+    print("BYTE_FOURGRAM_8W " + str_f64(c1k_ngram_eval_windows(ev, S, nw, 4, uni, bi, tri, four, bi_ctx, tri_ctx, four_ctx)));
+    print("NGRAM FIT train=" + train_path + " scored=" + eval_path + " windows=" + str_i64(nw) + " protocol=evalproto-1-bytes");
+}
+
+// ---------------- unseen reasoning ----------------
+
+fn c1k_contains(hay: string, needle: string) -> bool {
+    if len(needle) == 0 {
+        return true;
+    }
+    var i: i64 = 0;
+    while i + len(needle) <= len(hay) {
+        if substring(hay, i, len(needle)) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn c1k_lower(s: string) -> string {
+    var o: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 {
+            c = c + 32;
+        }
+        o = o + chr(c);
+        i = i + 1;
+    }
+    return o;
+}
+
+fn c1k_reason_prompts() -> Array<string> {
+    var p: Array<string> = [];
+    push(p, "Copy exactly: QX7M-19. Echo:");
+    push(p, "Copy exactly: nvr-kappa-42. Echo:");
+    push(p, "Pattern: 3 6 9 12 next:");
+    push(p, "Pattern: 5 10 15 20 next:");
+    push(p, "Sequence: 2 3 5 8 next:");
+    push(p, "Add integers: 17 plus 26 equals");
+    push(p, "Add integers: 41 plus 18 equals");
+    push(p, "The zorblax daxed the kelp. The zorblax daxed the");
+    return p;
+}
+
+fn c1k_reason_expect() -> Array<string> {
+    var p: Array<string> = [];
+    push(p, "QX7M-19");
+    push(p, "nvr-kappa-42");
+    push(p, "15");
+    push(p, "25");
+    push(p, "13");
+    push(p, "43");
+    push(p, "59");
+    push(p, "kelp");
+    return p;
+}
+
+fn c1k_reason_kind() -> Array<string> {
+    var p: Array<string> = [];
+    push(p, "copy");
+    push(p, "copy");
+    push(p, "pattern");
+    push(p, "pattern");
+    push(p, "sequence");
+    push(p, "arithmetic");
+    push(p, "arithmetic");
+    push(p, "syntax");
+    return p;
+}
+
+fn c1k_reason_isolation() -> bool {
+    let prompts: Array<string> = c1k_reason_prompts();
+    var paths: Array<string> = ["datasets/prepared/english-books.txt", "datasets/eval/heldout.txt"];
+    var pi: i64 = 0;
+    while pi < len(paths) {
+        if file_exists(paths[pi]) {
+            let body: string = read_file(paths[pi]);
+            var i: i64 = 0;
+            while i < len(prompts) {
+                if c1k_contains(body, prompts[i]) {
+                    eprint("REASON ISOLATION FAIL: prompt overlaps " + paths[pi] + ": " + prompts[i]);
+                    return false;
+                }
+                i = i + 1;
+            }
+        }
+        pi = pi + 1;
+    }
+    return true;
+}
+
+fn c1k_logprob_c1000(art: C1kArt, prompt: string, expect: string) -> f64 {
+    var ids: Array<i64> = c1k_tok_encode(art.tok, prompt);
+    let tgt: Array<i64> = c1k_tok_encode(art.tok, expect);
+    var lp: f64 = 0.0;
+    var n: i64 = 0;
+    var k: i64 = 0;
+    while k < len(tgt) {
+        var win: Array<i64> = c1k_zeros_i(art.cfg.S + 1);
+        var start: i64 = len(ids) - art.cfg.S;
+        if start < 0 {
+            start = 0;
+        }
+        let cnt: i64 = len(ids) - start;
+        var i: i64 = 0;
+        while i < cnt {
+            win[art.cfg.S - cnt + i] = ids[start + i];
+            i = i + 1;
+        }
+        win[art.cfg.S] = tgt[k];
+        var lg: Array<f64> = [];
+        c1k_forward_native(art, win, lg, true);
+        let last0: i64 = (art.cfg.S - 1) * art.cfg.V;
+        var mx: f64 = 0.0 - 1.0e30;
+        var j: i64 = 0;
+        while j < art.cfg.V {
+            if lg[last0 + j] > mx {
+                mx = lg[last0 + j];
+            }
+            j = j + 1;
+        }
+        var sm: f64 = 0.0;
+        j = 0;
+        while j < art.cfg.V {
+            sm = sm + c1k_exp(lg[last0 + j] - mx);
+            j = j + 1;
+        }
+        var pr: f64 = 0.0;
+        if tgt[k] >= 0 && tgt[k] < art.cfg.V {
+            pr = c1k_exp(lg[last0 + tgt[k]] - mx) / sm;
+        }
+        lp = lp + ln(pr + 0.000000001);
+        n = n + 1;
+        push(ids, tgt[k]);
+        k = k + 1;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    return lp / (n * 1.0);
+}
+
+fn lm_load_dummy() -> LMLoad {
+    var names: Array<string> = [];
+    var params: Array<i64> = [];
+    var ma: Array<i64> = [];
+    var mb: Array<i64> = [];
+    var tok: Tok = Tok { ma: ma, mb: mb };
+    var lm: LM = LM { vocab: 1, layers: 1, width: 1, heads: 1, seq: 1, tied: 1, experts: 0, topk: 1, rope: 0, params: params, names: names, tok: tok };
+    var m: Array<Array<f64>> = [];
+    var v: Array<Array<f64>> = [];
+    return LMLoad { lm: lm, step: 0, m: m, v: v };
+}
+
+fn c1k_lm_row(lm: LM, window: Array<i64>) -> Array<f64> {
+    let mark: i64 = tape_mark();
+    let logits: i64 = lm_forward(lm, window);
+    let row: Array<f64> = lm_row(logits, len(window) - 1);
+    tape_rewind(mark);
+    return row;
+}
+
+fn c1k_logprob_cmodel_lm(lm: LM, prompt: string, expect: string) -> f64 {
+    var ids: Array<i64> = tok_encode_fast(lm.tok, prompt);
+    let tgt: Array<i64> = tok_encode_fast(lm.tok, expect);
+    var lp: f64 = 0.0;
+    var n: i64 = 0;
+    var k: i64 = 0;
+    while k < len(tgt) {
+        var window: Array<i64> = [];
+        var start: i64 = len(ids) - lm.seq;
+        if start < 0 {
+            start = 0;
+        }
+        var i: i64 = start;
+        while i < len(ids) {
+            push(window, ids[i]);
+            i = i + 1;
+        }
+        while len(window) < lm.seq {
+            var padded: Array<i64> = [0];
+            var p: i64 = 0;
+            while p < len(window) {
+                push(padded, window[p]);
+                p = p + 1;
+            }
+            window = padded;
+        }
+        let row: Array<f64> = c1k_lm_row(lm, window);
+        var mx: f64 = row[0];
+        var j: i64 = 1;
+        while j < len(row) {
+            if row[j] > mx {
+                mx = row[j];
+            }
+            j = j + 1;
+        }
+        var sm: f64 = 0.0;
+        j = 0;
+        while j < len(row) {
+            sm = sm + c1k_exp(row[j] - mx);
+            j = j + 1;
+        }
+        var pr: f64 = 0.0;
+        if tgt[k] >= 0 && tgt[k] < len(row) {
+            pr = c1k_exp(row[tgt[k]] - mx) / sm;
+        }
+        lp = lp + ln(pr + 0.000000001);
+        n = n + 1;
+        push(ids, tgt[k]);
+        k = k + 1;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    return lp / (n * 1.0);
+}
+
+fn c1k_cmd_reason(a: Array<string>) {
+    if !c1k_reason_isolation() {
+        exit(1);
+    }
+    print("REASON ISOLATION OK (no overlap with english-books.txt or heldout.txt)");
+    let ckpt: string = c1k_flag(a, "--ckpt");
+    if ckpt == "" {
+        c1k_fail("reason: --ckpt is required");
+    }
+    let prompts: Array<string> = c1k_reason_prompts();
+    let expect: Array<string> = c1k_reason_expect();
+    let kinds: Array<string> = c1k_reason_kind();
+    var pass: i64 = 0;
+    let is_c1000: bool = len(ckpt) >= 6 && substring(ckpt, len(ckpt) - 6, 6) == ".c1000";
+    var art: C1kArt = c1k_load_dummy();
+    var loaded: LMLoad = lm_load_dummy();
+    if is_c1000 {
+        art = c1k_load(ckpt);
+    } else {
+        loaded = lm_load_any(ckpt);
+    }
+    var i: i64 = 0;
+    while i < len(prompts) {
+        var gen: string = "";
+        var lp: f64 = 0.0;
+        if is_c1000 {
+            gen = c1k_generate(art, prompts[i], 16, 0.0, 1, 42);
+            lp = c1k_logprob_c1000(art, prompts[i], expect[i]);
+        } else {
+            var ids: Array<i64> = tok_encode_fast(loaded.lm.tok, prompts[i]);
+            var g: i64 = 0;
+            var out_ids: Array<i64> = [];
+            while g < 16 {
+                var window: Array<i64> = [];
+                var start: i64 = len(ids) - loaded.lm.seq;
+                if start < 0 {
+                    start = 0;
+                }
+                var p: i64 = start;
+                while p < len(ids) {
+                    push(window, ids[p]);
+                    p = p + 1;
+                }
+                while len(window) < loaded.lm.seq {
+                    var padded: Array<i64> = [0];
+                    var q: i64 = 0;
+                    while q < len(window) {
+                        push(padded, window[q]);
+                        q = q + 1;
+                    }
+                    window = padded;
+                }
+                let row: Array<f64> = c1k_lm_row(loaded.lm, window);
+                var best: i64 = 0;
+                var j: i64 = 1;
+                while j < len(row) {
+                    if row[j] > row[best] {
+                        best = j;
+                    }
+                    j = j + 1;
+                }
+                push(ids, best);
+                push(out_ids, best);
+                g = g + 1;
+            }
+            gen = prompts[i] + tok_decode(loaded.lm.tok, out_ids);
+            lp = c1k_logprob_cmodel_lm(loaded.lm, prompts[i], expect[i]);
+        }
+        let cont: string = substring(gen, len(prompts[i]), len(gen) - len(prompts[i]));
+        let ok: bool = c1k_contains(c1k_lower(cont), c1k_lower(expect[i]));
+        var verdict: string = "FAIL";
+        if ok {
+            verdict = "PASS";
+            pass = pass + 1;
+        }
+        print("REASON " + kinds[i] + " " + verdict + " logprob=" + str_f64(lp) + " expect=" + expect[i] + " cont=" + cont);
+        i = i + 1;
+    }
+    print("REASON TOTAL " + str_i64(pass) + "/" + str_i64(len(prompts)));
+}
+
+fn c1k_cmd_prove() {
+    var checks: i64 = 0;
+    // fp16
+    if c1k_f16_to_f32(c1k_f32_to_f16(1.0)) != 1.0 {
+        c1k_fail("fp16 1.0 roundtrip");
+    }
+    checks = checks + 1;
+    print("ok - fp16 roundtrip of 1.0");
+    // range coder
+    var syms: Array<i64> = [0, 1, 2, 2, 1, 0, 4, 3, 2, 1];
+    let enc: Array<i64> = c1k_rc_encode(syms, 5);
+    let dec: Array<i64> = c1k_rc_decode(enc, len(syms), 5);
+    var i: i64 = 0;
+    while i < len(syms) {
+        if dec[i] != syms[i] {
+            c1k_fail("range coder roundtrip");
+        }
+        i = i + 1;
+    }
+    checks = checks + 1;
+    print("ok - range coder roundtrip");
+    if !c1k_reason_isolation() {
+        c1k_fail("reason isolation");
+    }
+    checks = checks + 1;
+    print("ok - unseen reasoning prompts do not overlap english-books or heldout");
+    print("C1000 PROVE CHECKS " + str_i64(checks));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: c1000 <train|eval|infer|ram|equiv|ngram|reason|prove> ...");
+        exit(2);
+    }
+    let cmd: string = a[0];
+    if cmd == "train" {
+        c1k_cmd_train(a);
+        return;
+    }
+    if cmd == "eval" {
+        c1k_cmd_eval(a);
+        return;
+    }
+    if cmd == "infer" {
+        c1k_cmd_infer(a);
+        return;
+    }
+    if cmd == "ram" {
+        c1k_cmd_ram(a);
+        return;
+    }
+    if cmd == "equiv" {
+        c1k_cmd_equiv(a);
+        return;
+    }
+    if cmd == "ngram" {
+        c1k_cmd_ngram(a);
+        return;
+    }
+    if cmd == "reason" {
+        c1k_cmd_reason(a);
+        return;
+    }
+    if cmd == "prove" {
+        c1k_cmd_prove();
+        return;
+    }
+    eprint("unknown c1000 command: " + cmd);
+    exit(2);
+}
