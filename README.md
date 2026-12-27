@@ -33,7 +33,7 @@ sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verifie
 ./build/cordon run examples/numeric_kernel.cor
 ./build/cordon run runtime/tensor.cor examples/tensor_kernel.cor
 ./build/cordon run runtime/tensor.cor tests/tensor_proofs.cor
-sh tests/run_tests.sh     # the full conformance suite
+sh tests/run_tests.sh     # the full conformance suite (122 tests)
 ```
 
 Requires only a C++20 compiler (g++ or clang++).
@@ -63,8 +63,9 @@ Requires only a C++20 compiler (g++ or clang++).
   promotion blocked without a named human approver, regressions
   blocked even with one, rollback built in. The engine cannot approve
   its own release.
-- **Toolchain 1.9.1** — all six phases carry acceptance evidence;
-  conformance suite 101/101 from a clean build. The f32 language model
+- **Toolchain 1.10.0** — all six phases carry acceptance evidence;
+  conformance suite from a clean build, including audit, `.c1000`,
+  Foundation and Essence. The f32 language model
   (~1.8x faster training at medium scale, half the memory; the
   lifecycle trains in f32 by default) and distillation with essence
   proofs (`cordon distil` — a smaller student must prove, on the

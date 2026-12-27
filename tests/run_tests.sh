@@ -919,7 +919,7 @@ grep -q "LANG EXT OK" /tmp/cordon-lang-ext.out || { echo "FAIL - language extens
 ok "language extensions: u8, bitwise, for/parallel-for, binary I/O"
 
 # Foundation + Essence: synth engine, skill keys, multimodal smoke, distill, certify
-FD_FILES="foundation/nn.cor foundation/ckpt.cor foundation/model.cor foundation/train.cor foundation/infer.cor foundation/skillkeys.cor foundation/skills.cor foundation/relate.cor foundation/synth.cor foundation/data.cor foundation/modality.cor foundation/image.cor foundation/audio.cor foundation/video.cor foundation/recon.cor essence/distil.cor essence/certify.cor foundation/cli.cor"
+FD_FILES="foundation/nn.cor foundation/ckpt.cor foundation/model.cor foundation/train.cor foundation/bpe.cor foundation/infer.cor foundation/skillkeys.cor foundation/skills.cor foundation/relate.cor foundation/synth.cor foundation/data.cor foundation/modality.cor foundation/image.cor foundation/audio.cor foundation/video.cor foundation/recon.cor essence/distil.cor essence/certify.cor foundation/protocol.cor foundation/cli.cor"
 "$CORDON" check $FD_FILES > /dev/null || { echo "FAIL - check Foundation/Essence sources"; exit 1; }
 ok "check Foundation + Essence sources"
 "$CORDON" build $FD_FILES -o /tmp/cordon-foundation > /dev/null || { echo "FAIL - build Foundation CLI"; exit 1; }
@@ -933,6 +933,45 @@ grep -q "relate closure OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - relation 
 grep -q "CERT foundation" /tmp/cordon-fd-smoke.log || { echo "FAIL - foundation certification"; cat /tmp/cordon-fd-smoke.log; exit 1; }
 grep -q "CERT essence" /tmp/cordon-fd-smoke.log || { echo "FAIL - essence certification"; cat /tmp/cordon-fd-smoke.log; exit 1; }
 ok "Foundation/Essence smoke: train, multimodal recon, distill, certify"
+
+# 4.72M BPE-768 protocol: config, tokenizer load, train/eval, TSV relate, 12 probes, Essence
+/tmp/cordon-foundation config > /tmp/cordon-fd-config.log 2>&1 || { echo "FAIL - Foundation protocol config"; cat /tmp/cordon-fd-config.log; exit 1; }
+grep -q "PROTOCOL V=768 L=6 D=256 H=8 MLP=640 S_max=128" /tmp/cordon-fd-config.log || { echo "FAIL - protocol dims"; cat /tmp/cordon-fd-config.log; exit 1; }
+grep -q "params=4721920" /tmp/cordon-fd-config.log || { echo "FAIL - 4.72M param count"; cat /tmp/cordon-fd-config.log; exit 1; }
+ok "Foundation protocol config: V=768 L=6 D=256 H=8 MLP=640 S_max=128, 4,721,920 params"
+/tmp/cordon-foundation bpe-train --data tests/corpus.txt --merges 64 --clip 2672 --out /tmp/cordon-bpe.merges > /tmp/cordon-bpe-train.log 2>&1 || { echo "FAIL - BPE train"; cat /tmp/cordon-bpe-train.log; exit 1; }
+grep -q "BPE TRAIN" /tmp/cordon-bpe-train.log || { echo "FAIL - BPE train output"; cat /tmp/cordon-bpe-train.log; exit 1; }
+# Same merge table can be loaded from a native .cmodel checkpoint.
+/tmp/cordon-foundation train --data tests/corpus.txt --cmodel /tmp/cordon-full.cmodel --V 768 --L 1 --D 16 --H 2 --MLP 32 --S 16 --steps 2 --out /tmp/cordon-fd-proto.cfnd --text-only 1 > /tmp/cordon-fd-proto-train.log 2>&1 || { echo "FAIL - protocol train from .cmodel tokenizer"; cat /tmp/cordon-fd-proto-train.log; exit 1; }
+grep -q "BPE loaded" /tmp/cordon-fd-proto-train.log || { echo "FAIL - .cmodel BPE load"; cat /tmp/cordon-fd-proto-train.log; exit 1; }
+grep -q "SAVED /tmp/cordon-fd-proto.cfnd" /tmp/cordon-fd-proto-train.log || { echo "FAIL - protocol CFND save"; cat /tmp/cordon-fd-proto-train.log; exit 1; }
+ok "Foundation loads BPE merges from .cmodel and trains a CFND checkpoint"
+/tmp/cordon-foundation eval --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data datasets/eval/heldout.txt --S 64 --windows 8 > /tmp/cordon-fd-eval8.log 2>&1 || { echo "FAIL - heldout 8w"; cat /tmp/cordon-fd-eval8.log; exit 1; }
+grep -q "HELDOUT_8W" /tmp/cordon-fd-eval8.log || { echo "FAIL - 8w label"; cat /tmp/cordon-fd-eval8.log; exit 1; }
+/tmp/cordon-foundation eval --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data datasets/eval/heldout.txt --S 64 --windows 32 > /tmp/cordon-fd-eval32.log 2>&1 || { echo "FAIL - heldout 32w"; cat /tmp/cordon-fd-eval32.log; exit 1; }
+grep -q "HELDOUT_32W" /tmp/cordon-fd-eval32.log || { echo "FAIL - 32w label"; cat /tmp/cordon-fd-eval32.log; exit 1; }
+/tmp/cordon-foundation eval --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data datasets/eval/heldout.txt --S 64 --windows 0 > /tmp/cordon-fd-evalfull.log 2>&1 || { echo "FAIL - heldout full"; cat /tmp/cordon-fd-evalfull.log; exit 1; }
+grep -q "HELDOUT_FULL" /tmp/cordon-fd-evalfull.log || { echo "FAIL - full heldout label"; cat /tmp/cordon-fd-evalfull.log; exit 1; }
+ok "Foundation eval: S=64 8w / 32w / full heldout.txt"
+/tmp/cordon-foundation relate --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --tsv tests/relate_unseen.tsv > /tmp/cordon-fd-relate.log 2>&1 || { echo "FAIL - TSV relate"; cat /tmp/cordon-fd-relate.log; exit 1; }
+grep -q "RELATE TOTAL" /tmp/cordon-fd-relate.log || { echo "FAIL - relate total"; cat /tmp/cordon-fd-relate.log; exit 1; }
+ok "Foundation TSV relational-linkage eval on unseen suite"
+/tmp/cordon-foundation reason --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel > /tmp/cordon-fd-reason.log 2>&1 || { echo "FAIL - Foundation reason"; cat /tmp/cordon-fd-reason.log; exit 1; }
+grep -q "REASON ISOLATION OK" /tmp/cordon-fd-reason.log || { echo "FAIL - reason isolation"; cat /tmp/cordon-fd-reason.log; exit 1; }
+grep -q "REASON TOTAL" /tmp/cordon-fd-reason.log || { echo "FAIL - reason total"; cat /tmp/cordon-fd-reason.log; exit 1; }
+[ "$(grep -c '^REASON \(copy\|pattern\|sequence\|arithmetic\|syntax\) ' /tmp/cordon-fd-reason.log)" = "12" ] || { echo "FAIL - expected 12 reasoning probes"; cat /tmp/cordon-fd-reason.log; exit 1; }
+ok "Foundation scores the 12 unseen reasoning probes"
+/tmp/cordon-foundation distil --teacher /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data tests/corpus.txt --steps 2 --out /tmp/cordon-fd-ess.cfnd > /tmp/cordon-fd-distil.log 2>&1 || { echo "FAIL - Essence distil"; cat /tmp/cordon-fd-distil.log; exit 1; }
+grep -q "DISTIL SAVED" /tmp/cordon-fd-distil.log || { echo "FAIL - distil save"; cat /tmp/cordon-fd-distil.log; exit 1; }
+/tmp/cordon-foundation certify --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data tests/corpus.txt --S 16 > /tmp/cordon-fd-cert.log 2>&1 || { echo "FAIL - certify foundation"; cat /tmp/cordon-fd-cert.log; exit 1; }
+grep -q "CERT foundation" /tmp/cordon-fd-cert.log || { echo "FAIL - certify foundation label"; cat /tmp/cordon-fd-cert.log; exit 1; }
+/tmp/cordon-foundation certify --ckpt /tmp/cordon-fd-ess.cfnd --cmodel /tmp/cordon-full.cmodel --data tests/corpus.txt --S 16 > /tmp/cordon-fd-cert-ess.log 2>&1 || { echo "FAIL - certify essence"; cat /tmp/cordon-fd-cert-ess.log; exit 1; }
+grep -q "CERT essence" /tmp/cordon-fd-cert-ess.log || { echo "FAIL - certify essence label"; cat /tmp/cordon-fd-cert-ess.log; exit 1; }
+ok "Essence distil + certify on the trained CFND checkpoint"
+
+# Capability-first research harness: documented source list must compile.
+"$CORDON" build foundation/nn.cor foundation/ckpt.cor foundation/model.cor foundation/train.cor foundation/infer.cor tools/foundation_capability.cor -o /tmp/cordon-foundation-capability > /dev/null || { echo "FAIL - foundation capability build"; exit 1; }
+ok "Foundation capability harness builds from the documented .cor sources"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

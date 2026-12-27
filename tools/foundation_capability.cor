@@ -1,0 +1,136 @@
+// A bounded research harness for the native Foundation runtime.
+// No production action, no compression, isolated train/test split.
+struct CapExample {
+    prompt: string;
+    answer: string;
+    kind: string;
+}
+
+fn cap_ex(a: i64, b: i64, kind: i64) -> CapExample {
+    let c: i64 = a + b;
+    if kind == 0 {
+        return CapExample { prompt: "Q: " + str_i64(a) + "+" + str_i64(b) + "=? A: ", answer: str_i64(c), kind: "add" };
+    }
+    if kind == 1 {
+        return CapExample { prompt: "Q: " + str_i64(c) + "-" + str_i64(a) + "=? A: ", answer: str_i64(b), kind: "subtract" };
+    }
+    return CapExample { prompt: "Q: Given " + str_i64(a) + "+" + str_i64(b) + "=" + str_i64(c) + ", " + str_i64(c) + "-" + str_i64(b) + "=? A: ", answer: str_i64(a), kind: "inverse" };
+}
+
+fn cap_split(held: bool) -> Array<CapExample> {
+    var out: Array<CapExample> = [];
+    for a in 1..20 {
+        for b in a..20 {
+            // Entire unordered operand family is held out together.
+            let is_held: bool = (a * 17 + b * 31) % 7 == 0;
+            if is_held == held {
+                for k in 0..3 {
+                    push(out, cap_ex(a, b, k));
+                    if a != b { push(out, cap_ex(b, a, k)); }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn cap_dump(path: string, exs: Array<CapExample>) {
+    var data: string = "";
+    for i in 0..len(exs) {
+        data = data + exs[i].kind + "\t" + exs[i].prompt + "\t" + exs[i].answer + "\n";
+    }
+    if !write_file(path, data) { fd_fail("dataset write failed"); }
+}
+
+fn cap_eval(m: FdModel, examples: Array<CapExample>, label: string) {
+    var good: Array<i64> = [0,0,0];
+    var totals: Array<i64> = [0,0,0];
+    var i: i64 = 0;
+    while i < len(examples) {
+        let ex: CapExample = examples[i];
+        var idx: i64 = 2;
+        if ex.kind == "add" { idx = 0; }
+        if ex.kind == "subtract" { idx = 1; }
+        let generated: string = fd_generate(m, ex.prompt, len(ex.answer) + 1, 0.0, 1, 1.0, 1.0);
+        let answer: string = substring(generated, len(ex.prompt), len(generated) - len(ex.prompt));
+        totals[idx] = totals[idx] + 1;
+        if answer == ex.answer + "\n" { good[idx] = good[idx] + 1; }
+        if i < 6 {
+            print("PROBE " + ex.prompt + " expected=" + ex.answer + " generated=" + answer);
+        }
+        // Print every probe result, with newlines encoded for readable logs.
+        print("ANSWER " + str_i64(i) + " " + ex.kind + " correct=" + str_i64(good[idx]) + "/" + str_i64(totals[idx]));
+        i = i + 1;
+    }
+    print("CAP " + label + " add=" + str_i64(good[0]) + "/" + str_i64(totals[0]) + " subtract=" + str_i64(good[1]) + "/" + str_i64(totals[1]) + " inverse=" + str_i64(good[2]) + "/" + str_i64(totals[2]));
+}
+
+fn cap_train_step(var m: FdModel, var opt: FdAdam, ex: CapExample, total: i64) -> f32 {
+    let ids: Array<i64> = fd_bytes_of(ex.prompt + ex.answer + "\n");
+    let T: i64 = len(ids) - 1;
+    var inp: Array<i64> = [];
+    var tgt: Array<i64> = [];
+    var mods: Array<i64> = [];
+    var mask: Array<i64> = [];
+    for t in 0..T {
+        push(inp, ids[t]);
+        push(tgt, ids[t + 1]);
+        push(mods, 0);
+        var mk: i64 = 0;
+        if t + 1 >= len(ex.prompt) { mk = 1; }
+        push(mask, mk);
+    }
+    var grads: Array<FdTensor> = fd_zero_like(m);
+    let loss: f32 = fd_backward_text(m, inp, mods, tgt, mask, grads);
+    fd_clip_grads(grads, 1.0);
+    let lr: f32 = fd_lr_at(opt.step, total, 30, 0.003, 0.0003);
+    fd_adamw_step(m, grads, opt, lr, 0.9, 0.95, 0.00000001, 0.01);
+    return loss;
+}
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 { fd_fail("usage: capability <train|eval>"); }
+    let tr: Array<CapExample> = cap_split(false);
+    let held: Array<CapExample> = cap_split(true);
+    // Strict actual prompt decontamination: no scored prompt occurs in train.
+    for i in 0..len(held) {
+        for j in 0..len(tr) {
+            if held[i].prompt == tr[j].prompt { fd_fail("train/test prompt duplicate"); }
+        }
+    }
+    print("SPLIT train=" + str_i64(len(tr)) + " held=" + str_i64(len(held)) + " zero exact prompt overlap");
+    if a[0] == "eval" {
+        if len(a) != 2 { fd_fail("eval requires checkpoint"); }
+        let loaded: FdLoad = fd_load_ckpt(a[1]);
+        if loaded.ok != 1 { fd_fail("load failed"); }
+        cap_eval(loaded.mdl, held, "fresh_reload");
+        return;
+    }
+    if a[0] != "train" || len(a) != 4 { fd_fail("train <out> <width> <steps>"); }
+    let width: i64 = to_i64(a[2]);
+    let steps: i64 = to_i64(a[3]);
+    if width < 16 || width > 128 || width % 4 != 0 || steps < 1 || steps > 10000 { fd_fail("invalid width or steps"); }
+    cap_dump(a[1] + ".train.tsv", tr);
+    cap_dump(a[1] + ".test.tsv", held);
+    var m: FdModel = fd_model_init(256, width, 2, 4, 64, 1, 1, 1, 21);
+    var opt: FdAdam = fd_adam_init(m);
+    print("MODEL params=" + str_i64(fd_nparams(m)));
+    cap_eval(m, held, "initial");
+    var running: f32 = 0.0;
+    let start_ms: i64 = now_ms();
+    for step in 0..steps {
+        let idx: i64 = fd_rand() % len(tr);
+        let loss: f32 = cap_train_step(m, opt, tr[idx], steps);
+        running = running + loss;
+        if (step + 1) % 50 == 0 {
+            print("TRAIN step=" + str_i64(step + 1) + " avg_loss=" + str_f64(running / 50.0) + " elapsed_ms=" + str_i64(now_ms() - start_ms));
+            running = 0.0;
+        }
+        if (step + 1) % 250 == 0 || step + 1 == steps {
+            let path: string = a[1] + "." + str_i64(step + 1) + ".cfnd";
+            if !fd_save_ckpt(path, m, opt, "capability-research") { fd_fail("save failed"); }
+            print("CHECKPOINT " + path);
+        }
+    }
+    print("TRAIN DONE elapsed_ms=" + str_i64(now_ms() - start_ms));
+}

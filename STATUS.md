@@ -1,8 +1,18 @@
 # Cordon — Status
 
-*Updated 2026-12-27, after the v1.9.0 audit hardening (v1.9.1). This file
+*Updated 2026-12-27, after the candidate integration of audit hardening,
+native `.c1000`, and multimodal Foundation / Essence. This file
 separates what is implemented, verified, proposed and imagined — the
 charter's truth-over-claims rule, applied to ourselves.*
+
+## Candidate integration (2026-12-27)
+
+The tree combines the v1.9.0 audit fixes, the native `.c1000` stack,
+and Cordon Foundation / Essence. Foundation loads BPE merges from a
+`.cmodel` or an exported merges table and runs the 4.72M protocol
+(`V=768, L=6, D=256, H=8, MLP=640, S_max=128`, tied RMSNorm/RoPE/SwiGLU)
+in `.cor`, including `S=64` held-out windows, TSV relational eval, the
+12 unseen reasoning probes, and Essence distill/certify on `CFND`.
 
 ## Native `.c1000` ultra-dense format (2026-12-27)
 

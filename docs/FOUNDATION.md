@@ -42,6 +42,31 @@ held-out relational deductions, peak RAM (`VmHWM`) and tokens/sec.
 
 Smoke-scale numbers are substrate proofs, not capability claims.
 
+## BPE-768 / 4.72M protocol
+
+Foundation loads a BPE merge table from a native `.cmodel` (v1 text or
+v2 binary header) or from an exported `BPE-768` merges file. The
+reproduction backbone is `V=768, L=6, D=256, H=8, MLP=640, S_max=128`
+with RMSNorm, RoPE, SwiGLU, tied embeddings, AdamW, warmup + cosine
+decay, gradient clipping, and OpenMP `parallel for` matmuls. Held-out
+scoring uses `S=64` over 8 windows, 32 windows, or the full
+`heldout.txt`. External unseen relational suites are TSV files.
+Essence `distil` / `certify` run on the trained `CFND` checkpoint.
+
+```sh
+./build/cordon build foundation/*.cor essence/*.cor -o /tmp/cordon-foundation
+/tmp/cordon-foundation config
+/tmp/cordon-foundation bpe-train --data datasets/prepared/english-books.txt --merges 512 --out /tmp/bpe768.merges
+/tmp/cordon-foundation train --tok /tmp/bpe768.merges --data datasets/prepared/english-books.txt --out /tmp/fd.cfnd
+/tmp/cordon-foundation eval --ckpt /tmp/fd.cfnd --tok /tmp/bpe768.merges --data datasets/eval/heldout.txt --S 64 --windows 8
+/tmp/cordon-foundation eval --ckpt /tmp/fd.cfnd --tok /tmp/bpe768.merges --S 64 --windows 32
+/tmp/cordon-foundation eval --ckpt /tmp/fd.cfnd --tok /tmp/bpe768.merges --S 64 --windows 0
+/tmp/cordon-foundation relate --ckpt /tmp/fd.cfnd --tok /tmp/bpe768.merges --tsv tests/relate_unseen.tsv
+/tmp/cordon-foundation reason --ckpt /tmp/fd.cfnd --tok /tmp/bpe768.merges
+/tmp/cordon-foundation distil --teacher /tmp/fd.cfnd --tok /tmp/bpe768.merges --out /tmp/ess.cfnd
+/tmp/cordon-foundation certify --ckpt /tmp/fd.cfnd --tok /tmp/bpe768.merges
+```
+
 ## Run
 
 ```sh

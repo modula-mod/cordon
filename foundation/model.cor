@@ -62,21 +62,45 @@ fn fd_add_tensor(var m: FdModel, name: string, rows: i64, cols: i64, scale: f32,
     push(m.tensors, FdTensor { name: name, rows: rows, cols: cols, data: data });
 }
 
+fn fd_has_tensor(m: FdModel, name: string) -> i64 {
+    for i in 0..len(m.tensors) {
+        if m.tensors[i].name == name {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 fn fd_model_init(vocab: i64, width: i64, layers: i64, heads: i64, seq: i64, tied: i64, img_dim: i64, aud_dim: i64, seed: i64) -> FdModel {
+    return fd_model_init_ex(vocab, width, layers, heads, seq, tied, width * 2, img_dim, aud_dim, seed, 0);
+}
+
+fn fd_model_init_ex(vocab: i64, width: i64, layers: i64, heads: i64, seq: i64, tied: i64, hidden: i64, img_dim: i64, aud_dim: i64, seed: i64, text_only: i64) -> FdModel {
     if width % heads != 0 {
         fd_fail("width must be divisible by heads");
     }
+    if hidden <= 0 {
+        fd_fail("MLP hidden must be positive");
+    }
     fd_seed(seed);
-    var m: FdModel = FdModel { vocab: vocab, width: width, layers: layers, heads: heads, seq: seq, hidden: width * 2, tied: tied, nmod: 8, nskill: 12, img_dim: img_dim, aud_dim: aud_dim, tensors: [] };
+    var nmod: i64 = 8;
+    var nskill: i64 = 12;
+    if text_only != 0 {
+        nmod = 1;
+        nskill = 1;
+    }
+    var m: FdModel = FdModel { vocab: vocab, width: width, layers: layers, heads: heads, seq: seq, hidden: hidden, tied: tied, nmod: nmod, nskill: nskill, img_dim: img_dim, aud_dim: aud_dim, tensors: [] };
     let d: i64 = width;
     let sc: f32 = 1.0 / sqrt(d * 1.0);
     fd_add_tensor(m, "tok_emb", vocab, d, 0.02, 0);
-    fd_add_tensor(m, "mod_emb", 8, d, 0.02, 0);
-    fd_add_tensor(m, "skill_emb", 12, d, 0.02, 0);
-    fd_add_tensor(m, "img_in", img_dim, d, sc, 0);
-    fd_add_tensor(m, "img_out", d, img_dim, sc, 0);
-    fd_add_tensor(m, "aud_in", aud_dim, d, sc, 0);
-    fd_add_tensor(m, "aud_out", d, aud_dim, sc, 0);
+    if text_only == 0 {
+        fd_add_tensor(m, "mod_emb", 8, d, 0.02, 0);
+        fd_add_tensor(m, "skill_emb", 12, d, 0.02, 0);
+        fd_add_tensor(m, "img_in", img_dim, d, sc, 0);
+        fd_add_tensor(m, "img_out", d, img_dim, sc, 0);
+        fd_add_tensor(m, "aud_in", aud_dim, d, sc, 0);
+        fd_add_tensor(m, "aud_out", d, aud_dim, sc, 0);
+    }
     for li in 0..layers {
         let p: string = "l" + str_i64(li) + ".";
         fd_add_tensor(m, p + "rms1", 1, d, 0.0, 1);
@@ -113,8 +137,16 @@ fn fd_embed_text_keyed(m: FdModel, tokens: Array<i64>, mods: Array<i64>, skill: 
     let D: i64 = m.width;
     var x: Array<f32> = zeros_f32(T * D);
     let emb: Array<f32> = fd_tdata(m, "tok_emb");
-    let me: Array<f32> = fd_tdata(m, "mod_emb");
-    let sk: Array<f32> = fd_tdata(m, "skill_emb");
+    let has_mod: i64 = fd_has_tensor(m, "mod_emb");
+    let has_sk: i64 = fd_has_tensor(m, "skill_emb");
+    var me: Array<f32> = [];
+    var sk: Array<f32> = [];
+    if has_mod == 1 {
+        me = fd_tdata(m, "mod_emb");
+    }
+    if has_sk == 1 {
+        sk = fd_tdata(m, "skill_emb");
+    }
     var sid: i64 = skill;
     if sid < 0 {
         sid = 0;
@@ -141,7 +173,14 @@ fn fd_embed_text_keyed(m: FdModel, tokens: Array<i64>, mods: Array<i64>, skill: 
             md = m.nmod - 1;
         }
         for d in 0..D {
-            x[t * D + d] = emb[id * D + d] + me[md * D + d] + sk[sid * D + d];
+            var v: f32 = emb[id * D + d];
+            if has_mod == 1 {
+                v = v + me[md * D + d];
+            }
+            if has_sk == 1 {
+                v = v + sk[sid * D + d];
+            }
+            x[t * D + d] = v;
         }
     }
     return x;
@@ -555,8 +594,16 @@ fn fd_backward_text(m: FdModel, tokens: Array<i64>, mods: Array<i64>, targets: A
 
     // embedding grads
     var demb: Array<f32> = grads[fd_gidx(grads, "tok_emb")].data;
-    var dmod: Array<f32> = grads[fd_gidx(grads, "mod_emb")].data;
-    var dsk: Array<f32> = grads[fd_gidx(grads, "skill_emb")].data;
+    let has_mod: i64 = fd_has_tensor(m, "mod_emb");
+    let has_sk: i64 = fd_has_tensor(m, "skill_emb");
+    var dmod: Array<f32> = [];
+    var dsk: Array<f32> = [];
+    if has_mod == 1 {
+        dmod = grads[fd_gidx(grads, "mod_emb")].data;
+    }
+    if has_sk == 1 {
+        dsk = grads[fd_gidx(grads, "skill_emb")].data;
+    }
     var sid: i64 = FD_SKILL;
     if sid < 0 {
         sid = 0;
@@ -584,13 +631,21 @@ fn fd_backward_text(m: FdModel, tokens: Array<i64>, mods: Array<i64>, targets: A
         }
         for d in 0..D {
             demb[id * D + d] = demb[id * D + d] + dx[t * D + d];
-            dmod[md * D + d] = dmod[md * D + d] + dx[t * D + d];
-            dsk[sid * D + d] = dsk[sid * D + d] + dx[t * D + d];
+            if has_mod == 1 {
+                dmod[md * D + d] = dmod[md * D + d] + dx[t * D + d];
+            }
+            if has_sk == 1 {
+                dsk[sid * D + d] = dsk[sid * D + d] + dx[t * D + d];
+            }
         }
     }
     grads[fd_gidx(grads, "tok_emb")].data = demb;
-    grads[fd_gidx(grads, "mod_emb")].data = dmod;
-    grads[fd_gidx(grads, "skill_emb")].data = dsk;
+    if has_mod == 1 {
+        grads[fd_gidx(grads, "mod_emb")].data = dmod;
+    }
+    if has_sk == 1 {
+        grads[fd_gidx(grads, "skill_emb")].data = dsk;
+    }
     return loss;
 }
 

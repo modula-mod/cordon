@@ -1,0 +1,221 @@
+// foundation/bpe.cor — BPE-768 tokenizer load / train / save.
+// Loads merge tables from a Cordon .cmodel (v1 text or v2 binary header)
+// or from an exported vocab/merges file. Vocab size is 256 + merge count.
+// Encode/decode live in foundation/train.cor so byte-level Foundation
+// programs can build without this file.
+
+fn fd_bpe_empty() -> FdBpe {
+    var ma: Array<i64> = [];
+    var mb: Array<i64> = [];
+    return FdBpe { ma: ma, mb: mb };
+}
+
+fn fd_bpe_vocab(tok: FdBpe) -> i64 {
+    return 256 + len(tok.ma);
+}
+
+fn fd_split_lines(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 10 {
+            push(out, cur);
+            cur = "";
+        } else {
+            if c != 13 {
+                cur = cur + chr(c);
+            }
+        }
+    }
+    if len(cur) > 0 {
+        push(out, cur);
+    }
+    return out;
+}
+
+fn fd_words(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 32 || c == 9 {
+            if len(cur) > 0 {
+                push(out, cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + chr(c);
+        }
+    }
+    if len(cur) > 0 {
+        push(out, cur);
+    }
+    return out;
+}
+
+fn fd_starts(s: string, prefix: string) -> i64 {
+    if len(s) < len(prefix) {
+        return 0;
+    }
+    if substring(s, 0, len(prefix)) == prefix {
+        return 1;
+    }
+    return 0;
+}
+
+fn fd_bpe_add_merge(var tok: FdBpe, a: i64, b: i64) {
+    push(tok.ma, a);
+    push(tok.mb, b);
+}
+
+fn fd_bpe_parse_text(text: string) -> FdBpe {
+    var tok: FdBpe = fd_bpe_empty();
+    let lines: Array<string> = fd_split_lines(text);
+    for i in 0..len(lines) {
+        let w: Array<string> = fd_words(lines[i]);
+        if len(w) >= 3 && w[0] == "merge" {
+            fd_bpe_add_merge(tok, to_i64(w[1]), to_i64(w[2]));
+        } else {
+            if len(w) >= 2 && w[0] != "BPE-768" && w[0] != "vocab" && w[0] != "merges" {
+                // exported pair table: "<a> <b>"
+                let a: i64 = to_i64(w[0]);
+                let b: i64 = to_i64(w[1]);
+                if str_i64(a) == w[0] && str_i64(b) == w[1] {
+                    fd_bpe_add_merge(tok, a, b);
+                }
+            }
+        }
+    }
+    return tok;
+}
+
+fn fd_bpe_header_of_cmodel(path: string) -> string {
+    let raw: string = read_file(path);
+    if fd_starts(raw, "CORDON-CMODEL-BIN 2") == 1 {
+        var pos: i64 = 0;
+        var line_start: i64 = 0;
+        while pos < len(raw) {
+            if ord_at(raw, pos) == 10 {
+                let line: string = substring(raw, line_start, pos - line_start);
+                if line == "data" {
+                    return substring(raw, 0, pos + 1);
+                }
+                line_start = pos + 1;
+            }
+            pos = pos + 1;
+        }
+        return raw;
+    }
+    return raw;
+}
+
+fn fd_bpe_load(path: string) -> FdBpe {
+    if path == "" || !file_exists(path) {
+        fd_fail("BPE tokenizer not found: " + path);
+    }
+    var text: string = read_file(path);
+    if fd_starts(text, "CORDON-CMODEL") == 1 {
+        text = fd_bpe_header_of_cmodel(path);
+    }
+    let tok: FdBpe = fd_bpe_parse_text(text);
+    if len(tok.ma) == 0 {
+        fd_fail("no BPE merges in " + path);
+    }
+    return tok;
+}
+
+fn fd_bpe_use(tok: FdBpe) {
+    FD_BPE_MA = tok.ma;
+    FD_BPE_MB = tok.mb;
+    FD_BPE_ON = 1;
+}
+
+fn fd_bpe_clear() {
+    var empty_a: Array<i64> = [];
+    var empty_b: Array<i64> = [];
+    FD_BPE_MA = empty_a;
+    FD_BPE_MB = empty_b;
+    FD_BPE_ON = 0;
+}
+
+fn fd_bpe_best_pair(ids: Array<i64>) -> Array<i64> {
+    // returns [a, b, count]
+    var best_a: i64 = 0 - 1;
+    var best_b: i64 = 0 - 1;
+    var best_c: i64 = 0;
+    if len(ids) < 2 {
+        var z: Array<i64> = [];
+        push(z, best_a);
+        push(z, best_b);
+        push(z, best_c);
+        return z;
+    }
+    // hashed pair counts, then a linear rescan for the winner
+    let H: i64 = 65536;
+    var keys_a: Array<i64> = zeros_i64(H);
+    var keys_b: Array<i64> = zeros_i64(H);
+    var cnt: Array<i64> = zeros_i64(H);
+    var used: Array<i64> = zeros_i64(H);
+    for i in 0..(len(ids) - 1) {
+        let a: i64 = ids[i];
+        let b: i64 = ids[i + 1];
+        var h: i64 = ((a * 1000003) + b) & 65535;
+        var hops: i64 = 0;
+        var placed: i64 = 0;
+        while hops < H && placed == 0 {
+            if used[h] == 0 {
+                used[h] = 1;
+                keys_a[h] = a;
+                keys_b[h] = b;
+                cnt[h] = 1;
+                placed = 1;
+            } else {
+                if keys_a[h] == a && keys_b[h] == b {
+                    cnt[h] = cnt[h] + 1;
+                    placed = 1;
+                } else {
+                    h = (h + 1) & 65535;
+                }
+            }
+            hops = hops + 1;
+        }
+    }
+    for h2 in 0..H {
+        if used[h2] == 1 && cnt[h2] > best_c {
+            best_c = cnt[h2];
+            best_a = keys_a[h2];
+            best_b = keys_b[h2];
+        }
+    }
+    var out: Array<i64> = [];
+    push(out, best_a);
+    push(out, best_b);
+    push(out, best_c);
+    return out;
+}
+
+fn fd_bpe_train(text: string, merges_wanted: i64) -> FdBpe {
+    var tok: FdBpe = fd_bpe_empty();
+    var ids: Array<i64> = fd_bytes_of(text);
+    var m: i64 = 0;
+    while m < merges_wanted {
+        let best: Array<i64> = fd_bpe_best_pair(ids);
+        if best[2] < 2 {
+            m = merges_wanted;
+        } else {
+            fd_bpe_add_merge(tok, best[0], best[1]);
+            ids = fd_bpe_apply(ids, best[0], best[1], 256 + m);
+            m = m + 1;
+        }
+    }
+    return tok;
+}
+
+fn fd_bpe_save(path: string, tok: FdBpe) -> bool {
+    var s: string = "BPE-768\nvocab " + str_i64(fd_bpe_vocab(tok)) + "\n";
+    for i in 0..len(tok.ma) {
+        s = s + "merge " + str_i64(tok.ma[i]) + " " + str_i64(tok.mb[i]) + "\n";
+    }
+    return write_file(path, s);
+}

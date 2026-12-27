@@ -213,6 +213,91 @@ fn fd_text_of(tokens: Array<i64>) -> string {
     return s;
 }
 
+// Byte fallback unless a BPE table is loaded. Kept here so the
+// documented capability harness can build without foundation/bpe.cor.
+global FD_BPE_ON: i64 = 0;
+global FD_BPE_MA: Array<i64> = [];
+global FD_BPE_MB: Array<i64> = [];
+
+struct FdBpe {
+    ma: Array<i64>;
+    mb: Array<i64>;
+}
+
+fn fd_bpe_apply(ids: Array<i64>, a: i64, b: i64, newid: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(ids) {
+        if i + 1 < len(ids) && ids[i] == a && ids[i + 1] == b {
+            push(out, newid);
+            i = i + 2;
+        } else {
+            push(out, ids[i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn fd_bpe_encode_tok(tok: FdBpe, text: string) -> Array<i64> {
+    var ids: Array<i64> = fd_bytes_of(text);
+    for i in 0..len(tok.ma) {
+        ids = fd_bpe_apply(ids, tok.ma[i], tok.mb[i], 256 + i);
+    }
+    return ids;
+}
+
+fn fd_bpe_expand(tok: FdBpe, id: i64, var out: Array<i64>) {
+    if id < 256 {
+        push(out, id);
+        return;
+    }
+    let m: i64 = id - 256;
+    if m < 0 || m >= len(tok.ma) {
+        push(out, 32);
+        return;
+    }
+    fd_bpe_expand(tok, tok.ma[m], out);
+    fd_bpe_expand(tok, tok.mb[m], out);
+}
+
+fn fd_bpe_decode_tok(tok: FdBpe, ids: Array<i64>) -> string {
+    var bytes: Array<i64> = [];
+    for i in 0..len(ids) {
+        fd_bpe_expand(tok, ids[i], bytes);
+    }
+    var parts: Array<string> = [];
+    var chunk: string = "";
+    for j in 0..len(bytes) {
+        var v: i64 = bytes[j] & 255;
+        chunk = chunk + chr(v);
+        if len(chunk) >= 512 {
+            push(parts, chunk);
+            chunk = "";
+        }
+    }
+    if len(chunk) > 0 {
+        push(parts, chunk);
+    }
+    return join(parts, "");
+}
+
+fn fd_encode(text: string) -> Array<i64> {
+    if FD_BPE_ON == 0 {
+        return fd_bytes_of(text);
+    }
+    var tok: FdBpe = FdBpe { ma: FD_BPE_MA, mb: FD_BPE_MB };
+    return fd_bpe_encode_tok(tok, text);
+}
+
+fn fd_decode(ids: Array<i64>) -> string {
+    if FD_BPE_ON == 0 {
+        return fd_text_of(ids);
+    }
+    var tok: FdBpe = FdBpe { ma: FD_BPE_MA, mb: FD_BPE_MB };
+    return fd_bpe_decode_tok(tok, ids);
+}
+
 fn fd_window(tokens: Array<i64>, start: i64, T: i64) -> Array<i64> {
     var w: Array<i64> = [];
     for i in 0..T {
@@ -227,6 +312,9 @@ fn fd_window(tokens: Array<i64>, start: i64, T: i64) -> Array<i64> {
     }
     return w;
 }
+
+global FD_WARMUP: i64 = 4;
+global FD_TRAIN_STEPS: i64 = 0;
 
 fn fd_train_windows(var mdl: FdModel, var opt: FdAdam, tokens: Array<i64>, steps: i64, T: i64, lr_max: f32, mask_prompt: i64, prompt_cut: i64) -> f32 {
     var last: f32 = 0.0;
@@ -256,7 +344,15 @@ fn fd_train_windows(var mdl: FdModel, var opt: FdAdam, tokens: Array<i64>, steps
         var grads: Array<FdTensor> = fd_zero_like(mdl);
         last = fd_backward_text(mdl, inp, mods, tgt, mask, grads);
         fd_clip_grads(grads, 1.0);
-        let lr: f32 = fd_lr_at(opt.step, steps, 4, lr_max, lr_max * 0.1);
+        var warm: i64 = FD_WARMUP;
+        if warm < 0 {
+            warm = 0;
+        }
+        var total_steps: i64 = steps;
+        if FD_TRAIN_STEPS > 0 {
+            total_steps = FD_TRAIN_STEPS;
+        }
+        let lr: f32 = fd_lr_at(opt.step, total_steps, warm, lr_max, lr_max * 0.1);
         fd_adamw_step(mdl, grads, opt, lr, 0.9, 0.95, 0.00000001, 0.01);
         if s == 0 || (s + 1) % 10 == 0 || s + 1 == steps {
             print("foundation step " + str_i64(s + 1) + " loss=" + str_f64(last) + " lr=" + str_f64(lr));
@@ -266,13 +362,17 @@ fn fd_train_windows(var mdl: FdModel, var opt: FdAdam, tokens: Array<i64>, steps
 }
 
 fn fd_eval_loss(mdl: FdModel, tokens: Array<i64>, T: i64) -> f32 {
+    return fd_eval_loss_windows(mdl, tokens, T, 8);
+}
+
+fn fd_eval_loss_windows(mdl: FdModel, tokens: Array<i64>, T: i64, windows: i64) -> f32 {
     if len(tokens) < T + 1 {
         return 99.0;
     }
     var total: f32 = 0.0;
     var n: i64 = 0;
     var start: i64 = 0;
-    while start + T + 1 <= len(tokens) && n < 8 {
+    while start + T + 1 <= len(tokens) && (windows <= 0 || n < windows) {
         var inp: Array<i64> = [];
         var tgt: Array<i64> = [];
         var mods: Array<i64> = [];
