@@ -1,0 +1,279 @@
+// sensmap.cor — Pandora enhancement 3, step 1: the per-tensor
+// sensitivity map. For every weight tensor of a checkpoint,
+// quantise ONLY that tensor — (a) int4 with the clip scale,
+// (b) B8/K256 dictionary form (per-tensor k-means codebook,
+// int8-quantised codebook, the vqpack recipe) — reconstruct the
+// rest of the model in f64, and measure the held-out damage
+// attributable to that tensor alone with the oracle scorer
+// (lm_eval_windows, 8 windows, evalproto-1 frozen corpus).
+//
+// Output: one SENS line per tensor with the tensor's size, the
+// two damages, and the two artifact byte counts (int4 plain
+// payload; VQ = int8 codebook + one scale word + 8-bit indices),
+// so bytes can be spent where they buy fidelity.
+//   sensmap --ckpt m.cmodel --data heldout.txt
+
+// Per-tensor dictionary quantisation, mirroring tools/vqpack.cor
+// (deterministic evenly spaced init, Lloyd <= 25 rounds, empty
+// clusters steal the worst-reconstructed block, int8 codebook
+// with one global scale). Returns the f64 reconstruction of
+// data (length n); mixpack.cor carries its own copy of this
+// routine that also emits the packed artifact form.
+fn vq_recon(data: Array<f64>, blksz: i64, nclust: i64) -> Array<f64> {
+    let n: i64 = len(data);
+    var nblocks: i64 = (n + blksz - 1) / blksz;
+    if nblocks < 1 {
+        nblocks = 1;
+    }
+    // zero-padded flat stream
+    var w: Array<f64> = [];
+    var i: i64 = 0;
+    while i < nblocks * blksz {
+        if i < n {
+            push(w, data[i]);
+        } else {
+            push(w, 0.0);
+        }
+        i = i + 1;
+    }
+    // init: evenly spaced blocks
+    var cent: Array<f64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        let src: i64 = (k * nblocks) / nclust;
+        var j: i64 = 0;
+        while j < blksz {
+            push(cent, w[src * blksz + j]);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    var assign: Array<i64> = [];
+    var errs: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        push(assign, 0);
+        push(errs, 0.0);
+        bi = bi + 1;
+    }
+    var rounds: i64 = 0;
+    var converged: bool = false;
+    while rounds < 25 && !converged {
+        var changed: i64 = 0;
+        bi = 0;
+        while bi < nblocks {
+            var best: i64 = 0;
+            var bestd: f64 = 0.0 - 1.0;
+            var kk: i64 = 0;
+            let boff: i64 = bi * blksz;
+            while kk < nclust {
+                var d: f64 = 0.0;
+                var j3: i64 = 0;
+                let coff: i64 = kk * blksz;
+                while j3 < blksz {
+                    let diff: f64 = w[boff + j3] - cent[coff + j3];
+                    d = d + diff * diff;
+                    j3 = j3 + 1;
+                }
+                if bestd < 0.0 || d < bestd {
+                    bestd = d;
+                    best = kk;
+                }
+                kk = kk + 1;
+            }
+            if assign[bi] != best {
+                changed = changed + 1;
+                assign[bi] = best;
+            }
+            errs[bi] = bestd;
+            bi = bi + 1;
+        }
+        var sums: Array<f64> = [];
+        var counts: Array<i64> = [];
+        k = 0;
+        while k < nclust * blksz {
+            push(sums, 0.0);
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            push(counts, 0);
+            k = k + 1;
+        }
+        bi = 0;
+        while bi < nblocks {
+            let cc: i64 = assign[bi];
+            counts[cc] = counts[cc] + 1;
+            var j4: i64 = 0;
+            while j4 < blksz {
+                sums[cc * blksz + j4] = sums[cc * blksz + j4] + w[bi * blksz + j4];
+                j4 = j4 + 1;
+            }
+            bi = bi + 1;
+        }
+        var movement: f64 = 0.0;
+        k = 0;
+        while k < nclust {
+            if counts[k] > 0 {
+                var j5: i64 = 0;
+                while j5 < blksz {
+                    let nv: f64 = sums[k * blksz + j5] / (counts[k] * 1.0);
+                    let dv: f64 = nv - cent[k * blksz + j5];
+                    movement = movement + dv * dv;
+                    cent[k * blksz + j5] = nv;
+                    j5 = j5 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            if counts[k] == 0 {
+                var worst: i64 = 0;
+                var we: f64 = 0.0 - 1.0;
+                var b2: i64 = 0;
+                while b2 < nblocks {
+                    if errs[b2] > we {
+                        we = errs[b2];
+                        worst = b2;
+                    }
+                    b2 = b2 + 1;
+                }
+                var j6: i64 = 0;
+                while j6 < blksz {
+                    cent[k * blksz + j6] = w[worst * blksz + j6];
+                    j6 = j6 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        rounds = rounds + 1;
+        if changed == 0 || movement < 0.000000000001 {
+            converged = true;
+        }
+    }
+    // final assignment pass
+    bi = 0;
+    while bi < nblocks {
+        var best: i64 = 0;
+        var bestd: f64 = 0.0 - 1.0;
+        var kk: i64 = 0;
+        let boff: i64 = bi * blksz;
+        while kk < nclust {
+            var d: f64 = 0.0;
+            var j3: i64 = 0;
+            let coff: i64 = kk * blksz;
+            while j3 < blksz {
+                let diff: f64 = w[boff + j3] - cent[coff + j3];
+                d = d + diff * diff;
+                j3 = j3 + 1;
+            }
+            if bestd < 0.0 || d < bestd {
+                bestd = d;
+                best = kk;
+            }
+            kk = kk + 1;
+        }
+        assign[bi] = best;
+        bi = bi + 1;
+    }
+    // int8 codebook (one global scale), as in vqpack variant (b)
+    var mx: f64 = 0.0;
+    var ci: i64 = 0;
+    while ci < len(cent) {
+        var av: f64 = cent[ci];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        ci = ci + 1;
+    }
+    var gs: f64 = mx / 127.0;
+    if gs == 0.0 {
+        gs = 1.0;
+    }
+    var centq: Array<f64> = [];
+    ci = 0;
+    while ci < len(cent) {
+        var q: i64 = pk_round(cent[ci] / gs);
+        if q > 127 {
+            q = 127;
+        }
+        if q < -127 {
+            q = -127;
+        }
+        push(centq, (q * 1.0) * gs);
+        ci = ci + 1;
+    }
+    // reconstruction, truncated back to n
+    var out: Array<f64> = [];
+    i = 0;
+    while i < n {
+        let blk: i64 = i / blksz;
+        let pos: i64 = i % blksz;
+        push(out, centq[assign[blk] * blksz + pos]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data_path: string = flag_val(a, "--data");
+    if ckpt == "" || data_path == "" {
+        eprint("usage: sensmap --ckpt <m.cmodel> --data <heldout.txt>");
+        exit(2);
+    }
+    var t0: i64 = 0;
+    var t1: i64 = -1;
+    if flag_val(a, "--t0") != "" {
+        t0 = to_i64(flag_val(a, "--t0"));
+    }
+    if flag_val(a, "--t1") != "" {
+        t1 = to_i64(flag_val(a, "--t1"));
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+    if t1 < 0 || t1 > len(lm.params) {
+        t1 = len(lm.params);
+    }
+    let ids: Array<i64> = tok_encode(lm.tok, read_file(data_path));
+    let base: f64 = lm_eval_windows(lm, ids, 8);
+    print("SENSBASE heldout " + str_f64(base) + " tensors " + str_i64(len(lm.params)) + " range " + str_i64(t0) + " " + str_i64(t1));
+    var ti: i64 = t0;
+    while ti < t1 {
+        let name: string = lm.names[ti];
+        let orig: Array<f64> = tdata_flat(lm.params[ti]);
+        let n: i64 = len(orig);
+        // (a) int4-clip only
+        let pt4: PTensor = pk_quantise_sm(orig, 4, 2);
+        var recon4: Array<f64> = [];
+        var i: i64 = 0;
+        while i < n {
+            push(recon4, pk_at(pt4, i));
+            i = i + 1;
+        }
+        tset_data(lm.params[ti], recon4);
+        let h4: f64 = lm_eval_windows(lm, ids, 8);
+        tset_data(lm.params[ti], orig);
+        // (b) VQ B8/K256 only
+        let rvq: Array<f64> = vq_recon(orig, 8, 256);
+        tset_data(lm.params[ti], rvq);
+        let hvq: f64 = lm_eval_windows(lm, ids, 8);
+        tset_data(lm.params[ti], orig);
+        let bytes4: i64 = (n * 4 + 7) / 8;
+        let nblocks: i64 = (n + 7) / 8;
+        let bytesvq: i64 = 256 * 8 + 8 + nblocks;
+        print("SENS " + name
+            + " n " + str_i64(n)
+            + " dmg_int4clip " + str_f64(h4 - base)
+            + " bytes_int4 " + str_i64(bytes4)
+            + " dmg_vq " + str_f64(hvq - base)
+            + " bytes_vq " + str_i64(bytesvq));
+        ti = ti + 1;
+    }
+    print("SENSDONE peak_rss_kb " + str_i64(mem_peak_rss_kb()));
+}

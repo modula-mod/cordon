@@ -368,6 +368,117 @@ fn lm32_eval_windows(lm: LM32, ids: Array<i64>, windows: i64) -> f32 {
     return total / (count * 1.0);
 }
 
+// ---- fake quantisation for QAT (Pandora enhancement 1) ----
+// The exact int4 clip grid the packer applies (runtime/packed.cor,
+// pk_clip_scale + the [-8,7] clamp): scale = p99.9(|w|) / 7 per
+// tensor, round-half-away-from-zero, clamp to [-8, 7]. Training
+// snaps the forward-pass weights onto this grid every step while
+// gradients update the underlying f32 shadow weights
+// (straight-through), so the model is trained IN the form it will
+// be packed in. Arithmetic mirrors the f64 packer; results can
+// differ by at most f32 rounding of q*scale.
+
+fn lm32_fq_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+// Bottom-up mergesort of |data| (f32 twin of pk_sort_abs64).
+fn lm32_sort_abs32(data: Array<f32>) -> Array<f32> {
+    var a: Array<f32> = [];
+    var i: i64 = 0;
+    while i < len(data) {
+        var v: f32 = data[i];
+        if v < 0.0 {
+            v = 0.0 - v;
+        }
+        push(a, v);
+        i = i + 1;
+    }
+    let n: i64 = len(a);
+    var b: Array<f32> = zeros32(n);
+    var width: i64 = 1;
+    while width < n {
+        var lo: i64 = 0;
+        while lo < n {
+            var mid: i64 = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            var hi: i64 = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            var x: i64 = lo;
+            var y: i64 = mid;
+            var z: i64 = lo;
+            while x < mid && y < hi {
+                if a[y] < a[x] {
+                    b[z] = a[y];
+                    y = y + 1;
+                } else {
+                    b[z] = a[x];
+                    x = x + 1;
+                }
+                z = z + 1;
+            }
+            while x < mid {
+                b[z] = a[x];
+                x = x + 1;
+                z = z + 1;
+            }
+            while y < hi {
+                b[z] = a[y];
+                y = y + 1;
+                z = z + 1;
+            }
+            lo = lo + 2 * width;
+        }
+        i = 0;
+        while i < n {
+            a[i] = b[i];
+            i = i + 1;
+        }
+        width = width * 2;
+    }
+    return a;
+}
+
+fn lm32_fq4clip(data: Array<f32>) -> Array<f32> {
+    let n: i64 = len(data);
+    var out: Array<f32> = [];
+    if n == 0 {
+        return out;
+    }
+    let sorted: Array<f32> = lm32_sort_abs32(data);
+    var k: i64 = ftrunc(0.999 * ((n - 1) * 1.0));
+    if k < 0 {
+        k = 0;
+    }
+    if k > n - 1 {
+        k = n - 1;
+    }
+    var scale: f32 = sorted[k] / 7.0;
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+    var i: i64 = 0;
+    while i < n {
+        var q: i64 = lm32_fq_round((data[i] * 1.0) / (scale * 1.0));
+        if q > 7 {
+            q = 7;
+        }
+        if q < -8 {
+            q = -8;
+        }
+        push(out, (q * 1.0) * (scale * 1.0));
+        i = i + 1;
+    }
+    return out;
+}
+
 // ---- conversion to/from the f64 checkpoint world ----
 
 fn lm32_from_lm(src: LM) -> LM32 {

@@ -3,7 +3,7 @@
 // spot: a packed artifact never inherits the reference model's
 // proof. Usage:
 //   pack --ckpt in.cmodel --out out.cpak --bits 8|4|2|1
-//        [--scale maxabs|mean|clip] [--group N [--gclip K]]
+//        [--scale maxabs|mean|clip|qatclip] [--group N [--gclip K]]
 //        [--huff] [--eval data]
 // --huff adds the entropy layer: each tensor's quantised symbol
 // stream (bytes at 8 bits, nibbles at 4 bits) is canonical-
@@ -20,6 +20,12 @@
 // the legacy convention; mean and clip are outlier-robust — see
 // pk_quantise_sm). Dequantisation is q * scale either way, so the
 // mode is a pack-time choice and is not recorded in the artifact.
+// --scale qatclip is the QAT grid (Pandora enhancement 1): the
+// exact per-tensor p99.9 clip the --qat training snap uses
+// (pk_from_lm_mode / pk_clip_scale), kept distinct from the
+// histogram clip above so a QAT-trained checkpoint can be packed
+// on the very grid it was trained on. Per-tensor only: it refuses
+// --group and --huff, loudly.
 // --group N switches to group-wise quantisation: groups of N
 // consecutive weights share one step (stored in the payload as
 // int32 fixed-point fractions of a per-tensor normaliser, 4 bytes
@@ -75,13 +81,26 @@ fn main() {
             smode = 2;
             sname = "clip";
         } else {
-            if sflag != "" && sflag != "maxabs" {
-                eprint("pack: unknown --scale " + sflag + " (want maxabs|mean|clip)");
+            if sflag != "" && sflag != "maxabs" && sflag != "qatclip" {
+                eprint("pack: unknown --scale " + sflag + " (want maxabs|mean|clip|qatclip)");
                 exit(2);
             }
         }
     }
+    var qmode: i64 = 0;
+    if sflag == "qatclip" {
+        qmode = 1;
+        sname = "qatclip";
+    }
     let huff: bool = has_flag(a, "--huff");
+    if qmode == 1 && group > 0 {
+        eprint("pack: --scale qatclip cannot be combined with --group: the QAT clip grid is per-tensor");
+        exit(2);
+    }
+    if qmode == 1 && huff {
+        eprint("pack: --scale qatclip cannot be combined with --huff");
+        exit(2);
+    }
     if huff && group > 0 {
         eprint("pack: --huff cannot be combined with --group: grouped payloads carry per-group scale blobs after the packed weights, and the entropy layer covers plain per-tensor payloads only. The combination is refused, not silently approximated.");
         exit(2);
@@ -91,7 +110,7 @@ fn main() {
         exit(2);
     }
     if ckpt == "" || out == "" {
-        eprint("usage: pack --ckpt <in.cmodel> --out <out.cpak> --bits 8|4|2|1 [--scale maxabs|mean|clip] [--group N] [--huff] [--eval <data>]");
+        eprint("usage: pack --ckpt <in.cmodel> --out <out.cpak> --bits 8|4|2|1 [--scale maxabs|mean|clip|qatclip] [--group N] [--huff] [--eval <data>]");
         exit(2);
     }
     let loaded: LMLoad = lm_load_any(ckpt);
@@ -100,6 +119,9 @@ fn main() {
         exit(1);
     }
     var pm: PModel = pk_from_lm_sm(loaded.lm, bits, smode);
+    if qmode == 1 {
+        pm = pk_from_lm_mode(loaded.lm, bits, 1);
+    }
     if group > 0 {
         pm = pk_from_lm_grp(loaded.lm, bits, group, gclip, gmean);
     }

@@ -1,0 +1,347 @@
+// mixpack.cor — Pandora enhancement 3, step 2: build a
+// MIXED-precision CPAK artifact. A spec file assigns one scheme
+// per tensor; the artifact records the scheme per tensor in the
+// CPAK header (plain/grouped fields, h=1 for the entropy layer,
+// v=8 k=256 for a dictionary tensor) and is evaluated on its
+// exact bytes after a save/reload round trip.
+//
+// Schemes:
+//   i8     int8, maxabs scale           i8h   i8 + Huffman
+//   i4c    int4, clip scale             i4ch  i4c + Huffman
+//   i4m    int4, mean scale
+//   i2g64m int2, group-64 per-group mean scale
+//   i1     1-bit (mean-magnitude scheme)
+//   vq8    dictionary: blocks of 8, per-tensor K=256 codebook,
+//          int8 codebook (global scale), 1 index byte per block
+//
+//   mixpack --ckpt m.cmodel --spec spec.txt --out m.cpak \
+//           --data heldout.txt
+// The spec must name every tensor of the checkpoint exactly
+// once; anything else is refused loudly.
+
+fn vq_tensor(data: Array<f64>, name: string, rows: i64, cols: i64, blksz: i64, nclust: i64) -> PTensor {
+    let n: i64 = len(data);
+    var nblocks: i64 = (n + blksz - 1) / blksz;
+    if nblocks < 1 {
+        nblocks = 1;
+    }
+    var w: Array<f64> = [];
+    var i: i64 = 0;
+    while i < nblocks * blksz {
+        if i < n {
+            push(w, data[i]);
+        } else {
+            push(w, 0.0);
+        }
+        i = i + 1;
+    }
+    var cent: Array<f64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        let src: i64 = (k * nblocks) / nclust;
+        var j: i64 = 0;
+        while j < blksz {
+            push(cent, w[src * blksz + j]);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    var assign: Array<i64> = [];
+    var errs: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        push(assign, 0);
+        push(errs, 0.0);
+        bi = bi + 1;
+    }
+    var rounds: i64 = 0;
+    var converged: bool = false;
+    while rounds < 25 && !converged {
+        var changed: i64 = 0;
+        bi = 0;
+        while bi < nblocks {
+            var best: i64 = 0;
+            var bestd: f64 = 0.0 - 1.0;
+            var kk: i64 = 0;
+            let boff: i64 = bi * blksz;
+            while kk < nclust {
+                var d: f64 = 0.0;
+                var j3: i64 = 0;
+                let coff: i64 = kk * blksz;
+                while j3 < blksz {
+                    let diff: f64 = w[boff + j3] - cent[coff + j3];
+                    d = d + diff * diff;
+                    j3 = j3 + 1;
+                }
+                if bestd < 0.0 || d < bestd {
+                    bestd = d;
+                    best = kk;
+                }
+                kk = kk + 1;
+            }
+            if assign[bi] != best {
+                changed = changed + 1;
+                assign[bi] = best;
+            }
+            errs[bi] = bestd;
+            bi = bi + 1;
+        }
+        var sums: Array<f64> = [];
+        var counts: Array<i64> = [];
+        k = 0;
+        while k < nclust * blksz {
+            push(sums, 0.0);
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            push(counts, 0);
+            k = k + 1;
+        }
+        bi = 0;
+        while bi < nblocks {
+            let cc: i64 = assign[bi];
+            counts[cc] = counts[cc] + 1;
+            var j4: i64 = 0;
+            while j4 < blksz {
+                sums[cc * blksz + j4] = sums[cc * blksz + j4] + w[bi * blksz + j4];
+                j4 = j4 + 1;
+            }
+            bi = bi + 1;
+        }
+        var movement: f64 = 0.0;
+        k = 0;
+        while k < nclust {
+            if counts[k] > 0 {
+                var j5: i64 = 0;
+                while j5 < blksz {
+                    let nv: f64 = sums[k * blksz + j5] / (counts[k] * 1.0);
+                    let dv: f64 = nv - cent[k * blksz + j5];
+                    movement = movement + dv * dv;
+                    cent[k * blksz + j5] = nv;
+                    j5 = j5 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            if counts[k] == 0 {
+                var worst: i64 = 0;
+                var we: f64 = 0.0 - 1.0;
+                var b2: i64 = 0;
+                while b2 < nblocks {
+                    if errs[b2] > we {
+                        we = errs[b2];
+                        worst = b2;
+                    }
+                    b2 = b2 + 1;
+                }
+                var j6: i64 = 0;
+                while j6 < blksz {
+                    cent[k * blksz + j6] = w[worst * blksz + j6];
+                    j6 = j6 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        rounds = rounds + 1;
+        if changed == 0 || movement < 0.000000000001 {
+            converged = true;
+        }
+    }
+    bi = 0;
+    while bi < nblocks {
+        var best: i64 = 0;
+        var bestd: f64 = 0.0 - 1.0;
+        var kk: i64 = 0;
+        let boff: i64 = bi * blksz;
+        while kk < nclust {
+            var d: f64 = 0.0;
+            var j3: i64 = 0;
+            let coff: i64 = kk * blksz;
+            while j3 < blksz {
+                let diff: f64 = w[boff + j3] - cent[coff + j3];
+                d = d + diff * diff;
+                j3 = j3 + 1;
+            }
+            if bestd < 0.0 || d < bestd {
+                bestd = d;
+                best = kk;
+            }
+            kk = kk + 1;
+        }
+        assign[bi] = best;
+        bi = bi + 1;
+    }
+    // int8 codebook with one global scale (vqpack variant (b))
+    var mx: f64 = 0.0;
+    var ci: i64 = 0;
+    while ci < len(cent) {
+        var av: f64 = cent[ci];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        ci = ci + 1;
+    }
+    var gs: f64 = mx / 127.0;
+    if gs == 0.0 {
+        gs = 1.0;
+    }
+    var payload: string = "";
+    ci = 0;
+    while ci < len(cent) {
+        var q: i64 = pk_round(cent[ci] / gs);
+        if q > 127 {
+            q = 127;
+        }
+        if q < -127 {
+            q = -127;
+        }
+        payload = payload + chr(q + 128);
+        ci = ci + 1;
+    }
+    bi = 0;
+    while bi < nblocks {
+        payload = payload + chr(assign[bi]);
+        bi = bi + 1;
+    }
+    return PTensor { name: name, rows: rows, cols: cols, bits: 8, scale: gs, gsize: 0, huff: 0, vq: blksz, vqk: nclust, payload: payload, resident: true };
+}
+
+fn scheme_of(spec_names: Array<string>, spec_schemes: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i < len(spec_names) {
+        if spec_names[i] == name {
+            return spec_schemes[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let spec_path: string = flag_val(a, "--spec");
+    let out: string = flag_val(a, "--out");
+    let data_path: string = flag_val(a, "--data");
+    if ckpt == "" || spec_path == "" || out == "" {
+        eprint("usage: mixpack --ckpt <m.cmodel> --spec <spec.txt> --out <m.cpak> [--data <heldout.txt>]");
+        exit(2);
+    }
+    var spec_names: Array<string> = [];
+    var spec_schemes: Array<string> = [];
+    let lines: Array<string> = str_split(read_file(spec_path), 10);
+    var li: i64 = 0;
+    while li < len(lines) {
+        let ws: Array<string> = str_words(lines[li]);
+        if len(ws) >= 2 {
+            push(spec_names, ws[0]);
+            push(spec_schemes, ws[1]);
+        }
+        li = li + 1;
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+    if lm.experts > 0 || lm.rope == 1 {
+        eprint("mixpack: packed v1 covers the dense absolute-position architecture only");
+        exit(1);
+    }
+    var pm: PModel = PModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, bits: 4, tok: lm.tok, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    var total_payload: i64 = 0;
+    var ti: i64 = 0;
+    while ti < len(lm.params) {
+        let td: TNode = TAPE[lm.params[ti]];
+        let name: string = lm.names[ti];
+        let scheme: string = scheme_of(spec_names, spec_schemes, name);
+        if scheme == "" {
+            eprint("mixpack: tensor " + name + " missing from spec");
+            exit(1);
+        }
+        var rows: i64 = td.shape[0];
+        var cols: i64 = 1;
+        if len(td.shape) > 1 {
+            cols = td.shape[1];
+        }
+        var pt: PTensor = PTensor { name: name, rows: rows, cols: cols, bits: 8, scale: 1.0, gsize: 0, huff: 0, vq: 0, vqk: 0, payload: "", resident: true };
+        if scheme == "i8" {
+            pt = pk_quantise_sm(td.data, 8, 0);
+        } else {
+            if scheme == "i8h" {
+                // rows/cols must be set before pk_huff_encode:
+                // it reads rows*cols as the symbol count
+                pt = pk_quantise_sm(td.data, 8, 0);
+                pt.name = name;
+                pt.rows = rows;
+                pt.cols = cols;
+                pt = pk_huff_encode(pt);
+            } else {
+                if scheme == "i4c" {
+                    pt = pk_quantise_sm(td.data, 4, 2);
+                } else {
+                    if scheme == "i4ch" {
+                        pt = pk_quantise_sm(td.data, 4, 2);
+                        pt.name = name;
+                        pt.rows = rows;
+                        pt.cols = cols;
+                        pt = pk_huff_encode(pt);
+                    } else {
+                        if scheme == "i4m" {
+                            pt = pk_quantise_sm(td.data, 4, 1);
+                        } else {
+                            if scheme == "i2g64m" {
+                                pt = pk_quantise_grp(td.data, 2, 64, 0.0, 1);
+                            } else {
+                                if scheme == "i1" {
+                                    pt = pk_quantise_sm(td.data, 1, 0);
+                                } else {
+                                    if scheme == "vq8" {
+                                        pt = vq_tensor(td.data, name, rows, cols, 8, 256);
+                                    } else {
+                                        eprint("mixpack: unknown scheme " + scheme + " for tensor " + name);
+                                        exit(2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if scheme != "vq8" {
+            pt.name = name;
+            pt.rows = rows;
+            pt.cols = cols;
+        }
+        push(pm.tensors, pt);
+        push(pm.chunkfile, "");
+        push(pm.digest, "");
+        push(pm.last_used, 0);
+        push(pm.pinned, false);
+        total_payload = total_payload + len(pt.payload);
+        print("MIX " + name + " " + scheme + " payload " + str_i64(len(pt.payload)));
+        ti = ti + 1;
+    }
+    if len(spec_names) != len(lm.params) {
+        eprint("mixpack: spec has " + str_i64(len(spec_names)) + " entries for " + str_i64(len(lm.params)) + " tensors");
+        exit(1);
+    }
+    if !pk_save(pm, out) {
+        eprint("mixpack: cannot write " + out);
+        exit(1);
+    }
+    let file_bytes: i64 = len(read_file(out));
+    print("MIXTOTAL payload " + str_i64(total_payload) + " file_bytes " + str_i64(file_bytes));
+    if data_path != "" {
+        var pm2: PModel = pk_load(out);
+        let ids: Array<i64> = tok_encode(pm2.tok, read_file(data_path));
+        let ref: f64 = lm_eval_windows(lm, ids, 8);
+        let got: f64 = pk_eval_windows(pm2, ids, 8);
+        print("MIXEVAL ref " + str_f64(ref) + " heldout " + str_f64(got) + " deviation " + str_f64(got - ref));
+    }
+    print("MIXDONE peak_rss_kb " + str_i64(mem_peak_rss_kb()));
+}

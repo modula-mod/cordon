@@ -1,0 +1,593 @@
+// sensfast.cor — the sensitivity map's scoring engine: a
+// faithful port of the packed forward (pk_forward /
+// pk_window_loss / pk_eval_windows from runtime/packed.cor)
+// that reads EXACT f64 weights from memory instead of packed
+// payloads. Same window starts, same loss, same accumulation
+// order as the packed path; the packed path's scores are the
+// established comparators of the tape oracle (int8 packed
+// 4.7383 vs f64 4.7368 is quantisation damage, not engine
+// drift). The tape engine (lm_eval_windows) spends most of its
+// time building and tearing down autograd graphs; this engine
+// does the arithmetic only, which makes a 54-tensor x 2-scheme
+// map feasible. The map protocol is unchanged: only tensor i
+// is quantised, the rest of the model is exact f64, 8 windows.
+// --validate additionally scores two tensors with the tape
+// engine and prints both damages, so the equivalence is
+// measured, not asserted.
+//
+//   sensfast --ckpt m.cmodel --data heldout.txt [--t0 a --t1 b]
+
+struct FModel {
+    names: Array<string>;
+    datas: Array<Array<f64>>;
+    rws: Array<i64>;
+    cls: Array<i64>;
+    vocab: i64;
+    layers: i64;
+    width: i64;
+    heads: i64;
+    seq: i64;
+}
+
+fn f_find(fm: FModel, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(fm.names) {
+        if fm.names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn f_row(fm: FModel, ti: i64, r: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    let c: i64 = fm.cls[ti];
+    var j: i64 = 0;
+    while j < c {
+        push(out, fm.datas[ti][r * c + j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// A (n x in) @ W[name] (in x out); accumulation order matches
+// pk_matmul (ascending inner index, scattered over outputs).
+fn f_matmul(fm: FModel, a: Array<f64>, n: i64, name: string) -> Array<f64> {
+    let ti: i64 = f_find(fm, name);
+    let inn: i64 = fm.rws[ti];
+    let out: i64 = fm.cls[ti];
+    let w: Array<f64> = fm.datas[ti];
+    var res: Array<f64> = zeros_arr(n * out);
+    var i: i64 = 0;
+    while i < inn {
+        var r: i64 = 0;
+        while r < n {
+            let av: f64 = a[r * inn + i];
+            if av != 0.0 {
+                var j: i64 = 0;
+                while j < out {
+                    res[r * out + j] = res[r * out + j] + av * w[i * out + j];
+                    j = j + 1;
+                }
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+fn f_add_bias(fm: FModel, a: Array<f64>, n: i64, d: i64, name: string) -> Array<f64> {
+    let ti: i64 = f_find(fm, name);
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n * d {
+        push(out, a[i] + fm.datas[ti][i % d]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn f_add(a: Array<f64>, b: Array<f64>) -> Array<f64> {
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(a) {
+        push(out, a[i] + b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn f_ln(fm: FModel, x: Array<f64>, t: i64, d: i64, gname: string, bname: string) -> Array<f64> {
+    let gi: i64 = f_find(fm, gname);
+    let bi: i64 = f_find(fm, bname);
+    let g: Array<f64> = fm.datas[gi];
+    let b: Array<f64> = fm.datas[bi];
+    var out: Array<f64> = zeros_arr(t * d);
+    var r: i64 = 0;
+    while r < t {
+        var mean: f64 = 0.0;
+        var j: i64 = 0;
+        while j < d {
+            mean = mean + x[r * d + j];
+            j = j + 1;
+        }
+        mean = mean / (d * 1.0);
+        var varr: f64 = 0.0;
+        j = 0;
+        while j < d {
+            let xc: f64 = x[r * d + j] - mean;
+            varr = varr + xc * xc;
+            j = j + 1;
+        }
+        varr = varr / (d * 1.0);
+        let inv: f64 = pow(varr + 0.00001, 0.0 - 0.5);
+        j = 0;
+        while j < d {
+            out[r * d + j] = (x[r * d + j] - mean) * inv * g[j] + b[j];
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+fn f_softmax_row(vals: Array<f64>, start: i64, n: i64) -> Array<f64> {
+    var mx: f64 = vals[start];
+    var i: i64 = 1;
+    while i < n {
+        if vals[start + i] > mx {
+            mx = vals[start + i];
+        }
+        i = i + 1;
+    }
+    var out: Array<f64> = [];
+    var sum: f64 = 0.0;
+    i = 0;
+    while i < n {
+        let e: f64 = exp2(vals[start + i] - mx);
+        push(out, e);
+        sum = sum + e;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        out[i] = out[i] / sum;
+        i = i + 1;
+    }
+    return out;
+}
+
+// pk_forward, untied dense path, on exact f64 weights.
+fn f_forward(fm: FModel, ids: Array<i64>) -> Array<f64> {
+    let t: i64 = len(ids);
+    let d: i64 = fm.width;
+    let v: i64 = fm.vocab;
+    let ei: i64 = f_find(fm, "emb");
+    var x: Array<f64> = zeros_arr(t * d);
+    var i: i64 = 0;
+    while i < t {
+        let row: Array<f64> = f_row(fm, ei, ids[i]);
+        var j: i64 = 0;
+        while j < d {
+            x[i * d + j] = row[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let pi: i64 = f_find(fm, "pos");
+    if pi >= 0 {
+        i = 0;
+        while i < t {
+            let prow: Array<f64> = f_row(fm, pi, i);
+            var j2: i64 = 0;
+            while j2 < d {
+                x[i * d + j2] = x[i * d + j2] + prow[j2];
+                j2 = j2 + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let hd: i64 = d / fm.heads;
+    let scale: f64 = 1.0 / sqrt(hd * 1.0);
+    var li: i64 = 0;
+    while li < fm.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let h: Array<f64> = f_ln(fm, x, t, d, p + "ln1g", p + "ln1b");
+        let q: Array<f64> = f_matmul(fm, h, t, p + "wq");
+        let k: Array<f64> = f_matmul(fm, h, t, p + "wk");
+        let vv: Array<f64> = f_matmul(fm, h, t, p + "wv");
+        var attn: Array<f64> = zeros_arr(t * d);
+        var head: i64 = 0;
+        while head < fm.heads {
+            let off: i64 = head * hd;
+            var r: i64 = 0;
+            while r < t {
+                var scores: Array<f64> = [];
+                var c: i64 = 0;
+                while c < t {
+                    var s: f64 = 0.0;
+                    var e: i64 = 0;
+                    while e < hd {
+                        s = s + q[r * d + off + e] * k[c * d + off + e];
+                        e = e + 1;
+                    }
+                    s = s * scale;
+                    if c > r {
+                        s = s - 1000000000.0;
+                    }
+                    push(scores, s);
+                    c = c + 1;
+                }
+                let probs: Array<f64> = f_softmax_row(scores, 0, t);
+                var e2: i64 = 0;
+                while e2 < hd {
+                    var acc: f64 = 0.0;
+                    var c2: i64 = 0;
+                    while c2 < t {
+                        acc = acc + probs[c2] * vv[c2 * d + off + e2];
+                        c2 = c2 + 1;
+                    }
+                    attn[r * d + off + e2] = acc;
+                    e2 = e2 + 1;
+                }
+                r = r + 1;
+            }
+            head = head + 1;
+        }
+        let attn_out: Array<f64> = f_matmul(fm, attn, t, p + "wo");
+        x = f_add(x, attn_out);
+        let h2: Array<f64> = f_ln(fm, x, t, d, p + "ln2g", p + "ln2b");
+        var y: Array<f64> = f_matmul(fm, h2, t, p + "w1");
+        y = f_add_bias(fm, y, t, 4 * d, p + "b1");
+        i = 0;
+        while i < len(y) {
+            if y[i] < 0.0 {
+                y[i] = 0.0;
+            }
+            i = i + 1;
+        }
+        y = f_matmul(fm, y, t, p + "w2");
+        y = f_add_bias(fm, y, t, d, p + "b2");
+        x = f_add(x, y);
+        li = li + 1;
+    }
+    let xf: Array<f64> = f_ln(fm, x, t, d, "lnfg", "lnfb");
+    var logits: Array<f64> = f_matmul(fm, xf, t, "wout");
+    logits = f_add_bias(fm, logits, t, v, "bout");
+    return logits;
+}
+
+fn f_window_loss(fm: FModel, window: Array<i64>) -> f64 {
+    var inputs: Array<i64> = [];
+    var i: i64 = 0;
+    while i < fm.seq {
+        push(inputs, window[i]);
+        i = i + 1;
+    }
+    let logits: Array<f64> = f_forward(fm, inputs);
+    var total: f64 = 0.0;
+    i = 0;
+    while i < fm.seq {
+        let probs: Array<f64> = f_softmax_row(logits, i * fm.vocab, fm.vocab);
+        total = total - ln(probs[window[i + 1]] + 0.000000001);
+        i = i + 1;
+    }
+    return total / (fm.seq * 1.0);
+}
+
+fn f_eval_windows(fm: FModel, ids: Array<i64>, windows: i64) -> f64 {
+    var total: f64 = 0.0;
+    var w: i64 = 0;
+    let span: i64 = len(ids) - fm.seq - 1;
+    while w < windows {
+        var start: i64 = 0;
+        if span > 0 {
+            start = (w * 113) % span;
+            start = start - (start % 9);
+        }
+        var window: Array<i64> = [];
+        var i: i64 = 0;
+        while i < fm.seq + 1 {
+            push(window, ids[start + i]);
+            i = i + 1;
+        }
+        total = total + f_window_loss(fm, window);
+        w = w + 1;
+    }
+    return total / (windows * 1.0);
+}
+
+// ---- per-tensor dictionary reconstruction (mirrors sensmap.cor) ----
+fn vq_recon(data: Array<f64>, blksz: i64, nclust: i64) -> Array<f64> {
+    let n: i64 = len(data);
+    var nblocks: i64 = (n + blksz - 1) / blksz;
+    if nblocks < 1 {
+        nblocks = 1;
+    }
+    var w: Array<f64> = [];
+    var i: i64 = 0;
+    while i < nblocks * blksz {
+        if i < n {
+            push(w, data[i]);
+        } else {
+            push(w, 0.0);
+        }
+        i = i + 1;
+    }
+    var cent: Array<f64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        let src: i64 = (k * nblocks) / nclust;
+        var j: i64 = 0;
+        while j < blksz {
+            push(cent, w[src * blksz + j]);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    var assign: Array<i64> = [];
+    var errs: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        push(assign, 0);
+        push(errs, 0.0);
+        bi = bi + 1;
+    }
+    var rounds: i64 = 0;
+    var converged: bool = false;
+    while rounds < 25 && !converged {
+        var changed: i64 = 0;
+        bi = 0;
+        while bi < nblocks {
+            var best: i64 = 0;
+            var bestd: f64 = 0.0 - 1.0;
+            var kk: i64 = 0;
+            let boff: i64 = bi * blksz;
+            while kk < nclust {
+                var d: f64 = 0.0;
+                var j3: i64 = 0;
+                let coff: i64 = kk * blksz;
+                while j3 < blksz {
+                    let diff: f64 = w[boff + j3] - cent[coff + j3];
+                    d = d + diff * diff;
+                    j3 = j3 + 1;
+                }
+                if bestd < 0.0 || d < bestd {
+                    bestd = d;
+                    best = kk;
+                }
+                kk = kk + 1;
+            }
+            if assign[bi] != best {
+                changed = changed + 1;
+                assign[bi] = best;
+            }
+            errs[bi] = bestd;
+            bi = bi + 1;
+        }
+        var sums: Array<f64> = [];
+        var counts: Array<i64> = [];
+        k = 0;
+        while k < nclust * blksz {
+            push(sums, 0.0);
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            push(counts, 0);
+            k = k + 1;
+        }
+        bi = 0;
+        while bi < nblocks {
+            let cc: i64 = assign[bi];
+            counts[cc] = counts[cc] + 1;
+            var j4: i64 = 0;
+            while j4 < blksz {
+                sums[cc * blksz + j4] = sums[cc * blksz + j4] + w[bi * blksz + j4];
+                j4 = j4 + 1;
+            }
+            bi = bi + 1;
+        }
+        var movement: f64 = 0.0;
+        k = 0;
+        while k < nclust {
+            if counts[k] > 0 {
+                var j5: i64 = 0;
+                while j5 < blksz {
+                    let nv: f64 = sums[k * blksz + j5] / (counts[k] * 1.0);
+                    let dv: f64 = nv - cent[k * blksz + j5];
+                    movement = movement + dv * dv;
+                    cent[k * blksz + j5] = nv;
+                    j5 = j5 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            if counts[k] == 0 {
+                var worst: i64 = 0;
+                var we: f64 = 0.0 - 1.0;
+                var b2: i64 = 0;
+                while b2 < nblocks {
+                    if errs[b2] > we {
+                        we = errs[b2];
+                        worst = b2;
+                    }
+                    b2 = b2 + 1;
+                }
+                var j6: i64 = 0;
+                while j6 < blksz {
+                    cent[k * blksz + j6] = w[worst * blksz + j6];
+                    j6 = j6 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        rounds = rounds + 1;
+        if changed == 0 || movement < 0.000000000001 {
+            converged = true;
+        }
+    }
+    bi = 0;
+    while bi < nblocks {
+        var best: i64 = 0;
+        var bestd: f64 = 0.0 - 1.0;
+        var kk: i64 = 0;
+        let boff: i64 = bi * blksz;
+        while kk < nclust {
+            var d: f64 = 0.0;
+            var j3: i64 = 0;
+            let coff: i64 = kk * blksz;
+            while j3 < blksz {
+                let diff: f64 = w[boff + j3] - cent[coff + j3];
+                d = d + diff * diff;
+                j3 = j3 + 1;
+            }
+            if bestd < 0.0 || d < bestd {
+                bestd = d;
+                best = kk;
+            }
+            kk = kk + 1;
+        }
+        assign[bi] = best;
+        bi = bi + 1;
+    }
+    var mx: f64 = 0.0;
+    var ci: i64 = 0;
+    while ci < len(cent) {
+        var av: f64 = cent[ci];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        ci = ci + 1;
+    }
+    var gs: f64 = mx / 127.0;
+    if gs == 0.0 {
+        gs = 1.0;
+    }
+    var centq: Array<f64> = [];
+    ci = 0;
+    while ci < len(cent) {
+        var q: i64 = pk_round(cent[ci] / gs);
+        if q > 127 {
+            q = 127;
+        }
+        if q < -127 {
+            q = -127;
+        }
+        push(centq, (q * 1.0) * gs);
+        ci = ci + 1;
+    }
+    var out: Array<f64> = [];
+    i = 0;
+    while i < n {
+        let blk: i64 = i / blksz;
+        let pos: i64 = i % blksz;
+        push(out, centq[assign[blk] * blksz + pos]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data_path: string = flag_val(a, "--data");
+    var t0: i64 = 0;
+    var t1: i64 = -1;
+    if flag_val(a, "--t0") != "" {
+        t0 = to_i64(flag_val(a, "--t0"));
+    }
+    if flag_val(a, "--t1") != "" {
+        t1 = to_i64(flag_val(a, "--t1"));
+    }
+    var validate: bool = false;
+    var vi: i64 = 0;
+    while vi < len(a) {
+        if a[vi] == "--validate" {
+            validate = true;
+        }
+        vi = vi + 1;
+    }
+    if ckpt == "" || data_path == "" {
+        eprint("usage: sensfast --ckpt <m.cmodel> --data <heldout.txt> [--t0 a --t1 b] [--validate]");
+        exit(2);
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+    if lm.tied != 0 || lm.experts > 0 || lm.rope == 1 {
+        eprint("sensfast: port covers the untied dense absolute-position architecture only");
+        exit(1);
+    }
+    var fm: FModel = FModel { names: [], datas: [], rws: [], cls: [], vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq };
+    var ti: i64 = 0;
+    while ti < len(lm.params) {
+        let td: TNode = TAPE[lm.params[ti]];
+        push(fm.names, lm.names[ti]);
+        push(fm.datas, td.data);
+        push(fm.rws, td.shape[0]);
+        var c: i64 = 1;
+        if len(td.shape) > 1 {
+            c = td.shape[1];
+        }
+        push(fm.cls, c);
+        ti = ti + 1;
+    }
+    if t1 < 0 || t1 > len(lm.params) {
+        t1 = len(lm.params);
+    }
+    let ids: Array<i64> = tok_encode(lm.tok, read_file(data_path));
+    let base: f64 = f_eval_windows(fm, ids, 8);
+    print("FASTBASE heldout " + str_f64(base) + " tensors " + str_i64(len(lm.params)) + " range " + str_i64(t0) + " " + str_i64(t1));
+    ti = t0;
+    while ti < t1 {
+        let name: string = lm.names[ti];
+        let orig: Array<f64> = fm.datas[ti];
+        let n: i64 = len(orig);
+        let pt4: PTensor = pk_quantise_sm(orig, 4, 2);
+        var recon4: Array<f64> = [];
+        var i: i64 = 0;
+        while i < n {
+            push(recon4, pk_at(pt4, i));
+            i = i + 1;
+        }
+        fm.datas[ti] = recon4;
+        let h4: f64 = f_eval_windows(fm, ids, 8);
+        fm.datas[ti] = orig;
+        let rvq: Array<f64> = vq_recon(orig, 8, 256);
+        fm.datas[ti] = rvq;
+        let hvq: f64 = f_eval_windows(fm, ids, 8);
+        fm.datas[ti] = orig;
+        let bytes4: i64 = (n * 4 + 7) / 8;
+        let nblocks: i64 = (n + 7) / 8;
+        let bytesvq: i64 = 256 * 8 + 8 + nblocks;
+        print("SENS " + name
+            + " n " + str_i64(n)
+            + " dmg_int4clip " + str_f64(h4 - base)
+            + " bytes_int4 " + str_i64(bytes4)
+            + " dmg_vq " + str_f64(hvq - base)
+            + " bytes_vq " + str_i64(bytesvq));
+        if validate && (ti == 0 || ti == 10) {
+            // tape-engine cross-check of the same two damages
+            let tbase: f64 = lm_eval_windows(lm, ids, 8);
+            tset_data(lm.params[ti], recon4);
+            let th4: f64 = lm_eval_windows(lm, ids, 8);
+            tset_data(lm.params[ti], orig);
+            tset_data(lm.params[ti], rvq);
+            let thvq: f64 = lm_eval_windows(lm, ids, 8);
+            tset_data(lm.params[ti], orig);
+            print("VAL " + name
+                + " tape_base " + str_f64(tbase)
+                + " tape_dmg_int4clip " + str_f64(th4 - tbase)
+                + " tape_dmg_vq " + str_f64(thvq - tbase));
+        }
+        ti = ti + 1;
+    }
+    print("FASTBASEDONE peak_rss_kb " + str_i64(mem_peak_rss_kb()));
+}
