@@ -29,8 +29,14 @@ if [ ! -f /tmp/arms/tokref.cmodel ]; then
 fi
 echo "tokref ready $(date -u +%H:%M:%S)" >> "$RES"
 gate_score() {
+    # v1.8.1+: the gate is pinned to evalproto-1 by default; probe
+    # files are research scoring and must be labelled as such.
+    local research=""
+    if [ "$2" != "datasets/eval/heldout.txt" ]; then
+        research="--research"
+    fi
     ./build/cordon gate --ckpt "$1" --data "$2" \
-        --reference 99 --epsilon 0.1 2>/dev/null \
+        --reference 99 --epsilon 0.1 $research 2>/dev/null \
         | grep 'GATE score' | sed "s/^/$3 /" >> "$RES"
 }
 run_arm() {
