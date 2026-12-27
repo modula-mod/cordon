@@ -93,7 +93,7 @@ Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 
 ```text
 compiler/   cordon.cor — the compiler (incl. the train command), in Cordon
-runtime/    tensor.cor (Phase C) · lm.cor (Phase D tokenizer/transformer)
+runtime/    tensor.cor (Phase C) · lm.cor (Phase D tokenizer/transformer) · c1000.cor (.c1000 ultra-dense format)
 tools/      govern.cor — the Phase F governance tool, in Cordon
 bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh
 examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor · lm_train.cor
