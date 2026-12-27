@@ -27,13 +27,13 @@ pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`)
 
 ```sh
 sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
-./build/cordon version    # cordon 1.9.1 (self-hosted - written in Cordon)
+./build/cordon version    # cordon 1.10.0 (self-hosted - written in Cordon)
 ./build/cordon check examples/tiny_lm.cor
 ./build/cordon run examples/hello.cor
 ./build/cordon run examples/numeric_kernel.cor
 ./build/cordon run runtime/tensor.cor examples/tensor_kernel.cor
 ./build/cordon run runtime/tensor.cor tests/tensor_proofs.cor
-sh tests/run_tests.sh     # the full conformance suite (101 tests)
+sh tests/run_tests.sh     # the full conformance suite
 ```
 
 Requires only a C++20 compiler (g++ or clang++).
@@ -94,6 +94,8 @@ Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 ```text
 compiler/   cordon.cor — the compiler (incl. train / distil / gate / lifecycle), in Cordon
 runtime/    tensor.cor · tensor32.cor · lm.cor · lm32.cor · packed.cor · packedvq.cor · media.cor · c1000.cor
+foundation/ Cordon Foundation — multimodal backbone, skill keys, synth engine
+essence/    Cordon Essence — distillation and capability certification
 core/       Constitution institutions (GAIA, AKI, Governor, Nodus, MAR, Ledger, …)
 tools/      govern.cor, c1000.cor and the rest of the first-party toolchain, in Cordon
 bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh

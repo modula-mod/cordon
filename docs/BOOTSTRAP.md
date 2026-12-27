@@ -70,7 +70,12 @@ support today:
 - Builtins: `print`, `eprint`, `len`, `push`, `truncate`, `read_file`,
   `write_file`, `args`, `exit`, `system`, `ord_at`, `chr`, `substring`,
   `join`, `str_i64`, `str_f64`, `to_i64`, `to_f64`, `sqrt`, `abs`,
-  `pow`, `cos`, `sin`, `ln`.
+  `pow`, `cos`, `sin`, `ln`. The self-hosted compiler additionally
+  provides `u8`, bitwise operators, `for` / `parallel for`, `exp`,
+  `read_bytes`, `write_bytes`, `zeros_f32`, `zeros_i64`, `zeros_u8`
+  and `hw_threads` (v1.10). Those extensions are implemented in
+  `compiler/cordon.cor`; the seed does not need them because the
+  compiler source stays inside Cordon-S.
 - AI declarations (`model`/`train`/`evaluate`/`improve`/`deploy`) are
   **checked** by the compiler but rejected by `build` — training
   execution is Phase D, stated plainly at the point of refusal.

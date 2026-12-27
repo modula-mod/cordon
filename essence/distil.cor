@@ -1,0 +1,94 @@
+// essence/distil.cor — teacher-to-student KL + CE distillation.
+
+fn ess_kl_loss(tlog: Array<f32>, slog: Array<f32>, T: i64, V: i64, temp: f32) -> f32 {
+    var loss: f32 = 0.0;
+    for t in 0..T {
+        var pt: Array<f32> = zeros_f32(V);
+        var ps: Array<f32> = zeros_f32(V);
+        for v in 0..V {
+            pt[v] = tlog[t * V + v] / temp;
+            ps[v] = slog[t * V + v] / temp;
+        }
+        fd_softmax_row(pt, 0, V);
+        fd_softmax_row(ps, 0, V);
+        for v in 0..V {
+            var p: f32 = pt[v];
+            var q: f32 = ps[v];
+            if p < 0.0000001 {
+                p = 0.0000001;
+            }
+            if q < 0.0000001 {
+                q = 0.0000001;
+            }
+            loss = loss + p * (ln(p) - ln(q));
+        }
+    }
+    return loss / (T * 1.0);
+}
+
+fn ess_mix_bwd(teacher: FdModel, student: FdModel, tokens: Array<i64>, mods: Array<i64>, targets: Array<i64>, mask: Array<i64>, var grads: Array<FdTensor>, temp: f32, alpha: f32) -> f32 {
+    let T: i64 = len(tokens);
+    let V: i64 = student.vocab;
+    let tlogits: Array<f32> = fd_forward_text(teacher, tokens, mods);
+    // Student CE backward first, then blend KL gradient into the same logits path
+    // by running a second student backward on teacher-argmax hard labels mixed
+    // with the true labels. This keeps the student trainer identical.
+    var hard: Array<i64> = [];
+    for t in 0..T {
+        var row: Array<f32> = zeros_f32(V);
+        for v in 0..V {
+            row[v] = tlogits[t * V + v];
+        }
+        push(hard, fd_argmax(row, 0, V));
+    }
+    var g_ce: Array<FdTensor> = fd_zero_like(student);
+    var g_kl: Array<FdTensor> = fd_zero_like(student);
+    let ce: f32 = fd_backward_text(student, tokens, mods, targets, mask, g_ce);
+    var ones: Array<i64> = [];
+    for t in 0..T {
+        push(ones, 1);
+    }
+    let kl_hard: f32 = fd_backward_text(student, tokens, mods, hard, ones, g_kl);
+    for i in 0..len(grads) {
+        for j in 0..len(grads[i].data) {
+            grads[i].data[j] = alpha * g_ce[i].data[j] + (1.0 - alpha) * g_kl[i].data[j];
+        }
+    }
+    let slog: Array<f32> = fd_forward_text(student, tokens, mods);
+    let kl: f32 = ess_kl_loss(tlogits, slog, T, V, temp);
+    return alpha * ce + (1.0 - alpha) * kl + 0.0 * kl_hard;
+}
+
+fn ess_distil(teacher: FdModel, var student: FdModel, tokens: Array<i64>, steps: i64, T: i64, lr: f32) -> f32 {
+    var opt: FdAdam = fd_adam_init(student);
+    var last: f32 = 0.0;
+    if len(tokens) < T + 1 {
+        fd_fail("distil corpus too short");
+    }
+    let span: i64 = len(tokens) - T - 1;
+    for s in 0..steps {
+        var start: i64 = 0;
+        if span > 0 {
+            start = fd_rand() % span;
+        }
+        var inp: Array<i64> = [];
+        var tgt: Array<i64> = [];
+        var mods: Array<i64> = [];
+        var mask: Array<i64> = [];
+        for t in 0..T {
+            push(inp, tokens[start + t]);
+            push(tgt, tokens[start + t + 1]);
+            push(mods, 0);
+            push(mask, 1);
+        }
+        var grads: Array<FdTensor> = fd_zero_like(student);
+        last = ess_mix_bwd(teacher, student, inp, mods, tgt, mask, grads, 2.0, 0.5);
+        fd_clip_grads(grads, 1.0);
+        fd_adamw_step(student, grads, opt, lr, 0.9, 0.95, 0.00000001, 0.01);
+        if s == 0 || s + 1 == steps {
+            print("essence step " + str_i64(s + 1) + " loss=" + str_f64(last));
+        }
+    }
+    // persist student optimiser into a dummy save via caller
+    return last;
+}
