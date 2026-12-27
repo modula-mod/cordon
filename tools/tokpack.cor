@@ -1,0 +1,234 @@
+// tokpack - packed-token corpus storage (TOKP1).
+//
+// A prepared corpus stored as text costs 1 byte per character.
+// The same corpus encoded with a checkpoint's BPE tokeniser is a
+// stream of token ids; packed at ceil(log2(vocab)) bits per id it
+// costs roughly bits/8 bytes per token instead of ~2.4 bytes of
+// text per token. TOKP1 stores that stream with a text header
+// binding it to the exact tokeniser (merges hash) and the exact
+// source corpus (sha256), so a training job can verify a packed
+// corpus against its tokeniser checkpoint instead of re-encoding
+// (see the tokeniser-checkpoint rule, docs/ROADMAP.md).
+//
+//   tokpack pack   --ckpt <ckpt> --in <corpus.txt> --out <file.tokp>
+//   tokpack unpack --ckpt <ckpt> --in <file.tokp> --out <corpus.txt>
+//   tokpack info   --in <file.tokp>
+//
+// unpack verifies the decoded text against the header's corpus
+// sha256 and prints ROUNDTRIP: MATCH or MISMATCH.
+
+fn tp_pow2(n: i64) -> i64 {
+    var r: i64 = 1;
+    var i: i64 = 0;
+    while i < n {
+        r = r * 2;
+        i = i + 1;
+    }
+    return r;
+}
+
+fn tp_bits_for(vocab: i64) -> i64 {
+    var b: i64 = 1;
+    while tp_pow2(b) < vocab {
+        b = b + 1;
+    }
+    return b;
+}
+
+fn tp_merges_hash(tok: Tok) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(tok.ma) {
+        push(parts, str_i64(tok.ma[i]) + "," + str_i64(tok.mb[i]) + ";");
+        i = i + 1;
+    }
+    return sha256(join(parts, ""));
+}
+
+fn tp_arg(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn tp_fail(msg: string) {
+    print("tokpack: " + msg);
+    exit(1);
+}
+
+fn tp_header_end(content: string) -> i64 {
+    // byte index just past "ENDHDR\n", or -1
+    var i: i64 = 0;
+    let n: i64 = len(content);
+    while i + 7 < n {
+        if substring(content, i, 7) == "ENDHDR\n" {
+            return i + 7;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        tp_fail("usage: tokpack pack|unpack|info ...");
+    }
+    let mode: string = a[0];
+
+    if mode == "info" {
+        let path: string = tp_arg(a, "--in");
+        if path == "" || !file_exists(path) {
+            tp_fail("info needs --in <file.tokp>");
+        }
+        let content: string = read_file(path);
+        let he: i64 = tp_header_end(content);
+        if he < 0 {
+            tp_fail("no ENDHDR in " + path);
+        }
+        print(substring(content, 0, he));
+        print("payload_bytes " + str_i64(len(content) - he));
+        print("total_bytes " + str_i64(len(content)));
+        return;
+    }
+
+    let ckpt: string = tp_arg(a, "--ckpt");
+    let inp: string = tp_arg(a, "--in");
+    let outp: string = tp_arg(a, "--out");
+    if ckpt == "" || inp == "" || outp == "" {
+        tp_fail("pack/unpack need --ckpt, --in and --out");
+    }
+    if !file_exists(ckpt) {
+        tp_fail("no such checkpoint: " + ckpt);
+    }
+    if !file_exists(inp) {
+        tp_fail("no such input: " + inp);
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let tok: Tok = loaded.lm.tok;
+
+    if mode == "pack" {
+        let corpus: string = read_file(inp);
+        let ids: Array<i64> = tok_encode_fast(tok, corpus);
+        let vocab: i64 = 256 + len(tok.ma);
+        let bits: i64 = tp_bits_for(vocab);
+        // continuous LSB-first bit stream, flushed in 8 KB chunks
+        var parts: Array<string> = [];
+        var chunk: string = "";
+        var acc: i64 = 0;
+        var filled: i64 = 0;
+        var i: i64 = 0;
+        while i < len(ids) {
+            acc = acc + ids[i] * tp_pow2(filled);
+            filled = filled + bits;
+            while filled >= 8 {
+                chunk = chunk + chr(acc % 256);
+                acc = acc / 256;
+                filled = filled - 8;
+                if len(chunk) >= 8192 {
+                    push(parts, chunk);
+                    chunk = "";
+                }
+            }
+            i = i + 1;
+        }
+        if filled > 0 {
+            chunk = chunk + chr(acc % 256);
+        }
+        push(parts, chunk);
+        let payload: string = join(parts, "");
+        let hdr: string = "TOKP1 vocab " + str_i64(vocab)
+            + " bits " + str_i64(bits)
+            + " tokens " + str_i64(len(ids))
+            + " corpus_sha " + sha256(corpus)
+            + " merges_sha " + tp_merges_hash(tok)
+            + " ENDHDR\n";
+        if !write_file(outp, hdr + payload) {
+            tp_fail("could not write " + outp);
+        }
+        let total: i64 = len(hdr) + len(payload);
+        print("TOKP tokens " + str_i64(len(ids)));
+        print("TOKP bits_per_id " + str_i64(bits));
+        print("TOKP text_bytes " + str_i64(len(corpus)));
+        print("TOKP payload_bytes " + str_i64(len(payload)));
+        print("TOKP total_bytes " + str_i64(total));
+        print("TOKP ratio " + str_f64((len(corpus) * 1.0) / (total * 1.0)));
+        return;
+    }
+
+    if mode == "unpack" {
+        let content: string = read_file(inp);
+        let he: i64 = tp_header_end(content);
+        if he < 0 {
+            tp_fail("no ENDHDR in " + inp);
+        }
+        let words: Array<string> = str_words(substring(content, 0, he));
+        var bits: i64 = 0;
+        var n: i64 = 0;
+        var csha: string = "";
+        var msha: string = "";
+        var i: i64 = 0;
+        while i + 1 < len(words) {
+            if words[i] == "bits" {
+                bits = to_i64(words[i + 1]);
+            }
+            if words[i] == "tokens" {
+                n = to_i64(words[i + 1]);
+            }
+            if words[i] == "corpus_sha" {
+                csha = words[i + 1];
+            }
+            if words[i] == "merges_sha" {
+                msha = words[i + 1];
+            }
+            i = i + 1;
+        }
+        if bits == 0 || n == 0 {
+            tp_fail("header missing bits/tokens");
+        }
+        if msha != tp_merges_hash(tok) {
+            tp_fail("tokeniser mismatch: this pack was made with different merges");
+        }
+        let payload: string = substring(content, he, len(content) - he);
+        var ids: Array<i64> = [];
+        var acc: i64 = 0;
+        var filled: i64 = 0;
+        var pos: i64 = 0;
+        var k: i64 = 0;
+        let mask_mod: i64 = tp_pow2(bits);
+        while k < n {
+            while filled < bits {
+                acc = acc + payload[pos] * tp_pow2(filled);
+                filled = filled + 8;
+                pos = pos + 1;
+            }
+            push(ids, acc % mask_mod);
+            acc = acc / mask_mod;
+            filled = filled - bits;
+            k = k + 1;
+        }
+        let text: string = tok_decode(tok, ids);
+        if !write_file(outp, text) {
+            tp_fail("could not write " + outp);
+        }
+        let dsha: string = sha256(text);
+        print("TOKP decoded_tokens " + str_i64(len(ids)));
+        print("TOKP decoded_bytes " + str_i64(len(text)));
+        print("TOKP header_corpus_sha " + csha);
+        print("TOKP decoded_sha " + dsha);
+        if dsha == csha {
+            print("ROUNDTRIP: MATCH");
+        } else {
+            print("ROUNDTRIP: MISMATCH");
+            exit(1);
+        }
+        return;
+    }
+
+    tp_fail("unknown mode: " + mode);
+}
