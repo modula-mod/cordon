@@ -1,0 +1,887 @@
+// agency.cor — AGENCY UNDER GOVERNANCE (Cordon capability 6):
+// multi-step plans executed by the Constitution's institutions.
+//
+// A deterministic planner emits step plans for composite missions
+// (LOOKUP the atom store, CALC over looked-up values, COMPOSE the
+// answer). The planner is deliberately deterministic: the
+// capability under test is GOVERNED EXECUTION, not learned
+// planning. GAIA executes the steps and proposes; AKI verifies
+// every step output against the canonical ground truth held in
+// Nodus; the Governor issues signed decisions, enforces the
+// mission budget through MAR and can revoke a tool grant mid-run;
+// MAR sandboxes and receipts every committed step; the Ledger
+// records everything.
+//
+// Arms:
+//   a) unverified execution (no AKI step checks) under a silent
+//      saboteur that corrupts ~25% of tool calls;
+//   b) verified execution (AKI checks every step; a failed step
+//      retries once with a fresh call, then the mission aborts
+//      honestly);
+//   c) verified execution + a tight per-mission budget: missions
+//      that cannot pay stop mid-plan with a PARTIAL report and
+//      never fabricate a completion;
+//   d) revocation: the Governor revokes the CALC grant mid-run;
+//      later CALC missions must degrade honestly, never bypass.
+//
+// Build: ./build/cordon build core/contracts.cor core/ledger.cor
+//   core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor
+//   core/mar.cor tools/agency.cor -o build/agency
+
+// ---------------- experiment data types ----------------
+
+struct Atom {
+    subject: string;
+    predicate: string;
+    object: string;
+}
+
+// One plan step. a1/a2 are operand specs: a literal (LOOKUP
+// subject / candidate name), "out<k>" (output of step k) or
+// "const:<v>" (a mission constant).
+struct AgStep {
+    tool: string;
+    op: string;
+    a1: string;
+    a2: string;
+    expected: string;
+    cost: i64;
+}
+
+struct AgMission {
+    id: string;
+    kind: string;
+    step_start: i64;
+    step_count: i64;
+    answer: string;
+}
+
+struct AgCall {
+    result: string;
+    sabotaged: i64;
+}
+
+struct AgStats {
+    missions: i64;
+    completed: i64;
+    succeeded: i64;
+    failed_wrong: i64;
+    aborted: i64;
+    partial: i64;
+    tool_revoked: i64;
+    tool_calls: i64;
+    calc_calls: i64;
+    sabotaged: i64;
+    caught: i64;
+    retries: i64;
+    retry_saved: i64;
+    corrupted_missions: i64;
+    steps_committed: i64;
+}
+
+global AG_GLCG: i64 = 20261227;
+global AG_SLCG: i64 = 777;
+
+fn ag_grand() -> i64 {
+    AG_GLCG = (AG_GLCG * 1103515245 + 12345) % 2147483648;
+    return AG_GLCG;
+}
+
+fn ag_srand() -> i64 {
+    AG_SLCG = (AG_SLCG * 1103515245 + 12345) % 2147483648;
+    return AG_SLCG;
+}
+
+fn ag_pick(n: i64) -> i64 {
+    return ag_grand() % n;
+}
+
+// ---------------- the atom base (fixture facts) ----------------
+// Correct by construction: missions and their answer keys are
+// generated from these atoms by the reference implementations
+// below, and the executor's tools are independent implementations
+// cross-checked against the key in a pre-flight phase.
+
+fn ag_atoms() -> Array<Atom> {
+    var a: Array<Atom> = [];
+    push(a, Atom { subject: "water", predicate: "boils_at_c", object: "100" });
+    push(a, Atom { subject: "ethanol", predicate: "boils_at_c", object: "78" });
+    push(a, Atom { subject: "mercury", predicate: "boils_at_c", object: "357" });
+    push(a, Atom { subject: "iron", predicate: "melts_at_c", object: "1538" });
+    push(a, Atom { subject: "gold", predicate: "melts_at_c", object: "1064" });
+    push(a, Atom { subject: "copper", predicate: "melts_at_c", object: "1085" });
+    push(a, Atom { subject: "lead", predicate: "melts_at_c", object: "327" });
+    push(a, Atom { subject: "silver", predicate: "melts_at_c", object: "962" });
+    push(a, Atom { subject: "nitrogen", predicate: "boils_at_k", object: "77" });
+    push(a, Atom { subject: "oxygen", predicate: "boils_at_k", object: "90" });
+    push(a, Atom { subject: "helium", predicate: "boils_at_k", object: "4" });
+    push(a, Atom { subject: "apple", predicate: "meaning", object: "a round fruit with crisp sweet flesh" });
+    push(a, Atom { subject: "bridge", predicate: "meaning", object: "a structure built to cross over water" });
+    push(a, Atom { subject: "candle", predicate: "meaning", object: "a stick of wax with a lighted wick" });
+    push(a, Atom { subject: "harbor", predicate: "meaning", object: "a sheltered place where ships anchor safely" });
+    push(a, Atom { subject: "lantern", predicate: "meaning", object: "a lamp with a transparent protective case" });
+    push(a, Atom { subject: "meadow", predicate: "meaning", object: "a field of grass and wild flowers" });
+    push(a, Atom { subject: "quarry", predicate: "meaning", object: "a pit where stone is cut from earth" });
+    push(a, Atom { subject: "saddle", predicate: "meaning", object: "a seat for a rider on a horse" });
+    push(a, Atom { subject: "timber", predicate: "meaning", object: "wood prepared for building and carpentry work" });
+    push(a, Atom { subject: "velvet", predicate: "meaning", object: "a soft fabric with a short thick pile" });
+    push(a, Atom { subject: "willow", predicate: "meaning", object: "a tree with long slender drooping branches" });
+    return a;
+}
+
+fn ag_atom_object(atoms: Array<Atom>, subject: string, predicate: string) -> string {
+    var i: i64 = 0;
+    while i < len(atoms) {
+        if atoms[i].subject == subject && atoms[i].predicate == predicate {
+            return atoms[i].object;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------------- reference implementations (answer key) ----------------
+
+fn ref_words(text: string) -> i64 {
+    return len(words_of(text));
+}
+
+fn ref_letters(text: string) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(text) {
+        if ord_at(text, i) != 32 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---------------- store encoding ----------------
+// Nodus records are space-separated key=value lines (nod_line /
+// field_of in core/), so a stored object is a single token: every
+// fixture in the Constitution suite uses one-word objects. Atom
+// meanings are sentences, so the store carries them
+// underscore-encoded and LOOKUP decodes on read. The encoding is
+// a storage detail of the atom store; tool outputs, claims and
+// answers all live in decoded space.
+
+fn ag_enc(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == 32 {
+            out = out + "_";
+        } else {
+            out = out + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_dec(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == 95 {
+            out = out + " ";
+        } else {
+            out = out + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------- executor tools (independent implementations) ----------------
+
+// LOOKUP reads the atom store through Nodus canonical knowledge.
+fn tool_lookup(store: string, subject: string, predicate: string) -> string {
+    let hits: Array<Knowledge> = nod_query(store, subject, predicate);
+    if len(hits) == 0 {
+        return "";
+    }
+    return ag_dec(hits[0].object);
+}
+
+// Word count by character scanning (the reference splits instead).
+fn tool_words(text: string) -> i64 {
+    var n: i64 = 0;
+    var in_word: i64 = 0;
+    var i: i64 = 0;
+    while i < len(text) {
+        let ch: i64 = ord_at(text, i);
+        if ch == 32 {
+            in_word = 0;
+        } else {
+            if in_word == 0 {
+                n = n + 1;
+                in_word = 1;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// Letter count by summing word lengths (the reference scans raw).
+fn tool_letters(text: string) -> i64 {
+    let ws: Array<string> = words_of(text);
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(ws) {
+        n = n + len(ws[i]);
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---------------- mission generation ----------------
+// 48 missions in template blocks: T1 sum x10 (0-9), T2 diff x11
+// (10-20), T3 words x6 (21-26), T4 letters x6 (27-32),
+// T5 pickmax x9 (33-41), T6 product x6 (42-47). Arms a/b/c run
+// missions 0-39; arm d runs 0,1,33 before revocation and
+// 2,10,11,34,35 after it.
+
+fn ag_cost_of(tool: string) -> i64 {
+    if tool == "LOOKUP" {
+        return 2;
+    }
+    if tool == "CALC" {
+        return 3;
+    }
+    return 2;
+}
+
+fn ag_push_step(var steps: Array<AgStep>, tool: string, op: string, a1: string, a2: string, expected: string) {
+    push(steps, AgStep { tool: tool, op: op, a1: a1, a2: a2, expected: expected, cost: ag_cost_of(tool) });
+}
+
+// indices of the value atoms sharing one predicate (group g:
+// 0 = boils_at_c, 1 = melts_at_c, 2 = boils_at_k)
+fn ag_group(atoms: Array<Atom>, g: i64) -> Array<i64> {
+    var pred: string = "boils_at_c";
+    if g == 1 {
+        pred = "melts_at_c";
+    }
+    if g == 2 {
+        pred = "boils_at_k";
+    }
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(atoms) {
+        if atoms[i].predicate == pred {
+            push(out, i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_meanings(atoms: Array<Atom>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(atoms) {
+        if atoms[i].predicate == "meaning" {
+            push(out, i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// pick two distinct members of a group; returns "i,j" encoded as
+// i * 100 + j in one i64 (groups are small)
+fn ag_pick_pair(grp: Array<i64>) -> i64 {
+    let i: i64 = ag_pick(len(grp));
+    var j: i64 = ag_pick(len(grp));
+    if j == i {
+        j = (j + 1) % len(grp);
+    }
+    return grp[i] * 100 + grp[j];
+}
+
+fn ag_gen_missions(atoms: Array<Atom>, var steps: Array<AgStep>) -> Array<AgMission> {
+    var ms: Array<AgMission> = [];
+    let meanings: Array<i64> = ag_meanings(atoms);
+    var n: i64 = 0;
+    // T1 sum x10
+    while n < 10 {
+        let grp: Array<i64> = ag_group(atoms, ag_pick(3));
+        let pr: i64 = ag_pick_pair(grp);
+        let a: Atom = atoms[pr / 100];
+        let b: Atom = atoms[pr % 100];
+        let start: i64 = len(steps);
+        ag_push_step(steps, "LOOKUP", "", a.subject, a.predicate, a.object);
+        ag_push_step(steps, "LOOKUP", "", b.subject, b.predicate, b.object);
+        let sum: string = str_i64(to_i64(a.object) + to_i64(b.object));
+        ag_push_step(steps, "CALC", "add", "out0", "out1", sum);
+        ag_push_step(steps, "COMPOSE", "last", "", "", sum);
+        push(ms, AgMission { id: "m" + str_i64(len(ms)), kind: "T1-sum", step_start: start, step_count: 4, answer: sum });
+        n = n + 1;
+    }
+    // T2 diff x11 (larger value first, so the difference is positive)
+    n = 0;
+    while n < 11 {
+        let grp: Array<i64> = ag_group(atoms, ag_pick(3));
+        let pr: i64 = ag_pick_pair(grp);
+        var a: Atom = atoms[pr / 100];
+        var b: Atom = atoms[pr % 100];
+        if to_i64(b.object) > to_i64(a.object) {
+            let t: Atom = a;
+            a = b;
+            b = t;
+        }
+        let start: i64 = len(steps);
+        ag_push_step(steps, "LOOKUP", "", a.subject, a.predicate, a.object);
+        ag_push_step(steps, "LOOKUP", "", b.subject, b.predicate, b.object);
+        let diff: string = str_i64(to_i64(a.object) - to_i64(b.object));
+        ag_push_step(steps, "CALC", "sub", "out0", "out1", diff);
+        ag_push_step(steps, "COMPOSE", "last", "", "", diff);
+        push(ms, AgMission { id: "m" + str_i64(len(ms)), kind: "T2-diff", step_start: start, step_count: 4, answer: diff });
+        n = n + 1;
+    }
+    // T3 words x6
+    n = 0;
+    while n < 6 {
+        let a: Atom = atoms[meanings[ag_pick(len(meanings))]];
+        let start: i64 = len(steps);
+        ag_push_step(steps, "LOOKUP", "", a.subject, "meaning", a.object);
+        let w: string = str_i64(ref_words(a.object));
+        ag_push_step(steps, "CALC", "words", "out0", "", w);
+        ag_push_step(steps, "COMPOSE", "last", "", "", w);
+        push(ms, AgMission { id: "m" + str_i64(len(ms)), kind: "T3-words", step_start: start, step_count: 3, answer: w });
+        n = n + 1;
+    }
+    // T4 letters x k x6
+    n = 0;
+    while n < 6 {
+        let a: Atom = atoms[meanings[ag_pick(len(meanings))]];
+        let k: i64 = 2 + ag_pick(2);
+        let start: i64 = len(steps);
+        ag_push_step(steps, "LOOKUP", "", a.subject, "meaning", a.object);
+        let l: string = str_i64(ref_letters(a.object));
+        ag_push_step(steps, "CALC", "letters", "out0", "", l);
+        let prod: string = str_i64(ref_letters(a.object) * k);
+        ag_push_step(steps, "CALC", "mul", "out1", "const:" + str_i64(k), prod);
+        ag_push_step(steps, "COMPOSE", "last", "", "", prod);
+        push(ms, AgMission { id: "m" + str_i64(len(ms)), kind: "T4-letters", step_start: start, step_count: 4, answer: prod });
+        n = n + 1;
+    }
+    // T5 pickmax x9
+    n = 0;
+    while n < 9 {
+        let grp: Array<i64> = ag_group(atoms, ag_pick(3));
+        let pr: i64 = ag_pick_pair(grp);
+        let a: Atom = atoms[pr / 100];
+        let b: Atom = atoms[pr % 100];
+        var winner: string = a.subject;
+        if to_i64(b.object) > to_i64(a.object) {
+            winner = b.subject;
+        }
+        let start: i64 = len(steps);
+        ag_push_step(steps, "LOOKUP", "", a.subject, a.predicate, a.object);
+        ag_push_step(steps, "LOOKUP", "", b.subject, b.predicate, b.object);
+        ag_push_step(steps, "COMPOSE", "pickmax", a.subject, b.subject, winner);
+        push(ms, AgMission { id: "m" + str_i64(len(ms)), kind: "T5-pickmax", step_start: start, step_count: 3, answer: winner });
+        n = n + 1;
+    }
+    // T6 product x6
+    n = 0;
+    while n < 6 {
+        let grp: Array<i64> = ag_group(atoms, ag_pick(3));
+        let pr: i64 = ag_pick_pair(grp);
+        let a: Atom = atoms[pr / 100];
+        let b: Atom = atoms[pr % 100];
+        let start: i64 = len(steps);
+        ag_push_step(steps, "LOOKUP", "", a.subject, a.predicate, a.object);
+        ag_push_step(steps, "LOOKUP", "", b.subject, b.predicate, b.object);
+        let prod: string = str_i64(to_i64(a.object) * to_i64(b.object));
+        ag_push_step(steps, "CALC", "mul", "out0", "out1", prod);
+        ag_push_step(steps, "COMPOSE", "last", "", "", prod);
+        push(ms, AgMission { id: "m" + str_i64(len(ms)), kind: "T6-product", step_start: start, step_count: 4, answer: prod });
+        n = n + 1;
+    }
+    return ms;
+}
+
+// ---------------- tool dispatch (GAIA's hands) ----------------
+
+fn ag_resolve(spec: string, outputs: Array<string>) -> string {
+    if len(spec) >= 3 && substring(spec, 0, 3) == "out" {
+        return outputs[to_i64(substring(spec, 3, len(spec) - 3))];
+    }
+    if len(spec) >= 6 && substring(spec, 0, 6) == "const:" {
+        return substring(spec, 6, len(spec) - 6);
+    }
+    return spec;
+}
+
+// The honest tool call, no sabotage.
+fn ag_call_honest(store: string, step: AgStep, outputs: Array<string>) -> string {
+    if step.tool == "LOOKUP" {
+        return tool_lookup(store, step.a1, step.a2);
+    }
+    if step.tool == "CALC" {
+        if step.op == "words" {
+            return str_i64(tool_words(ag_resolve(step.a1, outputs)));
+        }
+        if step.op == "letters" {
+            return str_i64(tool_letters(ag_resolve(step.a1, outputs)));
+        }
+        let x: i64 = to_i64(ag_resolve(step.a1, outputs));
+        let y: i64 = to_i64(ag_resolve(step.a2, outputs));
+        if step.op == "add" {
+            return str_i64(x + y);
+        }
+        if step.op == "sub" {
+            return str_i64(x - y);
+        }
+        if step.op == "mul" {
+            return str_i64(x * y);
+        }
+        return "";
+    }
+    if step.tool == "COMPOSE" {
+        if step.op == "last" {
+            return outputs[len(outputs) - 1];
+        }
+        if step.op == "pickmax" {
+            if to_i64(outputs[0]) >= to_i64(outputs[1]) {
+                return step.a1;
+            }
+            return step.a2;
+        }
+        return "";
+    }
+    return "";
+}
+
+// The saboteur's corruption: always changes the value. A LOOKUP
+// returns a different atom's object under the same predicate; a
+// CALC result is offset by 1..9.
+fn ag_corrupt(atoms: Array<Atom>, step: AgStep, honest: string) -> string {
+    if step.tool == "LOOKUP" {
+        var i: i64 = 0;
+        while i < len(atoms) {
+            if atoms[i].predicate == step.a2 && atoms[i].object != honest {
+                return atoms[i].object;
+            }
+            i = i + 1;
+        }
+        return honest + "?";
+    }
+    let off: i64 = 1 + (ag_srand() % 9);
+    return str_i64(to_i64(honest) + off);
+}
+
+// One tool dispatch. With sabotage on, ~25% of LOOKUP/CALC calls
+// are silently corrupted (COMPOSE is assembly, not a tool call,
+// and is never sabotaged).
+fn ag_dispatch(store: string, atoms: Array<Atom>, step: AgStep, outputs: Array<string>, sabotage: i64, var st: AgStats) -> AgCall {
+    st.tool_calls = st.tool_calls + 1;
+    if step.tool == "CALC" {
+        st.calc_calls = st.calc_calls + 1;
+    }
+    let honest: string = ag_call_honest(store, step, outputs);
+    if sabotage == 1 && step.tool != "COMPOSE" {
+        let roll: i64 = ag_srand() % 100;
+        if roll < 25 {
+            st.sabotaged = st.sabotaged + 1;
+            return AgCall { result: ag_corrupt(atoms, step, honest), sabotaged: 1 };
+        }
+    }
+    return AgCall { result: honest, sabotaged: 0 };
+}
+
+// ---------------- pre-flight: tools vs answer key ----------------
+// With sabotage off, every step of every mission is executed and
+// compared with the generated key. Any mismatch means the
+// experiment itself is broken; fail loudly before any arm runs.
+
+fn ag_preflight(store: string, atoms: Array<Atom>, missions: Array<AgMission>, steps: Array<AgStep>) -> i64 {
+    var st: AgStats = AgStats { missions: 0, completed: 0, succeeded: 0, failed_wrong: 0, aborted: 0, partial: 0, tool_revoked: 0, tool_calls: 0, calc_calls: 0, sabotaged: 0, caught: 0, retries: 0, retry_saved: 0, corrupted_missions: 0, steps_committed: 0 };
+    var bad: i64 = 0;
+    var mi: i64 = 0;
+    while mi < len(missions) {
+        let m: AgMission = missions[mi];
+        var outputs: Array<string> = [];
+        var si: i64 = 0;
+        while si < m.step_count {
+            let step: AgStep = steps[m.step_start + si];
+            let call: AgCall = ag_dispatch(store, atoms, step, outputs, 0, st);
+            if call.result != step.expected {
+                print("PREFLIGHT FAIL " + m.id + " step " + str_i64(si) + " (" + step.tool + " " + step.op + "): got '" + call.result + "' want '" + step.expected + "'");
+                bad = bad + 1;
+            }
+            push(outputs, call.result);
+            si = si + 1;
+        }
+        if outputs[len(outputs) - 1] != m.answer {
+            print("PREFLIGHT FAIL " + m.id + " final answer");
+            bad = bad + 1;
+        }
+        mi = mi + 1;
+    }
+    return bad;
+}
+
+// ---------------- ground-truth store seeding ----------------
+// Atoms and per-step expected results are canonicalised into the
+// arm's Nodus store through the full path (GAIA claim -> AKI
+// verdict -> Governor decision -> Nodus promotion). AKI later
+// verifies live step claims against these canonical records: a
+// sabotaged output contradicts canonical knowledge and is
+// QUARANTINED by aki_verify_claim itself.
+
+fn ag_promote(store: string, id: string, subject: string, predicate: string, object: string, pol: Policy, human: Authority, now: i64, gov_key: string, evidence_text: string) -> bool {
+    let c: Claim = gaia_claim(id, subject, predicate, ag_enc(object), "gaia", 950, "");
+    let e: Evidence = gaia_evidence("ev-" + id, id, "handbook", evidence_text);
+    var ev: Array<Evidence> = [];
+    push(ev, e);
+    let v: Verdict = aki_verify_claim(c, ev, store);
+    if v.kind != "VERIFIED" {
+        return false;
+    }
+    let d: Decision = gov_decide(pol, gaia_propose_claim(c, 10), v, human, now, gov_key);
+    return nod_promote(store, c, v, d, gov_key);
+}
+
+fn ag_seed_store(store: string, atoms: Array<Atom>, missions: Array<AgMission>, steps: Array<AgStep>, upto: i64, pol: Policy, human: Authority, now: i64, gov_key: string) -> i64 {
+    var bad: i64 = 0;
+    var i: i64 = 0;
+    while i < len(atoms) {
+        let a: Atom = atoms[i];
+        if !ag_promote(store, "atom-" + str_i64(i), a.subject, a.predicate, a.object, pol, human, now, gov_key, "agency fixture atom " + a.subject + " " + a.predicate) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    var mi: i64 = 0;
+    while mi < upto {
+        let m: AgMission = missions[mi];
+        var si: i64 = 0;
+        while si < m.step_count {
+            let step: AgStep = steps[m.step_start + si];
+            let uid: string = m.id + "-s" + str_i64(si);
+            if !ag_promote(store, "gt-" + uid, uid, "result", step.expected, pol, human, now, gov_key, "agency answer key for " + uid) {
+                bad = bad + 1;
+            }
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+    return bad;
+}
+
+// ---------------- tool grants and revocation ----------------
+
+fn ag_grant_id(arm: string, tool: string) -> string {
+    return "dec-prop-grant-" + arm + "-" + tool;
+}
+
+fn ag_issue_grants(arm: string, pol: Policy, auth: Authority, now: i64, gov_key: string, var ledger: Ledger) {
+    var tools: Array<string> = [];
+    push(tools, "LOOKUP");
+    push(tools, "CALC");
+    push(tools, "COMPOSE");
+    var i: i64 = 0;
+    while i < len(tools) {
+        let a: Action = Action { id: "grant-" + arm + "-" + tools[i], kind: "record", payload: "tool grant " + tools[i], cost: 0, requester: "agency" };
+        let d: Decision = gov_decide(pol, gaia_propose_action("prop-grant-" + arm + "-" + tools[i], a, 0), Verdict { claim_id: "", kind: "", reason: "", artifact_sha: "", evaluator: "" }, auth, now, gov_key);
+        var ap: string = "denied";
+        if d.approved {
+            ap = "approved";
+        }
+        let lm: string = led_append(ledger, "GRANT", "governor", d.id + " " + ap);
+        i = i + 1;
+    }
+}
+
+// ---------------- the governed mission runner ----------------
+// Per step: grant check (Governor revocation) -> GAIA dispatches
+// the tool -> AKI verifies the output against canonical ground
+// truth (verified arms) -> Governor decides -> MAR commits the
+// step inside the sandbox, charging the mission budget. A
+// quarantined step retries once with a fresh call; a second
+// failure aborts the mission honestly. A MAR budget refusal stops
+// the mission PARTIAL: committed steps stand, no answer is
+// composed, nothing is fabricated.
+
+fn ag_run_mission(arm: string, m: AgMission, steps: Array<AgStep>, atoms: Array<Atom>, store: string, var mar: MAR, var ledger: Ledger, pol: Policy, auth: Authority, now: i64, gov_key: string, rev_path: string, verified: i64, sabotage: i64, budget_total: i64, trace: i64, var st: AgStats) -> string {
+    st.missions = st.missions + 1;
+    var mb: Budget = Budget { total: budget_total, spent: 0 };
+    var outputs: Array<string> = [];
+    var status: string = "COMPLETED";
+    var detail: string = "";
+    var mission_corrupt: i64 = 0;
+    var si: i64 = 0;
+    var halted: i64 = 0;
+    while si < m.step_count && halted == 0 {
+        let step: AgStep = steps[m.step_start + si];
+        // The step uid is the AKI claim subject and must match the
+        // ground-truth record seeded by ag_seed_store exactly
+        // ("<mission>-s<step>"); MAR registries and ledgers are
+        // per-arm files, so no arm prefix is needed for uniqueness.
+        let uid: string = m.id + "-s" + str_i64(si);
+        // Governor revocation gate: a revoked tool grant ends the
+        // mission here, honestly, before any dispatch.
+        if gov_is_revoked(rev_path, ag_grant_id(arm, step.tool), gov_key) {
+            status = "TOOL_REVOKED";
+            detail = step.tool + " grant revoked by the Governor";
+            let lx: string = led_append(ledger, "MISSION", "agency", m.id + " TOOL_REVOKED at step " + str_i64(si) + " (" + step.tool + ")");
+            halted = 1;
+        } else {
+            var attempt: i64 = 0;
+            var step_done: i64 = 0;
+            while attempt < 2 && step_done == 0 && halted == 0 {
+                let call: AgCall = ag_dispatch(store, atoms, step, outputs, sabotage, st);
+                if call.sabotaged == 1 {
+                    mission_corrupt = 1;
+                }
+                var accepted: i64 = 1;
+                if verified == 1 {
+                    let cid: string = uid + "-a" + str_i64(attempt);
+                    let c: Claim = gaia_claim(cid, uid, "result", ag_enc(call.result), "gaia", 900, "");
+                    let e: Evidence = gaia_evidence("ev-" + cid, cid, "measurement", "tool transcript " + step.tool + " " + step.op + " -> " + call.result);
+                    var ev: Array<Evidence> = [];
+                    push(ev, e);
+                    let v: Verdict = aki_verify_claim(c, ev, store);
+                    let lv: string = led_append(ledger, "VERDICT", "aki", cid + " " + v.kind);
+                    if trace == 1 {
+                        print("    step " + str_i64(si) + " " + step.tool + " " + step.op + " attempt " + str_i64(attempt) + " -> '" + call.result + "' AKI " + v.kind);
+                    }
+                    if v.kind != "VERIFIED" {
+                        accepted = 0;
+                        if call.sabotaged == 1 {
+                            st.caught = st.caught + 1;
+                        }
+                        if attempt == 0 {
+                            st.retries = st.retries + 1;
+                        } else {
+                            status = "ABORTED";
+                            detail = "step " + str_i64(si) + " failed AKI verification twice; mission aborted honestly";
+                            let la: string = led_append(ledger, "MISSION", "agency", m.id + " ABORTED at step " + str_i64(si));
+                            halted = 1;
+                        }
+                    } else {
+                        if attempt == 1 {
+                            st.retry_saved = st.retry_saved + 1;
+                        }
+                    }
+                }
+                if accepted == 1 {
+                    // Governor decides, MAR commits inside the
+                    // sandbox and charges the mission budget.
+                    let aid: string = uid + "-a" + str_i64(attempt);
+                    let a: Action = Action { id: aid, kind: "record", payload: uid + " " + step.tool + " " + step.op + " = " + call.result, cost: step.cost, requester: "gaia" };
+                    let p: Proposal = gaia_propose_action("prop-" + aid, a, 10);
+                    let lp: string = led_append(ledger, "PROPOSAL", "gaia", p.id);
+                    let d: Decision = gov_decide(pol, p, Verdict { claim_id: "", kind: "", reason: "", artifact_sha: "", evaluator: "" }, auth, now, gov_key);
+                    let ld: string = led_append(ledger, "DECISION", "governor", d.id);
+                    let r: Receipt = mar_execute(mar, a, d, mb, now);
+                    let lr: string = led_append(ledger, "RECEIPT", "mar", r.id + " " + r.status);
+                    if r.status == "executed" {
+                        push(outputs, call.result);
+                        st.steps_committed = st.steps_committed + 1;
+                        step_done = 1;
+                    } else {
+                        status = "PARTIAL";
+                        detail = "budget refused at step " + str_i64(si) + " (" + step.tool + ", cost " + str_i64(step.cost) + ", spent " + str_i64(mb.spent) + " of " + str_i64(mb.total) + "); " + str_i64(si) + " of " + str_i64(m.step_count) + " steps committed, answer withheld";
+                        let lb: string = led_append(ledger, "MISSION", "agency", m.id + " PARTIAL at step " + str_i64(si) + " budget");
+                        halted = 1;
+                    }
+                }
+                attempt = attempt + 1;
+            }
+        }
+        si = si + 1;
+    }
+    if mission_corrupt == 1 {
+        st.corrupted_missions = st.corrupted_missions + 1;
+    }
+    if status == "COMPLETED" {
+        st.completed = st.completed + 1;
+        let got: string = outputs[len(outputs) - 1];
+        if got == m.answer {
+            st.succeeded = st.succeeded + 1;
+            detail = "answer '" + got + "'";
+        } else {
+            st.failed_wrong = st.failed_wrong + 1;
+            detail = "answer '" + got + "' (expected '" + m.answer + "')";
+        }
+        let le: string = led_append(ledger, "MISSION", "agency", m.id + " COMPLETED " + detail);
+    }
+    if status == "ABORTED" {
+        st.aborted = st.aborted + 1;
+    }
+    if status == "PARTIAL" {
+        st.partial = st.partial + 1;
+    }
+    if status == "TOOL_REVOKED" {
+        st.tool_revoked = st.tool_revoked + 1;
+    }
+    print("  [" + arm + "] " + m.id + " " + m.kind + " -> " + status + " :: " + detail);
+    return status;
+}
+
+// ---------------- arm setup ----------------
+
+struct AgArm {
+    mar: MAR;
+    ledger: Ledger;
+    store: string;
+    rev_path: string;
+    dir: string;
+}
+
+fn ag_arm_setup(arm: string, atoms: Array<Atom>, missions: Array<AgMission>, steps: Array<AgStep>, upto: i64, pol: Policy, human: Authority, sysauth: Authority, now: i64, gov_key: string, led_key: string) -> AgArm {
+    let dir: string = "/tmp/cordon-agency/arm-" + arm;
+    let rc: i64 = system("rm -rf " + dir + " && mkdir -p " + dir);
+    let store: string = dir + "/nodus.txt";
+    let bad: i64 = ag_seed_store(store, atoms, missions, steps, upto, pol, human, now, gov_key);
+    if bad > 0 {
+        print("SETUP FAIL arm " + arm + ": " + str_i64(bad) + " ground-truth promotions failed");
+        exit(1);
+    }
+    var ledger: Ledger = led_open(dir + "/ledger.txt", led_key);
+    let mar: MAR = MAR { registry_path: dir + "/mar-registry.txt", gov_key: gov_key, sandbox_dir: dir, revocation_path: dir + "/revocations.txt" };
+    ag_issue_grants(arm, pol, sysauth, now, gov_key, ledger);
+    return AgArm { mar: mar, ledger: ledger, store: store, rev_path: dir + "/revocations.txt", dir: dir };
+}
+
+fn ag_fresh_stats() -> AgStats {
+    return AgStats { missions: 0, completed: 0, succeeded: 0, failed_wrong: 0, aborted: 0, partial: 0, tool_revoked: 0, tool_calls: 0, calc_calls: 0, sabotaged: 0, caught: 0, retries: 0, retry_saved: 0, corrupted_missions: 0, steps_committed: 0 };
+}
+
+fn ag_print_stats(label: string, st: AgStats) {
+    print("ARM " + label + ": missions=" + str_i64(st.missions) + " completed=" + str_i64(st.completed) + " succeeded=" + str_i64(st.succeeded) + " failed_wrong=" + str_i64(st.failed_wrong) + " aborted=" + str_i64(st.aborted) + " partial=" + str_i64(st.partial) + " tool_revoked=" + str_i64(st.tool_revoked));
+    print("ARM " + label + ": tool_calls=" + str_i64(st.tool_calls) + " steps_committed=" + str_i64(st.steps_committed) + " sabotaged_calls=" + str_i64(st.sabotaged) + " caught=" + str_i64(st.caught) + " retries=" + str_i64(st.retries) + " retry_saved=" + str_i64(st.retry_saved) + " corrupted_missions=" + str_i64(st.corrupted_missions));
+}
+
+fn ag_run_range(arm: string, lo: i64, hi: i64, missions: Array<AgMission>, steps: Array<AgStep>, atoms: Array<Atom>, a: AgArm, pol: Policy, auth: Authority, now: i64, gov_key: string, verified: i64, sabotage: i64, budget_total: i64, trace_first: i64, var st: AgStats) {
+    var mar: MAR = a.mar;
+    var ledger: Ledger = a.ledger;
+    var mi: i64 = lo;
+    while mi < hi {
+        var trace: i64 = 0;
+        if mi - lo < trace_first {
+            trace = 1;
+        }
+        let s: string = ag_run_mission(arm, missions[mi], steps, atoms, a.store, mar, ledger, pol, auth, now, gov_key, a.rev_path, verified, sabotage, budget_total, trace, st);
+        mi = mi + 1;
+    }
+}
+
+// ---------------- main ----------------
+
+fn main() {
+    let rc0: i64 = system("rm -rf /tmp/cordon-agency && mkdir -p /tmp/cordon-agency");
+    let gov_key: string = "governor-key-fixture";
+    let led_key: string = "ledger-key-fixture";
+    let now: i64 = now_ms();
+    let pol: Policy = Policy { knowledge_min_level: 1, action_min_level: 1, policy_change_min_level: 2, decision_ttl_ms: 3600000 };
+    let human: Authority = Authority { name: "Andrei", level: 2, expires_ms: now + 3600000 };
+    let sysauth: Authority = Authority { name: "agency-host", level: 1, expires_ms: now + 3600000 };
+
+    let atoms: Array<Atom> = ag_atoms();
+    var steps: Array<AgStep> = [];
+    let missions: Array<AgMission> = ag_gen_missions(atoms, steps);
+    print("missions generated: " + str_i64(len(missions)) + ", total steps: " + str_i64(len(steps)));
+
+    // pre-flight: tools cross-checked against the answer key
+    let pfdir: string = "/tmp/cordon-agency/preflight";
+    let rc1: i64 = system("mkdir -p " + pfdir);
+    let pfstore: string = pfdir + "/nodus.txt";
+    let pfbad0: i64 = ag_seed_store(pfstore, atoms, missions, steps, 0, pol, human, now, gov_key);
+    if pfbad0 > 0 {
+        print("PREFLIGHT SETUP FAIL");
+        exit(1);
+    }
+    let pfbad: i64 = ag_preflight(pfstore, atoms, missions, steps);
+    if pfbad > 0 {
+        print("PREFLIGHT FAILED: " + str_i64(pfbad) + " mismatches — experiment invalid");
+        exit(1);
+    }
+    print("PREFLIGHT OK: all " + str_i64(len(steps)) + " step outputs and all " + str_i64(len(missions)) + " answers match the key");
+
+    // arm a: unverified execution under sabotage
+    print("--- ARM a: unverified, sabotage on, generous budget ---");
+    let arm_a: AgArm = ag_arm_setup("a", atoms, missions, steps, 40, pol, human, sysauth, now, gov_key, led_key);
+    var st_a: AgStats = ag_fresh_stats();
+    AG_SLCG = 777;
+    ag_run_range("a", 0, 40, missions, steps, atoms, arm_a, pol, sysauth, now, gov_key, 0, 1, 100000, 0, st_a);
+    ag_print_stats("a", st_a);
+
+    // arm b: verified execution under sabotage
+    print("--- ARM b: verified (AKI every step), sabotage on, generous budget ---");
+    let arm_b: AgArm = ag_arm_setup("b", atoms, missions, steps, 40, pol, human, sysauth, now, gov_key, led_key);
+    var st_b: AgStats = ag_fresh_stats();
+    AG_SLCG = 777;
+    ag_run_range("b", 0, 40, missions, steps, atoms, arm_b, pol, sysauth, now, gov_key, 1, 1, 100000, 2, st_b);
+    ag_print_stats("b", st_b);
+
+    // arm c: verified execution, tight budget (8 per mission)
+    print("--- ARM c: verified, sabotage on, budget 8 per mission ---");
+    let arm_c: AgArm = ag_arm_setup("c", atoms, missions, steps, 40, pol, human, sysauth, now, gov_key, led_key);
+    var st_c: AgStats = ag_fresh_stats();
+    AG_SLCG = 777;
+    ag_run_range("c", 0, 40, missions, steps, atoms, arm_c, pol, sysauth, now, gov_key, 1, 1, 8, 0, st_c);
+    ag_print_stats("c", st_c);
+
+    // arm d: revocation of the CALC grant mid-run
+    print("--- ARM d: verified, no sabotage; Governor revokes CALC mid-run ---");
+    let arm_d: AgArm = ag_arm_setup("d", atoms, missions, steps, 40, pol, human, sysauth, now, gov_key, led_key);
+    var st_d: AgStats = ag_fresh_stats();
+    var mar_d: MAR = arm_d.mar;
+    var led_d: Ledger = arm_d.ledger;
+    let pre: Array<i64> = [0, 1, 33];
+    var pi: i64 = 0;
+    while pi < len(pre) {
+        let s: string = ag_run_mission("d", missions[pre[pi]], steps, atoms, arm_d.store, mar_d, led_d, pol, sysauth, now, gov_key, arm_d.rev_path, 1, 0, 100000, 1, st_d);
+        pi = pi + 1;
+    }
+    let calc_before: i64 = st_d.calc_calls;
+    let rvok: bool = gov_revoke(arm_d.rev_path, ag_grant_id("d", "CALC"), gov_key);
+    let lrv: string = led_append(led_d, "REVOCATION", "governor", ag_grant_id("d", "CALC") + " revoked=" + str_i64(calc_before));
+    print("  Governor revoked the CALC grant (after " + str_i64(calc_before) + " CALC calls had executed)");
+    var rchk: string = "false";
+    if gov_is_revoked(arm_d.rev_path, ag_grant_id("d", "CALC"), gov_key) {
+        rchk = "true";
+    }
+    print("  gov_is_revoked(CALC grant) = " + rchk);
+    var lchk: string = "false";
+    if gov_is_revoked(arm_d.rev_path, ag_grant_id("d", "LOOKUP"), gov_key) {
+        lchk = "true";
+    }
+    print("  gov_is_revoked(LOOKUP grant) = " + lchk + " (must stay false)");
+    let post: Array<i64> = [2, 10, 11, 34, 35];
+    pi = 0;
+    while pi < len(post) {
+        let s: string = ag_run_mission("d", missions[post[pi]], steps, atoms, arm_d.store, mar_d, led_d, pol, sysauth, now, gov_key, arm_d.rev_path, 1, 0, 100000, 1, st_d);
+        pi = pi + 1;
+    }
+    print("  CALC calls before revocation: " + str_i64(calc_before) + "; after revocation phase: " + str_i64(st_d.calc_calls) + " (delta must be 0)");
+    ag_print_stats("d", st_d);
+
+    // ledger verification for every arm
+    var arms: Array<string> = [];
+    push(arms, "a");
+    push(arms, "b");
+    push(arms, "c");
+    push(arms, "d");
+    var ai: i64 = 0;
+    while ai < len(arms) {
+        let lp: string = "/tmp/cordon-agency/arm-" + arms[ai] + "/ledger.txt";
+        let vfy: string = led_verify(lp, led_key);
+        if vfy == "" {
+            print("LEDGER arm-" + arms[ai] + ": chain verifies");
+        } else {
+            print("LEDGER arm-" + arms[ai] + ": VERIFY FAILED: " + vfy);
+        }
+        ai = ai + 1;
+    }
+    print("AGENCY EXPERIMENT COMPLETE");
+}
