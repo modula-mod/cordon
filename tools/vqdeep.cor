@@ -1,0 +1,691 @@
+// vqdeep.cor — Pandora Scale deep-compression campaign: push the
+// shared-weight dictionary into the 20-50 params/byte band and map
+// the quality-vs-ratio frontier honestly.
+//
+// Extends tools/vqpack.cor (experiment 1) with:
+//   * Lloyd rounds raised (flag --rounds, default 60) and bigger
+//     geometries (B 16/32/64, K 256..4096),
+//   * entropy accounting for the index stream: Shannon entropy of
+//     the assignment histogram plus an actual canonical Huffman
+//     code (length construction ported from tools/cap2.cor, whose
+//     construction is round-trip proven in CAP v2); table bytes
+//     counted (one length byte per symbol). The codebook's int8
+//     values are Huffman-costed the same way as an extra column.
+//   * an optional residual stage (--residual K2): a second
+//     dictionary quantising the residual of the first stage's
+//     int8 reconstruction (the artifact a decoder would hold).
+//
+// Storage accounting counts EVERYTHING: fixed-width or Huffman
+// indices, Huffman tables, int8 codebooks (+8 B scale each),
+// Huffman codebooks where stated, and a flat 1 KB header.
+// Evaluation is the frozen evalproto-1 oracle scorer
+// (lm_eval_windows, 8 windows) on the exact reconstructed weights.
+//
+// Usage:
+//   vqdeep --ckpt <m.cmodel> --data <heldout.txt> \
+//          --block <B> --clusters <K> [--rounds <R>] \
+//          [--residual <K2>]
+
+fn vd_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+fn vd_bits_for(k: i64) -> i64 {
+    var b: i64 = 0;
+    var p: i64 = 1;
+    while p < k {
+        p = p * 2;
+        b = b + 1;
+    }
+    return b;
+}
+
+fn vd_pow2(e: i64) -> i64 {
+    var r: i64 = 1;
+    var i: i64 = 0;
+    while i < e {
+        r = r * 2;
+        i = i + 1;
+    }
+    return r;
+}
+
+// ---------- Huffman lengths (ported from tools/cap2.cor) -----------
+// merge sort of (sym, freq) ascending by freq, ties by symbol
+fn vd_msort(var s: Array<i64>, var f: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    vd_msort(s, f, lo, mid);
+    vd_msort(s, f, mid, hi);
+    var ts: Array<i64> = [];
+    var tf: Array<i64> = [];
+    var i: i64 = lo;
+    var j: i64 = mid;
+    while i < mid && j < hi {
+        if f[i] <= f[j] { push(ts, s[i]); push(tf, f[i]); i = i + 1; }
+        else { push(ts, s[j]); push(tf, f[j]); j = j + 1; }
+    }
+    while i < mid { push(ts, s[i]); push(tf, f[i]); i = i + 1; }
+    while j < hi { push(ts, s[j]); push(tf, f[j]); j = j + 1; }
+    var k: i64 = 0;
+    while k < len(ts) {
+        s[lo + k] = ts[k];
+        f[lo + k] = tf[k];
+        k = k + 1;
+    }
+}
+
+// returns code lengths per symbol (0 = unused); empty array on
+// failure (depth would exceed 24 bits)
+fn vd_huff_lengths(freq: Array<i64>, alpha: i64) -> Array<i64> {
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha { push(lens, 0); i = i + 1; }
+    var ssym: Array<i64> = [];
+    var sfrq: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 { push(ssym, i); push(sfrq, freq[i]); }
+        i = i + 1;
+    }
+    let n: i64 = len(ssym);
+    if n == 0 { return lens; }
+    if n == 1 { lens[ssym[0]] = 1; return lens; }
+    vd_msort(ssym, sfrq, 0, n);
+    var nf: Array<i64> = [];
+    var nl: Array<i64> = [];
+    var nr: Array<i64> = [];
+    i = 0;
+    while i < n { push(nf, sfrq[i]); push(nl, -1); push(nr, -1); i = i + 1; }
+    var li: i64 = 0;
+    var ii: i64 = n;
+    var created: i64 = n;
+    while created < 2 * n - 1 {
+        var a: i64 = -1;
+        var b: i64 = -1;
+        var pick: i64 = 0;
+        while pick < 2 {
+            var take_leaf: i64 = 0;
+            if li < n && ii >= created { take_leaf = 1; }
+            if li < n && ii < created && nf[li] <= nf[ii] { take_leaf = 1; }
+            if li >= n { take_leaf = 0; }
+            if take_leaf == 1 {
+                if pick == 0 { a = li; } else { b = li; }
+                li = li + 1;
+            } else {
+                if pick == 0 { a = ii; } else { b = ii; }
+                ii = ii + 1;
+            }
+            pick = pick + 1;
+        }
+        push(nf, nf[a] + nf[b]);
+        push(nl, a);
+        push(nr, b);
+        created = created + 1;
+    }
+    var st_node: Array<i64> = [];
+    var st_dep: Array<i64> = [];
+    push(st_node, 2 * n - 2);
+    push(st_dep, 0);
+    var top: i64 = 1;
+    var maxd: i64 = 0;
+    while top > 0 {
+        top = top - 1;
+        let nd: i64 = st_node[top];
+        let dp: i64 = st_dep[top];
+        if nl[nd] < 0 {
+            lens[ssym[nd]] = dp;
+            if dp > maxd { maxd = dp; }
+        } else {
+            if top == len(st_node) { push(st_node, nl[nd]); push(st_dep, dp + 1); }
+            else { st_node[top] = nl[nd]; st_dep[top] = dp + 1; }
+            top = top + 1;
+            if top == len(st_node) { push(st_node, nr[nd]); push(st_dep, dp + 1); }
+            else { st_node[top] = nr[nd]; st_dep[top] = dp + 1; }
+            top = top + 1;
+        }
+    }
+    if maxd > 24 {
+        var empty: Array<i64> = [];
+        return empty;
+    }
+    return lens;
+}
+
+// Huffman lengths with an add-one smoothing fallback if the raw
+// distribution's tree would exceed 24 bits of depth. Sets
+// `smoothed` (via return code in element 0 of a 1-array is not
+// available; caller passes freq and we return lengths; the
+// fallback is deterministic and noted by the caller re-checking
+// depth itself). Payload size always uses TRUE frequencies.
+fn vd_huff_lengths_safe(freq: Array<i64>, alpha: i64) -> Array<i64> {
+    var lens: Array<i64> = vd_huff_lengths(freq, alpha);
+    if len(lens) > 0 {
+        return lens;
+    }
+    var sm: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(sm, freq[i] + 1);
+        i = i + 1;
+    }
+    lens = vd_huff_lengths(sm, alpha);
+    return lens;
+}
+
+// Shannon entropy (bits/symbol) of a histogram.
+fn vd_entropy(freq: Array<i64>, total: i64) -> f64 {
+    var h: f64 = 0.0;
+    let ln2: f64 = ln(2.0);
+    var i: i64 = 0;
+    while i < len(freq) {
+        if freq[i] > 0 {
+            let p: f64 = (freq[i] * 1.0) / (total * 1.0);
+            h = h - p * (ln(p) / ln2);
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+// payload bits of a canonical Huffman stream: sum freq*len
+fn vd_huff_bits(freq: Array<i64>, lens: Array<i64>) -> i64 {
+    var bits: i64 = 0;
+    var i: i64 = 0;
+    while i < len(freq) {
+        bits = bits + freq[i] * lens[i];
+        i = i + 1;
+    }
+    return bits;
+}
+
+// Kraft check: sum 2^-len <= 1 (scaled by 2^24 to stay integral)
+fn vd_kraft_ok(lens: Array<i64>) -> bool {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while i < len(lens) {
+        if lens[i] > 0 {
+            s = s + vd_pow2(24 - lens[i]);
+        }
+        i = i + 1;
+    }
+    return s <= vd_pow2(24);
+}
+
+// ---------- k-means (from vqpack.cor, parameterised rounds) --------
+struct Cluster {
+    cent: Array<f64>,
+    assign: Array<i64>,
+    rounds: i64,
+    changed_last: i64,
+    movement_last: f64,
+    inertia: f64,
+}
+
+fn vd_cluster(w: Array<f64>, blksz: i64, nclust: i64, maxrounds: i64) -> Cluster {
+    let n: i64 = len(w);
+    let nblocks: i64 = n / blksz;
+    var cent: Array<f64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        let src: i64 = (k * nblocks) / nclust;
+        var j2: i64 = 0;
+        while j2 < blksz {
+            push(cent, w[src * blksz + j2]);
+            j2 = j2 + 1;
+        }
+        k = k + 1;
+    }
+    var assign: Array<i64> = [];
+    var errs: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        push(assign, 0);
+        push(errs, 0.0);
+        bi = bi + 1;
+    }
+    var rounds: i64 = 0;
+    var converged: bool = false;
+    var inertia: f64 = 0.0;
+    var changed: i64 = 0;
+    var movement: f64 = 0.0;
+    while rounds < maxrounds && !converged {
+        var ch: i64 = 0;
+        inertia = 0.0;
+        bi = 0;
+        while bi < nblocks {
+            var best: i64 = 0;
+            var bestd: f64 = 0.0 - 1.0;
+            var kk: i64 = 0;
+            let boff: i64 = bi * blksz;
+            while kk < nclust {
+                var d: f64 = 0.0;
+                var j3: i64 = 0;
+                let coff: i64 = kk * blksz;
+                while j3 < blksz {
+                    let diff: f64 = w[boff + j3] - cent[coff + j3];
+                    d = d + diff * diff;
+                    j3 = j3 + 1;
+                }
+                if bestd < 0.0 || d < bestd {
+                    bestd = d;
+                    best = kk;
+                }
+                kk = kk + 1;
+            }
+            if assign[bi] != best {
+                ch = ch + 1;
+                assign[bi] = best;
+            }
+            errs[bi] = bestd;
+            inertia = inertia + bestd;
+            bi = bi + 1;
+        }
+        changed = ch;
+        var sums: Array<f64> = [];
+        var counts: Array<i64> = [];
+        k = 0;
+        while k < nclust * blksz {
+            push(sums, 0.0);
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            push(counts, 0);
+            k = k + 1;
+        }
+        bi = 0;
+        while bi < nblocks {
+            let cc: i64 = assign[bi];
+            counts[cc] = counts[cc] + 1;
+            var j4: i64 = 0;
+            while j4 < blksz {
+                sums[cc * blksz + j4] = sums[cc * blksz + j4] + w[bi * blksz + j4];
+                j4 = j4 + 1;
+            }
+            bi = bi + 1;
+        }
+        movement = 0.0;
+        k = 0;
+        while k < nclust {
+            if counts[k] > 0 {
+                var j5: i64 = 0;
+                while j5 < blksz {
+                    let nv: f64 = sums[k * blksz + j5] / (counts[k] * 1.0);
+                    let dv: f64 = nv - cent[k * blksz + j5];
+                    movement = movement + dv * dv;
+                    cent[k * blksz + j5] = nv;
+                    j5 = j5 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            if counts[k] == 0 {
+                var worst: i64 = 0;
+                var we: f64 = 0.0 - 1.0;
+                var b2: i64 = 0;
+                while b2 < nblocks {
+                    if errs[b2] > we {
+                        we = errs[b2];
+                        worst = b2;
+                    }
+                    b2 = b2 + 1;
+                }
+                var j6: i64 = 0;
+                while j6 < blksz {
+                    cent[k * blksz + j6] = w[worst * blksz + j6];
+                    j6 = j6 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        rounds = rounds + 1;
+        if rounds % 10 == 0 || rounds == 1 {
+            print("  round " + str_i64(rounds) + " inertia " + str_f64(inertia) + " changed " + str_i64(changed) + " movement " + str_f64(movement));
+        }
+        if changed == 0 || movement < 0.000000000001 {
+            converged = true;
+        }
+    }
+    // final assignment pass against the final centroids
+    inertia = 0.0;
+    bi = 0;
+    while bi < nblocks {
+        var best: i64 = 0;
+        var bestd: f64 = 0.0 - 1.0;
+        var kk: i64 = 0;
+        let boff: i64 = bi * blksz;
+        while kk < nclust {
+            var d: f64 = 0.0;
+            var j3: i64 = 0;
+            let coff: i64 = kk * blksz;
+            while j3 < blksz {
+                let diff: f64 = w[boff + j3] - cent[coff + j3];
+                d = d + diff * diff;
+                j3 = j3 + 1;
+            }
+            if bestd < 0.0 || d < bestd {
+                bestd = d;
+                best = kk;
+            }
+            kk = kk + 1;
+        }
+        assign[bi] = best;
+        inertia = inertia + bestd;
+        bi = bi + 1;
+    }
+    return Cluster { cent: cent, assign: assign, rounds: rounds, changed_last: changed, movement_last: movement, inertia: inertia };
+}
+
+// reconstruct the flat weight stream from a dictionary
+fn vd_reconstruct(cent: Array<f64>, assign: Array<i64>, blksz: i64, nblocks: i64) -> Array<f64> {
+    var w2: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        let cc: i64 = assign[bi];
+        var j: i64 = 0;
+        while j < blksz {
+            push(w2, cent[cc * blksz + j]);
+            j = j + 1;
+        }
+        bi = bi + 1;
+    }
+    return w2;
+}
+
+fn vd_apply_flat(lm: LM, orig: Array<Array<f64>>, w2: Array<f64>) {
+    var off: i64 = 0;
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let n: i64 = len(orig[pi]);
+        var slice: Array<f64> = [];
+        var j2: i64 = 0;
+        while j2 < n {
+            push(slice, w2[off + j2]);
+            j2 = j2 + 1;
+        }
+        tset_data(lm.params[pi], slice);
+        off = off + n;
+        pi = pi + 1;
+    }
+}
+
+fn vd_restore(lm: LM, orig: Array<Array<f64>>) {
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        tset_data(lm.params[pi], orig[pi]);
+        pi = pi + 1;
+    }
+}
+
+// int8-quantise a codebook (one global scale); returns the
+// dequantised values and fills qout with the integer codes.
+fn vd_quant_i8(cent: Array<f64>, var qout: Array<i64>) -> Array<f64> {
+    var mx: f64 = 0.0;
+    var ci: i64 = 0;
+    while ci < len(cent) {
+        var av: f64 = cent[ci];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        ci = ci + 1;
+    }
+    var gs: f64 = mx / 127.0;
+    if gs == 0.0 {
+        gs = 1.0;
+    }
+    var centq: Array<f64> = [];
+    ci = 0;
+    while ci < len(cent) {
+        var q: i64 = vd_round(cent[ci] / gs);
+        if q > 127 {
+            q = 127;
+        }
+        if q < -127 {
+            q = -127;
+        }
+        push(qout, q);
+        push(centq, (q * 1.0) * gs);
+        ci = ci + 1;
+    }
+    return centq;
+}
+
+// storage accounting for one stage; prints a VDSTAGE line and
+// returns [total_raw, total_huffidx, total_full] where huffidx =
+// Huffman indices + table + int8 codebook, full = Huffman indices
+// + table + Huffman codebook + its table (header NOT included;
+// the caller adds it once).
+fn vd_stage_bytes(assign: Array<i64>, nclust: i64, q: Array<i64>, tag: string) -> Array<i64> {
+    let nblocks: i64 = len(assign);
+    var freq: Array<i64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        push(freq, 0);
+        k = k + 1;
+    }
+    var bi: i64 = 0;
+    while bi < nblocks {
+        freq[assign[bi]] = freq[assign[bi]] + 1;
+        bi = bi + 1;
+    }
+    let idx_bits: i64 = vd_bits_for(nclust);
+    let idx_raw: i64 = (nblocks * idx_bits + 7) / 8;
+    let ent: f64 = vd_entropy(freq, nblocks);
+    var lens: Array<i64> = vd_huff_lengths_safe(freq, nclust);
+    var huff_ok: i64 = 1;
+    if len(lens) == 0 || !vd_kraft_ok(lens) {
+        huff_ok = 0;
+    }
+    var idx_huff: i64 = idx_raw;
+    if huff_ok == 1 {
+        idx_huff = (vd_huff_bits(freq, lens) + 7) / 8;
+    }
+    let table_bytes: i64 = nclust;
+    // codebook: int8 raw, and Huffman over its byte values
+    let cb_raw: i64 = len(q) + 8;
+    var qfreq: Array<i64> = [];
+    k = 0;
+    while k < 256 {
+        push(qfreq, 0);
+        k = k + 1;
+    }
+    var ci: i64 = 0;
+    while ci < len(q) {
+        qfreq[q[ci] + 128] = qfreq[q[ci] + 128] + 1;
+        ci = ci + 1;
+    }
+    let cb_ent: f64 = vd_entropy(qfreq, len(q));
+    var qlens: Array<i64> = vd_huff_lengths_safe(qfreq, 256);
+    var cb_huff: i64 = cb_raw;
+    if len(qlens) > 0 && vd_kraft_ok(qlens) {
+        cb_huff = (vd_huff_bits(qfreq, qlens) + 7) / 8;
+    }
+    let cb_table: i64 = 256;
+    let total_raw: i64 = idx_raw + cb_raw;
+    let total_huffidx: i64 = idx_huff + table_bytes + cb_raw;
+    let total_full: i64 = idx_huff + table_bytes + cb_huff + cb_table;
+    print("VDSTAGE " + tag
+        + " idx_entropy_bits " + str_f64(ent)
+        + " idx_raw_bytes " + str_i64(idx_raw)
+        + " idx_huff_bytes " + str_i64(idx_huff)
+        + " idx_table_bytes " + str_i64(table_bytes)
+        + " huff_ok " + str_i64(huff_ok)
+        + " cb_entropy_bits " + str_f64(cb_ent)
+        + " cb_raw_bytes " + str_i64(cb_raw)
+        + " cb_huff_bytes " + str_i64(cb_huff)
+        + " cb_table_bytes " + str_i64(cb_table)
+        + " stage_raw " + str_i64(total_raw)
+        + " stage_huffidx " + str_i64(total_huffidx)
+        + " stage_full " + str_i64(total_full));
+    var out: Array<i64> = [];
+    push(out, total_raw);
+    push(out, total_huffidx);
+    push(out, total_full);
+    return out;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data_path: string = flag_val(a, "--data");
+    let blksz: i64 = to_i64(flag_val(a, "--block"));
+    let nclust: i64 = to_i64(flag_val(a, "--clusters"));
+    var maxrounds: i64 = 60;
+    if flag_val(a, "--rounds") != "" {
+        maxrounds = to_i64(flag_val(a, "--rounds"));
+    }
+    var resid_k: i64 = 0;
+    if flag_val(a, "--residual") != "" {
+        resid_k = to_i64(flag_val(a, "--residual"));
+    }
+    if ckpt == "" || data_path == "" || blksz <= 0 || nclust <= 0 {
+        eprint("usage: vqdeep --ckpt <m.cmodel> --data <heldout.txt> --block <B> --clusters <K> [--rounds <R>] [--residual <K2>]");
+        exit(2);
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+
+    var orig: Array<Array<f64>> = [];
+    var w: Array<f64> = [];
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let d: Array<f64> = tdata_flat(lm.params[pi]);
+        push(orig, d);
+        var j: i64 = 0;
+        while j < len(d) {
+            push(w, d[j]);
+            j = j + 1;
+        }
+        pi = pi + 1;
+    }
+    let n: i64 = len(w);
+    if n % blksz != 0 {
+        eprint("vqdeep: parameter count " + str_i64(n) + " not divisible by block size " + str_i64(blksz));
+        exit(1);
+    }
+    let nblocks: i64 = n / blksz;
+
+    let ids: Array<i64> = tok_encode(lm.tok, read_file(data_path));
+    let base: f64 = lm_eval_windows(lm, ids, 8);
+    print("VQBASE heldout " + str_f64(base) + " params " + str_i64(n) + " tensors " + str_i64(len(lm.params)));
+
+    // ---- stage 1 ----
+    print("stage 1: B=" + str_i64(blksz) + " K=" + str_i64(nclust) + " rounds<=" + str_i64(maxrounds));
+    let c1: Cluster = vd_cluster(w, blksz, nclust, maxrounds);
+    var dead: i64 = 0;
+    var fc: Array<i64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        push(fc, 0);
+        k = k + 1;
+    }
+    var bi: i64 = 0;
+    while bi < nblocks {
+        fc[c1.assign[bi]] = fc[c1.assign[bi]] + 1;
+        bi = bi + 1;
+    }
+    k = 0;
+    while k < nclust {
+        if fc[k] == 0 {
+            dead = dead + 1;
+        }
+        k = k + 1;
+    }
+    let mse1: f64 = c1.inertia / (n * 1.0);
+
+    // f32 codebook eval
+    let rec_f32: Array<f64> = vd_reconstruct(c1.cent, c1.assign, blksz, nblocks);
+    vd_apply_flat(lm, orig, rec_f32);
+    let h_f32: f64 = lm_eval_windows(lm, ids, 8);
+    vd_restore(lm, orig);
+
+    // int8 codebook eval
+    var q1: Array<i64> = [];
+    let centq1: Array<f64> = vd_quant_i8(c1.cent, q1);
+    let rec_i8: Array<f64> = vd_reconstruct(centq1, c1.assign, blksz, nblocks);
+    vd_apply_flat(lm, orig, rec_i8);
+    let h_i8: f64 = lm_eval_windows(lm, ids, 8);
+    vd_restore(lm, orig);
+
+    let header: i64 = 1024;
+    let s1: Array<i64> = vd_stage_bytes(c1.assign, nclust, q1, "s1");
+    let t1_raw: i64 = s1[0] + header;
+    let t1_huff: i64 = s1[1] + header;
+    let t1_full: i64 = s1[2] + header;
+    print("VQDEEP block " + str_i64(blksz)
+        + " clusters " + str_i64(nclust)
+        + " rounds " + str_i64(c1.rounds)
+        + " changed_last " + str_i64(c1.changed_last)
+        + " dead " + str_i64(dead)
+        + " mse_per_weight " + str_f64(mse1)
+        + " baseline " + str_f64(base)
+        + " heldout_f32cb " + str_f64(h_f32)
+        + " dev_f32cb " + str_f64(h_f32 - base)
+        + " heldout_i8cb " + str_f64(h_i8)
+        + " dev_i8cb " + str_f64(h_i8 - base)
+        + " total_raw " + str_i64(t1_raw)
+        + " total_huffidx " + str_i64(t1_huff)
+        + " total_full " + str_i64(t1_full)
+        + " ppb_raw " + str_f64((n * 1.0) / (t1_raw * 1.0))
+        + " ppb_huffidx " + str_f64((n * 1.0) / (t1_huff * 1.0))
+        + " ppb_full " + str_f64((n * 1.0) / (t1_full * 1.0))
+        + " unique_params " + str_i64(nclust * blksz)
+        + " vmhwm_kb " + str_i64(mem_peak_rss_kb()));
+
+    // ---- optional residual stage (against the int8 stage-1 recon) ----
+    if resid_k > 0 {
+        var resid: Array<f64> = [];
+        var i2: i64 = 0;
+        while i2 < n {
+            push(resid, w[i2] - rec_i8[i2]);
+            i2 = i2 + 1;
+        }
+        print("stage 2 (residual): B=" + str_i64(blksz) + " K=" + str_i64(resid_k) + " rounds<=" + str_i64(maxrounds));
+        let c2: Cluster = vd_cluster(resid, blksz, resid_k, maxrounds);
+        var q2: Array<i64> = [];
+        let centq2: Array<f64> = vd_quant_i8(c2.cent, q2);
+        let rec2: Array<f64> = vd_reconstruct(centq2, c2.assign, blksz, nblocks);
+        var comb: Array<f64> = [];
+        i2 = 0;
+        var comb_inertia: f64 = 0.0;
+        while i2 < n {
+            let v: f64 = rec_i8[i2] + rec2[i2];
+            push(comb, v);
+            let df: f64 = w[i2] - v;
+            comb_inertia = comb_inertia + df * df;
+            i2 = i2 + 1;
+        }
+        vd_apply_flat(lm, orig, comb);
+        let h_comb: f64 = lm_eval_windows(lm, ids, 8);
+        vd_restore(lm, orig);
+        let s2: Array<i64> = vd_stage_bytes(c2.assign, resid_k, q2, "s2");
+        let t2_raw: i64 = s1[0] + s2[0] + header;
+        let t2_huff: i64 = s1[1] + s2[1] + header;
+        let t2_full: i64 = s1[2] + s2[2] + header;
+        print("VQRESID block " + str_i64(blksz)
+            + " clusters " + str_i64(nclust)
+            + " resid_clusters " + str_i64(resid_k)
+            + " rounds2 " + str_i64(c2.rounds)
+            + " changed_last2 " + str_i64(c2.changed_last)
+            + " mse_combined " + str_f64(comb_inertia / (n * 1.0))
+            + " baseline " + str_f64(base)
+            + " heldout_combined_i8 " + str_f64(h_comb)
+            + " dev_combined_i8 " + str_f64(h_comb - base)
+            + " total_raw " + str_i64(t2_raw)
+            + " total_huffidx " + str_i64(t2_huff)
+            + " total_full " + str_i64(t2_full)
+            + " ppb_raw " + str_f64((n * 1.0) / (t2_raw * 1.0))
+            + " ppb_huffidx " + str_f64((n * 1.0) / (t2_huff * 1.0))
+            + " ppb_full " + str_f64((n * 1.0) / (t2_full * 1.0))
+            + " vmhwm_kb " + str_i64(mem_peak_rss_kb()));
+    }
+}
