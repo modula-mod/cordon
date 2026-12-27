@@ -34,7 +34,7 @@ deploy Name { ... }                           // AI: deployment (later phase)
 
 ## Types
 
-Scalars: `i64`, `i32`, `f64`, `f32`, `bool`, `string`, `void`.
+Scalars: `i64`, `i32`, `u8`, `f64`, `f32`, `bool`, `string`, `void`.
 Tensor types parse in type position — `Tensor<f32, [batch, sequence, hidden]>`
 — with symbolic dimension names; shape *execution* semantics are Phase C.
 
@@ -42,14 +42,16 @@ Tensor types parse in type position — `Tensor<f32, [batch, sequence, hidden]>`
 
 `let x: T = expr;` (immutable), `var x: T = expr;` (mutable), assignment
 (`x = expr;` — error on a `let`), `return expr;`, `if cond { } else { }`,
-`while cond { }`, `break;`, `continue;`, expression statements.
+`while cond { }`, `for i in start..end { }` (end exclusive),
+`parallel for i in start..end { }` (OpenMP), `break;`, `continue;`,
+expression statements.
 
 ## Expressions
 
 Literals (int, float incl. `3e-4`, string with escapes, `true`/`false`),
 identifiers, calls with positional and named arguments
-(`adamw(lr: 3e-4)`), indexing, unary `-` / `!`, binary
-`* / % + - < <= > >= == != && ||` with conventional precedence.
+(`adamw(lr: 3e-4)`), indexing, unary `-` / `!` / `~`, binary
+`* / % + - << >> < <= > >= == != & ^ | && ||` with conventional precedence.
 
 ## Semantics enforced by the checker (v0.1)
 
@@ -102,6 +104,12 @@ multi-file programs (several `.cor` files merge into one program);
 `cordon build`/`run` on a program containing `train` or `improve`
 declarations **refuses with an explicit diagnostic** naming Phase D.
 Checked is not executed, and the toolchain never pretends otherwise.
+
+v1.10 additions (Foundation): type `u8` and `Array<u8>`; bitwise
+operators `& | ^ ~ << >>`; `for` / `parallel for` range loops;
+builtins `exp`, `read_bytes`, `write_bytes`, `zeros_f32`, `zeros_i64`,
+`zeros_u8`, `hw_threads`. The compiler source itself stays inside the
+bootstrap subset so the seed can still light the first build.
 
 ## Not yet in v0.1 (spec-proposed, unimplemented)
 

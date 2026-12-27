@@ -913,5 +913,26 @@ ok "unseen reasoning harness scores .c1000 with isolation, pass/fail and log-pro
 grep -q "REASON TOTAL" /tmp/cordon-c1000-reason-cm.log || { echo "FAIL - cmodel reason total missing"; cat /tmp/cordon-c1000-reason-cm.log; exit 1; }
 ok "unseen reasoning harness scores .cmodel artifacts on the same suite"
 
+# Foundation language extensions: u8, bitwise, for/parallel-for, binary I/O
+"$CORDON" run tests/lang_ext.cor > /tmp/cordon-lang-ext.out || { echo "FAIL - language extensions"; cat /tmp/cordon-lang-ext.out; exit 1; }
+grep -q "LANG EXT OK" /tmp/cordon-lang-ext.out || { echo "FAIL - language extensions incomplete"; cat /tmp/cordon-lang-ext.out; exit 1; }
+ok "language extensions: u8, bitwise, for/parallel-for, binary I/O"
+
+# Foundation + Essence: synth engine, skill keys, multimodal smoke, distill, certify
+FD_FILES="foundation/nn.cor foundation/ckpt.cor foundation/model.cor foundation/train.cor foundation/infer.cor foundation/skillkeys.cor foundation/skills.cor foundation/relate.cor foundation/synth.cor foundation/data.cor foundation/modality.cor foundation/image.cor foundation/audio.cor foundation/video.cor foundation/recon.cor essence/distil.cor essence/certify.cor foundation/cli.cor"
+"$CORDON" check $FD_FILES > /dev/null || { echo "FAIL - check Foundation/Essence sources"; exit 1; }
+ok "check Foundation + Essence sources"
+"$CORDON" build $FD_FILES -o /tmp/cordon-foundation > /dev/null || { echo "FAIL - build Foundation CLI"; exit 1; }
+/tmp/cordon-foundation synth > /tmp/cordon-synth.log 2>&1 || { echo "FAIL - synthetic data engine"; cat /tmp/cordon-synth.log; exit 1; }
+grep -q "SYNTH OK" /tmp/cordon-synth.log || { echo "FAIL - synth verification"; cat /tmp/cordon-synth.log; exit 1; }
+ok "synthetic data engine: verified skill-keyed train/heldout with zero overlap"
+/tmp/cordon-foundation smoke > /tmp/cordon-fd-smoke.log 2>&1 || { echo "FAIL - Foundation/Essence smoke"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "FOUNDATION SMOKE OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - Foundation smoke incomplete"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "skill keys OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - skill keys"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "relate closure OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - relation closure"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "CERT foundation" /tmp/cordon-fd-smoke.log || { echo "FAIL - foundation certification"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "CERT essence" /tmp/cordon-fd-smoke.log || { echo "FAIL - essence certification"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+ok "Foundation/Essence smoke: train, multimodal recon, distill, certify"
+
 echo ""
 echo "ALL $PASS TESTS PASSED"
