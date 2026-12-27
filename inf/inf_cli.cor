@@ -1576,6 +1576,870 @@ fn cmd_eval_v1(a: Array<string>) {
     print("EVAL_V1_DONE VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
 }
 
+// =========================================================================
+// Cordon-Inf-v2 Helpers: Tokenized Example Pack with Prompt Masking
+// =========================================================================
+
+struct V2TokEx {
+    ids: Array<i64>;
+    mask_start: i64;
+}
+
+// Tokenize a "[MEM] ...\n[...] QUERY: ...\n<completion>" example and find exact mask_start
+fn v2_tokenize_ex(var tok: InfTok, full_text: string, T_cap: i64) -> V2TokEx {
+    let qp: i64 = ep_find_sub(full_text, "QUERY:");
+    var prompt_str: string = "";
+    var comp_str: string = full_text;
+    if qp >= 0 {
+        let after_q: string = substring(full_text, qp, len(full_text) - qp);
+        let nl: i64 = ep_find_sub(after_q, "\n");
+        if nl >= 0 {
+            let split_pos: i64 = qp + nl + 1;
+            prompt_str = substring(full_text, 0, split_pos);
+            comp_str = substring(full_text, split_pos, len(full_text) - split_pos);
+        }
+    }
+    var p_ids: Array<i64> = inf_tok_encode(tok, prompt_str);
+    var c_ids: Array<i64> = inf_tok_encode(tok, comp_str);
+    var ids: Array<i64> = [];
+    for i in 0..len(p_ids) {
+        if len(ids) < T_cap + 1 { push(ids, p_ids[i]); }
+    }
+    var mask_start: i64 = len(ids) - 1;
+    if mask_start < 0 { mask_start = 0; }
+    for i in 0..len(c_ids) {
+        if len(ids) < T_cap + 1 { push(ids, c_ids[i]); }
+    }
+    return V2TokEx { ids: ids, mask_start: mask_start };
+}
+
+fn v2_tokenize_pool(var tok: InfTok, var texts: Array<string>, T_cap: i64) -> Array<V2TokEx> {
+    var out: Array<V2TokEx> = [];
+    for i in 0..len(texts) {
+        let ex: V2TokEx = v2_tokenize_ex(tok, texts[i], T_cap);
+        if len(ex.ids) >= 6 && len(ex.ids) - 1 > ex.mask_start {
+            push(out, ex);
+        }
+    }
+    return out;
+}
+
+// =========================================================================
+// Subcommand: finetune-v2 (Shuffled Open-Vocab + Mixed Fresh/Carried State)
+// =========================================================================
+
+fn cmd_finetune_v2(a: Array<string>) {
+    var base_path: string = "runs/cordon_inf_47m_books.cinf";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var synth_path: string = "experiments/exp_foundation/synth_train.txt";
+    var out_path: string = "runs/cordon_inf_v2_core.cinf";
+    var steps: i64 = 2200;
+    var lr: f64 = 0.0012;
+    var min_lr: f64 = 0.0001;
+    var wd: f32 = 0.01;
+    var seed: i64 = 202612;
+    var log_every: i64 = 100;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--base" && i + 1 < len(a) { base_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--synth" && i + 1 < len(a) { synth_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { steps = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--log-every" && i + 1 < len(a) { log_every = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } }
+    }
+
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok {
+        eprint("Failed to load base checkpoint: " + base_path);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let batch_size: i64 = 8;
+    let T_cap: i64 = 96;
+
+    print("FINETUNE_V2_START base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " batch=8 T_cap=96 lr=" + str_f64(lr));
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+    var skills_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(synth_path) + "\n" + data_build_cordon_and_chat());
+    var ex_texts: Array<string> = v2_build_core_examples(seed, 4800);
+    var ex_pool: Array<V2TokEx> = v2_tokenize_pool(mdl.tok, ex_texts, T_cap);
+    print("FINETUNE_V2_DATA books_tok=" + str_i64(len(books_ids)) + " skills_tok=" + str_i64(len(skills_ids)) + " open_vocab_examples=" + str_i64(len(ex_pool)));
+
+    var opt: InfAdamW = inf_adamw_init(c);
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_sts: Array<InfStreamState> = [];
+    var w_cur: Array<i64> = [];
+    var w_losses: Array<f32> = zeros_f32(batch_size);
+
+    // Worker roles:
+    //   0, 1 : Carried-state English books (full CE)
+    //   2    : Keyed skills (full CE, periodic reset)
+    //   3,4,5: Fresh-state (stream_pos=0) shuffled open-vocab reasoning (masked CE)
+    //   6, 7 : Carried-state (warm books state, stream_pos>>0) open-vocab reasoning (masked CE)
+    for w in 0..batch_size {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+        push(book_sts, inf_alloc_state(c));
+        if w == 0 { push(w_cur, 0); }
+        else { if w == 1 { push(w_cur, len(books_ids) / 2); }
+        else { if w == 2 { push(w_cur, 0); }
+        else { if w == 6 { push(w_cur, len(books_ids) / 4); }
+        else { if w == 7 { push(w_cur, (len(books_ids) * 3) / 4); }
+        else { push(w_cur, (w * 791) % len(ex_pool)); } } } } }
+    }
+
+    var warmup: i64 = 100;
+    if warmup > steps / 5 { warmup = steps / 5; }
+    if warmup < 1 { warmup = 1; }
+    let t0: i64 = now_ms();
+    let bscale: f32 = 1.0 / (batch_size * 1.0);
+    let full_lscale: f32 = 1.0 / ((batch_size * T_cap) * 1.0);
+    var ex_idx_arr: Array<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+
+    for step in 0..steps {
+        var cur_lr: f64 = lr;
+        if step < warmup {
+            cur_lr = lr * ((step + 1) * 1.0) / (warmup * 1.0);
+        } else {
+            let prog: f64 = ((step - warmup) * 1.0) / ((steps - warmup) * 1.0);
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        // Advance worker cursors & assign shuffled example indices deterministically
+        for w in 0..batch_size {
+            if w == 0 || w == 1 {
+                if w_cur[w] + T_cap + 1 >= len(books_ids) {
+                    w_cur[w] = 0;
+                    inf_reset_state(sts[w]);
+                }
+            } else {
+                if w == 2 {
+                    if w_cur[w] + T_cap + 1 >= len(skills_ids) || (step % 12 == 0) {
+                        if w_cur[w] + T_cap + 1 >= len(skills_ids) { w_cur[w] = 0; }
+                        inf_reset_state(sts[w]);
+                    }
+                } else {
+                    if w == 6 || w == 7 {
+                        if w_cur[w] + 34 >= len(books_ids) {
+                            w_cur[w] = 0;
+                            inf_reset_state(book_sts[w]);
+                        }
+                        ex_idx_arr[w] = ((step * 5) + w * 317) % len(ex_pool);
+                    } else {
+                        ex_idx_arr[w] = ((step * 5) + w * 193) % len(ex_pool);
+                    }
+                }
+            }
+        }
+
+        parallel for w in 0..batch_size {
+            inf_zero_grads(wgrads[w]);
+            var lv: f64 = 0.0;
+            if w == 0 || w == 1 {
+                let off: i64 = w_cur[w];
+                lv = inf_forward_chunk(mdl, books_ids, off, off + 1, 1, T_cap, sts[w], bufs[w]);
+                inf_backward_ce(mdl, books_ids, off, off + 1, T_cap, bufs[w], wgrads[w], full_lscale);
+            } else {
+                if w == 2 {
+                    let off: i64 = w_cur[w];
+                    lv = inf_forward_chunk(mdl, skills_ids, off, off + 1, 1, T_cap, sts[w], bufs[w]);
+                    inf_backward_ce(mdl, skills_ids, off, off + 1, T_cap, bufs[w], wgrads[w], full_lscale);
+                } else {
+                    let ex: V2TokEx = ex_pool[ex_idx_arr[w]];
+                    let T_ex: i64 = len(ex.ids) - 1;
+                    if w == 6 || w == 7 {
+                        // Step 32 tokens of English books into carried state book_sts[w], then clone for reasoning
+                        let boff: i64 = w_cur[w];
+                        let _bl: f64 = inf_forward_chunk(mdl, books_ids, boff, boff + 1, 0, 32, book_sts[w], bufs[w]);
+                        var cst: InfStreamState = inf_clone_state(book_sts[w]);
+                        let _fl: f64 = inf_forward_chunk(mdl, ex.ids, 0, 1, 0, T_ex, cst, bufs[w]);
+                        lv = inf_backward_ce_masked(mdl, ex.ids, 0, 1, T_ex, ex.mask_start, bufs[w], wgrads[w], bscale);
+                    } else {
+                        // Fresh state stream_pos = 0
+                        inf_reset_state(sts[w]);
+                        let _fl: f64 = inf_forward_chunk(mdl, ex.ids, 0, 1, 0, T_ex, sts[w], bufs[w]);
+                        lv = inf_backward_ce_masked(mdl, ex.ids, 0, 1, T_ex, ex.mask_start, bufs[w], wgrads[w], bscale);
+                    }
+                }
+            }
+            w_losses[w] = lv;
+        }
+
+        inf_zero_grads(g_acc);
+        var b_loss: f64 = 0.0;
+        var s_loss: f64 = 0.0;
+        var f_loss: f64 = 0.0;
+        var c_loss: f64 = 0.0;
+        for w in 0..batch_size {
+            if w == 0 || w == 1 { w_cur[w] = w_cur[w] + T_cap; b_loss = b_loss + (w_losses[w] * 1.0); }
+            else { if w == 2 { w_cur[w] = w_cur[w] + T_cap; s_loss = s_loss + (w_losses[w] * 1.0); }
+            else { if w == 6 || w == 7 { w_cur[w] = w_cur[w] + 32; c_loss = c_loss + (w_losses[w] * 1.0); }
+            else { f_loss = f_loss + (w_losses[w] * 1.0); } } }
+            inf_add_grads(g_acc, wgrads[w]);
+        }
+        let gnorm: f32 = inf_adamw_step(opt, mdl, g_acc, cur_lr, wd, 1.0);
+
+        if step == 0 || ((step + 1) % log_every == 0) || step == steps - 1 {
+            let ms_per: f64 = ((now_ms() - t0) * 1.0) / ((step + 1) * 1.0);
+            print("step=" + str_i64(step + 1) + "/" + str_i64(steps)
+                + " books=" + str_f64(b_loss / 2.0)
+                + " skills=" + str_f64(s_loss)
+                + " fresh_reason=" + str_f64(f_loss / 3.0)
+                + " carried_reason=" + str_f64(c_loss / 2.0)
+                + " gnorm=" + str_f64(gnorm * 1.0)
+                + " lr=" + str_f64(cur_lr)
+                + " ms/step=" + str_f64(ms_per));
+        }
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    if !inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path) {
+        eprint("Failed to save checkpoint: " + out_path);
+        exit(1);
+    }
+    print("FINETUNE_V2_DONE saved=" + out_path + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// =========================================================================
+// Subcommand: train-spec (Train Pure-.cor Specialist Sub-Models: binder|exec)
+// =========================================================================
+
+fn cmd_train_spec(a: Array<string>) {
+    var role: string = "binder";
+    var base_path: string = "runs/cordon_inf_47m_books.cinf";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var out_path: string = "runs/cordon_inf_v2_binder.cinf";
+    var steps: i64 = 1200;
+    var lr: f64 = 0.0012;
+    var min_lr: f64 = 0.0001;
+    var wd: f32 = 0.01;
+    var seed: i64 = 303012;
+    var log_every: i64 = 100;
+    var compact: i64 = 0;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--role" && i + 1 < len(a) { role = a[i + 1]; i = i + 2; }
+        else { if k == "--base" && i + 1 < len(a) { base_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { steps = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--log-every" && i + 1 < len(a) { log_every = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--compact" && i + 1 < len(a) { compact = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } }
+    }
+
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok {
+        eprint("Failed to load base checkpoint: " + base_path);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    if compact == 1 {
+        let scfg: InfConfig = InfConfig { V: ld.mdl.cfg.V, L: 4, D: 128, H: 4, MLP: 320, W: 128 };
+        mdl = inf_init_random(scfg, ld.mdl.tok, seed + 17);
+    }
+    let c: InfConfig = mdl.cfg;
+    let batch_size: i64 = 8;
+    let T_cap: i64 = 104;
+
+    print("TRAIN_SPEC_START role=" + role + " base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr));
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+    var ex_texts: Array<string> = [];
+    if role == "exec" {
+        ex_texts = v2_build_exec_examples(seed, 24000);
+    } else {
+        ex_texts = v2_build_binder_examples(seed, 24000);
+    }
+    var ex_pool: Array<V2TokEx> = v2_tokenize_pool(mdl.tok, ex_texts, T_cap);
+    print("TRAIN_SPEC_DATA role=" + role + " examples=" + str_i64(len(ex_pool)));
+
+    var opt: InfAdamW = inf_adamw_init(c);
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_sts: Array<InfStreamState> = [];
+    var w_cur: Array<i64> = [];
+    var w_losses: Array<f32> = zeros_f32(batch_size);
+
+    for w in 0..batch_size {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+        push(book_sts, inf_alloc_state(c));
+        push(w_cur, (w * 50000) % len(books_ids));
+    }
+
+    var warmup: i64 = 60;
+    if warmup > steps / 5 { warmup = steps / 5; }
+    if warmup < 1 { warmup = 1; }
+    let t0: i64 = now_ms();
+    let bscale: f32 = 1.0 / (batch_size * 1.0);
+    var ex_idx_arr: Array<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+
+    for step in 0..steps {
+        var cur_lr: f64 = lr;
+        if step < warmup {
+            cur_lr = lr * ((step + 1) * 1.0) / (warmup * 1.0);
+        } else {
+            let prog: f64 = ((step - warmup) * 1.0) / ((steps - warmup) * 1.0);
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+        for w in 0..batch_size {
+            ex_idx_arr[w] = ((step * batch_size) + w * 137) % len(ex_pool);
+            if w >= 6 && w_cur[w] + 34 >= len(books_ids) {
+                w_cur[w] = 0;
+                inf_reset_state(book_sts[w]);
+            }
+        }
+
+        parallel for w in 0..batch_size {
+            inf_zero_grads(wgrads[w]);
+            let ex: V2TokEx = ex_pool[ex_idx_arr[w]];
+            let T_ex: i64 = len(ex.ids) - 1;
+            var lv: f64 = 0.0;
+            if w >= 6 {
+                let boff: i64 = w_cur[w];
+                let _bl: f64 = inf_forward_chunk(mdl, books_ids, boff, boff + 1, 0, 32, book_sts[w], bufs[w]);
+                var cst: InfStreamState = inf_clone_state(book_sts[w]);
+                let _fl: f64 = inf_forward_chunk(mdl, ex.ids, 0, 1, 0, T_ex, cst, bufs[w]);
+                lv = inf_backward_ce_masked(mdl, ex.ids, 0, 1, T_ex, ex.mask_start, bufs[w], wgrads[w], bscale);
+            } else {
+                inf_reset_state(sts[w]);
+                let _fl: f64 = inf_forward_chunk(mdl, ex.ids, 0, 1, 0, T_ex, sts[w], bufs[w]);
+                lv = inf_backward_ce_masked(mdl, ex.ids, 0, 1, T_ex, ex.mask_start, bufs[w], wgrads[w], bscale);
+            }
+            w_losses[w] = lv;
+        }
+
+        inf_zero_grads(g_acc);
+        var f_loss: f64 = 0.0;
+        var c_loss: f64 = 0.0;
+        for w in 0..batch_size {
+            if w >= 6 { w_cur[w] = w_cur[w] + 32; c_loss = c_loss + (w_losses[w] * 1.0); }
+            else { f_loss = f_loss + (w_losses[w] * 1.0); }
+            inf_add_grads(g_acc, wgrads[w]);
+        }
+        let gnorm: f32 = inf_adamw_step(opt, mdl, g_acc, cur_lr, wd, 1.0);
+
+        if step == 0 || ((step + 1) % log_every == 0) || step == steps - 1 {
+            let ms_per: f64 = ((now_ms() - t0) * 1.0) / ((step + 1) * 1.0);
+            print("spec[" + role + "] step=" + str_i64(step + 1) + "/" + str_i64(steps)
+                + " fresh=" + str_f64(f_loss / 6.0)
+                + " carried=" + str_f64(c_loss / 2.0)
+                + " gnorm=" + str_f64(gnorm * 1.0)
+                + " lr=" + str_f64(cur_lr)
+                + " ms/step=" + str_f64(ms_per));
+        }
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    if !inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path) {
+        eprint("Failed to save specialist checkpoint: " + out_path);
+        exit(1);
+    }
+    print("TRAIN_SPEC_DONE role=" + role + " saved=" + out_path + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// =========================================================================
+// Subcommand: auto-cel (Brief, Bounded, Strictly Local Autonomous CEL Cycle)
+// Uses Bucket 1 ONLY (strictly disjoint from base train Bucket 2 & sealed Bucket 0!)
+// =========================================================================
+
+fn cmd_auto_cel(a: Array<string>) {
+    var base_path: string = "runs/cordon_inf_v2_core.cinf";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var out_path: string = "runs/cordon_inf_v2_autocel.cinf";
+    var cycles: i64 = 2;
+    var steps_per_cycle: i64 = 250;
+    var lr: f64 = 0.0004;
+    var seed: i64 = 555001;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--base" && i + 1 < len(a) { base_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--cycles" && i + 1 < len(a) { cycles = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { steps_per_cycle = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } }
+    }
+
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok {
+        eprint("Failed to load base checkpoint: " + base_path);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let batch_size: i64 = 8;
+    let T_cap: i64 = 96;
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+
+    print("AUTO_CEL_START base=" + base_path + " out=" + out_path + " cycles=" + str_i64(cycles) + " steps_per_cycle=" + str_i64(steps_per_cycle) + " bucket=1_disjoint_from_sealed");
+
+    var opt: InfAdamW = inf_adamw_init(c);
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_sts: Array<InfStreamState> = [];
+    var w_cur: Array<i64> = [];
+    var w_losses: Array<f32> = zeros_f32(batch_size);
+    for w in 0..batch_size {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+        push(book_sts, inf_alloc_state(c));
+        push(w_cur, (w * 70000) % len(books_ids));
+    }
+
+    let bscale: f32 = 1.0 / (batch_size * 1.0);
+    let full_lscale: f32 = 1.0 / ((batch_size * T_cap) * 1.0);
+    var sc_eval: InfStepScratch = inf_alloc_step_scratch(c);
+    var st_zero: InfStreamState = inf_alloc_state(c);
+
+    for cyc in 0..cycles {
+        // 1. Generate 120 fresh Bucket-1 scenarios (strictly disjoint from Bucket-0 sealed eval!)
+        var scen: Array<V2Example> = v2_build_eval_suite(seed + cyc * 997, 1, 24, 30, 24, 24, 18);
+        var passed: i64 = 0;
+        var failed_texts: Array<string> = [];
+        for j in 0..len(scen) {
+            let res: CollabResult = collab_solve_solo_neural(mdl, st_zero, sc_eval, scen[j].mem_ctx, scen[j].query);
+            if res.answer == scen[j].expected {
+                passed = passed + 1;
+            } else {
+                push(failed_texts, scen[j].full_text);
+                if len(scen[j].exec_text) > 0 {
+                    push(failed_texts, scen[j].exec_text);
+                }
+            }
+        }
+        print("AUTO_CEL_CYCLE[" + str_i64(cyc + 1) + "] pre_probe=" + str_i64(passed) + "/" + str_i64(len(scen)) + " collected_failure_lessons=" + str_i64(len(failed_texts)));
+
+        // Mix verified failures with fresh Bucket-1 reinforcement (never touching Bucket 0!)
+        var rng_c: InfRng = inf_rng_make(seed + cyc * 31337);
+        var lesson_texts: Array<string> = [];
+        for j in 0..len(failed_texts) {
+            // Upweight verified failures 4x
+            for rep in 0..4 { push(lesson_texts, failed_texts[j]); }
+        }
+        for j in 0..240 {
+            let ex_b1: V2Example = v2_make_example(rng_c, j % 6, 1);
+            push(lesson_texts, ex_b1.full_text);
+        }
+        v2_shuffle_strings(lesson_texts, rng_c);
+        var lesson_pool: Array<V2TokEx> = v2_tokenize_pool(mdl.tok, lesson_texts, T_cap);
+
+        // 2. Bounded micro-fine-tune on 8 cores (2 workers books, 4 fresh lessons, 2 carried lessons)
+        var ex_idx_arr: Array<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+        let t_c: i64 = now_ms();
+        for step in 0..steps_per_cycle {
+            let prog: f64 = (step * 1.0) / (steps_per_cycle * 1.0);
+            let cur_lr: f64 = 0.00005 + 0.5 * (lr - 0.00005) * (1.0 + cos(3.141592653589793 * prog));
+            for w in 0..batch_size {
+                if w < 2 {
+                    if w_cur[w] + T_cap + 1 >= len(books_ids) { w_cur[w] = 0; inf_reset_state(sts[w]); }
+                } else {
+                    if w >= 6 && w_cur[w] + 34 >= len(books_ids) { w_cur[w] = 0; inf_reset_state(book_sts[w]); }
+                    ex_idx_arr[w] = ((step * 6) + w * 97) % len(lesson_pool);
+                }
+            }
+            parallel for w in 0..batch_size {
+                inf_zero_grads(wgrads[w]);
+                var lv: f64 = 0.0;
+                if w < 2 {
+                    let off: i64 = w_cur[w];
+                    lv = inf_forward_chunk(mdl, books_ids, off, off + 1, 1, T_cap, sts[w], bufs[w]);
+                    inf_backward_ce(mdl, books_ids, off, off + 1, T_cap, bufs[w], wgrads[w], full_lscale);
+                } else {
+                    let ex: V2TokEx = lesson_pool[ex_idx_arr[w]];
+                    let T_ex: i64 = len(ex.ids) - 1;
+                    if w >= 6 {
+                        let boff: i64 = w_cur[w];
+                        let _bl: f64 = inf_forward_chunk(mdl, books_ids, boff, boff + 1, 0, 32, book_sts[w], bufs[w]);
+                        var cst: InfStreamState = inf_clone_state(book_sts[w]);
+                        let _fl: f64 = inf_forward_chunk(mdl, ex.ids, 0, 1, 0, T_ex, cst, bufs[w]);
+                        lv = inf_backward_ce_masked(mdl, ex.ids, 0, 1, T_ex, ex.mask_start, bufs[w], wgrads[w], bscale);
+                    } else {
+                        inf_reset_state(sts[w]);
+                        let _fl: f64 = inf_forward_chunk(mdl, ex.ids, 0, 1, 0, T_ex, sts[w], bufs[w]);
+                        lv = inf_backward_ce_masked(mdl, ex.ids, 0, 1, T_ex, ex.mask_start, bufs[w], wgrads[w], bscale);
+                    }
+                }
+                w_losses[w] = lv;
+            }
+            inf_zero_grads(g_acc);
+            var b_loss: f64 = 0.0;
+            var l_loss: f64 = 0.0;
+            for w in 0..batch_size {
+                if w < 2 { w_cur[w] = w_cur[w] + T_cap; b_loss = b_loss + (w_losses[w] * 1.0); }
+                else { if w >= 6 { w_cur[w] = w_cur[w] + 32; } l_loss = l_loss + (w_losses[w] * 1.0); }
+                inf_add_grads(g_acc, wgrads[w]);
+            }
+            let _gn: f32 = inf_adamw_step(opt, mdl, g_acc, cur_lr, 0.01, 1.0);
+            if step == 0 || ((step + 1) % 50 == 0) || step == steps_per_cycle - 1 {
+                print("  cyc=" + str_i64(cyc + 1) + " step=" + str_i64(step + 1) + "/" + str_i64(steps_per_cycle) + " books=" + str_f64(b_loss / 2.0) + " lesson=" + str_f64(l_loss / 6.0) + " ms=" + str_i64(now_ms() - t_c));
+            }
+        }
+
+        // 3. Re-probe the cycle's Bucket-1 scenarios to verify local failure correction
+        var post_passed: i64 = 0;
+        for j in 0..len(scen) {
+            let res: CollabResult = collab_solve_solo_neural(mdl, st_zero, sc_eval, scen[j].mem_ctx, scen[j].query);
+            if res.answer == scen[j].expected { post_passed = post_passed + 1; }
+        }
+        print("AUTO_CEL_CYCLE[" + str_i64(cyc + 1) + "] post_probe=" + str_i64(post_passed) + "/" + str_i64(len(scen)) + " delta=" + str_i64(post_passed - passed));
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    if !inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path) {
+        eprint("Failed to save auto-cel checkpoint: " + out_path);
+        exit(1);
+    }
+    print("AUTO_CEL_DONE saved=" + out_path + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// =========================================================================
+// Subcommand: eval-v2 (Post-Freeze Sealed Open-Vocabulary Suite, SEPARATED!)
+// Uses Bucket 0 ONLY (100% unseen identifiers & unseen numeric pairs!)
+// =========================================================================
+
+fn cmd_eval_v2(a: Array<string>) {
+    var core_path: string = "runs/cordon_inf_v2_core.cinf";
+    var binder_path: string = "runs/cordon_inf_v2_binder.cinf";
+    var exec_path: string = "runs/cordon_inf_v2_exec.cinf";
+    var autocel_path: string = "runs/cordon_inf_v2_autocel.cinf";
+    var heldout_path: string = "datasets/eval/heldout.txt";
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--core" && i + 1 < len(a) { core_path = a[i + 1]; i = i + 2; }
+        else { if k == "--binder" && i + 1 < len(a) { binder_path = a[i + 1]; i = i + 2; }
+        else { if k == "--exec" && i + 1 < len(a) { exec_path = a[i + 1]; i = i + 2; }
+        else { if k == "--autocel" && i + 1 < len(a) { autocel_path = a[i + 1]; i = i + 2; }
+        else { if k == "--heldout" && i + 1 < len(a) { heldout_path = a[i + 1]; i = i + 2; }
+        else { i = i + 1; } } } } }
+    }
+
+    var ld_core: InfLoaded = inf_load_cinf(core_path);
+    var ld_bind: InfLoaded = inf_load_cinf(binder_path);
+    var ld_exec: InfLoaded = inf_load_cinf(exec_path);
+    var ld_auto: InfLoaded = inf_load_cinf(autocel_path);
+    if !ld_core.ok || !ld_bind.ok || !ld_exec.ok || !ld_auto.ok {
+        eprint("Failed to load one or more v2 frozen checkpoints");
+        exit(1);
+    }
+
+    var core: InfModel = ld_core.mdl;
+    var binder: InfModel = ld_bind.mdl;
+    var exec_m: InfModel = ld_exec.mdl;
+    var autocel: InfModel = ld_auto.mdl;
+
+    // 1. Language Modeling (heldout_32w + unbroken 76,235-token stream)
+    var h_ids: Array<i64> = inf_tok_encode(core.tok, read_file(heldout_path));
+    let c_32w: f64 = inf_eval_windows(core, h_ids, 32, 64);
+    let c_str: f64 = inf_eval_continuous_stream(core, h_ids, 128);
+    let a_32w: f64 = inf_eval_windows(autocel, h_ids, 32, 64);
+    let a_str: f64 = inf_eval_continuous_stream(autocel, h_ids, 128);
+    print("EVAL_V2_LM core_32w=" + str_f64(c_32w) + " core_stream=" + str_f64(c_str) + " autocel_32w=" + str_f64(a_32w) + " autocel_stream=" + str_f64(a_str) + " heldout_tokens=" + str_i64(len(h_ids)));
+
+    // 2. Fresh Sealed Open-Vocabulary Suite (Bucket 0 ONLY, 60 unseen items)
+    var suite: Array<V2Example> = v2_build_eval_suite(999001, 0, 15, 15, 10, 10, 10);
+    var c_sc: InfStepScratch = inf_alloc_step_scratch(core.cfg);
+    var b_sc: InfStepScratch = inf_alloc_step_scratch(binder.cfg);
+    var e_sc: InfStepScratch = inf_alloc_step_scratch(exec_m.cfg);
+    var a_sc: InfStepScratch = inf_alloc_step_scratch(autocel.cfg);
+    var st0: InfStreamState = inf_alloc_state(core.cfg);
+
+    // Separate counters for A (Solo Neural), B (Coop Neural), C (Full Exec), D1 (AutoCEL Solo Neural), D2 (AutoCEL Full)
+    var a_tot: i64 = 0; var a_cp: i64 = 0; var a_c2: i64 = 0; var a_c3: i64 = 0; var a_ar: i64 = 0; var a_cm: i64 = 0;
+    var b_tot: i64 = 0; var b_cp: i64 = 0; var b_c2: i64 = 0; var b_c3: i64 = 0; var b_ar: i64 = 0; var b_cm: i64 = 0;
+    var c_tot: i64 = 0; var c_cp: i64 = 0; var c_c2: i64 = 0; var c_c3: i64 = 0; var c_ar: i64 = 0; var c_cm: i64 = 0;
+    var d1_tot: i64 = 0; var d1_cp: i64 = 0; var d1_c2: i64 = 0; var d1_c3: i64 = 0; var d1_ar: i64 = 0; var d1_cm: i64 = 0;
+    var d2_tot: i64 = 0; var d2_cp: i64 = 0; var d2_c2: i64 = 0; var d2_c3: i64 = 0; var d2_ar: i64 = 0; var d2_cm: i64 = 0;
+
+    for j in 0..len(suite) {
+        let ex: V2Example = suite[j];
+        let ra: CollabResult = collab_solve_solo_neural(core, st0, c_sc, ex.mem_ctx, ex.query);
+        let rb: CollabResult = collab_solve_coop_neural(core, st0, c_sc, binder, b_sc, ex.mem_ctx, ex.query);
+        let rc: CollabResult = collab_solve_exec_assisted(core, st0, c_sc, binder, b_sc, exec_m, e_sc, ex.mem_ctx, ex.query, 2000 + j);
+        let rd1: CollabResult = collab_solve_solo_neural(autocel, st0, a_sc, ex.mem_ctx, ex.query);
+        let rd2: CollabResult = collab_solve_exec_assisted(autocel, st0, a_sc, binder, b_sc, exec_m, e_sc, ex.mem_ctx, ex.query, 4000 + j);
+
+        let ha: bool = ra.answer == ex.expected;
+        let hb: bool = rb.answer == ex.expected;
+        let hc: bool = rc.answer == ex.expected;
+        let hd1: bool = rd1.answer == ex.expected;
+        let hd2: bool = rd2.answer == ex.expected;
+
+        if ha { a_tot = a_tot + 1; if ex.kind == "copy" { a_cp = a_cp + 1; } if ex.kind == "chain2" { a_c2 = a_c2 + 1; } if ex.kind == "chain3" { a_c3 = a_c3 + 1; } if ex.kind == "arith" { a_ar = a_ar + 1; } if ex.kind == "cmp" { a_cm = a_cm + 1; } }
+        if hb { b_tot = b_tot + 1; if ex.kind == "copy" { b_cp = b_cp + 1; } if ex.kind == "chain2" { b_c2 = b_c2 + 1; } if ex.kind == "chain3" { b_c3 = b_c3 + 1; } if ex.kind == "arith" { b_ar = b_ar + 1; } if ex.kind == "cmp" { b_cm = b_cm + 1; } }
+        if hc { c_tot = c_tot + 1; if ex.kind == "copy" { c_cp = c_cp + 1; } if ex.kind == "chain2" { c_c2 = c_c2 + 1; } if ex.kind == "chain3" { c_c3 = c_c3 + 1; } if ex.kind == "arith" { c_ar = c_ar + 1; } if ex.kind == "cmp" { c_cm = c_cm + 1; } }
+        if hd1 { d1_tot = d1_tot + 1; if ex.kind == "copy" { d1_cp = d1_cp + 1; } if ex.kind == "chain2" { d1_c2 = d1_c2 + 1; } if ex.kind == "chain3" { d1_c3 = d1_c3 + 1; } if ex.kind == "arith" { d1_ar = d1_ar + 1; } if ex.kind == "cmp" { d1_cm = d1_cm + 1; } }
+        if hd2 { d2_tot = d2_tot + 1; if ex.kind == "copy" { d2_cp = d2_cp + 1; } if ex.kind == "chain2" { d2_c2 = d2_c2 + 1; } if ex.kind == "chain3" { d2_c3 = d2_c3 + 1; } if ex.kind == "arith" { d2_ar = d2_ar + 1; } if ex.kind == "cmp" { d2_cm = d2_cm + 1; } }
+
+        // Print raw unedited trace for first 3 of each category AND any failure in Full Exec mode
+        if (j % 5 == 0) || !hc || !ha {
+            print("  SEALED[" + str_i64(j) + "] kind=" + ex.kind
+                + " exp=[" + ex.expected + "]"
+                + " A_solo=[" + ra.answer + "/" + str_i64(cli_b2i(ha)) + "]"
+                + " B_coop=[" + rb.answer + "/" + str_i64(cli_b2i(hb)) + ":" + rb.used_model + "]"
+                + " C_exec=[" + rc.answer + "/" + str_i64(cli_b2i(hc)) + ":" + rc.used_model + "]"
+                + " D1_auto=[" + rd1.answer + "/" + str_i64(cli_b2i(hd1)) + "]"
+                + " mem=[" + cli_escape(exec_trim_ws(ex.mem_ctx)) + "]"
+                + " rawA=[" + cli_escape(ra.raw_gen) + "]"
+                + " rawC=[" + cli_escape(rc.raw_gen) + "]");
+        }
+    }
+
+    print("EVAL_V2_MODE_A_SOLO_NEURAL total=" + str_i64(a_tot) + "/60 copy=" + str_i64(a_cp) + "/15 chain2=" + str_i64(a_c2) + "/15 chain3=" + str_i64(a_c3) + "/10 arith=" + str_i64(a_ar) + "/10 cmp=" + str_i64(a_cm) + "/10");
+    print("EVAL_V2_MODE_B_COOP_NEURAL total=" + str_i64(b_tot) + "/60 copy=" + str_i64(b_cp) + "/15 chain2=" + str_i64(b_c2) + "/15 chain3=" + str_i64(b_c3) + "/10 arith=" + str_i64(b_ar) + "/10 cmp=" + str_i64(b_cm) + "/10");
+    print("EVAL_V2_MODE_C_EXEC_ASSIST total=" + str_i64(c_tot) + "/60 copy=" + str_i64(c_cp) + "/15 chain2=" + str_i64(c_c2) + "/15 chain3=" + str_i64(c_c3) + "/10 arith=" + str_i64(c_ar) + "/10 cmp=" + str_i64(c_cm) + "/10");
+    print("EVAL_V2_MODE_D1_AUTOCEL_SOLO total=" + str_i64(d1_tot) + "/60 copy=" + str_i64(d1_cp) + "/15 chain2=" + str_i64(d1_c2) + "/15 chain3=" + str_i64(d1_c3) + "/10 arith=" + str_i64(d1_ar) + "/10 cmp=" + str_i64(d1_cm) + "/10");
+    print("EVAL_V2_MODE_D2_AUTOCEL_FULL total=" + str_i64(d2_tot) + "/60 copy=" + str_i64(d2_cp) + "/15 chain2=" + str_i64(d2_c2) + "/15 chain3=" + str_i64(d2_c3) + "/10 arith=" + str_i64(d2_ar) + "/10 cmp=" + str_i64(d2_cm) + "/10");
+
+    // 3. Raw greedy skill sanity checks on v2_core
+    var sk_prompts: Array<string> = [
+        "[SKILL:chat] User: Hello! Who are you?\nAssistant:",
+        "[SKILL:cpp] Write a C++ function to compute factorial of n.\n",
+        "[SKILL:cordon] Write a Cordon function to return the maximum of two i64 values.\n",
+        "[SKILL:recipes] Give a quick recipe for pasta aglio e olio.\n"
+    ];
+    var mem_d: InfEpisodicMem = ep_alloc(16);
+    for s in 0..len(sk_prompts) {
+        var st_s: InfStreamState = inf_alloc_state(core.cfg);
+        let g: string = inf_generate_v1(core, st_s, c_sc, mem_d, 0, sk_prompts[s], 64, 0, 1, 1.0);
+        print("SKILL_CHECK[" + str_i64(s) + "] raw=[" + cli_escape(g) + "]");
+    }
+    print("EVAL_V2_DONE VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// =========================================================================
+// Subcommand: 100k-reason-v2 (Fresh Sealed 100K-Token Multi-Fact Reasoning!)
+// Measures Solo Neural, Coop Neural, Exec-Assisted, and AutoCEL SEPARATELY!
+// =========================================================================
+
+fn cmd_100k_reason_v2(a: Array<string>) {
+    var core_path: string = "runs/cordon_inf_v2_core.cinf";
+    var binder_path: string = "runs/cordon_inf_v2_binder.cinf";
+    var exec_path: string = "runs/cordon_inf_v2_exec.cinf";
+    var autocel_path: string = "runs/cordon_inf_v2_autocel.cinf";
+    var books_path: string = "datasets/prepared/english-books.txt";
+    var depth: i64 = 100000;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--core" && i + 1 < len(a) { core_path = a[i + 1]; i = i + 2; }
+        else { if k == "--binder" && i + 1 < len(a) { binder_path = a[i + 1]; i = i + 2; }
+        else { if k == "--exec" && i + 1 < len(a) { exec_path = a[i + 1]; i = i + 2; }
+        else { if k == "--autocel" && i + 1 < len(a) { autocel_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--tokens" && i + 1 < len(a) { depth = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } }
+    }
+
+    var ld_core: InfLoaded = inf_load_cinf(core_path);
+    var ld_bind: InfLoaded = inf_load_cinf(binder_path);
+    var ld_exec: InfLoaded = inf_load_cinf(exec_path);
+    var ld_auto: InfLoaded = inf_load_cinf(autocel_path);
+    if !ld_core.ok || !ld_bind.ok || !ld_exec.ok || !ld_auto.ok {
+        eprint("Failed to load v2 checkpoints for 100k-reason-v2");
+        exit(1);
+    }
+    var core: InfModel = ld_core.mdl;
+    var binder: InfModel = ld_bind.mdl;
+    var exec_m: InfModel = ld_exec.mdl;
+    var autocel: InfModel = ld_auto.mdl;
+    var books_ids: Array<i64> = inf_tok_encode(core.tok, read_file(books_path));
+
+    // Generate 10 completely fresh unseen Bucket-0 pairs (5 chains + 5 arith/cmp)
+    var rng: InfRng = inf_rng_make(777888);
+    var kinds: Array<string> = [];
+    var f1_k: Array<string> = [];
+    var f1_v: Array<string> = [];
+    var f2_k: Array<string> = [];
+    var f2_v: Array<string> = [];
+    var queries: Array<string> = [];
+    var expected: Array<string> = [];
+
+    // 5 unseen 2-hop chains (Bucket 0 ONLY!)
+    for j in 0..5 {
+        let obj: string = v2_gen_ident(rng, false, 0);
+        let place: string = v2_gen_ident(rng, false, 0);
+        let person: string = v2_gen_ident(rng, true, 0);
+        push(kinds, "chain");
+        push(f1_k, obj + "_loc");
+        push(f1_v, place);
+        push(f2_k, place + "_owner");
+        push(f2_v, person);
+        push(queries, "[MEM_REASON] QUERY: Who owns the location of " + obj + "_loc?\n");
+        push(expected, person);
+    }
+    // 5 unseen arithmetic/comparison pairs (Bucket 0 ONLY!)
+    for j in 0..5 {
+        let k1: string = v2_gen_ident(rng, false, 0);
+        var k2: string = v2_gen_ident(rng, false, 0);
+        while k2 == k1 { k2 = v2_gen_ident(rng, false, 0); }
+        var ab: Array<i64> = v2_gen_num_pair(rng, 0);
+        var a_v: i64 = ab[0];
+        var b_v: i64 = ab[1];
+        push(kinds, "arith");
+        if j == 0 || j == 2 {
+            push(f1_k, k1); push(f1_v, str_i64(a_v));
+            push(f2_k, k2); push(f2_v, str_i64(b_v));
+            push(queries, "[MEM_REASON] QUERY: Compute " + k1 + " + " + k2 + ".\n");
+            push(expected, str_i64(a_v + b_v));
+        } else {
+            if j == 1 || j == 4 {
+                if a_v < b_v { let t: i64 = a_v; a_v = b_v; b_v = t; }
+                push(f1_k, k1); push(f1_v, str_i64(a_v));
+                push(f2_k, k2); push(f2_v, str_i64(b_v));
+                push(queries, "[MEM_REASON] QUERY: Compute " + k1 + " - " + k2 + ".\n");
+                push(expected, str_i64(a_v - b_v));
+            } else {
+                push(f1_k, k1); push(f1_v, str_i64(a_v));
+                push(f2_k, k2); push(f2_v, str_i64(b_v));
+                push(queries, "[MEM_REASON] QUERY: Which is larger, " + k1 + " or " + k2 + "?\n");
+                if a_v > b_v { push(expected, k1); } else { push(expected, k2); }
+            }
+        }
+    }
+
+    let p10: i64 = depth / 10;
+    let p60: i64 = (depth * 6) / 10;
+    var st_core: InfStreamState = inf_alloc_state(core.cfg);
+    var sc_core: InfStepScratch = inf_alloc_step_scratch(core.cfg);
+    var st_auto: InfStreamState = inf_alloc_state(autocel.cfg);
+    var sc_auto: InfStepScratch = inf_alloc_step_scratch(autocel.cfg);
+    var sc_bind: InfStepScratch = inf_alloc_step_scratch(binder.cfg);
+    var sc_exec: InfStepScratch = inf_alloc_step_scratch(exec_m.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1024);
+
+    print("REASON_100K_V2_START depth=" + str_i64(depth) + " p10=" + str_i64(p10) + " p60=" + str_i64(p60) + " items=10 bucket=0_sealed");
+    let t0: i64 = now_ms();
+    var streamed: i64 = 0;
+    var bcur: i64 = 0;
+    var planted1: bool = false;
+    var planted2: bool = false;
+
+    while streamed < depth {
+        if !planted1 && streamed >= p10 {
+            for j in 0..len(f1_k) {
+                let s_fact: string = "\nFACT: " + f1_k[j] + " = " + f1_v[j] + ".\n";
+                var f_ids: Array<i64> = inf_tok_encode(core.tok, s_fact);
+                for u in 0..len(f_ids) {
+                    inf_step_token(core, f_ids[u], st_core, sc_core);
+                    ep_observe_token(mem, core, f_ids[u], st_core.stream_pos - 1);
+                    streamed = streamed + 1;
+                }
+            }
+            planted1 = true;
+        }
+        if !planted2 && streamed >= p60 {
+            for j in 0..len(f2_k) {
+                let s_fact: string = "\nFACT: " + f2_k[j] + " = " + f2_v[j] + ".\n";
+                var f_ids: Array<i64> = inf_tok_encode(core.tok, s_fact);
+                for u in 0..len(f_ids) {
+                    inf_step_token(core, f_ids[u], st_core, sc_core);
+                    ep_observe_token(mem, core, f_ids[u], st_core.stream_pos - 1);
+                    streamed = streamed + 1;
+                }
+            }
+            planted2 = true;
+        }
+        let tid: i64 = books_ids[bcur % len(books_ids)];
+        bcur = bcur + 1;
+        inf_step_token(core, tid, st_core, sc_core);
+        ep_observe_token(mem, core, tid, st_core.stream_pos - 1);
+        streamed = streamed + 1;
+    }
+    ep_flush_clause(mem, core, st_core.stream_pos);
+    let stream_ms: i64 = now_ms() - t0;
+    let stream_tps: f64 = (streamed * 1000.0) / (stream_ms * 1.0);
+    print("REASON_100K_V2_STREAMED tokens=" + str_i64(streamed) + " tok_per_s=" + str_f64(stream_tps) + " ep_count=" + str_i64(mem.count) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+
+    // Also warm st_auto with 256 tokens of books so autocel is evaluated on live books state too
+    for u in 0..256 {
+        inf_step_token(autocel, books_ids[u % len(books_ids)], st_auto, sc_auto);
+    }
+
+    var facts_ok: i64 = 0;
+    var pairs_ok: i64 = 0;
+    var a_ok: i64 = 0; var a_ch: i64 = 0; var a_ar: i64 = 0;
+    var b_ok: i64 = 0; var b_ch: i64 = 0; var b_ar: i64 = 0;
+    var c_ok: i64 = 0; var c_ch: i64 = 0; var c_ar: i64 = 0;
+    var d1_ok: i64 = 0; var d1_ch: i64 = 0; var d1_ar: i64 = 0;
+    var d2_ok: i64 = 0; var d2_ch: i64 = 0; var d2_ar: i64 = 0;
+
+    for j in 0..len(queries) {
+        var slots: Array<i64> = ep_query_multi(mem, core, queries[j], 4);
+        let mem_ctx: string = ep_format_mem_context(mem, core, slots);
+        let has1: bool = ep_find_sub(mem_ctx, f1_k[j] + " = " + f1_v[j]) >= 0;
+        let has2: bool = ep_find_sub(mem_ctx, f2_k[j] + " = " + f2_v[j]) >= 0;
+        if has1 { facts_ok = facts_ok + 1; }
+        if has2 { facts_ok = facts_ok + 1; }
+        if has1 && has2 { pairs_ok = pairs_ok + 1; }
+
+        let ra: CollabResult = collab_solve_solo_neural(core, st_core, sc_core, mem_ctx, queries[j]);
+        let rb: CollabResult = collab_solve_coop_neural(core, st_core, sc_core, binder, sc_bind, mem_ctx, queries[j]);
+        let rc: CollabResult = collab_solve_exec_assisted(core, st_core, sc_core, binder, sc_bind, exec_m, sc_exec, mem_ctx, queries[j], 9000 + j);
+        let rd1: CollabResult = collab_solve_solo_neural(autocel, st_auto, sc_auto, mem_ctx, queries[j]);
+        let rd2: CollabResult = collab_solve_exec_assisted(autocel, st_auto, sc_auto, binder, sc_bind, exec_m, sc_exec, mem_ctx, queries[j], 9500 + j);
+
+        let ha: bool = ra.answer == expected[j];
+        let hb: bool = rb.answer == expected[j];
+        let hc: bool = rc.answer == expected[j];
+        let hd1: bool = rd1.answer == expected[j];
+        let hd2: bool = rd2.answer == expected[j];
+
+        if ha { a_ok = a_ok + 1; if kinds[j] == "chain" { a_ch = a_ch + 1; } else { a_ar = a_ar + 1; } }
+        if hb { b_ok = b_ok + 1; if kinds[j] == "chain" { b_ch = b_ch + 1; } else { b_ar = b_ar + 1; } }
+        if hc { c_ok = c_ok + 1; if kinds[j] == "chain" { c_ch = c_ch + 1; } else { c_ar = c_ar + 1; } }
+        if hd1 { d1_ok = d1_ok + 1; if kinds[j] == "chain" { d1_ch = d1_ch + 1; } else { d1_ar = d1_ar + 1; } }
+        if hd2 { d2_ok = d2_ok + 1; if kinds[j] == "chain" { d2_ch = d2_ch + 1; } else { d2_ar = d2_ar + 1; } }
+
+        print("  ITEM[" + str_i64(j) + "] kind=" + kinds[j]
+            + " mem=[" + cli_escape(exec_trim_ws(mem_ctx)) + "]"
+            + " exp=[" + expected[j] + "]"
+            + " A_solo=[" + ra.answer + "/" + str_i64(cli_b2i(ha)) + "]"
+            + " B_coop=[" + rb.answer + "/" + str_i64(cli_b2i(hb)) + ":" + rb.used_model + "]"
+            + " C_exec=[" + rc.answer + "/" + str_i64(cli_b2i(hc)) + ":" + rc.used_model + "]"
+            + " D1_auto=[" + rd1.answer + "/" + str_i64(cli_b2i(hd1)) + "]"
+            + " rawA=[" + cli_escape(ra.raw_gen) + "]"
+            + " rawC=[" + cli_escape(rc.raw_gen) + "]");
+    }
+
+    print("REASON_100K_V2_RETRIEVAL facts=" + str_i64(facts_ok) + "/20 pairs=" + str_i64(pairs_ok) + "/10");
+    print("REASON_100K_V2_MODE_A_SOLO_NEURAL e2e=" + str_i64(a_ok) + "/10 chains=" + str_i64(a_ch) + "/5 arith=" + str_i64(a_ar) + "/5");
+    print("REASON_100K_V2_MODE_B_COOP_NEURAL e2e=" + str_i64(b_ok) + "/10 chains=" + str_i64(b_ch) + "/5 arith=" + str_i64(b_ar) + "/5");
+    print("REASON_100K_V2_MODE_C_EXEC_ASSIST e2e=" + str_i64(c_ok) + "/10 chains=" + str_i64(c_ch) + "/5 arith=" + str_i64(c_ar) + "/5");
+    print("REASON_100K_V2_MODE_D1_AUTOCEL_SOLO e2e=" + str_i64(d1_ok) + "/10 chains=" + str_i64(d1_ch) + "/5 arith=" + str_i64(d1_ar) + "/5");
+    print("REASON_100K_V2_MODE_D2_AUTOCEL_FULL e2e=" + str_i64(d2_ok) + "/10 chains=" + str_i64(d2_ch) + "/5 arith=" + str_i64(d2_ar) + "/5 VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
 fn main() {
     let a: Array<string> = args();
     if len(a) < 1 {
@@ -1593,6 +2457,11 @@ fn main() {
     if cmd == "100k-reason" { cmd_100k_reason(a); return; }
     if cmd == "ask" { cmd_ask(a); return; }
     if cmd == "chat" { cmd_chat(a); return; }
+    if cmd == "finetune-v2" { cmd_finetune_v2(a); return; }
+    if cmd == "train-spec" { cmd_train_spec(a); return; }
+    if cmd == "auto-cel" { cmd_auto_cel(a); return; }
+    if cmd == "eval-v2" { cmd_eval_v2(a); return; }
+    if cmd == "100k-reason-v2" { cmd_100k_reason_v2(a); return; }
     eprint("unknown command: " + cmd);
     exit(1);
 }

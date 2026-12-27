@@ -1751,6 +1751,52 @@ fn inf_backward_ce(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: 
     inf_backward_from_dlogits(m, seq, tok_off, T, buf, g);
 }
 
+// Completion-only masked cross-entropy backward: ignores prompt tokens t < mask_start,
+// concentrates 100% of gradient signal on reasoning/copying/binding/code completion tokens,
+// and returns the mean CE loss over active completion tokens.
+fn inf_backward_ce_masked(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, mask_start: i64, var buf: InfBuf, var g: InfGrads, batch_scale: f32) -> f64 {
+    let V: i64 = m.cfg.V;
+    var active: i64 = T - mask_start;
+    if active < 1 { active = 1; }
+    let lscale: f32 = batch_scale / (active * 1.0);
+    var loss_sum: f64 = 0.0;
+    for t in 0..T {
+        let l_off: i64 = t * V;
+        if t < mask_start {
+            for v in 0..V {
+                buf.dlogits[l_off + v] = 0.0;
+            }
+        } else {
+            var mx: f32 = buf.logits[l_off];
+            for v in 1..V {
+                if buf.logits[l_off + v] > mx {
+                    mx = buf.logits[l_off + v];
+                }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..V {
+                let ev: f64 = exp((buf.logits[l_off + v] - mx) * 1.0);
+                buf.dlogits[l_off + v] = ev;
+                sm = sm + ev;
+            }
+            let tgt: i64 = seq[tgt_off + t];
+            let p_tgt: f64 = (buf.dlogits[l_off + tgt] * 1.0) / sm;
+            if p_tgt > 1e-12 {
+                loss_sum = loss_sum - ln(p_tgt);
+            } else {
+                loss_sum = loss_sum + 27.631;
+            }
+            let inv_sm: f32 = 1.0 / sm;
+            for v in 0..V {
+                buf.dlogits[l_off + v] = buf.dlogits[l_off + v] * inv_sm * lscale;
+            }
+            buf.dlogits[l_off + tgt] = buf.dlogits[l_off + tgt] - lscale;
+        }
+    }
+    inf_backward_from_dlogits(m, seq, tok_off, T, buf, g);
+    return loss_sum / (active * 1.0);
+}
+
 // =========================================================================
 // AdamW Optimizer
 // =========================================================================

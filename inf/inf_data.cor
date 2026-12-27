@@ -225,3 +225,289 @@ fn data_build_cel_and_mem_train(seed: i64) -> string {
 
     return join(out, "\n");
 }
+
+
+// =========================================================================
+// Cordon-Inf-v2: Open-Vocabulary Procedural Synthetic Data & Shuffled Tasks
+// Strict 3-way disjoint hash buckets:
+//   bucket_mode == 0 : SEALED EVAL ONLY (eval-v2, 100k-reason-v2)
+//   bucket_mode == 1 : AUTONOMOUS CEL ONLY (auto-cel local cycles)
+//   bucket_mode == 2 : BASE TRAINING ONLY (core, binder, exec)
+// =========================================================================
+
+struct V2Example {
+    kind: string;
+    mem_ctx: string;
+    query: string;
+    expected: string;
+    full_text: string;
+    exec_text: string;
+}
+
+fn v2_str_hash(s: string) -> i64 {
+    var h: i64 = 5381;
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        h = ((h * 33) + c) % 1000000007;
+    }
+    if h < 0 { h = 0 - h; }
+    return h;
+}
+
+fn v2_bucket_matches(h: i64, bucket_mode: i64) -> bool {
+    let b: i64 = h % 5;
+    if bucket_mode == 0 { return b == 0; }
+    if bucket_mode == 1 { return b == 1; }
+    return b >= 2;
+}
+
+fn v2_cap_first(s: string) -> string {
+    if len(s) == 0 { return s; }
+    let c: i64 = ord_at(s, 0) & 255;
+    if c >= 97 && c <= 122 {
+        return chr(c - 32) + substring(s, 1, len(s) - 1);
+    }
+    return s;
+}
+
+// Procedural 2-syllable open-vocabulary identifier generator (24^4 = 331,776 unique words)
+fn v2_gen_ident(var rng: InfRng, cap_first: bool, bucket_mode: i64) -> string {
+    var onsets: Array<string> = [
+        "b", "d", "f", "g", "h", "j", "k", "l",
+        "m", "n", "p", "r", "s", "t", "v", "w",
+        "z", "br", "cr", "dr", "gr", "pl", "st", "tr"
+    ];
+    var codas: Array<string> = [
+        "a", "e", "i", "o", "u", "an", "en", "in",
+        "on", "un", "ar", "er", "ir", "or", "al", "el",
+        "il", "ol", "at", "et", "it", "ox", "ax", "ix"
+    ];
+    for attempt in 0..128 {
+        let s1: string = onsets[inf_rng_int(rng, len(onsets))] + codas[inf_rng_int(rng, len(codas))];
+        let s2: string = onsets[inf_rng_int(rng, len(onsets))] + codas[inf_rng_int(rng, len(codas))];
+        let raw: string = s1 + s2;
+        if v2_bucket_matches(v2_str_hash(raw), bucket_mode) {
+            if cap_first { return v2_cap_first(raw); }
+            return raw;
+        }
+    }
+    let fb: string = "brentin";
+    if cap_first { return v2_cap_first(fb); }
+    return fb;
+}
+
+// Strictly disjoint 2-digit number pairs (a, b) in [11, 95], a != b
+fn v2_gen_num_pair(var rng: InfRng, bucket_mode: i64) -> Array<i64> {
+    for attempt in 0..256 {
+        let a: i64 = 11 + inf_rng_int(rng, 85);
+        let b: i64 = 11 + inf_rng_int(rng, 85);
+        if a != b {
+            let h: i64 = (a * 101 + b * 37) % 1000000007;
+            if v2_bucket_matches(h, bucket_mode) {
+                return [a, b];
+            }
+        }
+    }
+    return [23, 14];
+}
+
+fn v2_shuffle_strings(var arr: Array<string>, var rng: InfRng) {
+    let n: i64 = len(arr);
+    var i: i64 = n - 1;
+    while i > 0 {
+        let j: i64 = inf_rng_int(rng, i + 1);
+        let tmp: string = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+        i = i - 1;
+    }
+}
+
+// Generate one fresh open-vocabulary example of kind_id in 0..5:
+//   0 = copy, 1 = chain2, 2 = chain3, 3 = arith_add, 4 = arith_sub, 5 = cmp
+fn v2_make_example(var rng: InfRng, kind_id: i64, bucket_mode: i64) -> V2Example {
+    if kind_id == 0 {
+        // Literal copying with 1 distractor in randomized order
+        let k1: string = v2_gen_ident(rng, false, bucket_mode);
+        let v1: string = v2_gen_ident(rng, inf_rng_int(rng, 2) == 1, bucket_mode);
+        var k2: string = v2_gen_ident(rng, false, bucket_mode);
+        while k2 == k1 { k2 = v2_gen_ident(rng, false, bucket_mode); }
+        let v2: string = v2_gen_ident(rng, inf_rng_int(rng, 2) == 1, bucket_mode);
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + v1 + "; " + k2 + " = " + v2 + "\n";
+        } else {
+            mem = "[MEM] " + k2 + " = " + v2 + "; " + k1 + " = " + v1 + "\n";
+        }
+        let q: string = "[MEM_REASON] QUERY: What is the value of " + k1 + "?\n";
+        let full: string = mem + q + "ANSWER: " + v1 + "\n";
+        return V2Example { kind: "copy", mem_ctx: mem, query: q, expected: v1, full_text: full, exec_text: "" };
+    }
+    if kind_id == 1 {
+        // 2-hop ownership chain (randomized fact order + optional distractor)
+        let obj: string = v2_gen_ident(rng, false, bucket_mode);
+        let place: string = v2_gen_ident(rng, false, bucket_mode);
+        let person: string = v2_gen_ident(rng, true, bucket_mode);
+        let f1: string = obj + "_loc = " + place;
+        let f2: string = place + "_owner = " + person;
+        var mem: string = "";
+        let ord: i64 = inf_rng_int(rng, 3);
+        if ord == 0 {
+            mem = "[MEM] " + f1 + "; " + f2 + "\n";
+        } else {
+            if ord == 1 {
+                mem = "[MEM] " + f2 + "; " + f1 + "\n";
+            } else {
+                let d_obj: string = v2_gen_ident(rng, false, bucket_mode);
+                let d_pl: string = v2_gen_ident(rng, false, bucket_mode);
+                mem = "[MEM] " + d_obj + "_loc = " + d_pl + "; " + f1 + "; " + f2 + "\n";
+            }
+        }
+        let q: string = "[MEM_REASON] QUERY: Who owns the location of " + obj + "_loc?\n";
+        let full: string = mem + q + "STEP: " + obj + "_loc -> " + place + " -> " + person + "\nANSWER: " + person + "\n";
+        return V2Example { kind: "chain2", mem_ctx: mem, query: q, expected: person, full_text: full, exec_text: "" };
+    }
+    if kind_id == 2 {
+        // 3-hop variable binding chain (randomized fact order)
+        let k1: string = v2_gen_ident(rng, false, bucket_mode);
+        var v1: string = v2_gen_ident(rng, false, bucket_mode);
+        while v1 == k1 { v1 = v2_gen_ident(rng, false, bucket_mode); }
+        var v2: string = v2_gen_ident(rng, false, bucket_mode);
+        while v2 == v1 || v2 == k1 { v2 = v2_gen_ident(rng, false, bucket_mode); }
+        let v3: string = v2_gen_ident(rng, true, bucket_mode);
+        var parts: Array<string> = [k1 + " = " + v1, v1 + " = " + v2, v2 + " = " + v3];
+        v2_shuffle_strings(parts, rng);
+        let mem: string = "[MEM] " + join(parts, "; ") + "\n";
+        let q: string = "[MEM_REASON] QUERY: Trace " + k1 + " to its final value.\n";
+        let full: string = mem + q + "STEP: " + k1 + " -> " + v1 + " -> " + v2 + " -> " + v3 + "\nANSWER: " + v3 + "\n";
+        return V2Example { kind: "chain3", mem_ctx: mem, query: q, expected: v3, full_text: full, exec_text: "" };
+    }
+    if kind_id == 3 {
+        // Arithmetic addition
+        let k1: string = v2_gen_ident(rng, false, bucket_mode);
+        var k2: string = v2_gen_ident(rng, false, bucket_mode);
+        while k2 == k1 { k2 = v2_gen_ident(rng, false, bucket_mode); }
+        var ab: Array<i64> = v2_gen_num_pair(rng, bucket_mode);
+        let a: i64 = ab[0];
+        let b: i64 = ab[1];
+        let ans: i64 = a + b;
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + str_i64(a) + "; " + k2 + " = " + str_i64(b) + "\n";
+        } else {
+            mem = "[MEM] " + k2 + " = " + str_i64(b) + "; " + k1 + " = " + str_i64(a) + "\n";
+        }
+        let q: string = "[MEM_REASON] QUERY: Compute " + k1 + " + " + k2 + ".\n";
+        let full: string = mem + q + "STEP: " + str_i64(a) + " + " + str_i64(b) + " = " + str_i64(ans) + "\nANSWER: " + str_i64(ans) + "\n";
+        let eq: string = "[EXEC] QUERY: Compute " + k1 + " + " + k2 + ".\n";
+        let ex: string = mem + eq + "COR_CODE:\nfn main() {\n    let " + k1 + ": i64 = " + str_i64(a) + ";\n    let " + k2 + ": i64 = " + str_i64(b) + ";\n    print(str_i64(" + k1 + " + " + k2 + "));\n}\nEND_COR\n";
+        return V2Example { kind: "arith", mem_ctx: mem, query: q, expected: str_i64(ans), full_text: full, exec_text: ex };
+    }
+    if kind_id == 4 {
+        // Arithmetic subtraction (a > b)
+        let k1: string = v2_gen_ident(rng, false, bucket_mode);
+        var k2: string = v2_gen_ident(rng, false, bucket_mode);
+        while k2 == k1 { k2 = v2_gen_ident(rng, false, bucket_mode); }
+        var ab: Array<i64> = v2_gen_num_pair(rng, bucket_mode);
+        var a: i64 = ab[0];
+        var b: i64 = ab[1];
+        if a < b { let t: i64 = a; a = b; b = t; }
+        let ans: i64 = a - b;
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + str_i64(a) + "; " + k2 + " = " + str_i64(b) + "\n";
+        } else {
+            mem = "[MEM] " + k2 + " = " + str_i64(b) + "; " + k1 + " = " + str_i64(a) + "\n";
+        }
+        let q: string = "[MEM_REASON] QUERY: Compute " + k1 + " - " + k2 + ".\n";
+        let full: string = mem + q + "STEP: " + str_i64(a) + " - " + str_i64(b) + " = " + str_i64(ans) + "\nANSWER: " + str_i64(ans) + "\n";
+        let eq: string = "[EXEC] QUERY: Compute " + k1 + " - " + k2 + ".\n";
+        let ex: string = mem + eq + "COR_CODE:\nfn main() {\n    let " + k1 + ": i64 = " + str_i64(a) + ";\n    let " + k2 + ": i64 = " + str_i64(b) + ";\n    print(str_i64(" + k1 + " - " + k2 + "));\n}\nEND_COR\n";
+        return V2Example { kind: "arith", mem_ctx: mem, query: q, expected: str_i64(ans), full_text: full, exec_text: ex };
+    }
+    // kind_id == 5: Comparison
+    let k1: string = v2_gen_ident(rng, false, bucket_mode);
+    var k2: string = v2_gen_ident(rng, false, bucket_mode);
+    while k2 == k1 { k2 = v2_gen_ident(rng, false, bucket_mode); }
+    var ab: Array<i64> = v2_gen_num_pair(rng, bucket_mode);
+    let a: i64 = ab[0];
+    let b: i64 = ab[1];
+    var win_k: string = k1;
+    var win_v: i64 = a;
+    if b > a { win_k = k2; win_v = b; }
+    var mem: string = "";
+    if inf_rng_int(rng, 2) == 0 {
+        mem = "[MEM] " + k1 + " = " + str_i64(a) + "; " + k2 + " = " + str_i64(b) + "\n";
+    } else {
+        mem = "[MEM] " + k2 + " = " + str_i64(b) + "; " + k1 + " = " + str_i64(a) + "\n";
+    }
+    let q: string = "[MEM_REASON] QUERY: Which is larger, " + k1 + " or " + k2 + "?\n";
+    let full: string = mem + q + "STEP: " + str_i64(a) + " vs " + str_i64(b) + " -> " + str_i64(win_v) + "\nANSWER: " + win_k + "\n";
+    let eq: string = "[EXEC] QUERY: Which is larger, " + k1 + " or " + k2 + "?\n";
+    let ex: string = mem + eq + "COR_CODE:\nfn main() {\n    let " + k1 + ": i64 = " + str_i64(a) + ";\n    let " + k2 + ": i64 = " + str_i64(b) + ";\n    if " + k1 + " > " + k2 + " { print(\"" + k1 + "\"); } else { print(\"" + k2 + "\"); }\n}\nEND_COR\n";
+    return V2Example { kind: "cmp", mem_ctx: mem, query: q, expected: win_k, full_text: full, exec_text: ex };
+}
+
+// Build Fisher-Yates shuffled example pool for Core Generalist (bucket 2 = train)
+fn v2_build_core_examples(seed: i64, n_total: i64) -> Array<string> {
+    var rng: InfRng = inf_rng_make(seed);
+    var out: Array<string> = [];
+    for i in 0..n_total {
+        let r: i64 = i % 8;
+        if r == 0 { push(out, v2_make_example(rng, 0, 2).full_text); }
+        else { if r == 1 || r == 2 { push(out, v2_make_example(rng, 1, 2).full_text); }
+        else { if r == 3 { push(out, v2_make_example(rng, 2, 2).full_text); }
+        else { if r == 4 { push(out, v2_make_example(rng, 3, 2).full_text); }
+        else { if r == 5 { push(out, v2_make_example(rng, 4, 2).full_text); }
+        else { if r == 6 { push(out, v2_make_example(rng, 5, 2).full_text); }
+        else {
+            // [EXEC] .cor emission (evenly across add/sub/cmp)
+            let ek: i64 = 3 + (i % 3);
+            push(out, v2_make_example(rng, ek, 2).exec_text);
+        } } } } } }
+    }
+    v2_shuffle_strings(out, rng);
+    return out;
+}
+
+// Build Fisher-Yates shuffled example pool for Binder-Spec (100% open-vocab copy + chain2 + chain3)
+fn v2_build_binder_examples(seed: i64, n_total: i64) -> Array<string> {
+    var rng: InfRng = inf_rng_make(seed);
+    var out: Array<string> = [];
+    for i in 0..n_total {
+        let r: i64 = i % 4;
+        if r == 0 { push(out, v2_make_example(rng, 0, 2).full_text); }
+        else { if r == 1 || r == 2 { push(out, v2_make_example(rng, 1, 2).full_text); }
+        else { push(out, v2_make_example(rng, 2, 2).full_text); } }
+    }
+    v2_shuffle_strings(out, rng);
+    return out;
+}
+
+// Build Fisher-Yates shuffled example pool for ExecCode-Spec (100% open-vocab [EXEC] -> .cor)
+fn v2_build_exec_examples(seed: i64, n_total: i64) -> Array<string> {
+    var rng: InfRng = inf_rng_make(seed);
+    var out: Array<string> = [];
+    for i in 0..n_total {
+        let ek: i64 = 3 + (i % 3);
+        push(out, v2_make_example(rng, ek, 2).exec_text);
+    }
+    v2_shuffle_strings(out, rng);
+    return out;
+}
+
+// Build structured evaluation suite for bucket_mode (0 = sealed eval, 1 = auto-cel)
+fn v2_build_eval_suite(seed: i64, bucket_mode: i64, n_copy: i64, n_c2: i64, n_c3: i64, n_arith: i64, n_cmp: i64) -> Array<V2Example> {
+    var rng: InfRng = inf_rng_make(seed);
+    var out: Array<V2Example> = [];
+    for i in 0..n_copy { push(out, v2_make_example(rng, 0, bucket_mode)); }
+    for i in 0..n_c2 { push(out, v2_make_example(rng, 1, bucket_mode)); }
+    for i in 0..n_c3 { push(out, v2_make_example(rng, 2, bucket_mode)); }
+    for i in 0..n_arith {
+        if (i % 2) == 0 { push(out, v2_make_example(rng, 3, bucket_mode)); }
+        else { push(out, v2_make_example(rng, 4, bucket_mode)); }
+    }
+    for i in 0..n_cmp { push(out, v2_make_example(rng, 5, bucket_mode)); }
+    return out;
+}

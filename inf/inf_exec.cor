@@ -1,0 +1,189 @@
+// inf/inf_exec.cor — 100% pure-.cor Sandboxed Executable Thinking Engine.
+// Static safety allowlist -> temp .cor compile -> timeout-bounded execution -> cleanup.
+
+struct ExecResult {
+    ok: bool;
+    blocked: bool;
+    output: string;
+    reason: string;
+}
+
+fn exec_is_ident_char(c: i64) -> bool {
+    if c >= 97 && c <= 122 { return true; }
+    if c >= 65 && c <= 90 { return true; }
+    if c >= 48 && c <= 57 { return true; }
+    if c == 95 { return true; }
+    return false;
+}
+
+fn exec_to_lower(s: string) -> string {
+    var out: Array<string> = [];
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        if c >= 65 && c <= 90 {
+            push(out, chr(c + 32));
+        } else {
+            push(out, chr(c));
+        }
+    }
+    return join(out, "");
+}
+
+fn exec_trim_ws(s: string) -> string {
+    let n: i64 = len(s);
+    var a: i64 = 0;
+    while a < n {
+        let c: i64 = ord_at(s, a) & 255;
+        if c == 32 || c == 9 || c == 10 || c == 13 { a = a + 1; } else { break; }
+    }
+    var b: i64 = n;
+    while b > a {
+        let c: i64 = ord_at(s, b - 1) & 255;
+        if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; }
+    }
+    return substring(s, a, b - a);
+}
+
+fn exec_find_sub(hay: string, needle: string) -> i64 {
+    let hn: i64 = len(hay);
+    let nn: i64 = len(needle);
+    if nn == 0 { return 0; }
+    if nn > hn { return -1; }
+    for i in 0..(hn - nn + 1) {
+        if substring(hay, i, nn) == needle {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Extract minimal .cor program from model output (between COR_CODE: / fn main() and END_COR)
+fn exec_extract_cor_code(gen: string) -> string {
+    var s: string = gen;
+    let p_start: i64 = exec_find_sub(s, "COR_CODE:");
+    if p_start >= 0 {
+        s = substring(s, p_start + 9, len(s) - (p_start + 9));
+    }
+    let p_end: i64 = exec_find_sub(s, "END_COR");
+    if p_end >= 0 {
+        s = substring(s, 0, p_end);
+    }
+    let p_fn: i64 = exec_find_sub(s, "fn main()");
+    if p_fn >= 0 {
+        s = substring(s, p_fn, len(s) - p_fn);
+    }
+    return exec_trim_ws(s);
+}
+
+fn exec_is_allowed_call(name: string) -> bool {
+    if name == "main" { return true; }
+    if name == "print" { return true; }
+    if name == "str_i64" { return true; }
+    if name == "str_f64" { return true; }
+    if name == "abs" { return true; }
+    if name == "if" { return true; }
+    if name == "while" { return true; }
+    if name == "for" { return true; }
+    return false;
+}
+
+// Strict static allowlist + denylist check BEFORE compilation.
+// Returns "" if safe, or a non-empty rejection reason if unsafe.
+fn exec_check_safety_allowlist(code: string) -> string {
+    let trimmed: string = exec_trim_ws(code);
+    if len(trimmed) == 0 {
+        return "empty_code";
+    }
+    if len(trimmed) > 1024 {
+        return "code_too_long";
+    }
+    if exec_find_sub(trimmed, "fn main()") < 0 {
+        return "missing_fn_main";
+    }
+    let low: string = exec_to_lower(trimmed);
+    var forbidden: Array<string> = [
+        "system", "exec", "fs_", "read_file", "write_file", "read_bytes", "write_bytes", "import",
+        "extern", "net_", "http", "socket", "getenv", "exit", "exe_path",
+        "sha256", "popen", "fork", "dlopen", "asm", "include", "remove",
+        "unlink", "rename", "chmod", "chown", "curl", "wget", "bash",
+        "/bin/", "/etc/", "..", "$", "`"
+    ];
+    for i in 0..len(forbidden) {
+        if exec_find_sub(low, forbidden[i]) >= 0 {
+            return "forbidden_token:" + forbidden[i];
+        }
+    }
+
+    // Strict call-site allowlist: every identifier followed by '(' outside string literals
+    // MUST be in exec_is_allowed_call.
+    let n: i64 = len(trimmed);
+    var in_str: bool = false;
+    var i: i64 = 0;
+    while i < n {
+        let c: i64 = ord_at(trimmed, i) & 255;
+        if c == 34 {
+            if i == 0 || (ord_at(trimmed, i - 1) & 255) != 92 {
+                in_str = !in_str;
+            }
+            i = i + 1;
+        } else {
+            if !in_str && c == 40 {
+                // Walk backwards skipping spaces to find preceding identifier (if any)
+                var j: i64 = i - 1;
+                while j >= 0 && ((ord_at(trimmed, j) & 255) == 32 || (ord_at(trimmed, j) & 255) == 9) {
+                    j = j - 1;
+                }
+                if j >= 0 && exec_is_ident_char(ord_at(trimmed, j) & 255) {
+                    var k: i64 = j;
+                    while k >= 0 && exec_is_ident_char(ord_at(trimmed, k) & 255) {
+                        k = k - 1;
+                    }
+                    let ident: string = substring(trimmed, k + 1, j - k);
+                    if !exec_is_allowed_call(ident) {
+                        return "disallowed_call:" + ident;
+                    }
+                }
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    return "";
+}
+
+// Compile & run an allowlisted pure-.cor snippet in /tmp with a 2-second timeout.
+fn exec_run_sandboxed_cor(code: string, run_id: i64) -> ExecResult {
+    let why: string = exec_check_safety_allowlist(code);
+    if len(why) > 0 {
+        return ExecResult { ok: false, blocked: true, output: "", reason: why };
+    }
+    let base: string = "/tmp/cordon_exec_" + str_i64(run_id);
+    let src_path: string = base + ".cor";
+    let bin_path: string = base + ".bin";
+    let out_path: string = base + ".out";
+
+    let wok: bool = write_file(src_path, code + "\n");
+    if !wok {
+        return ExecResult { ok: false, blocked: false, output: "", reason: "write_failed" };
+    }
+    let crc: i64 = system("./build/cordon build " + src_path + " -o " + bin_path + " >/dev/null 2>&1");
+    if crc != 0 {
+        let _cl1: i64 = system("rm -f " + base + ".cor " + base + ".bin " + base + ".bin.cpp " + base + ".cpp " + base + ".out");
+        return ExecResult { ok: false, blocked: false, output: "", reason: "compile_failed" };
+    }
+    let rrc: i64 = system("timeout 2 " + bin_path + " > " + out_path + " 2>/dev/null");
+    var out_txt: string = "";
+    if file_exists(out_path) {
+        out_txt = exec_trim_ws(read_file(out_path));
+    }
+    let _cl2: i64 = system("rm -f " + base + ".cor " + base + ".bin " + base + ".bin.cpp " + base + ".cpp " + base + ".out");
+    if rrc != 0 {
+        return ExecResult { ok: false, blocked: false, output: out_txt, reason: "runtime_failed_or_timeout" };
+    }
+    if len(out_txt) == 0 {
+        return ExecResult { ok: false, blocked: false, output: "", reason: "empty_output" };
+    }
+    return ExecResult { ok: true, blocked: false, output: out_txt, reason: "ok" };
+}

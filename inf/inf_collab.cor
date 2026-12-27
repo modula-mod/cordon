@@ -1,0 +1,339 @@
+// inf/inf_collab.cor — 100% pure-.cor Cooperative Sub-Model Orchestrator & AKI Verifier.
+// Coordinates Core + Binder-Spec + ExecCode-Spec + inf_memory.cor + inf_exec.cor.
+// Strictly separates:
+//   - Solo Neural-Only (Core)
+//   - Cooperative Neural-Only (Core + Binder-Spec + AKI structural grounding, ZERO .cor exec)
+//   - Full Execution-Assisted (Core + Binder-Spec + ExecCode-Spec + Sandboxed .cor Exec + AKI)
+
+struct CollabResult {
+    answer: string;
+    raw_gen: string;
+    used_model: string;
+    aki_ok: bool;
+    exec_used: bool;
+    exec_code: string;
+}
+
+fn collab_extract_answer(gen: string) -> string {
+    let p: i64 = ep_find_sub(gen, "ANSWER:");
+    if p < 0 { return ""; }
+    var sub: string = substring(gen, p + 7, len(gen) - (p + 7));
+    let nl: i64 = ep_find_sub(sub, "\n");
+    if nl >= 0 { sub = substring(sub, 0, nl); }
+    return exec_trim_ws(sub);
+}
+
+fn collab_extract_step(gen: string) -> string {
+    let p: i64 = ep_find_sub(gen, "STEP:");
+    if p < 0 { return ""; }
+    var sub: string = substring(gen, p + 5, len(gen) - (p + 5));
+    let nl: i64 = ep_find_sub(sub, "\n");
+    if nl >= 0 { sub = substring(sub, 0, nl); }
+    return exec_trim_ws(sub);
+}
+
+fn collab_split_by(s: string, sep: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = s;
+    let sn: i64 = len(sep);
+    while true {
+        let p: i64 = ep_find_sub(cur, sep);
+        if p < 0 {
+            let t: string = exec_trim_ws(cur);
+            if len(t) > 0 { push(out, t); }
+            break;
+        }
+        let part: string = exec_trim_ws(substring(cur, 0, p));
+        if len(part) > 0 { push(out, part); }
+        cur = substring(cur, p + sn, len(cur) - (p + sn));
+    }
+    return out;
+}
+
+// Parse "[MEM] k1 = v1; k2 = v2\n" into parallel key/value arrays
+fn collab_parse_mem(mem_ctx: string, var keys: Array<string>, var vals: Array<string>) {
+    var body: string = exec_trim_ws(mem_ctx);
+    let p: i64 = ep_find_sub(body, "[MEM]");
+    if p >= 0 {
+        body = exec_trim_ws(substring(body, p + 5, len(body) - (p + 5)));
+    }
+    var pairs: Array<string> = collab_split_by(body, ";");
+    for i in 0..len(pairs) {
+        let eq: i64 = ep_find_sub(pairs[i], "=");
+        if eq > 0 {
+            let k: string = exec_trim_ws(substring(pairs[i], 0, eq));
+            let v: string = exec_trim_ws(substring(pairs[i], eq + 1, len(pairs[i]) - (eq + 1)));
+            if len(k) > 0 && len(v) > 0 {
+                push(keys, k);
+                push(vals, v);
+            }
+        }
+    }
+}
+
+fn collab_mem_has_edge(var keys: Array<string>, var vals: Array<string>, src: string, dst: string) -> bool {
+    for i in 0..len(keys) {
+        if (keys[i] == src || keys[i] == src + "_owner") && vals[i] == dst {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn collab_mem_has_val(var vals: Array<string>, v: string) -> bool {
+    for i in 0..len(vals) {
+        if vals[i] == v { return true; }
+    }
+    return false;
+}
+
+// Native AKI Structural Verifier for chain/binding/copy traces.
+// Checks ONLY structural grounding against [MEM] facts (NEVER computes answers!).
+fn aki_verify_binding_trace(mem_ctx: string, query: string, gen: string) -> bool {
+    let ans: string = collab_extract_answer(gen);
+    if len(ans) == 0 { return false; }
+    var keys: Array<string> = [];
+    var vals: Array<string> = [];
+    collab_parse_mem(mem_ctx, keys, vals);
+    if len(keys) == 0 { return false; }
+
+    // Must at least ground ANSWER in a value present in [MEM]
+    if !collab_mem_has_val(vals, ans) {
+        return false;
+    }
+
+    // If STEP: is present, verify every hop h_i -> h_{i+1} matches an edge in [MEM]
+    // AND starts from a key mentioned in the query AND ends at ANSWER!
+    let step: string = collab_extract_step(gen);
+    if len(step) > 0 && ep_find_sub(step, "->") >= 0 {
+        var hops: Array<string> = collab_split_by(step, "->");
+        if len(hops) < 2 { return false; }
+        if ep_find_sub(query, hops[0]) < 0 { return false; }
+        if hops[len(hops) - 1] != ans { return false; }
+        for i in 0..(len(hops) - 1) {
+            if !collab_mem_has_edge(keys, vals, hops[i], hops[i + 1]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // For copy queries ("What is the value of <k>?"), check that the key in query maps to ans
+    let q_copy: i64 = ep_find_sub(query, "What is the value of ");
+    if q_copy >= 0 {
+        for i in 0..len(keys) {
+            if ep_find_sub(query, keys[i]) >= 0 && vals[i] == ans {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Native AKI Grounding Check for generated .cor code: verifies that all [MEM] values
+// referenced by the query actually appear inside the generated .cor code.
+fn aki_verify_exec_code_grounding(mem_ctx: string, query: string, code: string) -> bool {
+    var keys: Array<string> = [];
+    var vals: Array<string> = [];
+    collab_parse_mem(mem_ctx, keys, vals);
+    var matched_keys: i64 = 0;
+    for i in 0..len(keys) {
+        if ep_find_sub(query, keys[i]) >= 0 {
+            matched_keys = matched_keys + 1;
+            if ep_find_sub(code, vals[i]) < 0 {
+                return false;
+            }
+        }
+    }
+    return matched_keys >= 2;
+}
+
+// Raw greedy generation from a given state (rep_pen = 1.0, prompt stripped)
+fn collab_greedy_gen(var m: InfModel, var st: InfStreamState, var sc: InfStepScratch, prompt: string, max_new: i64, stop_str: string) -> string {
+    var p_ids: Array<i64> = inf_tok_encode(m.tok, prompt);
+    for i in 0..len(p_ids) {
+        inf_step_token(m, p_ids[i], st, sc);
+    }
+    var gen_ids: Array<i64> = [];
+    let V: i64 = m.cfg.V;
+    for step in 0..max_new {
+        var best_v: i64 = 0;
+        var best_s: f32 = -1000000000.0;
+        for v in 0..V {
+            if sc.logits[v] > best_s {
+                best_s = sc.logits[v];
+                best_v = v;
+            }
+        }
+        push(gen_ids, best_v);
+        let dec: string = inf_tok_decode(m.tok, gen_ids);
+        if len(stop_str) > 0 && ep_find_sub(dec, stop_str) >= 0 {
+            break;
+        }
+        // Also stop on ANSWER: ...\n
+        let ap: i64 = ep_find_sub(dec, "ANSWER:");
+        if ap >= 0 {
+            let tail: string = substring(dec, ap, len(dec) - ap);
+            if ep_find_sub(tail, "\n") >= 0 {
+                break;
+            }
+        }
+        inf_step_token(m, best_v, st, sc);
+    }
+    return inf_tok_decode(m.tok, gen_ids);
+}
+
+fn collab_is_arith_or_cmp(query: string) -> bool {
+    if ep_find_sub(query, "Compute ") >= 0 { return true; }
+    if ep_find_sub(query, "Which is larger, ") >= 0 { return true; }
+    return false;
+}
+
+// Convert "[MEM_REASON] QUERY: ..." into "[EXEC] QUERY: ..."
+fn collab_to_exec_query(query: string) -> string {
+    let p: i64 = ep_find_sub(query, "QUERY:");
+    if p >= 0 {
+        return "[EXEC] " + substring(query, p, len(query) - p);
+    }
+    return "[EXEC] QUERY: " + query;
+}
+
+// MODE A: Solo Neural-Only (Core model alone, zero sub-models, zero .cor exec)
+fn collab_solve_solo_neural(
+    var core: InfModel,
+    var core_st: InfStreamState,
+    var core_sc: InfStepScratch,
+    mem_ctx: string,
+    query: string
+) -> CollabResult {
+    var st_q: InfStreamState = inf_clone_state(core_st);
+    let gen: string = collab_greedy_gen(core, st_q, core_sc, mem_ctx + query, 56, "");
+    let ans: string = collab_extract_answer(gen);
+    let ok: bool = aki_verify_binding_trace(mem_ctx, query, gen);
+    return CollabResult { answer: ans, raw_gen: gen, used_model: "core_solo", aki_ok: ok, exec_used: false, exec_code: "" };
+}
+
+// MODE B: Cooperative Sub-Models Neural-Only (Core + Binder-Spec + AKI verification, ZERO .cor exec)
+fn collab_solve_coop_neural(
+    var core: InfModel,
+    var core_st: InfStreamState,
+    var core_sc: InfStepScratch,
+    var binder: InfModel,
+    var binder_sc: InfStepScratch,
+    mem_ctx: string,
+    query: string
+) -> CollabResult {
+    let prompt: string = mem_ctx + query;
+    // For binding/copy/chain queries: coordinate Binder-Spec + Core via AKI structural grounding
+    if !collab_is_arith_or_cmp(query) {
+        var b_st: InfStreamState = inf_alloc_state(binder.cfg);
+        let b_gen: string = collab_greedy_gen(binder, b_st, binder_sc, prompt, 56, "");
+        let b_ok: bool = aki_verify_binding_trace(mem_ctx, query, b_gen);
+        if b_ok {
+            return CollabResult {
+                answer: collab_extract_answer(b_gen),
+                raw_gen: b_gen,
+                used_model: "binder_spec",
+                aki_ok: true,
+                exec_used: false,
+                exec_code: ""
+            };
+        }
+        // Fallback to Core if Binder-Spec failed AKI grounding
+        var c_st: InfStreamState = inf_clone_state(core_st);
+        let c_gen: string = collab_greedy_gen(core, c_st, core_sc, prompt, 56, "");
+        let c_ok: bool = aki_verify_binding_trace(mem_ctx, query, c_gen);
+        if c_ok {
+            return CollabResult {
+                answer: collab_extract_answer(c_gen),
+                raw_gen: c_gen,
+                used_model: "core_fallback",
+                aki_ok: true,
+                exec_used: false,
+                exec_code: ""
+            };
+        }
+        // Neither passed AKI: return Binder-Spec raw output (honest failure)
+        return CollabResult {
+            answer: collab_extract_answer(b_gen),
+            raw_gen: b_gen,
+            used_model: "binder_unverified",
+            aki_ok: false,
+            exec_used: false,
+            exec_code: ""
+        };
+    }
+
+    // For arithmetic/comparison in Neural-Only mode: pure neural Core (zero .cor exec!)
+    var c_st: InfStreamState = inf_clone_state(core_st);
+    let c_gen: string = collab_greedy_gen(core, c_st, core_sc, prompt, 56, "");
+    return CollabResult {
+        answer: collab_extract_answer(c_gen),
+        raw_gen: c_gen,
+        used_model: "core_neural_arith",
+        aki_ok: false,
+        exec_used: false,
+        exec_code: ""
+    };
+}
+
+// MODE C: Full Execution-Assisted (Core + Binder-Spec + ExecCode-Spec + Sandboxed .cor Exec + AKI)
+fn collab_solve_exec_assisted(
+    var core: InfModel,
+    var core_st: InfStreamState,
+    var core_sc: InfStepScratch,
+    var binder: InfModel,
+    var binder_sc: InfStepScratch,
+    var exec_mdl: InfModel,
+    var exec_sc: InfStepScratch,
+    mem_ctx: string,
+    query: string,
+    run_id: i64
+) -> CollabResult {
+    // Non-arithmetic queries still route to Cooperative Neural (Binder-Spec + Core + AKI)
+    if !collab_is_arith_or_cmp(query) {
+        return collab_solve_coop_neural(core, core_st, core_sc, binder, binder_sc, mem_ctx, query);
+    }
+
+    let exec_prompt: string = mem_ctx + collab_to_exec_query(query);
+
+    // 1. Try ExecCode-Spec -> static allowlist -> AKI grounding -> sandboxed .cor execution
+    var e_st: InfStreamState = inf_alloc_state(exec_mdl.cfg);
+    let e_gen: string = collab_greedy_gen(exec_mdl, e_st, exec_sc, exec_prompt, 88, "END_COR");
+    let e_code: string = exec_extract_cor_code(e_gen);
+    if len(e_code) > 0 && aki_verify_exec_code_grounding(mem_ctx, query, e_code) {
+        let er: ExecResult = exec_run_sandboxed_cor(e_code, run_id);
+        if er.ok {
+            return CollabResult {
+                answer: er.output,
+                raw_gen: e_gen,
+                used_model: "exec_spec+cor",
+                aki_ok: true,
+                exec_used: true,
+                exec_code: e_code
+            };
+        }
+    }
+
+    // 2. Fallback: Core generating [EXEC] .cor code -> sandboxed .cor execution
+    var c_st: InfStreamState = inf_alloc_state(core.cfg);
+    let c_gen: string = collab_greedy_gen(core, c_st, core_sc, exec_prompt, 88, "END_COR");
+    let c_code: string = exec_extract_cor_code(c_gen);
+    if len(c_code) > 0 && aki_verify_exec_code_grounding(mem_ctx, query, c_code) {
+        let er2: ExecResult = exec_run_sandboxed_cor(c_code, run_id + 10000);
+        if er2.ok {
+            return CollabResult {
+                answer: er2.output,
+                raw_gen: c_gen,
+                used_model: "core+cor",
+                aki_ok: true,
+                exec_used: true,
+                exec_code: c_code
+            };
+        }
+    }
+
+    // 3. Final fallback: Core neural-only answer
+    return collab_solve_solo_neural(core, core_st, core_sc, mem_ctx, query);
+}
