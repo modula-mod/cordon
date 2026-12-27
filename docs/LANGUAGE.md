@@ -59,6 +59,12 @@ identifiers, calls with positional and named arguments
   (numeric widening i64↔f64 family is permitted).
 - `if` / `while` conditions must be `bool` when inferable.
 - String arithmetic is rejected except string `+` string.
+- A `let` array is immutable: element assignment, `push` and
+  `truncate` are check errors (declare the array with `var`).
+- `to_i64` / `to_f64` return `0` / `0.0` when the string is not a
+  number. Callers that need a hard parse failure must validate the
+  input themselves; checkpoint and field parsers rely on the zero
+  fallback.
 
 ## Builtins
 

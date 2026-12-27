@@ -874,7 +874,8 @@ fn is_builtin(n: string) -> bool {
         || n == "write_file" || n == "args" || n == "exit" || n == "system" || n == "file_exists" || n == "sha256"
         || n == "ord_at" || n == "chr" || n == "substring" || n == "join"
         || n == "str_i64" || n == "str_f64" || n == "to_i64" || n == "to_f64"
-        || n == "push" || n == "truncate" || n == "eprint";
+        || n == "push" || n == "truncate" || n == "eprint"
+        || n == "getenv" || n == "exe_path";
 }
 
 fn is_numeric_t(t: string) -> bool {
@@ -1152,6 +1153,12 @@ fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string, 
                     tt = "i64";
                 }
                 tname = "element";
+                if target.children[0].kind == 18 {
+                    let bidx: i64 = env_index(env, target.children[0].text);
+                    if bidx >= 0 && !env.muts[bidx] {
+                        fail_at(s.line, s.col, "cannot mutate immutable let array '" + target.children[0].text + "' (declare it with var)");
+                    }
+                }
             }
             if target.kind == 23 {
                 let bt2: string = check_expr(ctx, env, target.children[0], false);
@@ -1425,6 +1432,15 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 return ctx.fn_rets[fi];
             }
             if is_builtin(callee.text) {
+                if (callee.text == "push" || callee.text == "truncate") && len(e.children) > 1 {
+                    let parg: Node = e.children[1];
+                    if parg.kind == 18 {
+                        let pidx: i64 = env_index(env, parg.text);
+                        if pidx >= 0 && !env.muts[pidx] {
+                            fail_at(e.line, e.col, "cannot mutate immutable let array '" + parg.text + "' (declare it with var)");
+                        }
+                    }
+                }
                 if callee.text == "print" {
                     return "void";
                 }
@@ -1468,6 +1484,9 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                     return "bool";
                 }
                 if callee.text == "sha256" {
+                    return "string";
+                }
+                if callee.text == "getenv" || callee.text == "exe_path" {
                     return "string";
                 }
                 return "";
@@ -1517,6 +1536,7 @@ fn prelude_lines() -> Array<string> {
     push(lines, "#include <thread>");
     push(lines, "using namespace std;");
     push(lines, "static vector<string> __cordon_args;");
+    push(lines, "static string __cordon_exe;");
     push(lines, "static string cordon_fmt(long long v) { return to_string(v); }");
     push(lines, "static string cordon_fmt(int v) { return to_string(v); }");
     push(lines, "static string cordon_fmt(bool v) { return v ? \"true\" : \"false\"; }");
@@ -1599,10 +1619,16 @@ fn prelude_lines() -> Array<string> {
     push(lines, "static bool cordon_write_file(const string& path, const string& content) {");
     push(lines, "    ofstream out(path, ios::binary);");
     push(lines, "    if (!out) return false;");
-    push(lines, "    out << content; return true;");
+    push(lines, "    out << content;");
+    push(lines, "    out.flush();");
+    push(lines, "    return out.good() && !out.fail();");
     push(lines, "}");
+    push(lines, "// to_i64 / to_f64 return 0 on parse error: checkpoint loaders, field");
+    push(lines, "// parsers and CLI fallbacks across the tree rely on that contract.");
     push(lines, "static long long cordon_to_i64(const string& s) { try { return stoll(s); } catch (...) { return 0; } }");
     push(lines, "static double cordon_to_f64(const string& s) { try { return stod(s); } catch (...) { return 0.0; } }");
+    push(lines, "static string cordon_getenv(const string& name) { const char* v = std::getenv(name.c_str()); return v ? string(v) : string(); }");
+    push(lines, "static string cordon_exe_path() { return __cordon_exe; }");
     push(lines, "static string cordon_substring(const string& s, long long start, long long len) {");
     push(lines, "    if (start < 0) start = 0;");
     push(lines, "    if (start >= (long long)s.size()) return \"\";");
@@ -1818,7 +1844,7 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "len" {
                 return "i64";
             }
-            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" {
+            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" || n == "getenv" || n == "exe_path" {
                 return "string";
             }
             if n == "args" {
@@ -2104,6 +2130,12 @@ fn gen_call(cg: Cg, e: Node) -> string {
     }
     if n == "sha256" {
         return "cordon_sha256(" + args[0] + ")";
+    }
+    if n == "getenv" {
+        return "cordon_getenv(" + args[0] + ")";
+    }
+    if n == "exe_path" {
+        return "cordon_exe_path()";
     }
     if n == "args" {
         return "__cordon_args";
@@ -2449,6 +2481,7 @@ fn generate(prog: Node) -> string {
     }
     if cg_fn_index(cg, "main") >= 0 {
         push(cg.lines, "int main(int argc, char** argv) {");
+        push(cg.lines, "if (argc > 0) __cordon_exe = argv[0];");
         push(cg.lines, "__cordon_args.assign(argv + 1, argv + argc);");
         let mi: i64 = cg_fn_index(cg, "main");
         if cg.fn_rets[mi] == "void" {
@@ -2518,7 +2551,11 @@ fn do_build(files: Array<string>, out_path: string) {
     if !ok {
         fail_at(1, 1, "cannot write " + cpp_path);
     }
-    let rc: i64 = system("g++ -std=c++20 -O3 -march=native -ffp-contract=off -o " + out_path + " " + cpp_path);
+    var cxx: string = getenv("CXX");
+    if cxx == "" {
+        cxx = "g++";
+    }
+    let rc: i64 = system(cxx + " -std=c++20 -O3 -march=native -ffp-contract=off -o " + out_path + " " + cpp_path);
     if rc != 0 {
         fail_at(1, 1, "C++ build failed for " + join(files, " + "));
     }
@@ -2532,7 +2569,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.9.0 (self-hosted - written in Cordon; Pandora Scale: sub-4-bit CPAK packing, robust scales, group-wise quantisation, per-tensor Huffman entropy layer, entropy-constrained VQ, mixed-precision allocation, KV-cache modes, QAT; artifact integrity hardening; compiled text (CTXT); multimodality foundations)");
+        print("cordon 1.9.1 (self-hosted - written in Cordon; Pandora Scale: sub-4-bit CPAK packing, robust scales, group-wise quantisation, per-tensor Huffman entropy layer, entropy-constrained VQ, mixed-precision allocation, KV-cache modes, QAT; artifact integrity hardening; compiled text (CTXT); multimodality foundations; v1.9.0 audit hardening)");
         return;
     }
     if cmd == "infer" {
@@ -2560,7 +2597,7 @@ fn main() {
     if cmd == "distil" {
         // cordon distil <decl.cor> --teacher <ckpt> --data <corpus>
         //   --steps N --out <student.cmodel> [--width W] [--layers L]
-        //   [--temp T] [--alpha A] [--eval <frozen>] [--epsilon E]
+        //   [--temp T] [--alpha A] [--eval <frozen>] [--epsilon E] [--research]
         // Knowledge distillation (v1.7): a smaller student learns from
         // the teacher's soft answers plus the real data. With --eval,
         // the run ends with an ESSENCE PROOF: the student must score
@@ -2716,6 +2753,82 @@ fn iso_strip_trailing(s: string) -> string {
     return t;
 }
 
+fn iso_parent(path: string) -> string {
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if path[i] == 47 {
+            if i == 0 {
+                return "/";
+            }
+            return substring(path, 0, i);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn iso_join(a: string, b: string) -> string {
+    if a == "" {
+        return b;
+    }
+    if a[len(a) - 1] == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+// Read a pinned eval corpus if the file exists and its hash matches.
+fn iso_read_pinned(path: string, want: string) -> string {
+    if path == "" || !file_exists(path) {
+        return "";
+    }
+    let e: string = read_file(path);
+    if sha256(e) == want {
+        return e;
+    }
+    return "";
+}
+
+// Locate a frozen eval corpus independently of cwd: CORDON_ROOT,
+// cwd and its parents, then the compiler binary's directory and
+// its parents. Containment scanning therefore holds when train is
+// invoked from /tmp with an absolute path to the compiler.
+fn iso_find_eval(name: string, want: string) -> string {
+    let root: string = getenv("CORDON_ROOT");
+    if root != "" {
+        let hit: string = iso_read_pinned(iso_join(iso_join(root, "datasets/eval"), name), want);
+        if hit != "" {
+            return hit;
+        }
+    }
+    var rel: string = "datasets/eval/" + name;
+    var up: i64 = 0;
+    while up < 8 {
+        let hit2: string = iso_read_pinned(rel, want);
+        if hit2 != "" {
+            return hit2;
+        }
+        rel = "../" + rel;
+        up = up + 1;
+    }
+    var dir: string = iso_parent(exe_path());
+    var hops: i64 = 0;
+    while hops < 8 && dir != "" {
+        let hit3: string = iso_read_pinned(iso_join(iso_join(dir, "datasets/eval"), name), want);
+        if hit3 != "" {
+            return hit3;
+        }
+        let next: string = iso_parent(dir);
+        if next == dir {
+            hops = 8;
+        } else {
+            dir = next;
+        }
+        hops = hops + 1;
+    }
+    return "";
+}
+
 fn iso_violation(corpus: string) -> bool {
     let h1: string = "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a";
     let h2: string = "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
@@ -2726,18 +2839,15 @@ fn iso_violation(corpus: string) -> bool {
         let ts: string = sha256(t);
         if ts == h1 || ts == h2 { return true; }
     }
-    var paths: Array<string> = ["datasets/eval/heldout.txt", "datasets/eval/audit.txt"];
-    var i: i64 = 0;
-    while i < len(paths) {
-        if file_exists(paths[i]) {
-            let e: string = read_file(paths[i]);
-            let es: string = sha256(e);
-            if es == h1 || es == h2 {
-                if iso_contains_cr(corpus, e) { return true; }
-                if iso_contains_cr(corpus, iso_strip_trailing(e)) { return true; }
-            }
-        }
-        i = i + 1;
+    let held: string = iso_find_eval("heldout.txt", h1);
+    if held != "" {
+        if iso_contains_cr(corpus, held) { return true; }
+        if iso_contains_cr(corpus, iso_strip_trailing(held)) { return true; }
+    }
+    let audit: string = iso_find_eval("audit.txt", h2);
+    if audit != "" {
+        if iso_contains_cr(corpus, audit) { return true; }
+        if iso_contains_cr(corpus, iso_strip_trailing(audit)) { return true; }
     }
     return false;
 }
@@ -3039,6 +3149,7 @@ fn tokp_load(raw: string, head: TokpHead, tok: Tok, data_path: string) -> TokpDa
         eprint("DATASET ISOLATION VIOLATION: " + data_path + " decodes to a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
         exit(1);
     }
+    gq_refuse_if_contaminated(text, data_path);
     return TokpData { ids: ids, text: text };
 }
 
@@ -3725,6 +3836,21 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
         exit(1);
     }
     gq_refuse_if_contaminated(corpus, data_path);
+    let eval_path_early: string = flag_val(a, "--eval");
+    if eval_path_early != "" {
+        var research_early: i64 = 0;
+        var rai: i64 = 0;
+        while rai < len(a) {
+            if a[rai] == "--research" { research_early = 1; }
+            rai = rai + 1;
+        }
+        let early_sha: string = sha256(read_file(eval_path_early));
+        let early_pinned: bool = early_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || early_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+        if !early_pinned && research_early == 0 {
+            eprint("DISTIL REFUSED: --eval is not a frozen evalproto-1 corpus (sha256 " + early_sha + "). Essence proofs are pinned to the protocol; pass --research for non-protocol scoring.");
+            exit(1);
+        }
+    }
     let t0: i64 = now_ms();
     let loaded: LMLoad = lm_load_any(teacher_path);
     let teacher: LM = loaded.lm;
@@ -3872,13 +3998,30 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
     print("provenance " + out + ".prov");
     let eval_path: string = flag_val(a, "--eval");
     if eval_path != "" {
+        var research: i64 = 0;
+        var ai: i64 = 0;
+        while ai < len(a) {
+            if a[ai] == "--research" { research = 1; }
+            ai = ai + 1;
+        }
+        let eval_sha: string = sha256(read_file(eval_path));
+        let pinned: bool = eval_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || eval_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+        if !pinned && research == 0 {
+            eprint("DISTIL REFUSED: --eval is not a frozen evalproto-1 corpus (sha256 " + eval_sha + "). Essence proofs are pinned to the protocol; pass --research for non-protocol scoring.");
+            exit(1);
+        }
         var epsilon: f64 = 0.10;
         if flag_val(a, "--epsilon") != "" {
             epsilon = to_f64(flag_val(a, "--epsilon"));
         }
         let tscore: f64 = lm_eval_ckpt(teacher_path, eval_path);
         let sscore: f64 = lm_eval_ckpt(out, eval_path);
-        print("ESSENCE PROOF (evalproto-1): teacher heldout " + str_f64(tscore) + ", student heldout " + str_f64(sscore) + ", gap " + str_f64(sscore - tscore) + ", epsilon " + str_f64(epsilon));
+        var proto_label: string = "evalproto-1";
+        if !pinned {
+            proto_label = "research";
+            print("DISTIL RESEARCH: unpinned eval data (sha256 " + eval_sha + ") - not an evalproto-1 measurement");
+        }
+        print("ESSENCE PROOF (" + proto_label + "): teacher heldout " + str_f64(tscore) + ", student heldout " + str_f64(sscore) + ", gap " + str_f64(sscore - tscore) + ", epsilon " + str_f64(epsilon));
         if sscore <= tscore + epsilon {
             print("ESSENCE PROOF: PASS - the student kept the essence within epsilon at " + str_f64(sp * 100.0 / (tp * 1.0)) + "% of the teacher's size");
         } else {

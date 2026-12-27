@@ -496,6 +496,7 @@ static const char* PRELUDE = R"CPP(#include <bits/stdc++.h>
 #include <thread>
 using namespace std;
 static vector<string> __cordon_args;
+static string __cordon_exe;
 static string cordon_fmt(long long v) { return to_string(v); }
 static string cordon_fmt(int v) { return to_string(v); }
 static string cordon_fmt(bool v) { return v ? "true" : "false"; }
@@ -578,10 +579,15 @@ static string cordon_sha256(const string& input) {
 static bool cordon_write_file(const string& path, const string& content) {
     ofstream out(path, ios::binary);
     if (!out) return false;
-    out << content; return true;
+    out << content;
+    out.flush();
+    return out.good() && !out.fail();
 }
+// to_i64 / to_f64 return 0 on parse error: existing callers rely on that.
 static long long cordon_to_i64(const string& s) { try { return stoll(s); } catch (...) { return 0; } }
 static double cordon_to_f64(const string& s) { try { return stod(s); } catch (...) { return 0.0; } }
+static string cordon_getenv(const string& name) { const char* v = std::getenv(name.c_str()); return v ? string(v) : string(); }
+static string cordon_exe_path() { return __cordon_exe; }
 static string cordon_substring(const string& s, long long start, long long len) {
     if (start < 0) start = 0;
     if (start >= (long long)s.size()) return "";
@@ -902,6 +908,8 @@ struct Codegen {
         if (n == "write_file") return "cordon_write_file(" + arg(0) + ", " + arg(1) + ")";
         if (n == "file_exists") return "cordon_file_exists(" + arg(0) + ")";
         if (n == "sha256") return "cordon_sha256(" + arg(0) + ")";
+        if (n == "getenv") return "cordon_getenv(" + arg(0) + ")";
+        if (n == "exe_path") return "cordon_exe_path()";
         if (n == "args") return "__cordon_args";
         if (n == "exit") return "exit((int)(" + arg(0) + "))";
         if (n == "system") return "((long long)std::system(string(" + arg(0) + ").c_str()))";
@@ -1064,7 +1072,7 @@ struct Codegen {
             popScope();
         }
         if (funcs.count("main")) {
-            out += "int main(int argc, char** argv) {\n__cordon_args.assign(argv + 1, argv + argc);\n";
+            out += "int main(int argc, char** argv) {\nif (argc > 0) __cordon_exe = argv[0];\n__cordon_args.assign(argv + 1, argv + argc);\n";
             if (funcs["main"].ret == "void") out += "cordon_main();\nreturn 0;\n}\n";
             else out += "return (int)cordon_main();\n}\n";
         }

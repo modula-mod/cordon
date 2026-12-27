@@ -75,11 +75,36 @@ fn nod_contest(store: string, c: Claim, v: Verdict) -> bool {
     return nod_append(store, k);
 }
 
+// Authenticity for Nodus: MAC, expiry and revocation. Approval is
+// checked by the caller — a signed denial is authentic and must
+// still be able to settle a conflict in the incumbent's favour.
+fn nod_decision_authentic(d: Decision, key: string, now_ms_val: i64, rev_path: string) -> bool {
+    if hmac_led(key, gov_decision_canon(d)) != d.mac {
+        return false;
+    }
+    if now_ms_val > d.expires_ms {
+        return false;
+    }
+    if rev_path != "" && gov_is_revoked(rev_path, d.id, key) {
+        return false;
+    }
+    return true;
+}
+
 // Resolution: on an approved human-level Governor decision the
 // challenger becomes canonical and the incumbent is superseded —
 // retained in history, never silently deleted. On a denial the
 // challenger is superseded and the incumbent stands.
-fn nod_resolve(store: string, challenger: Knowledge, incumbent: Knowledge, d: Decision) -> bool {
+// The decision is honoured only when it verifies (MAC, expiry,
+// revocation) and is bound to this challenger
+// (proposal_id == "resolve-" + challenger.id).
+fn nod_resolve(store: string, challenger: Knowledge, incumbent: Knowledge, d: Decision, key: string, now_ms_val: i64, rev_path: string) -> bool {
+    if !nod_decision_authentic(d, key, now_ms_val, rev_path) {
+        return false;
+    }
+    if d.proposal_id != "resolve-" + challenger.id {
+        return false;
+    }
     if !d.approved {
         var lose: Knowledge = challenger;
         lose.status = "superseded";
@@ -120,18 +145,24 @@ fn nod_query(store: string, subject: string, predicate: string) -> Array<Knowled
 }
 
 // Canonicalisation gate. Requires: an AKI verdict of VERIFIED for
-// this exact claim, and an approved Governor decision whose MAC
-// verifies against the Governor's key. A hand-built Decision with
-// approved=true and a forged MAC is refused — the flag alone was
-// never authority. Anything else is refused; nothing is written.
-fn nod_promote(store: string, c: Claim, v: Verdict, d: Decision, key: string) -> bool {
+// this exact claim, and an approved Governor decision that
+// gov_verify_decision accepts (MAC, expiry, approval) and that is
+// not revoked. The decision must also be bound to this claim
+// (proposal_id == "prop-" + claim.id, the GAIA knowledge-proposal
+// convention). A hand-built Decision with approved=true and a
+// forged MAC is refused — the flag alone was never authority.
+// Anything else is refused; nothing is written.
+fn nod_promote(store: string, c: Claim, v: Verdict, d: Decision, key: string, now_ms_val: i64, rev_path: string) -> bool {
     if v.kind != "VERIFIED" || v.claim_id != c.id {
         return false;
     }
-    if !d.approved {
+    if gov_verify_decision(d, key, now_ms_val) != "" {
         return false;
     }
-    if hmac_led(key, gov_decision_canon(d)) != d.mac {
+    if rev_path != "" && gov_is_revoked(rev_path, d.id, key) {
+        return false;
+    }
+    if d.proposal_id != "prop-" + c.id {
         return false;
     }
     let k: Knowledge = Knowledge { id: c.id, subject: c.subject, predicate: c.predicate, object: c.object, status: "canonical", confidence_milli: c.confidence_milli, owner: c.proposer, visibility: "shared", revision: 1, prov_hash: v.artifact_sha };

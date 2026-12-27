@@ -1,14 +1,15 @@
 # Cordon — Status
 
-*Updated 2026-12-26, after the self-hosting rewrite (ADR-003). This file
+*Updated 2026-12-27, after the v1.9.0 audit hardening (v1.9.1). This file
 separates what is implemented, verified, proposed and imagined — the
 charter's truth-over-claims rule, applied to ourselves.*
 
 ## Implemented and verified — self-hosting (2026-12-26)
 
 - **The Cordon compiler is written in Cordon** — `compiler/cordon.cor`
-  (3,881 lines): lexer, parser, checker, C++ code generator, CLI
-  (`check` / `build` / `run` / `version`). It compiles `.cor` programs
+  (4,451 lines): lexer, parser, checker, C++ code generator, CLI
+  (`check` / `build` / `run` / `train` / `distil` / `gate` /
+  `lifecycle` / `infer` / `version`). It compiles `.cor` programs
   to native binaries.
 - **Fixpoint proven** — stage2 and stage3 generated C++ are
   byte-identical (sha256 `d964bf3d…613e0`, 2026-12-26). Cordon compiles
@@ -16,12 +17,11 @@ charter's truth-over-claims rule, applied to ourselves.*
 - **Zero Python** — every `.py` file from the first implementation was
   deleted (Andrei's ruling: Cordon is not Python). The only non-Cordon
   code in the repo is the frozen bootstrap seed, `bootstrap/seed.cpp`.
-- **Conformance suite** — `tests/run_tests.sh` (64 tests): bootstrap +
+- **Conformance suite** — `tests/run_tests.sh` (101 tests): bootstrap +
   fixpoint, positive checks (including the compiler checking its own
-  source), exact native outputs for hello and the numeric kernel,
-  6 negative programs rejected with the right diagnostics, `build`
-  refusing `train` declarations while naming Phase D, the tensor
-  kernel's exact output, and the Phase C proof program.
+  source), exact native outputs, negative programs rejected with the
+  right diagnostics, governance, isolation, distillation, packed
+  training, and the v1.9.0 audit regressions.
 
 ## Implemented and verified — Phases A+B (2026-12-26)
 
@@ -432,6 +432,38 @@ the tree; CI runs the bootstrap fixpoint and the suite on push.
 Remaining audit items, verified with repros and queued: checker
 ergonomics (var parameters, named arguments, reassignment and
 argument type checks, break outside loops).
+
+## Audit hardening — v1.9.1 (2026-12-27)
+
+The v1.9.0 (`24a8cbc`) audit findings are closed in source:
+
+- **Nodus authority**: `nod_promote` and `nod_resolve` verify the
+  Governor decision (MAC, expiry, revocation) and bind it to the
+  claim or challenger being acted on. Forged, expired, revoked and
+  cross-proposal decisions are refused.
+- **TOKP genqual isolation**: decoded packed corpora run through the
+  same genqual prompt scan as plain text.
+- **genqual-2**: `--battery 2` scores only the sealed 16-item set
+  and prints the matching `/16` denominator.
+- **CWD-independent eval isolation**: frozen eval corpora are located
+  via `CORDON_ROOT`, cwd parents, and the compiler binary's directory,
+  so containment holds when `train` is invoked from `/tmp`.
+- **`distil --eval`**: pinned to evalproto-1 by default; `--research`
+  is required for unpinned data and is labelled `research`, never
+  `evalproto-1`.
+- **Scripts**: `run-arms.sh` resolves the repo root from its own
+  path and separates protocol scoring from research probes;
+  `ratchet-loop.sh` refuses to mint a promotion key unless
+  `--experiment-ephemeral-key` is explicit.
+- **Checker / runtime**: mutating a `let` array is a check error;
+  `write_file` reports stream failure; `cordon build` honours `CXX`;
+  `to_i64` / `to_f64` still return 0 on parse error because
+  checkpoint loaders and field parsers rely on that contract;
+  open-addressed tables in battery, probe and genquality refuse to
+  spin when full; `route_expert` guards `n_experts <= 0`; atoms
+  stores full definition text.
+- Suite 101/101. Fixpoint: stage2 C++ == stage3 C++
+  (sha256 `07a9f762ab8dc1ac5d3d7aa109c231df3c4563e8f516d6f16d2ef4798b72a947`).
 
 ## Governance closure — v1.8.2 (2026-12-26)
 
