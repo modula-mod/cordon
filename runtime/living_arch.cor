@@ -1,0 +1,194 @@
+// runtime/living_arch.cor — Living Neural Architecture (Adaptive Rank & Byte Budget Allocator).
+//
+// Maintains per-skill rank and Pandora byte-budget allocations under a strict fixed
+// total byte budget (delta_bytes == 0). Ingests verified per-skill failure telemetry,
+// reallocates rank/bytes from saturated high-accuracy skills to struggling high-failure
+// skills, and proves lower held-out MSE than equal static allocation at the same budget.
+
+struct LaSkillSlot {
+    name: string;
+    rank: i64;
+    min_rank: i64;
+    max_rank: i64;
+    bytes_per_rank: i64;
+    byte_budget: i64;
+    accuracy: f64;
+    failure_rate: f64;
+    verified_failures: i64;
+    sample_count: i64;
+}
+
+struct LaBudgetController {
+    total_byte_budget: i64;
+    slots: Array<LaSkillSlot>;
+    rebalance_steps: i64;
+}
+
+fn la_controller_new(names: Array<string>, init_rank: i64, min_rank: i64, max_rank: i64, bytes_per_rank: i64) -> LaBudgetController {
+    var sl: Array<LaSkillSlot> = [];
+    var total_b: i64 = 0;
+    for i in 0..len(names) {
+        let b: i64 = init_rank * bytes_per_rank;
+        total_b = total_b + b;
+        push(sl, LaSkillSlot {
+            name: names[i],
+            rank: init_rank,
+            min_rank: min_rank,
+            max_rank: max_rank,
+            bytes_per_rank: bytes_per_rank,
+            byte_budget: b,
+            accuracy: 0.5,
+            failure_rate: 0.5,
+            verified_failures: 0,
+            sample_count: 0
+        });
+    }
+    return LaBudgetController {
+        total_byte_budget: total_b,
+        slots: sl,
+        rebalance_steps: 0
+    };
+}
+
+fn la_total_allocated(var ctrl: LaBudgetController) -> i64 {
+    var s: i64 = 0;
+    for i in 0..len(ctrl.slots) {
+        s = s + ctrl.slots[i].byte_budget;
+    }
+    return s;
+}
+
+fn la_ingest_telemetry(var ctrl: LaBudgetController, idx: i64, accuracy: f64, verified_failures: i64, samples: i64) {
+    ctrl.slots[idx].accuracy = accuracy;
+    ctrl.slots[idx].verified_failures = verified_failures;
+    ctrl.slots[idx].sample_count = samples;
+    if samples > 0 {
+        ctrl.slots[idx].failure_rate = (verified_failures * 1.0) / (samples * 1.0);
+    } else {
+        ctrl.slots[idx].failure_rate = 1.0 - accuracy;
+    }
+}
+
+// Reallocates rank quanta from saturated donors (accuracy >= 0.90) to struggling
+// recipients (failure_rate > 0.15), strictly conserving total_byte_budget (delta_bytes == 0).
+fn la_reallocate(var ctrl: LaBudgetController, max_transfers: i64) -> i64 {
+    var transferred: i64 = 0;
+    for step in 0..max_transfers {
+        // Pick donor with highest surplus (accuracy * rank) among saturated skills (accuracy >= 0.90, rank > min_rank)
+        var donor: i64 = -1;
+        var best_surplus: f64 = -1.0;
+        for i in 0..len(ctrl.slots) {
+            if ctrl.slots[i].rank > ctrl.slots[i].min_rank && ctrl.slots[i].accuracy >= 0.90 {
+                let surp: f64 = ctrl.slots[i].accuracy * (ctrl.slots[i].rank * 1.0);
+                if surp > best_surplus {
+                    best_surplus = surp;
+                    donor = i;
+                }
+            }
+        }
+        // Pick recipient with highest proportional need (failure_rate / rank) among struggling skills (failure_rate > 0.15)
+        var recip: i64 = -1;
+        var best_need: f64 = -1.0;
+        for i in 0..len(ctrl.slots) {
+            if i != donor && ctrl.slots[i].rank < ctrl.slots[i].max_rank && ctrl.slots[i].failure_rate > 0.15 {
+                let need: f64 = ctrl.slots[i].failure_rate / (ctrl.slots[i].rank * 1.0);
+                if need > best_need {
+                    best_need = need;
+                    recip = i;
+                }
+            }
+        }
+        if donor < 0 || recip < 0 {
+            return transferred;
+        }
+        let bpr: i64 = ctrl.slots[donor].bytes_per_rank;
+        if ctrl.slots[recip].bytes_per_rank != bpr {
+            return transferred;
+        }
+        ctrl.slots[donor].rank = ctrl.slots[donor].rank - 1;
+        ctrl.slots[donor].byte_budget = ctrl.slots[donor].byte_budget - bpr;
+        ctrl.slots[recip].rank = ctrl.slots[recip].rank + 1;
+        ctrl.slots[recip].byte_budget = ctrl.slots[recip].byte_budget + bpr;
+        transferred = transferred + 1;
+        ctrl.rebalance_steps = ctrl.rebalance_steps + 1;
+    }
+    return transferred;
+}
+
+// Controlled low-rank linear regression skill evaluator:
+// Trains a rank-r factored matrix U (D x r) * V (r x D) to fit target matrix W_true (D x D)
+// on N_train samples and returns held-out MSE on N_test samples.
+fn la_make_lowrank_target(D: i64, true_rank: i64, seed: i64) -> Array<f32> {
+    var rng: InfRng = inf_rng_make(seed);
+    var A: Array<f32> = zeros_f32(D * true_rank);
+    var B: Array<f32> = zeros_f32(true_rank * D);
+    inf_fill_norm(A, 0.7, rng);
+    inf_fill_norm(B, 0.7, rng);
+    var W: Array<f32> = zeros_f32(D * D);
+    inf_mm_nn(A, B, W, D, true_rank, D, 0);
+    return W;
+}
+
+fn la_fit_and_eval_lowrank(var W_true: Array<f32>, D: i64, rank: i64, steps: i64, seed: i64) -> f64 {
+    var rng: InfRng = inf_rng_make(seed);
+    let N_tr: i64 = 24;
+    let N_te: i64 = 24;
+    var X_tr: Array<f32> = zeros_f32(N_tr * D);
+    var X_te: Array<f32> = zeros_f32(N_te * D);
+    inf_fill_norm(X_tr, 1.0, rng);
+    inf_fill_norm(X_te, 1.0, rng);
+
+    var Y_tr: Array<f32> = zeros_f32(N_tr * D);
+    var Y_te: Array<f32> = zeros_f32(N_te * D);
+    inf_mm_nn(X_tr, W_true, Y_tr, N_tr, D, D, 0);
+    inf_mm_nn(X_te, W_true, Y_te, N_te, D, D, 0);
+
+    // Initialize low-rank factors U (D x rank), V (rank x D)
+    var U: Array<f32> = zeros_f32(D * rank);
+    var V: Array<f32> = zeros_f32(rank * D);
+    inf_fill_norm(U, 0.25, rng);
+    inf_fill_norm(V, 0.25, rng);
+
+    var H: Array<f32> = zeros_f32(N_tr * rank);
+    var Pred: Array<f32> = zeros_f32(N_tr * D);
+    var dPred: Array<f32> = zeros_f32(N_tr * D);
+    var dH: Array<f32> = zeros_f32(N_tr * rank);
+    var dU: Array<f32> = zeros_f32(D * rank);
+    var dV: Array<f32> = zeros_f32(rank * D);
+
+    let scale: f32 = 2.0 / ((N_tr * D) * 1.0);
+    let lr: f32 = 0.06;
+
+    for st in 0..steps {
+        inf_mm_nn(X_tr, U, H, N_tr, D, rank, 0);
+        inf_mm_nn(H, V, Pred, N_tr, rank, D, 0);
+        for i in 0..(N_tr * D) {
+            dPred[i] = (Pred[i] - Y_tr[i]) * scale;
+        }
+        inf_fill_val(dV, 0.0);
+        inf_mm_tn_add(H, dPred, dV, N_tr, rank, D);
+        inf_fill_val(dH, 0.0);
+        inf_mm_nt_add(dPred, V, dH, N_tr, rank, D);
+        inf_fill_val(dU, 0.0);
+        inf_mm_tn_add(X_tr, dH, dU, N_tr, D, rank);
+
+        for i in 0..(D * rank) {
+            U[i] = U[i] - lr * dU[i];
+        }
+        for i in 0..(rank * D) {
+            V[i] = V[i] - lr * dV[i];
+        }
+    }
+
+    // Evaluate held-out MSE on X_te -> Y_te
+    var H_te: Array<f32> = zeros_f32(N_te * rank);
+    var P_te: Array<f32> = zeros_f32(N_te * D);
+    inf_mm_nn(X_te, U, H_te, N_te, D, rank, 0);
+    inf_mm_nn(H_te, V, P_te, N_te, rank, D, 0);
+    var mse: f64 = 0.0;
+    for i in 0..(N_te * D) {
+        let diff: f64 = (P_te[i] * 1.0) - (Y_te[i] * 1.0);
+        mse = mse + diff * diff;
+    }
+    return mse / ((N_te * D) * 1.0);
+}

@@ -1,0 +1,208 @@
+// runtime/knowledge_graph.cor — Nodus Knowledge Dependency Graph.
+//
+// Every base fact and derived conclusion stores provenance (source, timestamp, confidence),
+// explicit depends_on edges, and its derivation rule. When a base fact is updated, all
+// transitive dependents cascade to STALE and automatically recompute; when an independent
+// peer source asserts a conflicting value at comparable confidence, CONFLICT is flagged
+// and propagated across dependents.
+
+struct KgNode {
+    id: i64;
+    name: string;
+    val: i64;
+    source: string;
+    timestamp: i64;
+    confidence: f64;
+    status: i64;          // 0 = VALID, 1 = STALE, 2 = CONFLICT
+    rule: i64;            // 0 = BASE, 1 = SUM, 2 = DIFF, 3 = PROD_CONST, 4 = PROD_TWO
+    rule_param: i64;
+    depends_on: Array<i64>;
+    conflict_detail: string;
+    recompute_count: i64;
+}
+
+struct KgGraph {
+    nodes: Array<KgNode>;
+}
+
+struct KgUpdateReport {
+    conflict_detected: bool;
+    invalidated_count: i64;
+    recomputed_count: i64;
+}
+
+fn kg_new() -> KgGraph {
+    return KgGraph { nodes: [] };
+}
+
+fn kg_add_base(var g: KgGraph, name: string, val: i64, source: string, ts: i64, conf: f64) -> i64 {
+    let id: i64 = len(g.nodes);
+    push(g.nodes, KgNode {
+        id: id,
+        name: name,
+        val: val,
+        source: source,
+        timestamp: ts,
+        confidence: conf,
+        status: 0,
+        rule: 0,
+        rule_param: 0,
+        depends_on: [],
+        conflict_detail: "",
+        recompute_count: 0
+    });
+    return id;
+}
+
+fn kg_eval_rule(var g: KgGraph, rule: i64, rule_param: i64, deps: Array<i64>) -> i64 {
+    if rule == 1 {
+        var s: i64 = 0;
+        for i in 0..len(deps) { s = s + g.nodes[deps[i]].val; }
+        return s + rule_param;
+    }
+    if rule == 2 && len(deps) >= 2 {
+        return g.nodes[deps[0]].val - g.nodes[deps[1]].val + rule_param;
+    }
+    if rule == 3 && len(deps) >= 1 {
+        return g.nodes[deps[0]].val * rule_param;
+    }
+    if rule == 4 && len(deps) >= 2 {
+        return g.nodes[deps[0]].val * g.nodes[deps[1]].val;
+    }
+    return 0;
+}
+
+fn kg_min_dep_conf(var g: KgGraph, deps: Array<i64>) -> f64 {
+    var mc: f64 = 1.0;
+    for i in 0..len(deps) {
+        if g.nodes[deps[i]].confidence < mc {
+            mc = g.nodes[deps[i]].confidence;
+        }
+    }
+    return mc;
+}
+
+fn kg_add_derived(var g: KgGraph, name: string, rule: i64, rule_param: i64, deps: Array<i64>, source: string, ts: i64) -> i64 {
+    let id: i64 = len(g.nodes);
+    let v: i64 = kg_eval_rule(g, rule, rule_param, deps);
+    let c: f64 = kg_min_dep_conf(g, deps);
+    push(g.nodes, KgNode {
+        id: id,
+        name: name,
+        val: v,
+        source: source,
+        timestamp: ts,
+        confidence: c,
+        status: 0,
+        rule: rule,
+        rule_param: rule_param,
+        depends_on: deps,
+        conflict_detail: "",
+        recompute_count: 0
+    });
+    return id;
+}
+
+fn kg_node_depends_on(var node: KgNode, target_id: i64) -> bool {
+    for i in 0..len(node.depends_on) {
+        if node.depends_on[i] == target_id {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Cascade STALE status to all transitive dependents of root_id.
+fn kg_invalidate_dependents(var g: KgGraph, root_id: i64) -> i64 {
+    let n: i64 = len(g.nodes);
+    var tainted: Array<i64> = zeros_i64(n);
+    tainted[root_id] = 1;
+    var invalidated: i64 = 0;
+    var changed: bool = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            if tainted[i] == 0 && len(g.nodes[i].depends_on) > 0 {
+                var hit: bool = false;
+                for d in 0..len(g.nodes[i].depends_on) {
+                    if tainted[g.nodes[i].depends_on[d]] == 1 {
+                        hit = true;
+                    }
+                }
+                if hit {
+                    tainted[i] = 1;
+                    g.nodes[i].status = 1; // STALE
+                    invalidated = invalidated + 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return invalidated;
+}
+
+// Recompute all STALE derived nodes in dependency order; propagate CONFLICT if any dep is CONFLICT.
+fn kg_recompute_stale(var g: KgGraph, ts: i64) -> i64 {
+    let n: i64 = len(g.nodes);
+    var recomputed: i64 = 0;
+    var progress: bool = true;
+    while progress {
+        progress = false;
+        for i in 0..n {
+            if g.nodes[i].status == 1 && g.nodes[i].rule != 0 {
+                var any_stale: bool = false;
+                var any_conflict: bool = false;
+                var conf_src: string = "";
+                for d in 0..len(g.nodes[i].depends_on) {
+                    let dep_id: i64 = g.nodes[i].depends_on[d];
+                    if g.nodes[dep_id].status == 1 { any_stale = true; }
+                    if g.nodes[dep_id].status == 2 {
+                        any_conflict = true;
+                        conf_src = g.nodes[dep_id].name;
+                    }
+                }
+                if !any_stale {
+                    if any_conflict {
+                        g.nodes[i].status = 2; // CONFLICT
+                        g.nodes[i].conflict_detail = "propagated conflict from dependency: " + conf_src;
+                        g.nodes[i].timestamp = ts;
+                        progress = true;
+                    } else {
+                        g.nodes[i].val = kg_eval_rule(g, g.nodes[i].rule, g.nodes[i].rule_param, g.nodes[i].depends_on);
+                        g.nodes[i].confidence = kg_min_dep_conf(g, g.nodes[i].depends_on);
+                        g.nodes[i].status = 0; // VALID
+                        g.nodes[i].timestamp = ts;
+                        g.nodes[i].recompute_count = g.nodes[i].recompute_count + 1;
+                        recomputed = recomputed + 1;
+                        progress = true;
+                    }
+                }
+            }
+        }
+    }
+    return recomputed;
+}
+
+// Update a base fact: same source or decisively higher confidence supersedes & recomputes;
+// differing peer source with comparable confidence and different value triggers CONFLICT.
+fn kg_update_base(var g: KgGraph, id: i64, new_val: i64, new_source: string, ts: i64, new_conf: f64) -> KgUpdateReport {
+    let same_src: bool = g.nodes[id].source == new_source;
+    let supersedes: bool = same_src || (new_conf > g.nodes[id].confidence + 0.15);
+    if !supersedes && new_val != g.nodes[id].val {
+        g.nodes[id].status = 2; // CONFLICT
+        g.nodes[id].conflict_detail = "source '" + g.nodes[id].source + "'=" + str_i64(g.nodes[id].val) + " vs '" + new_source + "'=" + str_i64(new_val);
+        g.nodes[id].timestamp = ts;
+        let inv: i64 = kg_invalidate_dependents(g, id);
+        let rec: i64 = kg_recompute_stale(g, ts);
+        return KgUpdateReport { conflict_detected: true, invalidated_count: inv, recomputed_count: rec };
+    }
+    g.nodes[id].val = new_val;
+    g.nodes[id].source = new_source;
+    g.nodes[id].timestamp = ts;
+    g.nodes[id].confidence = new_conf;
+    g.nodes[id].status = 0; // VALID
+    g.nodes[id].conflict_detail = "";
+    let inv: i64 = kg_invalidate_dependents(g, id);
+    let rec: i64 = kg_recompute_stale(g, ts);
+    return KgUpdateReport { conflict_detected: false, invalidated_count: inv, recomputed_count: rec };
+}

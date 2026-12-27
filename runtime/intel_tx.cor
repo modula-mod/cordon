@@ -1,0 +1,248 @@
+// runtime/intel_tx.cor — ACID Intelligence Transactions.
+//
+// Treats model learning updates as database transactions:
+//   tx_begin(parent_hash) -> apply candidate weight/skill/memory delta ->
+//   AKI verification + anti-forgetting regression suite ->
+//   tx_commit (signed lineage chain + point-in-time snapshot) OR
+//   tx_rollback (bit-exact restoration of prior state, max_diff == 0.0).
+
+struct TxModelState {
+    weights: Array<f32>;
+    skill_count: i64;
+    mem_version: i64;
+    state_hash: i64;
+}
+
+struct TxGeneration {
+    gen_id: i64;
+    tx_id: string;
+    parent_hash: i64;
+    new_hash: i64;
+    timestamp_ms: i64;
+    aki_score: f64;
+    regression_score: f64;
+    signature: i64;
+    snapshot_weights: Array<f32>;
+    snapshot_skill_count: i64;
+    snapshot_mem_version: i64;
+}
+
+struct TxPending {
+    active: bool;
+    tx_id: string;
+    parent_hash: i64;
+    backup_weights: Array<f32>;
+    backup_skill_count: i64;
+    backup_mem_version: i64;
+    backup_hash: i64;
+}
+
+struct TxManager {
+    generations: Array<TxGeneration>;
+    pending: TxPending;
+    signing_salt: i64;
+    min_aki_score: f64;
+    max_regression_drop: f64;
+}
+
+struct TxOutcome {
+    committed: bool;
+    rolled_back: bool;
+    reason: string;
+    new_hash: i64;
+    gen_id: i64;
+}
+
+fn tx_clone_f32(var src: Array<f32>) -> Array<f32> {
+    var out: Array<f32> = zeros_f32(len(src));
+    for i in 0..len(src) { out[i] = src[i]; }
+    return out;
+}
+
+fn tx_weights_max_diff(var a: Array<f32>, var b: Array<f32>) -> f64 {
+    if len(a) != len(b) { return 999999.0; }
+    var md: f64 = 0.0;
+    for i in 0..len(a) {
+        let d: f64 = abs((a[i] * 1.0) - (b[i] * 1.0));
+        if d > md { md = d; }
+    }
+    return md;
+}
+
+fn tx_hash_state(var w: Array<f32>, skill_count: i64, mem_ver: i64) -> i64 {
+    var h: i64 = 1469598103934665603;
+    for i in 0..len(w) {
+        let u: i64 = cinf_f32_to_u32(w[i]);
+        h = (h ^ (u & 255)) * 1099511628211;
+        h = (h ^ ((u >> 8) & 255)) * 1099511628211;
+        h = (h ^ ((u >> 16) & 255)) * 1099511628211;
+        h = (h ^ ((u >> 24) & 255)) * 1099511628211;
+    }
+    h = (h ^ skill_count) * 1099511628211;
+    h = (h ^ mem_ver) * 1099511628211;
+    return h;
+}
+
+fn tx_sign_gen(tx_id: string, parent_h: i64, new_h: i64, ts: i64, aki_s: f64, reg_s: f64, salt: i64) -> i64 {
+    let canon: string = tx_id + "|" + str_i64(parent_h) + "|" + str_i64(new_h) + "|" + str_i64(ts) + "|" + str_f64(aki_s) + "|" + str_f64(reg_s) + "|" + str_i64(salt);
+    return ep_fnv1a_str(canon);
+}
+
+fn tx_manager_init(var genesis: TxModelState, signing_salt: i64, min_aki: f64, max_reg_drop: f64) -> TxManager {
+    genesis.state_hash = tx_hash_state(genesis.weights, genesis.skill_count, genesis.mem_version);
+    let ts: i64 = now_ms();
+    let sig: i64 = tx_sign_gen("tx-genesis", 0, genesis.state_hash, ts, 1.0, 1.0, signing_salt);
+    var gens: Array<TxGeneration> = [];
+    push(gens, TxGeneration {
+        gen_id: 0,
+        tx_id: "tx-genesis",
+        parent_hash: 0,
+        new_hash: genesis.state_hash,
+        timestamp_ms: ts,
+        aki_score: 1.0,
+        regression_score: 1.0,
+        signature: sig,
+        snapshot_weights: tx_clone_f32(genesis.weights),
+        snapshot_skill_count: genesis.skill_count,
+        snapshot_mem_version: genesis.mem_version
+    });
+    return TxManager {
+        generations: gens,
+        pending: TxPending {
+            active: false,
+            tx_id: "",
+            parent_hash: 0,
+            backup_weights: [],
+            backup_skill_count: 0,
+            backup_mem_version: 0,
+            backup_hash: 0
+        },
+        signing_salt: signing_salt,
+        min_aki_score: min_aki,
+        max_regression_drop: max_reg_drop
+    };
+}
+
+fn tx_begin(var mgr: TxManager, var st: TxModelState, tx_id: string) -> bool {
+    if mgr.pending.active {
+        return false;
+    }
+    let cur_h: i64 = tx_hash_state(st.weights, st.skill_count, st.mem_version);
+    st.state_hash = cur_h;
+    mgr.pending = TxPending {
+        active: true,
+        tx_id: tx_id,
+        parent_hash: cur_h,
+        backup_weights: tx_clone_f32(st.weights),
+        backup_skill_count: st.skill_count,
+        backup_mem_version: st.mem_version,
+        backup_hash: cur_h
+    };
+    return true;
+}
+
+fn tx_apply_delta(var st: TxModelState, var delta: Array<f32>, add_skills: i64, bump_mem: i64) {
+    let n: i64 = len(st.weights);
+    for i in 0..n {
+        if i < len(delta) {
+            st.weights[i] = st.weights[i] + delta[i];
+        }
+    }
+    st.skill_count = st.skill_count + add_skills;
+    st.mem_version = st.mem_version + bump_mem;
+    st.state_hash = tx_hash_state(st.weights, st.skill_count, st.mem_version);
+}
+
+fn tx_rollback(var mgr: TxManager, var st: TxModelState, reason: string) -> TxOutcome {
+    for i in 0..len(mgr.pending.backup_weights) {
+        st.weights[i] = mgr.pending.backup_weights[i];
+    }
+    st.skill_count = mgr.pending.backup_skill_count;
+    st.mem_version = mgr.pending.backup_mem_version;
+    st.state_hash = mgr.pending.backup_hash;
+    mgr.pending.active = false;
+    return TxOutcome {
+        committed: false,
+        rolled_back: true,
+        reason: reason,
+        new_hash: st.state_hash,
+        gen_id: len(mgr.generations) - 1
+    };
+}
+
+// Verify AKI + anti-forgetting regression test; automatically ROLLBACK on any failure, else COMMIT.
+fn tx_evaluate_and_finalize(
+    var mgr: TxManager,
+    var st: TxModelState,
+    aki_score: f64,
+    baseline_reg_score: f64,
+    post_reg_score: f64
+) -> TxOutcome {
+    if !mgr.pending.active {
+        return TxOutcome { committed: false, rolled_back: false, reason: "no active transaction", new_hash: st.state_hash, gen_id: len(mgr.generations) - 1 };
+    }
+    if inf_count_nonfinite(st.weights) != 0 {
+        return tx_rollback(mgr, st, "ROLLBACK: non-finite weights detected");
+    }
+    if aki_score < mgr.min_aki_score {
+        return tx_rollback(mgr, st, "ROLLBACK: AKI verification score below threshold");
+    }
+    if post_reg_score < (baseline_reg_score - mgr.max_regression_drop) {
+        return tx_rollback(mgr, st, "ROLLBACK: catastrophic forgetting / regression detected");
+    }
+
+    let new_h: i64 = tx_hash_state(st.weights, st.skill_count, st.mem_version);
+    st.state_hash = new_h;
+    let ts: i64 = now_ms();
+    let gid: i64 = len(mgr.generations);
+    let sig: i64 = tx_sign_gen(mgr.pending.tx_id, mgr.pending.parent_hash, new_h, ts, aki_score, post_reg_score, mgr.signing_salt);
+    push(mgr.generations, TxGeneration {
+        gen_id: gid,
+        tx_id: mgr.pending.tx_id,
+        parent_hash: mgr.pending.parent_hash,
+        new_hash: new_h,
+        timestamp_ms: ts,
+        aki_score: aki_score,
+        regression_score: post_reg_score,
+        signature: sig,
+        snapshot_weights: tx_clone_f32(st.weights),
+        snapshot_skill_count: st.skill_count,
+        snapshot_mem_version: st.mem_version
+    });
+    mgr.pending.active = false;
+    return TxOutcome {
+        committed: true,
+        rolled_back: false,
+        reason: "COMMITTED",
+        new_hash: new_h,
+        gen_id: gid
+    };
+}
+
+fn tx_verify_lineage(var mgr: TxManager) -> bool {
+    for i in 0..len(mgr.generations) {
+        let g: TxGeneration = mgr.generations[i];
+        let expected_sig: i64 = tx_sign_gen(g.tx_id, g.parent_hash, g.new_hash, g.timestamp_ms, g.aki_score, g.regression_score, mgr.signing_salt);
+        if g.signature != expected_sig {
+            return false;
+        }
+        if i > 0 {
+            if g.parent_hash != mgr.generations[i - 1].new_hash {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn tx_recover_generation(var mgr: TxManager, gen_id: i64, var st: TxModelState) -> bool {
+    if gen_id < 0 || gen_id >= len(mgr.generations) {
+        return false;
+    }
+    let g: TxGeneration = mgr.generations[gen_id];
+    st.weights = tx_clone_f32(g.snapshot_weights);
+    st.skill_count = g.snapshot_skill_count;
+    st.mem_version = g.snapshot_mem_version;
+    st.state_hash = g.new_hash;
+    return true;
+}
