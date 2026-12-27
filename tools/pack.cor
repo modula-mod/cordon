@@ -4,7 +4,18 @@
 // proof. Usage:
 //   pack --ckpt in.cmodel --out out.cpak --bits 8|4|2|1
 //        [--scale maxabs|mean|clip] [--group N [--gclip K]]
-//        [--eval data]
+//        [--huff] [--eval data]
+// --huff adds the entropy layer: each tensor's quantised symbol
+// stream (bytes at 8 bits, nibbles at 4 bits) is canonical-
+// Huffman coded per tensor, code table stored in the payload
+// region and counted in the artifact bytes; a tensor whose coded
+// form would not shrink stays plain. Huffman is lossless, and
+// pack proves it on the spot: after writing, it reloads the
+// artifact and checks every decoded payload against the plain
+// quantised payload byte for byte, then evaluates the RELOADED
+// model. --huff refuses --group (grouped payloads carry per-
+// group scale blobs; the combination is not built) and widths
+// other than 8|4, loudly.
 // --scale picks the per-tensor scale estimator (default maxabs,
 // the legacy convention; mean and clip are outlier-robust — see
 // pk_quantise_sm). Dequantisation is q * scale either way, so the
@@ -15,6 +26,17 @@
 // per group, counted in the artifact bytes). --gclip K caps each
 // group's scale at K * mean(|w|) of the group; K must be chosen
 // on calibration data, never on the evaluation corpus.
+fn has_flag(a: Array<string>, name: string) -> bool {
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn main() {
     let a: Array<string> = args();
     let ckpt: string = flag_val(a, "--ckpt");
@@ -59,8 +81,17 @@ fn main() {
             }
         }
     }
+    let huff: bool = has_flag(a, "--huff");
+    if huff && group > 0 {
+        eprint("pack: --huff cannot be combined with --group: grouped payloads carry per-group scale blobs after the packed weights, and the entropy layer covers plain per-tensor payloads only. The combination is refused, not silently approximated.");
+        exit(2);
+    }
+    if huff && bits != 8 && bits != 4 {
+        eprint("pack: --huff codes the byte (8-bit) and nibble (4-bit) symbol streams only; got --bits " + str_i64(bits));
+        exit(2);
+    }
     if ckpt == "" || out == "" {
-        eprint("usage: pack --ckpt <in.cmodel> --out <out.cpak> --bits 8|4|2|1 [--scale maxabs|mean|clip] [--eval <data>]");
+        eprint("usage: pack --ckpt <in.cmodel> --out <out.cpak> --bits 8|4|2|1 [--scale maxabs|mean|clip] [--group N] [--huff] [--eval <data>]");
         exit(2);
     }
     let loaded: LMLoad = lm_load_any(ckpt);
@@ -72,6 +103,25 @@ fn main() {
     if group > 0 {
         pm = pk_from_lm_grp(loaded.lm, bits, group, gclip, gmean);
     }
+    var plain_pm: PModel = pm;
+    var huff_coded: i64 = 0;
+    var huff_table_bytes: i64 = 0;
+    var plain_payload: i64 = 0;
+    if huff {
+        // a second, independent quantisation of the same weights
+        // (deterministic) to check the coded roundtrip against
+        plain_pm = pk_from_lm_sm(loaded.lm, bits, smode);
+        plain_payload = pk_total_payload(plain_pm);
+        var ci: i64 = 0;
+        while ci < len(pm.tensors) {
+            pm.tensors[ci] = pk_huff_encode(pm.tensors[ci]);
+            if pm.tensors[ci].huff == 1 {
+                huff_coded = huff_coded + 1;
+                huff_table_bytes = huff_table_bytes + pk_huff_table_bytes(pm.tensors[ci]);
+            }
+            ci = ci + 1;
+        }
+    }
     if !pk_save(pm, out) {
         eprint("pack: cannot write " + out);
         exit(1);
@@ -81,6 +131,28 @@ fn main() {
     print("packed " + ckpt + " -> " + out);
     print("  source checkpoint bytes: " + str_i64(src_bytes));
     print("  packed artifact bytes:   " + str_i64(pak_bytes) + " (payload " + str_i64(pk_total_payload(pm)) + ", " + str_i64(pk_total_params(pm)) + " parameters at " + str_i64(bits) + " bits, scale " + sname + ")");
+    var evalpm: PModel = pm;
+    if huff {
+        print("  huffman: " + str_i64(huff_coded) + "/" + str_i64(len(pm.tensors)) + " tensors entropy-coded, code tables " + str_i64(huff_table_bytes) + " bytes (counted in the artifact), payload " + str_i64(plain_payload) + " -> " + str_i64(pk_total_payload(pm)) + " bytes");
+        // prove losslessness on the written bytes: reload and
+        // compare every decoded payload with the plain quantised
+        // payload, byte for byte
+        var pm2: PModel = pk_load(out);
+        var vi: i64 = 0;
+        var vok: bool = true;
+        while vi < len(pm2.tensors) {
+            if pm2.tensors[vi].name != plain_pm.tensors[vi].name || pm2.tensors[vi].payload != plain_pm.tensors[vi].payload {
+                vok = false;
+            }
+            vi = vi + 1;
+        }
+        if !vok {
+            eprint("pack: HUFFMAN ROUNDTRIP FAILED — decoded payloads differ from the plain quantised payloads");
+            exit(1);
+        }
+        print("  huffman roundtrip: decoded payloads byte-identical to the plain quantised payloads (lossless)");
+        evalpm = pm2;
+    }
     if group > 0 {
         var sbytes: i64 = 0;
         var ti: i64 = 0;
@@ -94,8 +166,8 @@ fn main() {
     let eval_path: string = flag_val(a, "--eval");
     if eval_path != "" {
         let ref: f64 = lm_eval_ckpt(ckpt, eval_path);
-        let ids: Array<i64> = tok_encode(pm.tok, read_file(eval_path));
-        let pk: f64 = pk_eval_windows(pm, ids, 8);
+        let ids: Array<i64> = tok_encode(evalpm.tok, read_file(eval_path));
+        let pk: f64 = pk_eval_windows(evalpm, ids, 8);
         print("  reference f64 heldout (evalproto windows): " + str_f64(ref));
         print("  packed heldout, measured on the packed bytes: " + str_f64(pk));
         print("  deviation: " + str_f64(pk - ref));

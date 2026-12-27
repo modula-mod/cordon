@@ -1,0 +1,84 @@
+// tforce.cor — teacher-forced agreement between the f64
+// reference model (.cmodel) and a packed artifact (.cpak):
+// fixed prefixes are taken from the evaluation corpus and the
+// SAME prefix is fed to both models; at every position the
+// next-token argmax of the two models is compared. Unlike
+// free-running greedy generation, a divergence cannot compound
+// — every position is scored on identical input — so this is
+// the honest per-position fidelity measure for a packed
+// artifact. (Free-running agreement lives in tools/agree.cor
+// and is the secondary, trajectory-level measure.)
+//   tforce --ckpt m.cmodel --pak m.cpak --data heldout.txt
+//          [--prefixes 32] [--plen 64]
+// Prefix length defaults to the model's own window (lm.seq):
+// the tape oracle adds the full [seq, d] position tensor, so
+// its forward pass is defined at exactly that length; the
+// packed forward accepts any length and is fed the same
+// prefix, so the comparison stays identical-input.
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let pak: string = flag_val(a, "--pak");
+    let data: string = flag_val(a, "--data");
+    var nprefix: i64 = 32;
+    if flag_val(a, "--prefixes") != "" {
+        nprefix = to_i64(flag_val(a, "--prefixes"));
+    }
+    var plen: i64 = 64;
+    if flag_val(a, "--plen") != "" {
+        plen = to_i64(flag_val(a, "--plen"));
+    }
+    if ckpt == "" || pak == "" || data == "" {
+        eprint("usage: tforce --ckpt <m.cmodel> --pak <m.cpak> --data <corpus> [--prefixes 32] [--plen 64]");
+        exit(2);
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    var pm: PModel = pk_load(pak);
+    let ids: Array<i64> = tok_encode(loaded.lm.tok, read_file(data));
+    let span: i64 = len(ids) - plen;
+    if span <= 0 {
+        eprint("tforce: corpus too short for the requested prefix length");
+        exit(1);
+    }
+    var tot_m: i64 = 0;
+    var tot_n: i64 = 0;
+    var k: i64 = 0;
+    while k < nprefix {
+        // deterministic spread of starts over the corpus
+        let start: i64 = (k * 104729) % span;
+        var pfx: Array<i64> = [];
+        var i: i64 = 0;
+        while i < plen {
+            push(pfx, ids[start + i]);
+            i = i + 1;
+        }
+        // oracle: one forward pass over the prefix; logits at
+        // position i are the prediction for token i+1
+        let mark: i64 = tape_mark();
+        let lh: i64 = lm_forward(loaded.lm, pfx);
+        let ldata: Array<f64> = TAPE[lh].data;
+        var ref_arg: Array<i64> = [];
+        i = 0;
+        while i < plen {
+            push(ref_arg, pk_argmax(ldata, i * loaded.lm.vocab, loaded.lm.vocab));
+            i = i + 1;
+        }
+        tape_rewind(mark);
+        // candidate: same prefix, same comparison
+        let logits: Array<f64> = pk_forward(pm, pfx);
+        var m: i64 = 0;
+        i = 0;
+        while i < plen {
+            if pk_argmax(logits, i * pm.vocab, pm.vocab) == ref_arg[i] {
+                m = m + 1;
+            }
+            i = i + 1;
+        }
+        tot_m = tot_m + m;
+        tot_n = tot_n + plen;
+        k = k + 1;
+    }
+    let rate: f64 = (tot_m * 1.0) / (tot_n * 1.0);
+    print("teacher-forced agreement (" + str_i64(nprefix) + " prefixes x " + str_i64(plen) + " positions, identical prefixes): " + str_i64(tot_m) + "/" + str_i64(tot_n) + " = " + str_f64(rate));
+    print("TFORCE " + str_i64(tot_m) + "/" + str_i64(tot_n));
+}

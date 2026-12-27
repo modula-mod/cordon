@@ -20,6 +20,27 @@
 // Packed v1 covers the dense absolute-position architecture
 // (experts=0, rope=0); MoE/RoPE packed inference is future work
 // and such checkpoints are refused, loudly.
+//
+// Entropy layer (Pandora Scale): a tensor line may carry h=1,
+// meaning its payload region is not the raw quantised bytes but
+// a per-tensor canonical Huffman coding of the quantised symbol
+// stream (bytes at 8 bits, nibbles at 4 bits): a code table
+// (varint symbol/length pairs, counted in the artifact bytes)
+// followed by the MSB-first bit stream. The machinery is the
+// canonical-Huffman code proven in tools/cap2.cor (two-queue
+// length build, max depth 24). pk_load decodes a coded tensor
+// back into its plain symbol buffer, so pk_at / pk_row and the
+// forward path are unchanged and Huffman is exactly lossless:
+// a coded artifact must reproduce the uncoded artifact's scores
+// bit for bit, and pack verifies the decoded payloads against
+// the plain ones byte for byte. Coding is per-tensor optional —
+// a tensor whose coded form would not shrink stays plain (the
+// cap2 fallback discipline). The layer compresses STORAGE and
+// transit only: after load, residency is the plain payload,
+// byte for byte what an uncoded artifact holds; the transient
+// extra at load is one tensor's coded region plus its decoded
+// payload. Grouped tensors (g=) are not coded: pack refuses
+// --huff --group loudly rather than guess at the combination.
 
 struct PTensor {
     name: string;
@@ -28,6 +49,7 @@ struct PTensor {
     bits: i64;
     scale: f64;
     gsize: i64;
+    huff: i64;
     payload: string;
     resident: bool;
 }
@@ -298,7 +320,7 @@ fn pk_quantise_sm(data: Array<f64>, bits: i64, smode: i64) -> PTensor {
             }
         }
     }
-    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, gsize: 0, payload: payload, resident: true };
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, gsize: 0, huff: 0, payload: payload, resident: true };
 }
 
 // Group-wise quantisation: consecutive groups of gsize weights
@@ -483,7 +505,7 @@ fn pk_quantise_grp(data: Array<f64>, bits: i64, gsize: i64, gclip: f64, gmean: i
         blob = blob + chr(u / 16777216) + chr((u / 65536) % 256) + chr((u / 256) % 256) + chr(u % 256);
         g = g + 1;
     }
-    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: big, gsize: gsize, payload: payload + blob, resident: true };
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: big, gsize: gsize, huff: 0, payload: payload + blob, resident: true };
 }
 
 // Bytes of packed weights in a tensor's payload (group scale
@@ -583,7 +605,7 @@ fn pk_payload_len(pt: PTensor) -> i64 {
 // tensor comes back non-resident with an empty payload and the
 // caller must refuse it. Validation happens BEFORE admission.
 fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
-    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, gsize: 0, payload: "", resident: false };
+    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, gsize: 0, huff: 0, payload: "", resident: false };
     if !file_exists(path) {
         return bad;
     }
@@ -641,7 +663,7 @@ fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
     if sha256(payload) != digest || digest != want_digest {
         return bad;
     }
-    return PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, gsize: 0, payload: payload, resident: true };
+    return PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, gsize: 0, huff: 0, payload: payload, resident: true };
 }
 
 // Ensure tensor idx is resident, admitting it through the bounded
@@ -1087,6 +1109,602 @@ fn pk_generate(var pm: PModel, prompt: Array<i64>, n: i64, temp: f64) -> Array<i
     return out;
 }
 
+// ---------- entropy layer: per-tensor canonical Huffman ----------
+// Ported from the machinery proven in tools/cap2.cor (the atom
+// packs): two-queue length build with merge-sorted leaves, max
+// code depth 24, canonical codes, table-driven decode. The
+// alphabet is the quantised symbol set of the tensor: payload
+// bytes at 8 bits (alpha 256), nibbles in element order at 4
+// bits (alpha 16). Serialised form inside the tensor's payload
+// region: varint(nused), then per used symbol, ascending:
+// varint(symbol) + one byte of code length; then the MSB-first
+// bit stream of exactly rows*cols symbols. The decoder knows the
+// symbol count from the tensor line, so no count is stored.
+
+fn pk_pow2(n: i64) -> i64 {
+    var v: i64 = 1;
+    var i: i64 = 0;
+    while i < n {
+        v = v * 2;
+        i = i + 1;
+    }
+    return v;
+}
+
+// merge sort of (sym, freq) ascending by freq, ties by symbol
+fn pk_msort(var s: Array<i64>, var f: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 {
+        return;
+    }
+    let mid: i64 = (lo + hi) / 2;
+    pk_msort(s, f, lo, mid);
+    pk_msort(s, f, mid, hi);
+    var ts: Array<i64> = [];
+    var tf: Array<i64> = [];
+    var i: i64 = lo;
+    var j: i64 = mid;
+    while i < mid && j < hi {
+        if f[i] <= f[j] {
+            push(ts, s[i]);
+            push(tf, f[i]);
+            i = i + 1;
+        } else {
+            push(ts, s[j]);
+            push(tf, f[j]);
+            j = j + 1;
+        }
+    }
+    while i < mid {
+        push(ts, s[i]);
+        push(tf, f[i]);
+        i = i + 1;
+    }
+    while j < hi {
+        push(ts, s[j]);
+        push(tf, f[j]);
+        j = j + 1;
+    }
+    var k: i64 = 0;
+    while k < len(ts) {
+        s[lo + k] = ts[k];
+        f[lo + k] = tf[k];
+        k = k + 1;
+    }
+}
+
+// returns code lengths per symbol (0 = unused); empty array on
+// failure (depth would exceed 24 bits)
+fn pk_huff_lengths(freq: Array<i64>, alpha: i64) -> Array<i64> {
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(lens, 0);
+        i = i + 1;
+    }
+    var ssym: Array<i64> = [];
+    var sfrq: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            push(ssym, i);
+            push(sfrq, freq[i]);
+        }
+        i = i + 1;
+    }
+    let n: i64 = len(ssym);
+    if n == 0 {
+        return lens;
+    }
+    if n == 1 {
+        lens[ssym[0]] = 1;
+        return lens;
+    }
+    pk_msort(ssym, sfrq, 0, n);
+    // nodes: 0..n-1 leaves (sorted), n..2n-2 internal
+    var nf: Array<i64> = [];
+    var nl: Array<i64> = [];
+    var nr: Array<i64> = [];
+    i = 0;
+    while i < n {
+        push(nf, sfrq[i]);
+        push(nl, -1);
+        push(nr, -1);
+        i = i + 1;
+    }
+    var li: i64 = 0;
+    var ii: i64 = n;
+    var created: i64 = n;
+    while created < 2 * n - 1 {
+        var a: i64 = -1;
+        var b: i64 = -1;
+        var pick: i64 = 0;
+        while pick < 2 {
+            var take_leaf: i64 = 0;
+            if li < n && ii >= created {
+                take_leaf = 1;
+            }
+            if li < n && ii < created && nf[li] <= nf[ii] {
+                take_leaf = 1;
+            }
+            if li >= n {
+                take_leaf = 0;
+            }
+            if take_leaf == 1 {
+                if pick == 0 {
+                    a = li;
+                } else {
+                    b = li;
+                }
+                li = li + 1;
+            } else {
+                if pick == 0 {
+                    a = ii;
+                } else {
+                    b = ii;
+                }
+                ii = ii + 1;
+            }
+            pick = pick + 1;
+        }
+        push(nf, nf[a] + nf[b]);
+        push(nl, a);
+        push(nr, b);
+        created = created + 1;
+    }
+    // depths by traversal from the root (2n-2)
+    var st_node: Array<i64> = [];
+    var st_dep: Array<i64> = [];
+    push(st_node, 2 * n - 2);
+    push(st_dep, 0);
+    var top: i64 = 1;
+    var maxd: i64 = 0;
+    while top > 0 {
+        top = top - 1;
+        let nd: i64 = st_node[top];
+        let dp: i64 = st_dep[top];
+        if nl[nd] < 0 {
+            lens[ssym[nd]] = dp;
+            if dp > maxd {
+                maxd = dp;
+            }
+        } else {
+            if top == len(st_node) {
+                push(st_node, nl[nd]);
+                push(st_dep, dp + 1);
+            } else {
+                st_node[top] = nl[nd];
+                st_dep[top] = dp + 1;
+            }
+            top = top + 1;
+            if top == len(st_node) {
+                push(st_node, nr[nd]);
+                push(st_dep, dp + 1);
+            } else {
+                st_node[top] = nr[nd];
+                st_dep[top] = dp + 1;
+            }
+            top = top + 1;
+        }
+    }
+    if maxd > 24 {
+        var empty: Array<i64> = [];
+        return empty;
+    }
+    return lens;
+}
+
+// canonical codes from lengths: returns codes per symbol
+fn pk_huff_codes(lens: Array<i64>, alpha: i64) -> Array<i64> {
+    var codes: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(codes, 0);
+        i = i + 1;
+    }
+    // order symbols by (length, symbol): simple selection over used
+    var order: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 {
+            push(order, i);
+        }
+        i = i + 1;
+    }
+    var a: i64 = 0;
+    while a < len(order) {
+        var b: i64 = a + 1;
+        while b < len(order) {
+            var swap: i64 = 0;
+            if lens[order[b]] < lens[order[a]] {
+                swap = 1;
+            }
+            if lens[order[b]] == lens[order[a]] && order[b] < order[a] {
+                swap = 1;
+            }
+            if swap == 1 {
+                let t: i64 = order[a];
+                order[a] = order[b];
+                order[b] = t;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var code: i64 = 0;
+    var prev_len: i64 = 0;
+    i = 0;
+    while i < len(order) {
+        let s: i64 = order[i];
+        code = code * pk_pow2(lens[s] - prev_len);
+        codes[s] = code;
+        code = code + 1;
+        prev_len = lens[s];
+        i = i + 1;
+    }
+    return codes;
+}
+
+struct PkHuffTab {
+    count: Array<i64>;
+    first: Array<i64>;
+    offset: Array<i64>;
+    sorted: Array<i64>;
+}
+
+fn pk_huff_tab(lens: Array<i64>, alpha: i64) -> PkHuffTab {
+    var count: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 25 {
+        push(count, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 {
+            count[lens[i]] = count[lens[i]] + 1;
+        }
+        i = i + 1;
+    }
+    var first: Array<i64> = [];
+    var offset: Array<i64> = [];
+    i = 0;
+    while i < 25 {
+        push(first, 0);
+        push(offset, 0);
+        i = i + 1;
+    }
+    var code: i64 = 0;
+    var off: i64 = 0;
+    var ln: i64 = 1;
+    while ln < 25 {
+        first[ln] = code;
+        offset[ln] = off;
+        off = off + count[ln];
+        code = (code + count[ln]) * 2;
+        ln = ln + 1;
+    }
+    // symbols sorted by (length, symbol)
+    var sorted: Array<i64> = [];
+    ln = 1;
+    while ln < 25 {
+        i = 0;
+        while i < alpha {
+            if lens[i] == ln {
+                push(sorted, i);
+            }
+            i = i + 1;
+        }
+        ln = ln + 1;
+    }
+    return PkHuffTab { count: count, first: first, offset: offset, sorted: sorted };
+}
+
+// MSB-first bit writer over a chunked string buffer
+struct PkBitW {
+    parts: Array<string>;
+    cur: string;
+    acc: i64;
+    nbits: i64;
+}
+
+fn pk_bw_put(var w: PkBitW, code: i64, ln: i64) {
+    w.acc = w.acc * pk_pow2(ln) + code;
+    w.nbits = w.nbits + ln;
+    while w.nbits >= 8 {
+        let sh: i64 = w.nbits - 8;
+        let by: i64 = (w.acc / pk_pow2(sh)) % 256;
+        w.cur = w.cur + chr(by);
+        if len(w.cur) >= 8192 {
+            push(w.parts, w.cur);
+            w.cur = "";
+        }
+        w.acc = w.acc % pk_pow2(sh);
+        w.nbits = sh;
+    }
+}
+
+fn pk_bw_done(var w: PkBitW) -> string {
+    if w.nbits > 0 {
+        w.cur = w.cur + chr(w.acc * pk_pow2(8 - w.nbits));
+        w.acc = 0;
+        w.nbits = 0;
+    }
+    if len(w.cur) > 0 {
+        push(w.parts, w.cur);
+        w.cur = "";
+    }
+    return join(w.parts, "");
+}
+
+struct PkBitR {
+    data: string;
+    pos: i64;
+    bit: i64;
+}
+
+fn pk_br_bit(var r: PkBitR) -> i64 {
+    if r.pos >= len(r.data) {
+        eprint("packed: Huffman bit stream overruns its tensor region");
+        exit(1);
+    }
+    let by: i64 = ord_at(r.data, r.pos);
+    let b: i64 = (by / pk_pow2(7 - r.bit)) % 2;
+    r.bit = r.bit + 1;
+    if r.bit == 8 {
+        r.bit = 0;
+        r.pos = r.pos + 1;
+    }
+    return b;
+}
+
+fn pk_tab_decode(var r: PkBitR, t: PkHuffTab) -> i64 {
+    var code: i64 = 0;
+    var ln: i64 = 1;
+    while ln < 25 {
+        code = code * 2 + pk_br_bit(r);
+        let idx: i64 = code - t.first[ln];
+        if idx >= 0 && idx < t.count[ln] {
+            return t.sorted[t.offset[ln] + idx];
+        }
+        ln = ln + 1;
+    }
+    return -1;
+}
+
+// byte reader for the code table (varints, cap2 format)
+struct PkRd {
+    data: string;
+    pos: i64;
+}
+
+fn pk_rd_byte(var r: PkRd) -> i64 {
+    if r.pos >= len(r.data) {
+        eprint("packed: Huffman code table overruns its tensor region");
+        exit(1);
+    }
+    let b: i64 = ord_at(r.data, r.pos);
+    r.pos = r.pos + 1;
+    return b;
+}
+
+fn pk_rd_varint(var r: PkRd) -> i64 {
+    var v: i64 = 0;
+    var shift: i64 = 1;
+    var done: i64 = 0;
+    while done == 0 {
+        let b: i64 = pk_rd_byte(r);
+        if b >= 128 {
+            v = v + (b - 128) * shift;
+            shift = shift * 128;
+        } else {
+            v = v + b * shift;
+            done = 1;
+        }
+    }
+    return v;
+}
+
+fn pk_varint_str(v: i64) -> string {
+    var out: string = "";
+    var x: i64 = v;
+    var done: i64 = 0;
+    while done == 0 {
+        let by: i64 = x % 128;
+        x = x / 128;
+        if x > 0 {
+            out = out + chr(by + 128);
+        } else {
+            out = out + chr(by);
+            done = 1;
+        }
+    }
+    return out;
+}
+
+// The j-th quantised symbol of a plain (uncoded) tensor: the
+// payload byte itself at 8 bits; the j-th nibble, element order
+// (high nibble first), at 4 bits — the same order pk_at reads.
+fn pk_symbol(pt: PTensor, j: i64) -> i64 {
+    if pt.bits == 8 {
+        return ord_at(pt.payload, j);
+    }
+    let byte: i64 = ord_at(pt.payload, j / 2);
+    if j % 2 == 0 {
+        return byte / 16;
+    }
+    return byte % 16;
+}
+
+// Entropy-code one tensor's payload, in place of the plain
+// bytes. Returns the tensor unchanged (the cap2 fallback) when
+// the tensor is grouped, already coded, an unsupported width,
+// empty, the length build fails, or the coded form — code table
+// included — would not be smaller than the plain payload.
+fn pk_huff_encode(pt: PTensor) -> PTensor {
+    if pt.gsize > 0 || pt.huff != 0 {
+        return pt;
+    }
+    if pt.bits != 8 && pt.bits != 4 {
+        return pt;
+    }
+    let n: i64 = pt.rows * pt.cols;
+    if n <= 0 {
+        return pt;
+    }
+    var alpha: i64 = 256;
+    if pt.bits == 4 {
+        alpha = 16;
+    }
+    var freq: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(freq, 0);
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < n {
+        let s: i64 = pk_symbol(pt, j);
+        freq[s] = freq[s] + 1;
+        j = j + 1;
+    }
+    let lens: Array<i64> = pk_huff_lengths(freq, alpha);
+    if len(lens) != alpha {
+        return pt;
+    }
+    var total_bits: i64 = 0;
+    i = 0;
+    while i < alpha {
+        total_bits = total_bits + freq[i] * lens[i];
+        i = i + 1;
+    }
+    // code table: varint(nused) + per used symbol varint(sym) +
+    // one length byte — the same serialisation cap2 uses.
+    var table: string = "";
+    var nused: i64 = 0;
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            nused = nused + 1;
+        }
+        i = i + 1;
+    }
+    table = pk_varint_str(nused);
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            table = table + pk_varint_str(i) + chr(lens[i]);
+        }
+        i = i + 1;
+    }
+    if len(table) + (total_bits + 7) / 8 >= len(pt.payload) {
+        return pt;
+    }
+    let codes: Array<i64> = pk_huff_codes(lens, alpha);
+    var w: PkBitW = PkBitW { parts: [], cur: "", acc: 0, nbits: 0 };
+    j = 0;
+    while j < n {
+        let s2: i64 = pk_symbol(pt, j);
+        pk_bw_put(w, codes[s2], lens[s2]);
+        j = j + 1;
+    }
+    let stream: string = pk_bw_done(w);
+    var out: PTensor = pt;
+    out.payload = table + stream;
+    out.huff = 1;
+    return out;
+}
+
+// Decode a coded tensor region back into the plain quantised
+// payload (the exact bytes pk_at expects). Loud failure on a
+// corrupt table or stream — never a silent garbage tensor.
+fn pk_huff_decode(region: string, bits: i64, n: i64) -> string {
+    var alpha: i64 = 256;
+    if bits == 4 {
+        alpha = 16;
+    }
+    var r: PkRd = PkRd { data: region, pos: 0 };
+    let nused: i64 = pk_rd_varint(r);
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(lens, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < nused {
+        let s: i64 = pk_rd_varint(r);
+        if s < 0 || s >= alpha {
+            eprint("packed: Huffman code table names a symbol outside the alphabet");
+            exit(1);
+        }
+        lens[s] = pk_rd_byte(r);
+        i = i + 1;
+    }
+    let tab: PkHuffTab = pk_huff_tab(lens, alpha);
+    var br: PkBitR = PkBitR { data: region, pos: r.pos, bit: 0 };
+    var parts: Array<string> = [];
+    var cur: string = "";
+    if bits == 8 {
+        i = 0;
+        while i < n {
+            let s: i64 = pk_tab_decode(br, tab);
+            if s < 0 {
+                eprint("packed: Huffman stream does not decode");
+                exit(1);
+            }
+            cur = cur + chr(s);
+            if len(cur) >= 8192 {
+                push(parts, cur);
+                cur = "";
+            }
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while i < n {
+            let s0: i64 = pk_tab_decode(br, tab);
+            // an odd tail element pairs with the quantiser's own
+            // padding nibble (q = 0, stored 8), which pk_at never
+            // reads; no symbol is consumed for it
+            var s1: i64 = 8;
+            if i + 1 < n {
+                s1 = pk_tab_decode(br, tab);
+            }
+            if s0 < 0 || s1 < 0 {
+                eprint("packed: Huffman stream does not decode");
+                exit(1);
+            }
+            cur = cur + chr(s0 * 16 + s1);
+            if len(cur) >= 8192 {
+                push(parts, cur);
+                cur = "";
+            }
+            i = i + 2;
+        }
+    }
+    if len(cur) > 0 {
+        push(parts, cur);
+    }
+    return join(parts, "");
+}
+
+// Bytes of code table at the head of a coded tensor's payload
+// (0 for a plain tensor) — the accounting figure for the report.
+fn pk_huff_table_bytes(pt: PTensor) -> i64 {
+    if pt.huff != 1 {
+        return 0;
+    }
+    var r: PkRd = PkRd { data: pt.payload, pos: 0 };
+    let nused: i64 = pk_rd_varint(r);
+    var i: i64 = 0;
+    while i < nused {
+        let s: i64 = pk_rd_varint(r);
+        let l: i64 = pk_rd_byte(r);
+        i = i + 1;
+    }
+    return r.pos;
+}
+
 // ---------- CPAK1 serialisation ----------
 
 fn pk_from_lm(lm: LM, bits: i64) -> PModel {
@@ -1153,7 +1771,11 @@ fn pk_save(pm: PModel, path: string) -> bool {
         if pt.gsize > 0 {
             gpart = " g=" + str_i64(pt.gsize);
         }
-        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + gpart + "\n";
+        var hpart: string = "";
+        if pt.huff == 1 {
+            hpart = " h=1";
+        }
+        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + gpart + hpart + "\n";
         payloads = payloads + pt.payload;
         i = i + 1;
     }
@@ -1196,9 +1818,23 @@ fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
         if len(line) > 7 && substring(line, 0, 7) == "tensor " {
             let ws: Array<string> = str_words(line);
             let plen: i64 = to_i64(ws[6]);
-            var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[2]), cols: to_i64(ws[3]), bits: to_i64(ws[4]), scale: to_f64(ws[5]), gsize: 0, payload: substring(payload_region, off, plen), resident: true };
-            if len(ws) > 7 && len(ws[7]) > 2 && substring(ws[7], 0, 2) == "g=" {
-                pt.gsize = to_i64(substring(ws[7], 2, len(ws[7]) - 2));
+            var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[2]), cols: to_i64(ws[3]), bits: to_i64(ws[4]), scale: to_f64(ws[5]), gsize: 0, huff: 0, payload: substring(payload_region, off, plen), resident: true };
+            var wi: i64 = 7;
+            while wi < len(ws) {
+                if len(ws[wi]) > 2 && substring(ws[wi], 0, 2) == "g=" {
+                    pt.gsize = to_i64(substring(ws[wi], 2, len(ws[wi]) - 2));
+                }
+                if len(ws[wi]) > 2 && substring(ws[wi], 0, 2) == "h=" {
+                    pt.huff = to_i64(substring(ws[wi], 2, len(ws[wi]) - 2));
+                }
+                wi = wi + 1;
+            }
+            if pt.huff == 1 {
+                // entropy layer: decode the coded region into
+                // the plain symbol buffer now; from here on the
+                // tensor is indistinguishable from an uncoded one
+                pt.payload = pk_huff_decode(pt.payload, pt.bits, pt.rows * pt.cols);
+                pt.huff = 0;
             }
             off = off + plen;
             push(pm.tensors, pt);
