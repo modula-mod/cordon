@@ -7,7 +7,7 @@ charter's truth-over-claims rule, applied to ourselves.*
 ## Implemented and verified — self-hosting (2026-12-26)
 
 - **The Cordon compiler is written in Cordon** — `compiler/cordon.cor`
-  (3,640 lines): lexer, parser, checker, C++ code generator, CLI
+  (3,881 lines): lexer, parser, checker, C++ code generator, CLI
   (`check` / `build` / `run` / `version`). It compiles `.cor` programs
   to native binaries.
 - **Fixpoint proven** — stage2 and stage3 generated C++ are

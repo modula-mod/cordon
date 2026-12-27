@@ -77,5 +77,5 @@ supported, never a silent fallback.
 Because something must compile the first compiler, and C++ was already
 on every machine Cordon builds on (g++ 13 / clang++ 18), with zero
 dependencies to install and a direct road to the LLVM backend the spec
-names later. The seed is ~1,300 lines, single-file, and auditable in one
+names later. The seed is 1,092 lines, single-file, and auditable in one
 sitting — deliberately the smallest match that could light the fire.
