@@ -1,0 +1,250 @@
+// foundation/infer.cor — KV-cached generation with temperature, top-k,
+// top-p and repetition penalty.
+
+struct FdKV {
+    k: Array<f32>;
+    v: Array<f32>;
+    t: i64;
+}
+
+fn fd_kv_new(m: FdModel) -> FdKV {
+    let n: i64 = m.layers * m.seq * m.width;
+    return FdKV { k: zeros_f32(n), v: zeros_f32(n), t: 0 };
+}
+
+fn fd_sample_logits(logits: Array<f32>, V: i64, temp: f32, topk: i64, topp: f32, hist: Array<i64>, rep: f32) -> i64 {
+    var scores: Array<f32> = zeros_f32(V);
+    for i in 0..V {
+        scores[i] = logits[i];
+    }
+    if rep > 1.0 {
+        for i in 0..len(hist) {
+            let id: i64 = hist[i];
+            if id >= 0 && id < V {
+                if scores[id] > 0.0 {
+                    scores[id] = scores[id] / rep;
+                } else {
+                    scores[id] = scores[id] * rep;
+                }
+            }
+        }
+    }
+    var t: f32 = temp;
+    if t < 0.05 {
+        return fd_argmax(scores, 0, V);
+    }
+    for i in 0..V {
+        scores[i] = scores[i] / t;
+    }
+    if topk > 0 && topk < V {
+        // mask tokens outside top-k
+        var thresh: f32 = scores[0];
+        var tmp: Array<f32> = fd_copy(scores);
+        // selection of k-th via repeated max
+        for k in 0..topk {
+            var bi: i64 = 0;
+            var bv: f32 = tmp[0];
+            for i in 1..V {
+                if tmp[i] > bv {
+                    bv = tmp[i];
+                    bi = i;
+                }
+            }
+            thresh = bv;
+            tmp[bi] = 0.0 - 1000000000.0;
+        }
+        for i in 0..V {
+            if scores[i] < thresh {
+                scores[i] = 0.0 - 1000000000.0;
+            }
+        }
+    }
+    fd_softmax_row(scores, 0, V);
+    if topp > 0.0 && topp < 1.0 {
+        // greedy nucleus: keep until cumulative mass exceeds topp, then renormalise
+        var order: Array<i64> = zeros_i64(V);
+        var used: Array<i64> = zeros_i64(V);
+        for r in 0..V {
+            var bi: i64 = 0;
+            var bv: f32 = 0.0 - 1.0;
+            for i in 0..V {
+                if used[i] == 0 && scores[i] > bv {
+                    bv = scores[i];
+                    bi = i;
+                }
+            }
+            order[r] = bi;
+            used[bi] = 1;
+        }
+        var cum: f32 = 0.0;
+        var keep: i64 = 0;
+        for r in 0..V {
+            cum = cum + scores[order[r]];
+            keep = r + 1;
+            if cum >= topp {
+                break;
+            }
+        }
+        var mask: Array<i64> = zeros_i64(V);
+        for r in 0..keep {
+            mask[order[r]] = 1;
+        }
+        var z: f32 = 0.0;
+        for i in 0..V {
+            if mask[i] == 0 {
+                scores[i] = 0.0;
+            }
+            z = z + scores[i];
+        }
+        if z < 0.0000001 {
+            z = 0.0000001;
+        }
+        for i in 0..V {
+            scores[i] = scores[i] / z;
+        }
+    }
+    let u: f32 = fd_randf();
+    var c: f32 = 0.0;
+    for i in 0..V {
+        c = c + scores[i];
+        if u <= c {
+            return i;
+        }
+    }
+    return V - 1;
+}
+
+fn fd_step_token(m: FdModel, token: i64, modality: i64, var kv: FdKV) -> Array<f32> {
+    let D: i64 = m.width;
+    let H: i64 = m.heads;
+    let hd: i64 = D / H;
+    if kv.t >= m.seq {
+        fd_fail("KV cache exceeded sequence window");
+    }
+    var tokens: Array<i64> = [];
+    var mods: Array<i64> = [];
+    push(tokens, token);
+    push(mods, modality);
+    var x: Array<f32> = fd_embed_text(m, tokens, mods);
+    let pos: i64 = kv.t;
+    for li in 0..m.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let n1: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms1"), 1, D, 0.00001);
+        var q: Array<f32> = fd_linear_fwd(n1, 1, D, fd_tdata(m, p + "wq"), D);
+        var k: Array<f32> = fd_linear_fwd(n1, 1, D, fd_tdata(m, p + "wk"), D);
+        let v: Array<f32> = fd_linear_fwd(n1, 1, D, fd_tdata(m, p + "wv"), D);
+        fd_rope_apply(q, 1, H, hd, pos);
+        fd_rope_apply(k, 1, H, hd, pos);
+        let base: i64 = (li * m.seq + pos) * D;
+        for d in 0..D {
+            kv.k[base + d] = k[d];
+            kv.v[base + d] = v[d];
+        }
+        var ctx: Array<f32> = zeros_f32(D);
+        let scale: f32 = 1.0 / sqrt(hd * 1.0);
+        let T: i64 = pos + 1;
+        for h in 0..H {
+            var scores: Array<f32> = zeros_f32(T);
+            for s in 0..T {
+                var dot: f32 = 0.0;
+                let kb: i64 = (li * m.seq + s) * D + h * hd;
+                for i in 0..hd {
+                    dot = dot + q[h * hd + i] * kv.k[kb + i];
+                }
+                scores[s] = dot * scale;
+            }
+            fd_softmax_row(scores, 0, T);
+            for i in 0..hd {
+                var acc: f32 = 0.0;
+                for s in 0..T {
+                    let vb: i64 = (li * m.seq + s) * D + h * hd;
+                    acc = acc + scores[s] * kv.v[vb + i];
+                }
+                ctx[h * hd + i] = acc;
+            }
+        }
+        let a: Array<f32> = fd_linear_fwd(ctx, 1, D, fd_tdata(m, p + "wo"), D);
+        for d in 0..D {
+            x[d] = x[d] + a[d];
+        }
+        let n2: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms2"), 1, D, 0.00001);
+        var gate: Array<f32> = zeros_f32(m.hidden);
+        var up: Array<f32> = zeros_f32(m.hidden);
+        var hid: Array<f32> = zeros_f32(m.hidden);
+        let f: Array<f32> = fd_swiglu_fwd(m, n2, 1, li, gate, up, hid);
+        for d in 0..D {
+            x[d] = x[d] + f[d];
+        }
+    }
+    kv.t = kv.t + 1;
+    let xf: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, "rms_f"), 1, D, 0.00001);
+    var logits: Array<f32> = zeros_f32(m.vocab);
+    if m.tied != 0 {
+        let emb: Array<f32> = fd_tdata(m, "tok_emb");
+        for v in 0..m.vocab {
+            var s: f32 = 0.0;
+            for d in 0..D {
+                s = s + xf[d] * emb[v * D + d];
+            }
+            logits[v] = s;
+        }
+    } else {
+        logits = fd_linear_fwd(xf, 1, D, fd_tdata(m, "lm_head"), m.vocab);
+    }
+    return logits;
+}
+
+fn fd_generate(m: FdModel, prompt: string, n: i64, temp: f32, topk: i64, topp: f32, rep: f32) -> string {
+    var kv: FdKV = fd_kv_new(m);
+    var hist: Array<i64> = fd_encode(prompt);
+    if len(hist) == 0 {
+        push(hist, 32);
+    }
+    var logits: Array<f32> = zeros_f32(m.vocab);
+    for i in 0..len(hist) {
+        if kv.t >= m.seq {
+            break;
+        }
+        logits = fd_step_token(m, hist[i], 0, kv);
+    }
+    var out: Array<i64> = [];
+    for i in 0..len(hist) {
+        push(out, hist[i]);
+    }
+    for g in 0..n {
+        if kv.t >= m.seq {
+            break;
+        }
+        let nxt: i64 = fd_sample_logits(logits, m.vocab, temp, topk, topp, out, rep);
+        push(out, nxt);
+        logits = fd_step_token(m, nxt, 0, kv);
+    }
+    return fd_decode(out);
+}
+
+fn fd_generate_full(m: FdModel, prompt: string, n: i64) -> string {
+    var hist: Array<i64> = fd_encode(prompt);
+    if len(hist) == 0 {
+        push(hist, 32);
+    }
+    for g in 0..n {
+        var inp: Array<i64> = [];
+        var mods: Array<i64> = [];
+        var start: i64 = 0;
+        if len(hist) > m.seq {
+            start = len(hist) - m.seq;
+        }
+        for i in start..len(hist) {
+            push(inp, hist[i]);
+            push(mods, 0);
+        }
+        let logits: Array<f32> = fd_forward_text(m, inp, mods);
+        let last: i64 = len(inp) - 1;
+        var row: Array<f32> = zeros_f32(m.vocab);
+        for v in 0..m.vocab {
+            row[v] = logits[last * m.vocab + v];
+        }
+        push(hist, fd_argmax(row, 0, m.vocab));
+    }
+    return fd_decode(hist);
+}

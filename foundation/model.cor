@@ -1,0 +1,663 @@
+// foundation/model.cor — unified multimodal Foundation Transformer.
+// RMSNorm, RoPE, SwiGLU, causal MHA, optional weight tying.
+// Text tokens and continuous image/audio/video patches share the backbone.
+// FD_SKILL selects the keyed skill adapter for the current forward/backward.
+
+global FD_SKILL: i64 = 0;
+
+struct FdTensor {
+    name: string;
+    rows: i64;
+    cols: i64;
+    data: Array<f32>;
+}
+
+struct FdModel {
+    vocab: i64;
+    width: i64;
+    layers: i64;
+    heads: i64;
+    seq: i64;
+    hidden: i64;
+    tied: i64;
+    nmod: i64;
+    nskill: i64;
+    img_dim: i64;
+    aud_dim: i64;
+    tensors: Array<FdTensor>;
+}
+
+struct FdCache {
+    T: i64;
+    x0: Array<f32>;
+    xs: Array<f32>;
+    logits: Array<f32>;
+}
+
+fn fd_tget(m: FdModel, name: string) -> i64 {
+    for i in 0..len(m.tensors) {
+        if m.tensors[i].name == name {
+            return i;
+        }
+    }
+    fd_fail("missing tensor " + name);
+    return 0;
+}
+
+fn fd_tdata(m: FdModel, name: string) -> Array<f32> {
+    return m.tensors[fd_tget(m, name)].data;
+}
+
+fn fd_add_tensor(var m: FdModel, name: string, rows: i64, cols: i64, scale: f32, ones: i64) {
+    var data: Array<f32> = zeros_f32(rows * cols);
+    if ones == 1 {
+        for i in 0..rows * cols {
+            data[i] = 1.0;
+        }
+    } else {
+        if scale > 0.0 {
+            fd_fill_randn(data, scale);
+        }
+    }
+    push(m.tensors, FdTensor { name: name, rows: rows, cols: cols, data: data });
+}
+
+fn fd_has_tensor(m: FdModel, name: string) -> i64 {
+    for i in 0..len(m.tensors) {
+        if m.tensors[i].name == name {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn fd_model_init(vocab: i64, width: i64, layers: i64, heads: i64, seq: i64, tied: i64, img_dim: i64, aud_dim: i64, seed: i64) -> FdModel {
+    return fd_model_init_ex(vocab, width, layers, heads, seq, tied, width * 2, img_dim, aud_dim, seed, 0);
+}
+
+fn fd_model_init_ex(vocab: i64, width: i64, layers: i64, heads: i64, seq: i64, tied: i64, hidden: i64, img_dim: i64, aud_dim: i64, seed: i64, text_only: i64) -> FdModel {
+    if width % heads != 0 {
+        fd_fail("width must be divisible by heads");
+    }
+    if hidden <= 0 {
+        fd_fail("MLP hidden must be positive");
+    }
+    fd_seed(seed);
+    var nmod: i64 = 8;
+    var nskill: i64 = 12;
+    if text_only != 0 {
+        nmod = 1;
+        nskill = 1;
+    }
+    var m: FdModel = FdModel { vocab: vocab, width: width, layers: layers, heads: heads, seq: seq, hidden: hidden, tied: tied, nmod: nmod, nskill: nskill, img_dim: img_dim, aud_dim: aud_dim, tensors: [] };
+    let d: i64 = width;
+    let sc: f32 = 1.0 / sqrt(d * 1.0);
+    fd_add_tensor(m, "tok_emb", vocab, d, 0.02, 0);
+    if text_only == 0 {
+        fd_add_tensor(m, "mod_emb", 8, d, 0.02, 0);
+        fd_add_tensor(m, "skill_emb", 12, d, 0.02, 0);
+        fd_add_tensor(m, "img_in", img_dim, d, sc, 0);
+        fd_add_tensor(m, "img_out", d, img_dim, sc, 0);
+        fd_add_tensor(m, "aud_in", aud_dim, d, sc, 0);
+        fd_add_tensor(m, "aud_out", d, aud_dim, sc, 0);
+    }
+    for li in 0..layers {
+        let p: string = "l" + str_i64(li) + ".";
+        fd_add_tensor(m, p + "rms1", 1, d, 0.0, 1);
+        fd_add_tensor(m, p + "wq", d, d, sc, 0);
+        fd_add_tensor(m, p + "wk", d, d, sc, 0);
+        fd_add_tensor(m, p + "wv", d, d, sc, 0);
+        fd_add_tensor(m, p + "wo", d, d, sc, 0);
+        fd_add_tensor(m, p + "rms2", 1, d, 0.0, 1);
+        fd_add_tensor(m, p + "wg", d, m.hidden, sc, 0);
+        fd_add_tensor(m, p + "wu", d, m.hidden, sc, 0);
+        fd_add_tensor(m, p + "wd", m.hidden, d, 1.0 / sqrt(m.hidden * 1.0), 0);
+    }
+    fd_add_tensor(m, "rms_f", 1, d, 0.0, 1);
+    if tied == 0 {
+        fd_add_tensor(m, "lm_head", d, vocab, sc, 0);
+    }
+    return m;
+}
+
+fn fd_nparams(m: FdModel) -> i64 {
+    var n: i64 = 0;
+    for i in 0..len(m.tensors) {
+        n = n + len(m.tensors[i].data);
+    }
+    return n;
+}
+
+fn fd_embed_text(m: FdModel, tokens: Array<i64>, mods: Array<i64>) -> Array<f32> {
+    return fd_embed_text_keyed(m, tokens, mods, FD_SKILL);
+}
+
+fn fd_embed_text_keyed(m: FdModel, tokens: Array<i64>, mods: Array<i64>, skill: i64) -> Array<f32> {
+    let T: i64 = len(tokens);
+    let D: i64 = m.width;
+    var x: Array<f32> = zeros_f32(T * D);
+    let emb: Array<f32> = fd_tdata(m, "tok_emb");
+    let has_mod: i64 = fd_has_tensor(m, "mod_emb");
+    let has_sk: i64 = fd_has_tensor(m, "skill_emb");
+    var me: Array<f32> = [];
+    var sk: Array<f32> = [];
+    if has_mod == 1 {
+        me = fd_tdata(m, "mod_emb");
+    }
+    if has_sk == 1 {
+        sk = fd_tdata(m, "skill_emb");
+    }
+    var sid: i64 = skill;
+    if sid < 0 {
+        sid = 0;
+    }
+    if sid >= m.nskill {
+        sid = m.nskill - 1;
+    }
+    for t in 0..T {
+        var id: i64 = tokens[t];
+        if id < 0 {
+            id = 0;
+        }
+        if id >= m.vocab {
+            id = m.vocab - 1;
+        }
+        var md: i64 = 0;
+        if t < len(mods) {
+            md = mods[t];
+        }
+        if md < 0 {
+            md = 0;
+        }
+        if md >= m.nmod {
+            md = m.nmod - 1;
+        }
+        for d in 0..D {
+            var v: f32 = emb[id * D + d];
+            if has_mod == 1 {
+                v = v + me[md * D + d];
+            }
+            if has_sk == 1 {
+                v = v + sk[sid * D + d];
+            }
+            x[t * D + d] = v;
+        }
+    }
+    return x;
+}
+
+fn fd_embed_patches(m: FdModel, feats: Array<f32>, T: i64, dim: i64, in_name: string, modality: i64) -> Array<f32> {
+    let D: i64 = m.width;
+    let W: Array<f32> = fd_tdata(m, in_name);
+    var proj: Array<f32> = fd_linear_fwd(feats, T, dim, W, D);
+    let me: Array<f32> = fd_tdata(m, "mod_emb");
+    var md: i64 = modality;
+    if md < 0 {
+        md = 0;
+    }
+    if md >= m.nmod {
+        md = m.nmod - 1;
+    }
+    for t in 0..T {
+        for d in 0..D {
+            proj[t * D + d] = proj[t * D + d] + me[md * D + d];
+        }
+    }
+    return proj;
+}
+
+fn fd_attn_fwd(m: FdModel, x: Array<f32>, T: i64, li: i64, var q_out: Array<f32>, var k_out: Array<f32>, var v_out: Array<f32>, var p_out: Array<f32>, var o_out: Array<f32>) -> Array<f32> {
+    let D: i64 = m.width;
+    let H: i64 = m.heads;
+    let hd: i64 = D / H;
+    let p: string = "l" + str_i64(li) + ".";
+    let q: Array<f32> = fd_linear_fwd(x, T, D, fd_tdata(m, p + "wq"), D);
+    var k: Array<f32> = fd_linear_fwd(x, T, D, fd_tdata(m, p + "wk"), D);
+    let v: Array<f32> = fd_linear_fwd(x, T, D, fd_tdata(m, p + "wv"), D);
+    var qr: Array<f32> = fd_copy(q);
+    fd_rope_apply(qr, T, H, hd, 0);
+    fd_rope_apply(k, T, H, hd, 0);
+    var ctx: Array<f32> = zeros_f32(T * D);
+    let scale: f32 = 1.0 / sqrt(hd * 1.0);
+    for h in 0..H {
+        for t in 0..T {
+            var scores: Array<f32> = zeros_f32(T);
+            for s in 0..T {
+                if s > t {
+                    scores[s] = 0.0 - 1000000000.0;
+                } else {
+                    var dot: f32 = 0.0;
+                    for i in 0..hd {
+                        dot = dot + qr[t * D + h * hd + i] * k[s * D + h * hd + i];
+                    }
+                    scores[s] = dot * scale;
+                }
+            }
+            fd_softmax_row(scores, 0, T);
+            for s in 0..T {
+                p_out[(h * T + t) * T + s] = scores[s];
+            }
+            for i in 0..hd {
+                var acc: f32 = 0.0;
+                for s in 0..T {
+                    acc = acc + scores[s] * v[s * D + h * hd + i];
+                }
+                ctx[t * D + h * hd + i] = acc;
+            }
+        }
+    }
+    for i in 0..T * D {
+        q_out[i] = qr[i];
+        k_out[i] = k[i];
+        v_out[i] = v[i];
+        o_out[i] = ctx[i];
+    }
+    return fd_linear_fwd(ctx, T, D, fd_tdata(m, p + "wo"), D);
+}
+
+fn fd_swiglu_fwd(m: FdModel, x: Array<f32>, T: i64, li: i64, var gate: Array<f32>, var up: Array<f32>, var hid: Array<f32>) -> Array<f32> {
+    let D: i64 = m.width;
+    let Hd: i64 = m.hidden;
+    let p: string = "l" + str_i64(li) + ".";
+    let g: Array<f32> = fd_linear_fwd(x, T, D, fd_tdata(m, p + "wg"), Hd);
+    let u: Array<f32> = fd_linear_fwd(x, T, D, fd_tdata(m, p + "wu"), Hd);
+    var h: Array<f32> = zeros_f32(T * Hd);
+    for i in 0..T * Hd {
+        gate[i] = g[i];
+        up[i] = u[i];
+        h[i] = fd_silu(g[i]) * u[i];
+        hid[i] = h[i];
+    }
+    return fd_linear_fwd(h, T, Hd, fd_tdata(m, p + "wd"), D);
+}
+
+fn fd_forward_from(m: FdModel, x_in: Array<f32>, T: i64) -> Array<f32> {
+    let D: i64 = m.width;
+    var x: Array<f32> = fd_copy(x_in);
+    var qtmp: Array<f32> = zeros_f32(T * D);
+    var ktmp: Array<f32> = zeros_f32(T * D);
+    var vtmp: Array<f32> = zeros_f32(T * D);
+    var otmp: Array<f32> = zeros_f32(T * D);
+    var ptmp: Array<f32> = zeros_f32(m.heads * T * T);
+    var gtmp: Array<f32> = zeros_f32(T * m.hidden);
+    var utmp: Array<f32> = zeros_f32(T * m.hidden);
+    var htmp: Array<f32> = zeros_f32(T * m.hidden);
+    for li in 0..m.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let n1: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms1"), T, D, 0.00001);
+        let a: Array<f32> = fd_attn_fwd(m, n1, T, li, qtmp, ktmp, vtmp, ptmp, otmp);
+        for i in 0..T * D {
+            x[i] = x[i] + a[i];
+        }
+        let n2: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms2"), T, D, 0.00001);
+        let f: Array<f32> = fd_swiglu_fwd(m, n2, T, li, gtmp, utmp, htmp);
+        for i in 0..T * D {
+            x[i] = x[i] + f[i];
+        }
+    }
+    let xf: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, "rms_f"), T, D, 0.00001);
+    if m.tied != 0 {
+        // logits = xf @ tok_emb^T
+        var logits: Array<f32> = zeros_f32(T * m.vocab);
+        let emb: Array<f32> = fd_tdata(m, "tok_emb");
+        for t in 0..T {
+            for v in 0..m.vocab {
+                var s: f32 = 0.0;
+                for d in 0..D {
+                    s = s + xf[t * D + d] * emb[v * D + d];
+                }
+                logits[t * m.vocab + v] = s;
+            }
+        }
+        return logits;
+    }
+    return fd_linear_fwd(xf, T, D, fd_tdata(m, "lm_head"), m.vocab);
+}
+
+fn fd_forward_text(m: FdModel, tokens: Array<i64>, mods: Array<i64>) -> Array<f32> {
+    let x: Array<f32> = fd_embed_text(m, tokens, mods);
+    return fd_forward_from(m, x, len(tokens));
+}
+
+fn fd_hidden_from(m: FdModel, x_in: Array<f32>, T: i64) -> Array<f32> {
+    let D: i64 = m.width;
+    var x: Array<f32> = fd_copy(x_in);
+    var qtmp: Array<f32> = zeros_f32(T * D);
+    var ktmp: Array<f32> = zeros_f32(T * D);
+    var vtmp: Array<f32> = zeros_f32(T * D);
+    var otmp: Array<f32> = zeros_f32(T * D);
+    var ptmp: Array<f32> = zeros_f32(m.heads * T * T);
+    var gtmp: Array<f32> = zeros_f32(T * m.hidden);
+    var utmp: Array<f32> = zeros_f32(T * m.hidden);
+    var htmp: Array<f32> = zeros_f32(T * m.hidden);
+    for li in 0..m.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let n1: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms1"), T, D, 0.00001);
+        let a: Array<f32> = fd_attn_fwd(m, n1, T, li, qtmp, ktmp, vtmp, ptmp, otmp);
+        for i in 0..T * D {
+            x[i] = x[i] + a[i];
+        }
+        let n2: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms2"), T, D, 0.00001);
+        let f: Array<f32> = fd_swiglu_fwd(m, n2, T, li, gtmp, utmp, htmp);
+        for i in 0..T * D {
+            x[i] = x[i] + f[i];
+        }
+    }
+    return fd_rmsnorm_fwd(x, fd_tdata(m, "rms_f"), T, D, 0.00001);
+}
+
+fn fd_decode_patches(m: FdModel, x_in: Array<f32>, T: i64, out_name: string, dim: i64) -> Array<f32> {
+    let D: i64 = m.width;
+    var x: Array<f32> = fd_copy(x_in);
+    var qtmp: Array<f32> = zeros_f32(T * D);
+    var ktmp: Array<f32> = zeros_f32(T * D);
+    var vtmp: Array<f32> = zeros_f32(T * D);
+    var otmp: Array<f32> = zeros_f32(T * D);
+    var ptmp: Array<f32> = zeros_f32(m.heads * T * T);
+    var gtmp: Array<f32> = zeros_f32(T * m.hidden);
+    var utmp: Array<f32> = zeros_f32(T * m.hidden);
+    var htmp: Array<f32> = zeros_f32(T * m.hidden);
+    for li in 0..m.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let n1: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms1"), T, D, 0.00001);
+        let a: Array<f32> = fd_attn_fwd(m, n1, T, li, qtmp, ktmp, vtmp, ptmp, otmp);
+        for i in 0..T * D {
+            x[i] = x[i] + a[i];
+        }
+        let n2: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms2"), T, D, 0.00001);
+        let f: Array<f32> = fd_swiglu_fwd(m, n2, T, li, gtmp, utmp, htmp);
+        for i in 0..T * D {
+            x[i] = x[i] + f[i];
+        }
+    }
+    let xf: Array<f32> = fd_hidden_from(m, x_in, T);
+    return fd_linear_fwd(xf, T, D, fd_tdata(m, out_name), dim);
+}
+
+// Full backward for text CE. Writes grads into a parallel tensor list.
+fn fd_zero_like(m: FdModel) -> Array<FdTensor> {
+    var g: Array<FdTensor> = [];
+    for i in 0..len(m.tensors) {
+        push(g, FdTensor { name: m.tensors[i].name, rows: m.tensors[i].rows, cols: m.tensors[i].cols, data: zeros_f32(len(m.tensors[i].data)) });
+    }
+    return g;
+}
+
+fn fd_gidx(g: Array<FdTensor>, name: string) -> i64 {
+    for i in 0..len(g) {
+        if g[i].name == name {
+            return i;
+        }
+    }
+    fd_fail("missing grad " + name);
+    return 0;
+}
+
+fn fd_backward_text(m: FdModel, tokens: Array<i64>, mods: Array<i64>, targets: Array<i64>, mask: Array<i64>, var grads: Array<FdTensor>) -> f32 {
+    let T: i64 = len(tokens);
+    let D: i64 = m.width;
+    let V: i64 = m.vocab;
+    let H: i64 = m.heads;
+    let hd: i64 = D / H;
+    let Hd: i64 = m.hidden;
+
+    // Recompute forward with stored activations (tiny T, fine for smoke and CPU).
+    var acts_x: Array<Array<f32>> = [];
+    var acts_n1: Array<Array<f32>> = [];
+    var acts_n2: Array<Array<f32>> = [];
+    var acts_q: Array<Array<f32>> = [];
+    var acts_k: Array<Array<f32>> = [];
+    var acts_v: Array<Array<f32>> = [];
+    var acts_o: Array<Array<f32>> = [];
+    var acts_p: Array<Array<f32>> = [];
+    var acts_g: Array<Array<f32>> = [];
+    var acts_u: Array<Array<f32>> = [];
+    var acts_h: Array<Array<f32>> = [];
+    var acts_a: Array<Array<f32>> = [];
+    var acts_f: Array<Array<f32>> = [];
+
+    var x: Array<f32> = fd_embed_text(m, tokens, mods);
+    push(acts_x, fd_copy(x));
+    for li in 0..m.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let n1: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms1"), T, D, 0.00001);
+        push(acts_n1, n1);
+        var q: Array<f32> = zeros_f32(T * D);
+        var k: Array<f32> = zeros_f32(T * D);
+        var v: Array<f32> = zeros_f32(T * D);
+        var o: Array<f32> = zeros_f32(T * D);
+        var pr: Array<f32> = zeros_f32(H * T * T);
+        let a: Array<f32> = fd_attn_fwd(m, n1, T, li, q, k, v, pr, o);
+        push(acts_q, q);
+        push(acts_k, k);
+        push(acts_v, v);
+        push(acts_o, o);
+        push(acts_p, pr);
+        push(acts_a, a);
+        for i in 0..T * D {
+            x[i] = x[i] + a[i];
+        }
+        push(acts_x, fd_copy(x));
+        let n2: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, p + "rms2"), T, D, 0.00001);
+        push(acts_n2, n2);
+        var gate: Array<f32> = zeros_f32(T * Hd);
+        var up: Array<f32> = zeros_f32(T * Hd);
+        var hid: Array<f32> = zeros_f32(T * Hd);
+        let f: Array<f32> = fd_swiglu_fwd(m, n2, T, li, gate, up, hid);
+        push(acts_g, gate);
+        push(acts_u, up);
+        push(acts_h, hid);
+        push(acts_f, f);
+        for i in 0..T * D {
+            x[i] = x[i] + f[i];
+        }
+        push(acts_x, fd_copy(x));
+    }
+    let xf: Array<f32> = fd_rmsnorm_fwd(x, fd_tdata(m, "rms_f"), T, D, 0.00001);
+    var logits: Array<f32> = zeros_f32(T * V);
+    if m.tied != 0 {
+        let emb: Array<f32> = fd_tdata(m, "tok_emb");
+        for t in 0..T {
+            for v in 0..V {
+                var s: f32 = 0.0;
+                for d in 0..D {
+                    s = s + xf[t * D + d] * emb[v * D + d];
+                }
+                logits[t * V + v] = s;
+            }
+        }
+    } else {
+        logits = fd_linear_fwd(xf, T, D, fd_tdata(m, "lm_head"), V);
+    }
+    let loss: f32 = fd_ce_loss(logits, T, V, targets, mask);
+    var dlogits: Array<f32> = zeros_f32(T * V);
+    fd_ce_bwd(logits, T, V, targets, mask, dlogits);
+
+    var dxf: Array<f32> = zeros_f32(T * D);
+    if m.tied != 0 {
+        let emb: Array<f32> = fd_tdata(m, "tok_emb");
+        var demb_i: i64 = fd_gidx(grads, "tok_emb");
+        for t in 0..T {
+            for v in 0..V {
+                let g: f32 = dlogits[t * V + v];
+                for d in 0..D {
+                    dxf[t * D + d] = dxf[t * D + d] + g * emb[v * D + d];
+                    grads[demb_i].data[v * D + d] = grads[demb_i].data[v * D + d] + g * xf[t * D + d];
+                }
+            }
+        }
+    } else {
+        var dW: Array<f32> = grads[fd_gidx(grads, "lm_head")].data;
+        fd_linear_bwd(xf, T, D, fd_tdata(m, "lm_head"), V, dlogits, dxf, dW);
+        grads[fd_gidx(grads, "lm_head")].data = dW;
+    }
+
+    var dx: Array<f32> = zeros_f32(T * D);
+    var dgf: Array<f32> = grads[fd_gidx(grads, "rms_f")].data;
+    fd_rmsnorm_bwd(x, fd_tdata(m, "rms_f"), dxf, dx, dgf, T, D, 0.00001);
+    grads[fd_gidx(grads, "rms_f")].data = dgf;
+
+    var li: i64 = m.layers - 1;
+    while li >= 0 {
+        let p: string = "l" + str_i64(li) + ".";
+        // x_after_ffn = acts_x[2*li+2], residual: dx splits to ffn and skip
+        var df: Array<f32> = fd_copy(dx);
+        // SwiGLU backward
+        var dhid: Array<f32> = zeros_f32(T * Hd);
+        var dwd: Array<f32> = grads[fd_gidx(grads, p + "wd")].data;
+        fd_linear_bwd(acts_h[li], T, Hd, fd_tdata(m, p + "wd"), D, df, dhid, dwd);
+        grads[fd_gidx(grads, p + "wd")].data = dwd;
+        var dgate: Array<f32> = zeros_f32(T * Hd);
+        var dup: Array<f32> = zeros_f32(T * Hd);
+        for i in 0..T * Hd {
+            let gv: f32 = acts_g[li][i];
+            let uv: f32 = acts_u[li][i];
+            dgate[i] = dhid[i] * uv * fd_silu_grad(gv);
+            dup[i] = dhid[i] * fd_silu(gv);
+        }
+        var dn2: Array<f32> = zeros_f32(T * D);
+        var dwg: Array<f32> = grads[fd_gidx(grads, p + "wg")].data;
+        var dwu: Array<f32> = grads[fd_gidx(grads, p + "wu")].data;
+        fd_linear_bwd(acts_n2[li], T, D, fd_tdata(m, p + "wg"), Hd, dgate, dn2, dwg);
+        fd_linear_bwd(acts_n2[li], T, D, fd_tdata(m, p + "wu"), Hd, dup, dn2, dwu);
+        grads[fd_gidx(grads, p + "wg")].data = dwg;
+        grads[fd_gidx(grads, p + "wu")].data = dwu;
+        var dx_mid: Array<f32> = fd_copy(dx);
+        var dg2: Array<f32> = grads[fd_gidx(grads, p + "rms2")].data;
+        fd_rmsnorm_bwd(acts_x[li * 2 + 1], fd_tdata(m, p + "rms2"), dn2, dx_mid, dg2, T, D, 0.00001);
+        grads[fd_gidx(grads, p + "rms2")].data = dg2;
+
+        // attention residual
+        var da: Array<f32> = fd_copy(dx_mid);
+        var dctx: Array<f32> = zeros_f32(T * D);
+        var dwo: Array<f32> = grads[fd_gidx(grads, p + "wo")].data;
+        fd_linear_bwd(acts_o[li], T, D, fd_tdata(m, p + "wo"), D, da, dctx, dwo);
+        grads[fd_gidx(grads, p + "wo")].data = dwo;
+
+        var dq: Array<f32> = zeros_f32(T * D);
+        var dk: Array<f32> = zeros_f32(T * D);
+        var dv: Array<f32> = zeros_f32(T * D);
+        let scale: f32 = 1.0 / sqrt(hd * 1.0);
+        for h in 0..H {
+            for t in 0..T {
+                // d probs and d V
+                var dprob: Array<f32> = zeros_f32(T);
+                for s in 0..T {
+                    var acc: f32 = 0.0;
+                    for i in 0..hd {
+                        acc = acc + dctx[t * D + h * hd + i] * acts_v[li][s * D + h * hd + i];
+                    }
+                    dprob[s] = acc;
+                    let pr: f32 = acts_p[li][(h * T + t) * T + s];
+                    for i in 0..hd {
+                        dv[s * D + h * hd + i] = dv[s * D + h * hd + i] + pr * dctx[t * D + h * hd + i];
+                    }
+                }
+                // softmax backward
+                var dotp: f32 = 0.0;
+                for s in 0..T {
+                    dotp = dotp + dprob[s] * acts_p[li][(h * T + t) * T + s];
+                }
+                var dscores: Array<f32> = zeros_f32(T);
+                for s in 0..T {
+                    dscores[s] = acts_p[li][(h * T + t) * T + s] * (dprob[s] - dotp);
+                }
+                for s in 0..T {
+                    if s <= t {
+                        for i in 0..hd {
+                            dq[t * D + h * hd + i] = dq[t * D + h * hd + i] + dscores[s] * scale * acts_k[li][s * D + h * hd + i];
+                            dk[s * D + h * hd + i] = dk[s * D + h * hd + i] + dscores[s] * scale * acts_q[li][t * D + h * hd + i];
+                        }
+                    }
+                }
+            }
+        }
+        fd_rope_backward(dq, T, H, hd, 0);
+        fd_rope_backward(dk, T, H, hd, 0);
+        var dn1: Array<f32> = zeros_f32(T * D);
+        var dwq: Array<f32> = grads[fd_gidx(grads, p + "wq")].data;
+        var dwk: Array<f32> = grads[fd_gidx(grads, p + "wk")].data;
+        var dwv: Array<f32> = grads[fd_gidx(grads, p + "wv")].data;
+        fd_linear_bwd(acts_n1[li], T, D, fd_tdata(m, p + "wq"), D, dq, dn1, dwq);
+        fd_linear_bwd(acts_n1[li], T, D, fd_tdata(m, p + "wk"), D, dk, dn1, dwk);
+        fd_linear_bwd(acts_n1[li], T, D, fd_tdata(m, p + "wv"), D, dv, dn1, dwv);
+        grads[fd_gidx(grads, p + "wq")].data = dwq;
+        grads[fd_gidx(grads, p + "wk")].data = dwk;
+        grads[fd_gidx(grads, p + "wv")].data = dwv;
+        var dx_in: Array<f32> = fd_copy(dx_mid);
+        var dg1: Array<f32> = grads[fd_gidx(grads, p + "rms1")].data;
+        fd_rmsnorm_bwd(acts_x[li * 2], fd_tdata(m, p + "rms1"), dn1, dx_in, dg1, T, D, 0.00001);
+        grads[fd_gidx(grads, p + "rms1")].data = dg1;
+        dx = dx_in;
+        li = li - 1;
+    }
+
+    // embedding grads
+    var demb: Array<f32> = grads[fd_gidx(grads, "tok_emb")].data;
+    let has_mod: i64 = fd_has_tensor(m, "mod_emb");
+    let has_sk: i64 = fd_has_tensor(m, "skill_emb");
+    var dmod: Array<f32> = [];
+    var dsk: Array<f32> = [];
+    if has_mod == 1 {
+        dmod = grads[fd_gidx(grads, "mod_emb")].data;
+    }
+    if has_sk == 1 {
+        dsk = grads[fd_gidx(grads, "skill_emb")].data;
+    }
+    var sid: i64 = FD_SKILL;
+    if sid < 0 {
+        sid = 0;
+    }
+    if sid >= m.nskill {
+        sid = m.nskill - 1;
+    }
+    for t in 0..T {
+        var id: i64 = tokens[t];
+        if id < 0 {
+            id = 0;
+        }
+        if id >= V {
+            id = V - 1;
+        }
+        var md: i64 = 0;
+        if t < len(mods) {
+            md = mods[t];
+        }
+        if md < 0 {
+            md = 0;
+        }
+        if md >= m.nmod {
+            md = m.nmod - 1;
+        }
+        for d in 0..D {
+            demb[id * D + d] = demb[id * D + d] + dx[t * D + d];
+            if has_mod == 1 {
+                dmod[md * D + d] = dmod[md * D + d] + dx[t * D + d];
+            }
+            if has_sk == 1 {
+                dsk[sid * D + d] = dsk[sid * D + d] + dx[t * D + d];
+            }
+        }
+    }
+    grads[fd_gidx(grads, "tok_emb")].data = demb;
+    if has_mod == 1 {
+        grads[fd_gidx(grads, "mod_emb")].data = dmod;
+    }
+    if has_sk == 1 {
+        grads[fd_gidx(grads, "skill_emb")].data = dsk;
+    }
+    return loss;
+}
+
+fn fd_mse(pred: Array<f32>, tgt: Array<f32>) -> f32 {
+    var s: f32 = 0.0;
+    let n: i64 = len(pred);
+    for i in 0..n {
+        let d: f32 = pred[i] - tgt[i];
+        s = s + d * d;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    return s / (n * 1.0);
+}

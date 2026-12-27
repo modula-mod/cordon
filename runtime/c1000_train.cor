@@ -1,0 +1,1142 @@
+// c1000_train.cor — direct factorized QAT trainer for .c1000.
+// Depends on runtime/c1000.cor. Trains the compact factors, not a
+// dense replica: attention/MLP matmuls are (x @ A) @ B throughout.
+
+fn c1k_empty_adam() -> Array<C1kAdam> {
+    var a: Array<C1kAdam> = [];
+    return a;
+}
+
+fn c1k_mm_tn_add(A: Array<f64>, B: Array<f64>, var C: Array<f64>, M: i64, K: i64, N: i64) {
+    var m: i64 = 0;
+    while m < M {
+        var i: i64 = 0;
+        while i < K {
+            let a: f64 = A[m * K + i];
+            var j: i64 = 0;
+            while j < N {
+                C[i * N + j] = C[i * N + j] + a * B[m * N + j];
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+}
+
+fn c1k_mm_nt(A: Array<f64>, B: Array<f64>, var C: Array<f64>, M: i64, N: i64, K: i64, add: bool) {
+    var i: i64 = 0;
+    while i < M {
+        var k: i64 = 0;
+        while k < K {
+            var s: f64 = 0.0;
+            var j: i64 = 0;
+            while j < N {
+                s = s + A[i * N + j] * B[k * N + j];
+                j = j + 1;
+            }
+            if add {
+                C[i * K + k] = C[i * K + k] + s;
+            } else {
+                C[i * K + k] = s;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn c1k_ln_fwd_save(x: Array<f64>, var y: Array<f64>, var inv_out: Array<f64>, var xn_out: Array<f64>, T: i64, D: i64) {
+    let invD: f64 = 1.0 / (D * 1.0);
+    var t: i64 = 0;
+    while t < T {
+        var m: f64 = 0.0;
+        var j: i64 = 0;
+        while j < D {
+            m = m + x[t * D + j];
+            j = j + 1;
+        }
+        m = m * invD;
+        var va: f64 = 0.0;
+        j = 0;
+        while j < D {
+            let d: f64 = x[t * D + j] - m;
+            va = va + d * d;
+            j = j + 1;
+        }
+        let inv: f64 = 1.0 / sqrt(va * invD + 0.00001);
+        inv_out[t] = inv;
+        j = 0;
+        while j < D {
+            let xn: f64 = (x[t * D + j] - m) * inv;
+            xn_out[t * D + j] = xn;
+            y[t * D + j] = xn;
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+}
+
+fn c1k_ln_bwd_unit(dy: Array<f64>, xn: Array<f64>, inv: Array<f64>, var dx: Array<f64>, T: i64, D: i64, add_dx: bool) {
+    let invD: f64 = 1.0 / (D * 1.0);
+    var t: i64 = 0;
+    while t < T {
+        let iv: f64 = inv[t];
+        var s1: f64 = 0.0;
+        var s2: f64 = 0.0;
+        var j: i64 = 0;
+        while j < D {
+            s1 = s1 + dy[t * D + j];
+            s2 = s2 + dy[t * D + j] * xn[t * D + j];
+            j = j + 1;
+        }
+        j = 0;
+        while j < D {
+            let v: f64 = iv * (dy[t * D + j] - invD * s1 - invD * xn[t * D + j] * s2);
+            if add_dx {
+                dx[t * D + j] = dx[t * D + j] + v;
+            } else {
+                dx[t * D + j] = v;
+            }
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+}
+
+struct C1kTrainCfg {
+    arch: C1kCfg;
+    out_path: string;
+    tok_cmodel: string;
+    train_path: string;
+    eval_path: string;
+    n_levels: i64;
+    bout_levels: i64;
+    r_emb: i64;
+    r_pos: i64;
+    r_attn: i64;
+    r_mlp: i64;
+    r_adapt: i64;
+    sin_pos: bool;
+    steps: i64;
+    batch: i64;
+    lr: f64;
+    wd: f64;
+    seed: i64;
+    qat_frac: f64;
+}
+
+struct C1kFactors {
+    bout: C1kAdam;
+    embA: C1kAdam;
+    embB: C1kAdam;
+    posA: C1kAdam;
+    posB: C1kAdam;
+    qA: C1kAdam;
+    qB: C1kAdam;
+    kA: C1kAdam;
+    kB: C1kAdam;
+    vA: C1kAdam;
+    vB: C1kAdam;
+    oA: C1kAdam;
+    oB: C1kAdam;
+    w1A: C1kAdam;
+    w1B: C1kAdam;
+    w2A: C1kAdam;
+    w2B: C1kAdam;
+    adA: Array<C1kAdam>;
+    adB: Array<C1kAdam>;
+    scalars: C1kAdam;
+}
+
+struct C1kActive {
+    bout: Array<f64>;
+    emb: Array<f64>;
+    pos: Array<f64>;
+    embA: Array<f64>;
+    embB: Array<f64>;
+    posA: Array<f64>;
+    posB: Array<f64>;
+    qA: Array<f64>;
+    qB: Array<f64>;
+    kA: Array<f64>;
+    kB: Array<f64>;
+    vA: Array<f64>;
+    vB: Array<f64>;
+    oA: Array<f64>;
+    oB: Array<f64>;
+    w1A: Array<f64>;
+    w1B: Array<f64>;
+    w2A: Array<f64>;
+    w2B: Array<f64>;
+    adA: Array<Array<f64>>;
+    adB: Array<Array<f64>>;
+    wts: f64;
+    g_att: Array<f64>;
+    g_mlp: Array<f64>;
+}
+
+struct C1kGrads {
+    bout: Array<f64>;
+    emb: Array<f64>;
+    pos: Array<f64>;
+    embA: Array<f64>;
+    embB: Array<f64>;
+    posA: Array<f64>;
+    posB: Array<f64>;
+    qA: Array<f64>;
+    qB: Array<f64>;
+    kA: Array<f64>;
+    kB: Array<f64>;
+    vA: Array<f64>;
+    vB: Array<f64>;
+    oA: Array<f64>;
+    oB: Array<f64>;
+    w1A: Array<f64>;
+    w1B: Array<f64>;
+    w2A: Array<f64>;
+    w2B: Array<f64>;
+    adA: Array<Array<f64>>;
+    adB: Array<Array<f64>>;
+    scalars: Array<f64>;
+}
+
+fn c1k_grads_alloc(tc: C1kTrainCfg) -> C1kGrads {
+    let c: C1kCfg = tc.arch;
+    var adA: Array<Array<f64>> = [];
+    var adB: Array<Array<f64>> = [];
+    var l: i64 = 0;
+    while l < c.L {
+        push(adA, c1k_zeros_f(c.D * tc.r_adapt));
+        push(adB, c1k_zeros_f(tc.r_adapt * c.D));
+        l = l + 1;
+    }
+    return C1kGrads {
+        bout: c1k_zeros_f(c.V), emb: c1k_zeros_f(c.V * c.D), pos: c1k_zeros_f(c.S * c.D),
+        embA: c1k_zeros_f(c.V * tc.r_emb), embB: c1k_zeros_f(tc.r_emb * c.D),
+        posA: c1k_zeros_f(c.S * tc.r_pos), posB: c1k_zeros_f(tc.r_pos * c.D),
+        qA: c1k_zeros_f(c.D * tc.r_attn), qB: c1k_zeros_f(tc.r_attn * c.D),
+        kA: c1k_zeros_f(c.D * tc.r_attn), kB: c1k_zeros_f(tc.r_attn * c.D),
+        vA: c1k_zeros_f(c.D * tc.r_attn), vB: c1k_zeros_f(tc.r_attn * c.D),
+        oA: c1k_zeros_f(c.D * tc.r_attn), oB: c1k_zeros_f(tc.r_attn * c.D),
+        w1A: c1k_zeros_f(c.D * tc.r_mlp), w1B: c1k_zeros_f(tc.r_mlp * c.MLP),
+        w2A: c1k_zeros_f(c.MLP * tc.r_mlp), w2B: c1k_zeros_f(tc.r_mlp * c.D),
+        adA: adA, adB: adB, scalars: c1k_zeros_f(1 + 2 * c.L)
+    };
+}
+
+fn c1k_zero_f(var a: Array<f64>) {
+    c1k_fill_f(a, 0.0);
+}
+
+fn c1k_grads_zero(var g: C1kGrads) {
+    c1k_zero_f(g.bout); c1k_zero_f(g.emb); c1k_zero_f(g.pos);
+    c1k_zero_f(g.embA); c1k_zero_f(g.embB); c1k_zero_f(g.posA); c1k_zero_f(g.posB);
+    c1k_zero_f(g.qA); c1k_zero_f(g.qB); c1k_zero_f(g.kA); c1k_zero_f(g.kB);
+    c1k_zero_f(g.vA); c1k_zero_f(g.vB); c1k_zero_f(g.oA); c1k_zero_f(g.oB);
+    c1k_zero_f(g.w1A); c1k_zero_f(g.w1B); c1k_zero_f(g.w2A); c1k_zero_f(g.w2B);
+    c1k_zero_f(g.scalars);
+    var l: i64 = 0;
+    while l < len(g.adA) {
+        c1k_zero_f(g.adA[l]);
+        c1k_zero_f(g.adB[l]);
+        l = l + 1;
+    }
+}
+
+fn c1k_add_f(var d: Array<f64>, s: Array<f64>) {
+    var i: i64 = 0;
+    while i < len(d) {
+        d[i] = d[i] + s[i];
+        i = i + 1;
+    }
+}
+
+fn c1k_factors_init(tc: C1kTrainCfg, train_ids: Array<i64>) -> C1kFactors {
+    let c: C1kCfg = tc.arch;
+    c1k_seed(tc.seed);
+    var fp: C1kFactors = C1kFactors {
+        bout: c1k_adam_init(c.V),
+        embA: c1k_adam_init(c.V * tc.r_emb), embB: c1k_adam_init(tc.r_emb * c.D),
+        posA: c1k_adam_init(c.S * tc.r_pos), posB: c1k_adam_init(tc.r_pos * c.D),
+        qA: c1k_adam_init(c.D * tc.r_attn), qB: c1k_adam_init(tc.r_attn * c.D),
+        kA: c1k_adam_init(c.D * tc.r_attn), kB: c1k_adam_init(tc.r_attn * c.D),
+        vA: c1k_adam_init(c.D * tc.r_attn), vB: c1k_adam_init(tc.r_attn * c.D),
+        oA: c1k_adam_init(c.D * tc.r_attn), oB: c1k_adam_init(tc.r_attn * c.D),
+        w1A: c1k_adam_init(c.D * tc.r_mlp), w1B: c1k_adam_init(tc.r_mlp * c.MLP),
+        w2A: c1k_adam_init(c.MLP * tc.r_mlp), w2B: c1k_adam_init(tc.r_mlp * c.D),
+        adA: c1k_empty_adam(), adB: c1k_empty_adam(),
+        scalars: c1k_adam_init(1 + 2 * c.L)
+    };
+    var cnt: Array<f64> = [];
+    var i: i64 = 0;
+    while i < c.V {
+        push(cnt, 1.0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(train_ids) {
+        let id: i64 = train_ids[i];
+        if id >= 0 && id < c.V {
+            cnt[id] = cnt[id] + 1.0;
+        }
+        i = i + 1;
+    }
+    var tot: f64 = 0.0;
+    i = 0;
+    while i < c.V {
+        tot = tot + cnt[i];
+        i = i + 1;
+    }
+    var mean_lp: f64 = 0.0;
+    i = 0;
+    while i < c.V {
+        fp.bout.w[i] = ln(cnt[i] / tot);
+        mean_lp = mean_lp + fp.bout.w[i];
+        i = i + 1;
+    }
+    mean_lp = mean_lp / (c.V * 1.0);
+    i = 0;
+    while i < c.V {
+        fp.bout.w[i] = fp.bout.w[i] - mean_lp;
+        i = i + 1;
+    }
+    var sd_emb: f64 = sqrt(0.06 / sqrt(tc.r_emb * 1.0));
+    if tc.r_emb < 1 {
+        sd_emb = sqrt(0.06);
+    }
+    c1k_adam_fill(fp.embA, sd_emb);
+    c1k_adam_fill(fp.embB, sd_emb);
+    if tc.r_pos > 0 {
+        let sd_pos: f64 = sqrt(0.02 / sqrt(tc.r_pos * 1.0));
+        c1k_adam_fill(fp.posA, sd_pos);
+        c1k_adam_fill(fp.posB, sd_pos);
+    }
+    var ratt: i64 = tc.r_attn;
+    if ratt < 1 { ratt = 1; }
+    let sd_attn: f64 = sqrt(0.7 / sqrt((c.D * ratt) * 1.0));
+    c1k_adam_fill(fp.qA, sd_attn); c1k_adam_fill(fp.qB, sd_attn);
+    c1k_adam_fill(fp.kA, sd_attn); c1k_adam_fill(fp.kB, sd_attn);
+    c1k_adam_fill(fp.vA, sd_attn); c1k_adam_fill(fp.vB, sd_attn);
+    c1k_adam_fill(fp.oA, sd_attn); c1k_adam_fill(fp.oB, sd_attn);
+    var rmlp: i64 = tc.r_mlp;
+    if rmlp < 1 { rmlp = 1; }
+    let sd_w1: f64 = sqrt(0.7 / sqrt((c.D * rmlp) * 1.0));
+    let sd_w2: f64 = sqrt(0.7 / sqrt((c.MLP * rmlp) * 1.0));
+    c1k_adam_fill(fp.w1A, sd_w1); c1k_adam_fill(fp.w1B, sd_w1);
+    c1k_adam_fill(fp.w2A, sd_w2); c1k_adam_fill(fp.w2B, sd_w2);
+    if tc.r_adapt > 0 {
+        let sd_ad: f64 = sqrt(0.15 / sqrt((c.D * tc.r_adapt) * 1.0));
+        var l: i64 = 0;
+        while l < c.L {
+            var a: C1kAdam = c1k_adam_init(c.D * tc.r_adapt);
+            var b: C1kAdam = c1k_adam_init(tc.r_adapt * c.D);
+            c1k_adam_fill(a, sd_ad);
+            c1k_adam_fill(b, sd_ad);
+            push(fp.adA, a);
+            push(fp.adB, b);
+            l = l + 1;
+        }
+    }
+    fp.scalars.w[0] = 1.0;
+    let g0: f64 = 1.0 / sqrt(2.0 * (c.L * 1.0));
+    var l2: i64 = 0;
+    while l2 < c.L {
+        fp.scalars.w[1 + l2] = g0;
+        fp.scalars.w[1 + c.L + l2] = g0;
+        l2 = l2 + 1;
+    }
+    return fp;
+}
+
+fn c1k_maybe_q(src: Array<f64>, nlev: i64, quantize: bool) -> C1kQ {
+    if quantize {
+        return c1k_quantize(src, nlev);
+    }
+    var q: Array<i64> = c1k_zeros_i(len(src));
+    return C1kQ { scale: 1.0, q: q, xq: c1k_copy_f(src) };
+}
+
+fn c1k_build_active(tc: C1kTrainCfg, fp: C1kFactors, quantize: bool) -> C1kActive {
+    let c: C1kCfg = tc.arch;
+    let qb: C1kQ = c1k_maybe_q(fp.bout.w, tc.bout_levels, quantize);
+    let eA: C1kQ = c1k_maybe_q(fp.embA.w, tc.n_levels, quantize);
+    let eB: C1kQ = c1k_maybe_q(fp.embB.w, tc.n_levels, quantize);
+    var pA: C1kQ = C1kQ { scale: 0.0, q: c1k_empty_i(), xq: c1k_empty_f() };
+    var pB: C1kQ = C1kQ { scale: 0.0, q: c1k_empty_i(), xq: c1k_empty_f() };
+    if tc.r_pos > 0 {
+        pA = c1k_maybe_q(fp.posA.w, tc.n_levels, quantize);
+        pB = c1k_maybe_q(fp.posB.w, tc.n_levels, quantize);
+    }
+    let qA: C1kQ = c1k_maybe_q(fp.qA.w, tc.n_levels, quantize);
+    let qB: C1kQ = c1k_maybe_q(fp.qB.w, tc.n_levels, quantize);
+    let kA: C1kQ = c1k_maybe_q(fp.kA.w, tc.n_levels, quantize);
+    let kB: C1kQ = c1k_maybe_q(fp.kB.w, tc.n_levels, quantize);
+    let vA: C1kQ = c1k_maybe_q(fp.vA.w, tc.n_levels, quantize);
+    let vB: C1kQ = c1k_maybe_q(fp.vB.w, tc.n_levels, quantize);
+    let oA: C1kQ = c1k_maybe_q(fp.oA.w, tc.n_levels, quantize);
+    let oB: C1kQ = c1k_maybe_q(fp.oB.w, tc.n_levels, quantize);
+    let w1A: C1kQ = c1k_maybe_q(fp.w1A.w, tc.n_levels, quantize);
+    let w1B: C1kQ = c1k_maybe_q(fp.w1B.w, tc.n_levels, quantize);
+    let w2A: C1kQ = c1k_maybe_q(fp.w2A.w, tc.n_levels, quantize);
+    let w2B: C1kQ = c1k_maybe_q(fp.w2B.w, tc.n_levels, quantize);
+    var adA: Array<Array<f64>> = [];
+    var adB: Array<Array<f64>> = [];
+    var l: i64 = 0;
+    while l < c.L {
+        if tc.r_adapt > 0 {
+            let a: C1kQ = c1k_maybe_q(fp.adA[l].w, tc.n_levels, quantize);
+            let b: C1kQ = c1k_maybe_q(fp.adB[l].w, tc.n_levels, quantize);
+            push(adA, a.xq);
+            push(adB, b.xq);
+        } else {
+            push(adA, c1k_empty_f());
+            push(adB, c1k_empty_f());
+        }
+        l = l + 1;
+    }
+    var wts: f64 = fp.scalars.w[0];
+    if quantize {
+        wts = c1k_round_f16(wts);
+    }
+    var g_att: Array<f64> = [];
+    var g_mlp: Array<f64> = [];
+    l = 0;
+    while l < c.L {
+        var ga: f64 = fp.scalars.w[1 + l];
+        var gm: f64 = fp.scalars.w[1 + c.L + l];
+        if quantize {
+            ga = c1k_round_f16(ga);
+            gm = c1k_round_f16(gm);
+        }
+        push(g_att, ga);
+        push(g_mlp, gm);
+        l = l + 1;
+    }
+    var emb: Array<f64> = c1k_zeros_f(c.V * c.D);
+    c1k_mm(eA.xq, eB.xq, emb, c.V, tc.r_emb, c.D, false);
+    var pos: Array<f64> = c1k_zeros_f(c.S * c.D);
+    if tc.sin_pos {
+        c1k_fill_sin(pos, c.S, c.D, 0.05);
+    }
+    if tc.r_pos > 0 {
+        c1k_mm(pA.xq, pB.xq, pos, c.S, tc.r_pos, c.D, true);
+    }
+    return C1kActive {
+        bout: qb.xq, emb: emb, pos: pos, embA: eA.xq, embB: eB.xq, posA: pA.xq, posB: pB.xq,
+        qA: qA.xq, qB: qB.xq, kA: kA.xq, kB: kB.xq, vA: vA.xq, vB: vB.xq, oA: oA.xq, oB: oB.xq,
+        w1A: w1A.xq, w1B: w1B.xq, w2A: w2A.xq, w2B: w2B.xq, adA: adA, adB: adB,
+        wts: wts, g_att: g_att, g_mlp: g_mlp
+    };
+}
+
+fn c1k_pack_art(tc: C1kTrainCfg, fp: C1kFactors, tok: C1kTok) -> C1kArt {
+    let c: C1kCfg = tc.arch;
+    let qb: C1kQ = c1k_quantize(fp.bout.w, tc.bout_levels);
+    let eA: C1kQ = c1k_quantize(fp.embA.w, tc.n_levels);
+    let eB: C1kQ = c1k_quantize(fp.embB.w, tc.n_levels);
+    var q_posA: Array<i64> = [];
+    var q_posB: Array<i64> = [];
+    var s_posA: f64 = 0.0;
+    var s_posB: f64 = 0.0;
+    if tc.r_pos > 0 {
+        let pA: C1kQ = c1k_quantize(fp.posA.w, tc.n_levels);
+        let pB: C1kQ = c1k_quantize(fp.posB.w, tc.n_levels);
+        q_posA = pA.q; q_posB = pB.q; s_posA = pA.scale; s_posB = pB.scale;
+    }
+    let qA: C1kQ = c1k_quantize(fp.qA.w, tc.n_levels);
+    let qB: C1kQ = c1k_quantize(fp.qB.w, tc.n_levels);
+    let kA: C1kQ = c1k_quantize(fp.kA.w, tc.n_levels);
+    let kB: C1kQ = c1k_quantize(fp.kB.w, tc.n_levels);
+    let vA: C1kQ = c1k_quantize(fp.vA.w, tc.n_levels);
+    let vB: C1kQ = c1k_quantize(fp.vB.w, tc.n_levels);
+    let oA: C1kQ = c1k_quantize(fp.oA.w, tc.n_levels);
+    let oB: C1kQ = c1k_quantize(fp.oB.w, tc.n_levels);
+    let w1A: C1kQ = c1k_quantize(fp.w1A.w, tc.n_levels);
+    let w1B: C1kQ = c1k_quantize(fp.w1B.w, tc.n_levels);
+    let w2A: C1kQ = c1k_quantize(fp.w2A.w, tc.n_levels);
+    let w2B: C1kQ = c1k_quantize(fp.w2B.w, tc.n_levels);
+    var s_adA: Array<f64> = [];
+    var s_adB: Array<f64> = [];
+    var q_adA: Array<Array<i64>> = [];
+    var q_adB: Array<Array<i64>> = [];
+    var l: i64 = 0;
+    while l < c.L {
+        if tc.r_adapt > 0 {
+            let a: C1kQ = c1k_quantize(fp.adA[l].w, tc.n_levels);
+            let b: C1kQ = c1k_quantize(fp.adB[l].w, tc.n_levels);
+            push(s_adA, a.scale); push(s_adB, b.scale);
+            push(q_adA, a.q); push(q_adB, b.q);
+        }
+        l = l + 1;
+    }
+    var flags: i64 = 4;
+    if len(tok.ma) > 0 { flags = flags + 1; }
+    if tc.sin_pos { flags = flags + 2; }
+    if tc.r_adapt > 0 { flags = flags + 8; }
+    var g_att: Array<f64> = [];
+    var g_mlp: Array<f64> = [];
+    l = 0;
+    while l < c.L {
+        push(g_att, c1k_round_f16(fp.scalars.w[1 + l]));
+        push(g_mlp, c1k_round_f16(fp.scalars.w[1 + c.L + l]));
+        l = l + 1;
+    }
+    return C1kArt {
+        cfg: c, tok: tok, flags: flags, n_levels: tc.n_levels, bout_levels: tc.bout_levels,
+        r_emb: tc.r_emb, r_pos: tc.r_pos, r_attn: tc.r_attn, r_mlp: tc.r_mlp, r_adapt: tc.r_adapt,
+        wts: c1k_round_f16(fp.scalars.w[0]), g_att: g_att, g_mlp: g_mlp, s_bout: qb.scale,
+        s_embA: eA.scale, s_embB: eB.scale, s_posA: s_posA, s_posB: s_posB,
+        s_qA: qA.scale, s_qB: qB.scale, s_kA: kA.scale, s_kB: kB.scale,
+        s_vA: vA.scale, s_vB: vB.scale, s_oA: oA.scale, s_oB: oB.scale,
+        s_w1A: w1A.scale, s_w1B: w1B.scale, s_w2A: w2A.scale, s_w2B: w2B.scale,
+        s_adA: s_adA, s_adB: s_adB, q_bout: qb.q,
+        q_embA: eA.q, q_embB: eB.q, q_posA: q_posA, q_posB: q_posB,
+        q_qA: qA.q, q_qB: qB.q, q_kA: kA.q, q_kB: kB.q, q_vA: vA.q, q_vB: vB.q,
+        q_oA: oA.q, q_oB: oB.q, q_w1A: w1A.q, q_w1B: w1B.q, q_w2A: w2A.q, q_w2B: w2B.q,
+        q_adA: q_adA, q_adB: q_adB
+    };
+}
+
+fn c1k_seq_fwd_bwd(tc: C1kTrainCfg, aw: C1kActive, win: Array<i64>, var fg: C1kGrads, do_bwd: bool) -> f64 {
+    let c: C1kCfg = tc.arch;
+    let T: i64 = c.S;
+    let D: i64 = c.D;
+    let L: i64 = c.L;
+    let H: i64 = c.H;
+    let HD: i64 = c.D / c.H;
+    let MLP: i64 = c.MLP;
+    let V: i64 = c.V;
+    let att_sc: f64 = 1.0 / sqrt(HD * 1.0);
+
+    var x0: Array<f64> = c1k_zeros_f(T * D);
+    var t: i64 = 0;
+    while t < T {
+        let id: i64 = win[t];
+        var j: i64 = 0;
+        while j < D {
+            x0[t * D + j] = aw.emb[id * D + j] + aw.pos[t * D + j];
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+
+    var h1: Array<Array<f64>> = [];
+    var ln1_inv: Array<Array<f64>> = [];
+    var ln1_xn: Array<Array<f64>> = [];
+    var zq: Array<Array<f64>> = [];
+    var zk: Array<Array<f64>> = [];
+    var zv: Array<Array<f64>> = [];
+    var zo: Array<Array<f64>> = [];
+    var zad: Array<Array<f64>> = [];
+    var q: Array<Array<f64>> = [];
+    var k: Array<Array<f64>> = [];
+    var v: Array<Array<f64>> = [];
+    var probs: Array<Array<f64>> = [];
+    var att: Array<Array<f64>> = [];
+    var o_raw: Array<Array<f64>> = [];
+    var x1: Array<Array<f64>> = [];
+    var h2: Array<Array<f64>> = [];
+    var ln2_inv: Array<Array<f64>> = [];
+    var ln2_xn: Array<Array<f64>> = [];
+    var z1: Array<Array<f64>> = [];
+    var pre: Array<Array<f64>> = [];
+    var act: Array<Array<f64>> = [];
+    var z2: Array<Array<f64>> = [];
+    var mlp_raw: Array<Array<f64>> = [];
+    var x2: Array<Array<f64>> = [];
+
+    var cur: Array<f64> = x0;
+    var l: i64 = 0;
+    while l < L {
+        var h1l: Array<f64> = c1k_zeros_f(T * D);
+        var inv1: Array<f64> = c1k_zeros_f(T);
+        var xn1: Array<f64> = c1k_zeros_f(T * D);
+        c1k_ln_fwd_save(cur, h1l, inv1, xn1, T, D);
+        var zql: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        var zkl: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        var zvl: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        var ql: Array<f64> = c1k_zeros_f(T * D);
+        var kl: Array<f64> = c1k_zeros_f(T * D);
+        var vl: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm(h1l, aw.qA, zql, T, D, tc.r_attn, false);
+        c1k_mm(zql, aw.qB, ql, T, tc.r_attn, D, false);
+        c1k_mm(h1l, aw.kA, zkl, T, D, tc.r_attn, false);
+        c1k_mm(zkl, aw.kB, kl, T, tc.r_attn, D, false);
+        c1k_mm(h1l, aw.vA, zvl, T, D, tc.r_attn, false);
+        c1k_mm(zvl, aw.vB, vl, T, tc.r_attn, D, false);
+        var pr: Array<f64> = c1k_zeros_f(H * T * T);
+        var attl: Array<f64> = c1k_zeros_f(T * D);
+        var hd: i64 = 0;
+        while hd < H {
+            let off: i64 = hd * HD;
+            t = 0;
+            while t < T {
+                var mx: f64 = 0.0 - 1.0e30;
+                var s: i64 = 0;
+                while s <= t {
+                    var dot: f64 = 0.0;
+                    var j: i64 = 0;
+                    while j < HD {
+                        dot = dot + ql[t * D + off + j] * kl[s * D + off + j];
+                        j = j + 1;
+                    }
+                    let sc: f64 = dot * att_sc;
+                    pr[hd * T * T + t * T + s] = sc;
+                    if sc > mx { mx = sc; }
+                    s = s + 1;
+                }
+                var sm: f64 = 0.0;
+                s = 0;
+                while s <= t {
+                    let e: f64 = c1k_exp(pr[hd * T * T + t * T + s] - mx);
+                    pr[hd * T * T + t * T + s] = e;
+                    sm = sm + e;
+                    s = s + 1;
+                }
+                let invs: f64 = 1.0 / sm;
+                s = 0;
+                while s <= t {
+                    let p: f64 = pr[hd * T * T + t * T + s] * invs;
+                    pr[hd * T * T + t * T + s] = p;
+                    var j: i64 = 0;
+                    while j < HD {
+                        attl[t * D + off + j] = attl[t * D + off + j] + p * vl[s * D + off + j];
+                        j = j + 1;
+                    }
+                    s = s + 1;
+                }
+                t = t + 1;
+            }
+            hd = hd + 1;
+        }
+        var zol: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        var oraw: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm(attl, aw.oA, zol, T, D, tc.r_attn, false);
+        c1k_mm(zol, aw.oB, oraw, T, tc.r_attn, D, false);
+        var x1l: Array<f64> = c1k_zeros_f(T * D);
+        t = 0;
+        while t < T * D {
+            x1l[t] = cur[t] + aw.g_att[l] * oraw[t];
+            t = t + 1;
+        }
+        var zadl: Array<f64> = [];
+        if tc.r_adapt > 0 {
+            zadl = c1k_zeros_f(T * tc.r_adapt);
+            c1k_mm(attl, aw.adA[l], zadl, T, D, tc.r_adapt, false);
+            c1k_mm(zadl, aw.adB[l], x1l, T, tc.r_adapt, D, true);
+        }
+        var h2l: Array<f64> = c1k_zeros_f(T * D);
+        var inv2: Array<f64> = c1k_zeros_f(T);
+        var xn2: Array<f64> = c1k_zeros_f(T * D);
+        c1k_ln_fwd_save(x1l, h2l, inv2, xn2, T, D);
+        var z1l: Array<f64> = c1k_zeros_f(T * tc.r_mlp);
+        var prel: Array<f64> = c1k_zeros_f(T * MLP);
+        var actl: Array<f64> = c1k_zeros_f(T * MLP);
+        c1k_mm(h2l, aw.w1A, z1l, T, D, tc.r_mlp, false);
+        c1k_mm(z1l, aw.w1B, prel, T, tc.r_mlp, MLP, false);
+        t = 0;
+        while t < T * MLP {
+            if prel[t] > 0.0 { actl[t] = prel[t]; } else { actl[t] = 0.0; }
+            t = t + 1;
+        }
+        var z2l: Array<f64> = c1k_zeros_f(T * tc.r_mlp);
+        var mlpr: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm(actl, aw.w2A, z2l, T, MLP, tc.r_mlp, false);
+        c1k_mm(z2l, aw.w2B, mlpr, T, tc.r_mlp, D, false);
+        var x2l: Array<f64> = c1k_zeros_f(T * D);
+        t = 0;
+        while t < T * D {
+            x2l[t] = x1l[t] + aw.g_mlp[l] * mlpr[t];
+            t = t + 1;
+        }
+        push(h1, h1l); push(ln1_inv, inv1); push(ln1_xn, xn1);
+        push(zq, zql); push(zk, zkl); push(zv, zvl); push(zo, zol); push(zad, zadl);
+        push(q, ql); push(k, kl); push(v, vl); push(probs, pr); push(att, attl);
+        push(o_raw, oraw); push(x1, x1l);
+        push(h2, h2l); push(ln2_inv, inv2); push(ln2_xn, xn2);
+        push(z1, z1l); push(pre, prel); push(act, actl); push(z2, z2l);
+        push(mlp_raw, mlpr); push(x2, x2l);
+        cur = x2l;
+        l = l + 1;
+    }
+
+    var xf: Array<f64> = c1k_zeros_f(T * D);
+    var lnf_inv: Array<f64> = c1k_zeros_f(T);
+    var lnf_xn: Array<f64> = c1k_zeros_f(T * D);
+    c1k_ln_fwd_save(cur, xf, lnf_inv, lnf_xn, T, D);
+    var logits: Array<f64> = c1k_zeros_f(T * V);
+    c1k_mm_nt(xf, aw.emb, logits, T, D, V, false);
+    var loss_sum: f64 = 0.0;
+    var dlogits: Array<f64> = c1k_zeros_f(T * V);
+    let invT: f64 = 1.0 / (T * 1.0);
+    var d_wts_acc: f64 = 0.0;
+    t = 0;
+    while t < T {
+        var mx: f64 = 0.0 - 1.0e30;
+        var j: i64 = 0;
+        while j < V {
+            let val: f64 = aw.wts * logits[t * V + j] + aw.bout[j];
+            if val > mx { mx = val; }
+            j = j + 1;
+        }
+        var sm: f64 = 0.0;
+        j = 0;
+        while j < V {
+            sm = sm + c1k_exp(aw.wts * logits[t * V + j] + aw.bout[j] - mx);
+            j = j + 1;
+        }
+        let tgt: i64 = win[t + 1];
+        var pr_tgt: f64 = 0.0;
+        if tgt >= 0 && tgt < V {
+            pr_tgt = c1k_exp(aw.wts * logits[t * V + tgt] + aw.bout[tgt] - mx) / sm;
+        }
+        loss_sum = loss_sum + (0.0 - ln(pr_tgt + 0.000000001));
+        if do_bwd {
+            j = 0;
+            while j < V {
+                let val: f64 = aw.wts * logits[t * V + j] + aw.bout[j];
+                let p: f64 = c1k_exp(val - mx) / sm;
+                var g: f64 = p * invT;
+                if j == tgt { g = (p - 1.0) * invT; }
+                dlogits[t * V + j] = g;
+                fg.bout[j] = fg.bout[j] + g;
+                d_wts_acc = d_wts_acc + g * logits[t * V + j];
+                j = j + 1;
+            }
+        }
+        t = t + 1;
+    }
+    if !do_bwd {
+        return loss_sum / (T * 1.0);
+    }
+    fg.scalars[0] = fg.scalars[0] + d_wts_acc;
+    var dxf: Array<f64> = c1k_zeros_f(T * D);
+    t = 0;
+    while t < T * V {
+        dlogits[t] = dlogits[t] * aw.wts;
+        t = t + 1;
+    }
+    c1k_mm(dlogits, aw.emb, dxf, T, V, D, false);
+    c1k_mm_tn_add(dlogits, xf, fg.emb, T, V, D);
+
+    var dx: Array<f64> = c1k_zeros_f(T * D);
+    c1k_ln_bwd_unit(dxf, lnf_xn, lnf_inv, dx, T, D, false);
+
+    l = L - 1;
+    while l >= 0 {
+        var dgm: f64 = 0.0;
+        var d_mlp_raw: Array<f64> = c1k_zeros_f(T * D);
+        t = 0;
+        while t < T * D {
+            dgm = dgm + dx[t] * mlp_raw[l][t];
+            d_mlp_raw[t] = aw.g_mlp[l] * dx[t];
+            t = t + 1;
+        }
+        fg.scalars[1 + L + l] = fg.scalars[1 + L + l] + dgm;
+        c1k_mm_tn_add(z2[l], d_mlp_raw, fg.w2B, T, tc.r_mlp, D);
+        var dz_mlp: Array<f64> = c1k_zeros_f(T * tc.r_mlp);
+        c1k_mm_nt(d_mlp_raw, aw.w2B, dz_mlp, T, D, tc.r_mlp, false);
+        c1k_mm_tn_add(act[l], dz_mlp, fg.w2A, T, MLP, tc.r_mlp);
+        var d_act: Array<f64> = c1k_zeros_f(T * MLP);
+        c1k_mm_nt(dz_mlp, aw.w2A, d_act, T, tc.r_mlp, MLP, false);
+        var d_pre: Array<f64> = c1k_zeros_f(T * MLP);
+        t = 0;
+        while t < T * MLP {
+            if pre[l][t] > 0.0 { d_pre[t] = d_act[t]; } else { d_pre[t] = 0.0; }
+            t = t + 1;
+        }
+        c1k_mm_tn_add(z1[l], d_pre, fg.w1B, T, tc.r_mlp, MLP);
+        c1k_mm_nt(d_pre, aw.w1B, dz_mlp, T, MLP, tc.r_mlp, false);
+        c1k_mm_tn_add(h2[l], dz_mlp, fg.w1A, T, D, tc.r_mlp);
+        var dh: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm_nt(dz_mlp, aw.w1A, dh, T, tc.r_mlp, D, false);
+        var dx1: Array<f64> = c1k_copy_f(dx);
+        c1k_ln_bwd_unit(dh, ln2_xn[l], ln2_inv[l], dx1, T, D, true);
+
+        var dga: f64 = 0.0;
+        var d_o_raw: Array<f64> = c1k_zeros_f(T * D);
+        t = 0;
+        while t < T * D {
+            dga = dga + dx1[t] * o_raw[l][t];
+            d_o_raw[t] = aw.g_att[l] * dx1[t];
+            t = t + 1;
+        }
+        fg.scalars[1 + l] = fg.scalars[1 + l] + dga;
+        c1k_mm_tn_add(zo[l], d_o_raw, fg.oB, T, tc.r_attn, D);
+        var dz_att: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        c1k_mm_nt(d_o_raw, aw.oB, dz_att, T, D, tc.r_attn, false);
+        c1k_mm_tn_add(att[l], dz_att, fg.oA, T, D, tc.r_attn);
+        var d_att: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm_nt(dz_att, aw.oA, d_att, T, tc.r_attn, D, false);
+        if tc.r_adapt > 0 {
+            c1k_mm_tn_add(zad[l], dx1, fg.adB[l], T, tc.r_adapt, D);
+            var dz_ad: Array<f64> = c1k_zeros_f(T * tc.r_adapt);
+            c1k_mm_nt(dx1, aw.adB[l], dz_ad, T, D, tc.r_adapt, false);
+            c1k_mm_tn_add(att[l], dz_ad, fg.adA[l], T, D, tc.r_adapt);
+            c1k_mm_nt(dz_ad, aw.adA[l], d_att, T, tc.r_adapt, D, true);
+        }
+        var dq: Array<f64> = c1k_zeros_f(T * D);
+        var dk: Array<f64> = c1k_zeros_f(T * D);
+        var dv: Array<f64> = c1k_zeros_f(T * D);
+        var hd: i64 = 0;
+        while hd < H {
+            let off: i64 = hd * HD;
+            t = 0;
+            while t < T {
+                var dp: Array<f64> = c1k_zeros_f(t + 1);
+                var dot_p: f64 = 0.0;
+                var s: i64 = 0;
+                while s <= t {
+                    let prb: f64 = probs[l][hd * T * T + t * T + s];
+                    var d: f64 = 0.0;
+                    var j: i64 = 0;
+                    while j < HD {
+                        d = d + d_att[t * D + off + j] * v[l][s * D + off + j];
+                        dv[s * D + off + j] = dv[s * D + off + j] + prb * d_att[t * D + off + j];
+                        j = j + 1;
+                    }
+                    dp[s] = d;
+                    dot_p = dot_p + prb * d;
+                    s = s + 1;
+                }
+                s = 0;
+                while s <= t {
+                    let dsc: f64 = probs[l][hd * T * T + t * T + s] * (dp[s] - dot_p) * att_sc;
+                    var j: i64 = 0;
+                    while j < HD {
+                        dq[t * D + off + j] = dq[t * D + off + j] + dsc * k[l][s * D + off + j];
+                        dk[s * D + off + j] = dk[s * D + off + j] + dsc * q[l][t * D + off + j];
+                        j = j + 1;
+                    }
+                    s = s + 1;
+                }
+                t = t + 1;
+            }
+            hd = hd + 1;
+        }
+        dh = c1k_zeros_f(T * D);
+        // bwd q
+        c1k_mm_tn_add(zq[l], dq, fg.qB, T, tc.r_attn, D);
+        var dzq: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        c1k_mm_nt(dq, aw.qB, dzq, T, D, tc.r_attn, false);
+        c1k_mm_tn_add(h1[l], dzq, fg.qA, T, D, tc.r_attn);
+        c1k_mm_nt(dzq, aw.qA, dh, T, tc.r_attn, D, true);
+        c1k_mm_tn_add(zk[l], dk, fg.kB, T, tc.r_attn, D);
+        var dzk: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        c1k_mm_nt(dk, aw.kB, dzk, T, D, tc.r_attn, false);
+        c1k_mm_tn_add(h1[l], dzk, fg.kA, T, D, tc.r_attn);
+        c1k_mm_nt(dzk, aw.kA, dh, T, tc.r_attn, D, true);
+        c1k_mm_tn_add(zv[l], dv, fg.vB, T, tc.r_attn, D);
+        var dzv: Array<f64> = c1k_zeros_f(T * tc.r_attn);
+        c1k_mm_nt(dv, aw.vB, dzv, T, D, tc.r_attn, false);
+        c1k_mm_tn_add(h1[l], dzv, fg.vA, T, D, tc.r_attn);
+        c1k_mm_nt(dzv, aw.vA, dh, T, tc.r_attn, D, true);
+
+        dx = c1k_copy_f(dx1);
+        c1k_ln_bwd_unit(dh, ln1_xn[l], ln1_inv[l], dx, T, D, true);
+        l = l - 1;
+    }
+
+    t = 0;
+    while t < T {
+        let id: i64 = win[t];
+        var j: i64 = 0;
+        while j < D {
+            fg.emb[id * D + j] = fg.emb[id * D + j] + dx[t * D + j];
+            fg.pos[t * D + j] = fg.pos[t * D + j] + dx[t * D + j];
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+    return loss_sum / (T * 1.0);
+}
+
+fn c1k_eval_active(tc: C1kTrainCfg, aw: C1kActive, ids: Array<i64>, nw: i64) -> f64 {
+    var span: i64 = len(ids) - tc.arch.S - 1;
+    if span < 1 { span = 1; }
+    var tot: f64 = 0.0;
+    var gtmp: C1kGrads = c1k_grads_alloc(tc);
+    var w: i64 = 0;
+    while w < nw {
+        var st: i64 = (w * 113) % span;
+        st = st - (st % 9);
+        let win: Array<i64> = c1k_window_at(ids, st, tc.arch.S);
+        tot = tot + c1k_seq_fwd_bwd(tc, aw, win, gtmp, false);
+        w = w + 1;
+    }
+    return tot / (nw * 1.0);
+}
+
+fn c1k_acc2(g: Array<f64>, invB: f64) -> f64 {
+    var s: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(g) {
+        let v: f64 = g[i] * invB;
+        s = s + v * v;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn c1k_train(var tc: C1kTrainCfg) {
+    c1k_check_cfg(tc.arch);
+    if tc.out_path == "" {
+        c1k_fail("train: --out is required");
+    }
+    if !file_exists(tc.train_path) {
+        c1k_fail("train corpus not found: " + tc.train_path);
+    }
+    let corpus: string = read_file(tc.train_path);
+    c1k_iso_refuse(tc.train_path, corpus);
+    var tok: C1kTok = c1k_tok_empty();
+    if tc.tok_cmodel != "" {
+        tok = c1k_tok_from_cmodel(tc.tok_cmodel);
+        if tc.arch.V != 256 + len(tok.ma) {
+            // keep declared V if it matches; otherwise adopt tokenizer vocab
+            if 256 + len(tok.ma) > 0 {
+                tc.arch.V = 256 + len(tok.ma);
+            }
+        }
+    } else {
+        tc.arch.V = 256;
+    }
+    let train_ids: Array<i64> = c1k_tok_encode(tok, corpus);
+    var eval_ids: Array<i64> = train_ids;
+    if tc.eval_path != "" && file_exists(tc.eval_path) {
+        eval_ids = c1k_tok_encode(tok, read_file(tc.eval_path));
+    }
+    print("C1000 TRAIN V=" + str_i64(tc.arch.V) + " L=" + str_i64(tc.arch.L) + " D=" + str_i64(tc.arch.D) + " H=" + str_i64(tc.arch.H) + " MLP=" + str_i64(tc.arch.MLP) + " S=" + str_i64(tc.arch.S));
+    print("logical_params " + str_i64(c1k_logical_params(tc.arch)));
+    var fp: C1kFactors = c1k_factors_init(tc, train_ids);
+    var gsum: C1kGrads = c1k_grads_alloc(tc);
+    var gb: C1kGrads = c1k_grads_alloc(tc);
+    c1k_seed(tc.seed + 999);
+    var train_span: i64 = len(train_ids) - tc.arch.S - 1;
+    if train_span < 1 {
+        c1k_fail("training corpus shorter than one window");
+    }
+    var qat_start: i64 = ftrunc((tc.steps * 1.0) * tc.qat_frac);
+    if qat_start < 1 { qat_start = 1; }
+    var best_eval: f64 = 1.0e9;
+    var best_art: C1kArt = c1k_pack_art(tc, fp, tok);
+    var have_best: bool = false;
+    var step: i64 = 1;
+    while step <= tc.steps {
+        let qat: bool = step >= qat_start;
+        var aw: C1kActive = c1k_build_active(tc, fp, qat);
+        c1k_grads_zero(gsum);
+        var bload: f64 = 0.0;
+        var b: i64 = 0;
+        while b < tc.batch {
+            let start: i64 = c1k_rand() % train_span;
+            let win: Array<i64> = c1k_window_at(train_ids, start, tc.arch.S);
+            c1k_grads_zero(gb);
+            bload = bload + c1k_seq_fwd_bwd(tc, aw, win, gb, true);
+            c1k_add_f(gsum.bout, gb.bout);
+            c1k_add_f(gsum.emb, gb.emb);
+            c1k_add_f(gsum.pos, gb.pos);
+            c1k_add_f(gsum.qA, gb.qA); c1k_add_f(gsum.qB, gb.qB);
+            c1k_add_f(gsum.kA, gb.kA); c1k_add_f(gsum.kB, gb.kB);
+            c1k_add_f(gsum.vA, gb.vA); c1k_add_f(gsum.vB, gb.vB);
+            c1k_add_f(gsum.oA, gb.oA); c1k_add_f(gsum.oB, gb.oB);
+            c1k_add_f(gsum.w1A, gb.w1A); c1k_add_f(gsum.w1B, gb.w1B);
+            c1k_add_f(gsum.w2A, gb.w2A); c1k_add_f(gsum.w2B, gb.w2B);
+            c1k_add_f(gsum.scalars, gb.scalars);
+            var li: i64 = 0;
+            while li < tc.arch.L {
+                if tc.r_adapt > 0 {
+                    c1k_add_f(gsum.adA[li], gb.adA[li]);
+                    c1k_add_f(gsum.adB[li], gb.adB[li]);
+                }
+                li = li + 1;
+            }
+            b = b + 1;
+        }
+        c1k_mm_nt(gsum.emb, aw.embB, gsum.embA, tc.arch.V, tc.arch.D, tc.r_emb, false);
+        c1k_fill_f(gsum.embB, 0.0);
+        c1k_mm_tn_add(aw.embA, gsum.emb, gsum.embB, tc.arch.V, tc.r_emb, tc.arch.D);
+        if tc.r_pos > 0 {
+            c1k_mm_nt(gsum.pos, aw.posB, gsum.posA, tc.arch.S, tc.arch.D, tc.r_pos, false);
+            c1k_fill_f(gsum.posB, 0.0);
+            c1k_mm_tn_add(aw.posA, gsum.pos, gsum.posB, tc.arch.S, tc.r_pos, tc.arch.D);
+        }
+        let invB: f64 = 1.0 / (tc.batch * 1.0);
+        var g2: f64 = 0.0;
+        g2 = g2 + c1k_acc2(gsum.bout, invB) + c1k_acc2(gsum.embA, invB) + c1k_acc2(gsum.embB, invB);
+        if tc.r_pos > 0 {
+            g2 = g2 + c1k_acc2(gsum.posA, invB) + c1k_acc2(gsum.posB, invB);
+        }
+        g2 = g2 + c1k_acc2(gsum.qA, invB) + c1k_acc2(gsum.qB, invB);
+        g2 = g2 + c1k_acc2(gsum.kA, invB) + c1k_acc2(gsum.kB, invB);
+        g2 = g2 + c1k_acc2(gsum.vA, invB) + c1k_acc2(gsum.vB, invB);
+        g2 = g2 + c1k_acc2(gsum.oA, invB) + c1k_acc2(gsum.oB, invB);
+        g2 = g2 + c1k_acc2(gsum.w1A, invB) + c1k_acc2(gsum.w1B, invB);
+        g2 = g2 + c1k_acc2(gsum.w2A, invB) + c1k_acc2(gsum.w2B, invB);
+        var li2: i64 = 0;
+        while li2 < tc.arch.L {
+            if tc.r_adapt > 0 {
+                g2 = g2 + c1k_acc2(gsum.adA[li2], invB) + c1k_acc2(gsum.adB[li2], invB);
+            }
+            li2 = li2 + 1;
+        }
+        g2 = g2 + c1k_acc2(gsum.scalars, invB);
+        let gnorm: f64 = sqrt(g2);
+        var gscale: f64 = invB;
+        if gnorm > 1.0 {
+            gscale = invB * (1.0 / gnorm);
+        }
+        var warm: i64 = 150;
+        if tc.steps / 10 < warm { warm = tc.steps / 10; }
+        if warm < 1 { warm = 1; }
+        var lr_cur: f64 = tc.lr;
+        if step <= warm {
+            lr_cur = tc.lr * ((step * 1.0) / (warm * 1.0));
+        } else {
+            var denom: f64 = (tc.steps - warm) * 1.0;
+            if denom < 1.0 { denom = 1.0; }
+            let prog: f64 = ((step - warm) * 1.0) / denom;
+            lr_cur = tc.lr * (0.06 + 0.94 * 0.5 * (1.0 + cos(3.14159265 * prog)));
+        }
+        if qat && step < qat_start + 150 {
+            lr_cur = lr_cur * 0.6;
+        }
+        c1k_adam_step(fp.bout, gsum.bout, lr_cur, 0.0, step, gscale);
+        c1k_adam_step(fp.embA, gsum.embA, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.embB, gsum.embB, lr_cur, tc.wd, step, gscale);
+        if tc.r_pos > 0 {
+            c1k_adam_step(fp.posA, gsum.posA, lr_cur, tc.wd, step, gscale);
+            c1k_adam_step(fp.posB, gsum.posB, lr_cur, tc.wd, step, gscale);
+        }
+        c1k_adam_step(fp.qA, gsum.qA, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.qB, gsum.qB, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.kA, gsum.kA, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.kB, gsum.kB, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.vA, gsum.vA, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.vB, gsum.vB, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.oA, gsum.oA, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.oB, gsum.oB, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.w1A, gsum.w1A, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.w1B, gsum.w1B, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.w2A, gsum.w2A, lr_cur, tc.wd, step, gscale);
+        c1k_adam_step(fp.w2B, gsum.w2B, lr_cur, tc.wd, step, gscale);
+        li2 = 0;
+        while li2 < tc.arch.L {
+            if tc.r_adapt > 0 {
+                c1k_adam_step(fp.adA[li2], gsum.adA[li2], lr_cur, tc.wd, step, gscale);
+                c1k_adam_step(fp.adB[li2], gsum.adB[li2], lr_cur, tc.wd, step, gscale);
+            }
+            li2 = li2 + 1;
+        }
+        c1k_adam_step(fp.scalars, gsum.scalars, lr_cur * 0.5, 0.0, step, gscale);
+
+        var eval_every: i64 = 250;
+        if tc.steps / 10 > eval_every { eval_every = tc.steps / 10; }
+        if tc.steps < eval_every { eval_every = tc.steps; }
+        if step % eval_every == 0 || step == tc.steps {
+            aw = c1k_build_active(tc, fp, true);
+            var nw: i64 = 8;
+            if len(eval_ids) < tc.arch.S + 2 { nw = 1; }
+            let ev: f64 = c1k_eval_active(tc, aw, eval_ids, nw);
+            var tag: string = "CNT";
+            if qat { tag = "QAT"; }
+            print("[step " + str_i64(step) + "/" + str_i64(tc.steps) + "] " + tag + " train=" + str_f64(bload / (tc.batch * 1.0)) + " eval_q=" + str_f64(ev));
+            if ev < best_eval && (qat || step == tc.steps) {
+                best_eval = ev;
+                best_art = c1k_pack_art(tc, fp, tok);
+                have_best = true;
+            }
+        }
+        step = step + 1;
+    }
+    if !have_best {
+        best_art = c1k_pack_art(tc, fp, tok);
+    }
+    let nbytes: i64 = c1k_save(best_art, tc.out_path);
+    let lp: i64 = c1k_logical_params(tc.arch);
+    c1k_write_prov(tc.out_path, tc.train_path, tc.steps, nbytes, lp);
+    print("SAVED " + tc.out_path + " logical_params=" + str_i64(lp) + " total_bytes=" + str_i64(nbytes) + " total_ppb=" + str_f64((lp * 1.0) / (nbytes * 1.0)) + " best_eval=" + str_f64(best_eval));
+}
+
+fn c1k_generate(a: C1kArt, prompt: string, max_new: i64, temp: f64, top_k: i64, seed: i64) -> string {
+    var ids: Array<i64> = c1k_tok_encode(a.tok, prompt);
+    var out_ids: Array<i64> = [];
+    c1k_seed(seed);
+    var step: i64 = 0;
+    while step < max_new {
+        var win: Array<i64> = c1k_zeros_i(a.cfg.S + 1);
+        var start: i64 = len(ids) - a.cfg.S;
+        if start < 0 { start = 0; }
+        let cnt: i64 = len(ids) - start;
+        var i: i64 = 0;
+        while i < cnt {
+            win[a.cfg.S - cnt + i] = ids[start + i];
+            i = i + 1;
+        }
+        var lg: Array<f64> = [];
+        c1k_forward_native(a, win, lg, true);
+        var nxt: i64 = 0;
+        let last0: i64 = (a.cfg.S - 1) * a.cfg.V;
+        if temp <= 0.0 {
+            var best: f64 = 0.0 - 1.0e30;
+            var j: i64 = 0;
+            while j < a.cfg.V {
+                if lg[last0 + j] > best {
+                    best = lg[last0 + j];
+                    nxt = j;
+                }
+                j = j + 1;
+            }
+        } else {
+            // temperature sample over top-k (k<=V)
+            var k: i64 = top_k;
+            if k < 1 { k = 1; }
+            if k > a.cfg.V { k = a.cfg.V; }
+            var used: Array<i64> = c1k_zeros_i(a.cfg.V);
+            var chosen: Array<i64> = [];
+            var scores: Array<f64> = [];
+            var kk: i64 = 0;
+            while kk < k {
+                var bestj: i64 = -1;
+                var bests: f64 = 0.0 - 1.0e30;
+                var j: i64 = 0;
+                while j < a.cfg.V {
+                    if used[j] == 0 && lg[last0 + j] > bests {
+                        bests = lg[last0 + j];
+                        bestj = j;
+                    }
+                    j = j + 1;
+                }
+                used[bestj] = 1;
+                push(chosen, bestj);
+                push(scores, bests / temp);
+                kk = kk + 1;
+            }
+            var mx: f64 = scores[0];
+            var sm: f64 = 0.0;
+            kk = 0;
+            while kk < k {
+                scores[kk] = c1k_exp(scores[kk] - mx);
+                sm = sm + scores[kk];
+                kk = kk + 1;
+            }
+            let r: f64 = ((c1k_rand() % 1000000) * 1.0) / 1000000.0 * sm;
+            var acc: f64 = 0.0;
+            nxt = chosen[k - 1];
+            kk = 0;
+            while kk < k {
+                acc = acc + scores[kk];
+                if r <= acc {
+                    nxt = chosen[kk];
+                    kk = k;
+                } else {
+                    kk = kk + 1;
+                }
+            }
+        }
+        push(ids, nxt);
+        push(out_ids, nxt);
+        step = step + 1;
+    }
+    return prompt + c1k_tok_decode(a.tok, out_ids);
+}

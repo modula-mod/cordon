@@ -1,0 +1,88 @@
+// nodus_authority.cor — adversarial checks for Nodus canonicalisation
+// and conflict resolution. Forged, expired, revoked and
+// cross-proposal decisions must be refused; a genuine bound
+// decision must still promote / resolve.
+//
+// Build: ./build/cordon build core/contracts.cor core/ledger.cor
+//   core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor
+//   tests/nodus_authority.cor -o /tmp/cordon-nodus-auth
+
+global NCHECKS: i64 = 0;
+
+fn ncheck(name: string, cond: bool) {
+    NCHECKS = NCHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+fn main() {
+    let rc: i64 = system("rm -rf /tmp/cordon-nodus-auth && mkdir -p /tmp/cordon-nodus-auth");
+    let dir: string = "/tmp/cordon-nodus-auth";
+    let store: string = dir + "/nodus.txt";
+    let rev: string = dir + "/revocations.txt";
+    let gov_key: string = "governor-key-fixture";
+    let now: i64 = now_ms();
+    let pol: Policy = Policy { knowledge_min_level: 1, action_min_level: 1, policy_change_min_level: 2, decision_ttl_ms: 60000 };
+    let human: Authority = Authority { name: "Andrei", level: 2, expires_ms: now + 3600000 };
+
+    let c1: Claim = gaia_claim("c1", "water", "boils_at_c", "100", "gaia", 950, "");
+    let e1: Evidence = gaia_evidence("e1", "c1", "handbook", "handbook: water boils at 100C");
+    var ev1: Array<Evidence> = [];
+    push(ev1, e1);
+    let v1: Verdict = aki_verify_claim(c1, ev1, store);
+    ncheck("AKI verifies the fixture claim", v1.kind == "VERIFIED");
+    let d1: Decision = gov_decide(pol, gaia_propose_claim(c1, 10), v1, human, now, gov_key);
+    ncheck("a genuine bound decision promotes", nod_promote(store, c1, v1, d1, gov_key, now, rev));
+
+    var forged: Decision = d1;
+    forged.approved = true;
+    forged.mac = "forged-mac";
+    ncheck("nod_promote refuses a forged Decision", !nod_promote(store, c1, v1, forged, gov_key, now, rev));
+
+    var expired: Decision = d1;
+    expired.expires_ms = now - 1;
+    expired = gov_sign(expired, gov_key);
+    ncheck("nod_promote refuses an expired signed decision", !nod_promote(store, c1, v1, expired, gov_key, now, rev));
+
+    var cross: Decision = d1;
+    cross.proposal_id = "prop-other";
+    cross = gov_sign(cross, gov_key);
+    ncheck("nod_promote refuses a signed decision for a different proposal", !nod_promote(store, c1, v1, cross, gov_key, now, rev));
+
+    let revoked_ok: bool = gov_revoke(rev, d1.id, gov_key);
+    ncheck("fixture revocation writes", revoked_ok);
+    ncheck("nod_promote refuses a revoked decision", !nod_promote(store, c1, v1, d1, gov_key, now, rev));
+
+    // conflict resolution fixture
+    let store2: string = dir + "/nodus2.txt";
+    let c2: Claim = gaia_claim("w2", "water", "boils_at_c", "99", "gaia", 900, "");
+    var challenger: Knowledge = Knowledge { id: "w2", subject: "water", predicate: "boils_at_c", object: "99", status: "contested", confidence_milli: 900, owner: "gaia", visibility: "shared", revision: 1, prov_hash: "x" };
+    var incumbent: Knowledge = Knowledge { id: "w1", subject: "water", predicate: "boils_at_c", object: "100", status: "canonical", confidence_milli: 950, owner: "gaia", visibility: "shared", revision: 1, prov_hash: "y" };
+    let rd: Decision = gov_resolve_conflict(pol, "w2", human, true, now, gov_key);
+    ncheck("genuine resolve decision is approved", rd.approved);
+
+    var forged_r: Decision = rd;
+    forged_r.mac = "forged-mac";
+    ncheck("nod_resolve refuses a forged Decision", !nod_resolve(store2, challenger, incumbent, forged_r, gov_key, now, rev));
+
+    var expired_r: Decision = rd;
+    expired_r.expires_ms = now - 1;
+    expired_r = gov_sign(expired_r, gov_key);
+    ncheck("nod_resolve refuses an expired signed decision", !nod_resolve(store2, challenger, incumbent, expired_r, gov_key, now, rev));
+
+    let rd_other: Decision = gov_resolve_conflict(pol, "someone-else", human, true, now, gov_key);
+    ncheck("nod_resolve refuses a signed decision for a different challenger", !nod_resolve(store2, challenger, incumbent, rd_other, gov_key, now, rev));
+
+    let rev2: string = dir + "/revocations-resolve.txt";
+    let wok: bool = write_file(store2, "");
+    ncheck("resolve store prepared", wok);
+    ncheck("genuine bound resolve installs the challenger", nod_resolve(store2, challenger, incumbent, rd, gov_key, now, rev2));
+    let rvk2: bool = gov_revoke(rev2, rd.id, gov_key);
+    ncheck("resolve revocation writes", rvk2);
+    ncheck("nod_resolve refuses a revoked decision", !nod_resolve(store2, challenger, incumbent, rd, gov_key, now, rev2));
+
+    print("ALL NODUS AUTHORITY PROOFS PASSED (" + str_i64(NCHECKS) + " checks)");
+}

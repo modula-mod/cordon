@@ -47,6 +47,8 @@ check_bad "width % heads" 'model Bad { width: 500; heads: 8; }' "not divisible b
 check_bad "train of undeclared model" 'train Ghost { steps: 10; }' "undeclared model"
 check_bad "return type mismatch" 'fn f() -> i64 { return "text"; }' "return type"
 check_bad "wrong arg count" 'fn g(a: i64) -> i64 { return a; } fn main() { let x: i64 = g(1, 2); }' "expects 1 argument"
+check_bad "mutating a let array" 'fn main() { let a: Array<i64> = [1, 2]; a[0] = 3; }' "immutable let array"
+check_bad "push onto a let array" 'fn main() { let a: Array<i64> = [1]; push(a, 2); }' "immutable let array"
 
 # Phase C: tensor kernel on the Cordon-written runtime (exact output)
 OUT=$("$CORDON" run runtime/tensor.cor examples/tensor_kernel.cor)
@@ -782,6 +784,194 @@ if "$CORDON" train examples/lm_arms.cor --data /tmp/cordon-ctp.tokp --steps 1 --
 fi
 grep -q "tokeniser mismatch" /tmp/cordon-ctp-bad.log || { echo "FAIL - CTP mismatch refusal gave the wrong diagnostic:"; cat /tmp/cordon-ctp-bad.log; exit 1; }
 ok "CTP: packed training refuses a mismatched tokeniser"
+
+# --- v1.9.0 audit regressions ---------------------------------------
+# Nodus authority: forged, expired, revoked and cross-proposal
+# decisions must be refused by nod_promote and nod_resolve.
+"$CORDON" build core/contracts.cor core/ledger.cor core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor tests/nodus_authority.cor -o /tmp/cordon-nodus-auth > /dev/null || { echo "FAIL - nodus authority build"; exit 1; }
+/tmp/cordon-nodus-auth > /tmp/cordon-nodus-auth.log 2>&1 || { echo "FAIL - nodus authority proofs"; cat /tmp/cordon-nodus-auth.log; exit 1; }
+grep -q "ALL NODUS AUTHORITY PROOFS PASSED" /tmp/cordon-nodus-auth.log || { echo "FAIL - nodus authority incomplete"; cat /tmp/cordon-nodus-auth.log; exit 1; }
+ok "nodus authority: forged, expired, revoked and cross-proposal decisions refused by nod_promote and nod_resolve"
+
+# TOKP genqual isolation: a prompt blocked as plain text must also
+# be refused after packing. Reuse the CTP tokenizer reference.
+printf 'ordinary village prose about work and weather. John has three apples. He gives one apple to Mary. John now has two apples in his basket. more ordinary words follow here.\n' > /tmp/cordon-tokp-gq.txt
+/tmp/cordon-tokpack pack --ckpt /tmp/cordon-ctp-ref.cmodel --in /tmp/cordon-tokp-gq.txt --out /tmp/cordon-tokp-gq.tokp > /dev/null || { echo "FAIL - tokp genqual pack"; exit 1; }
+if "$CORDON" train examples/lm_arms.cor --data /tmp/cordon-tokp-gq.tokp --steps 1 --out /tmp/cordon-tokp-gq.cmodel --binary 1 --f32 1 --tokp 1 --merges-from /tmp/cordon-ctp-ref.cmodel > /tmp/cordon-tokp-gq.log 2>&1; then
+    echo "FAIL - contaminated TOKP pack was allowed to train"; cat /tmp/cordon-tokp-gq.log; exit 1
+fi
+grep -q "GENQUAL ISOLATION VIOLATION" /tmp/cordon-tokp-gq.log || { echo "FAIL - tokp genqual refusal missing"; cat /tmp/cordon-tokp-gq.log; exit 1; }
+ok "genqual isolation: contaminated TOKP pack refused on decode"
+
+# CWD-independent eval isolation: embedding the frozen heldout
+# corpus must still be refused when train is invoked from /tmp.
+ROOT=$(pwd)
+{
+    printf 'prefix text that is not itself the eval corpus.\n'
+    cat datasets/eval/heldout.txt
+    printf '\nsuffix text after the embedded heldout corpus.\n'
+} > /tmp/cordon-cwd-embed.txt
+if (cd /tmp && "$ROOT/build/cordon" train "$ROOT/examples/lm_train.cor" --data /tmp/cordon-cwd-embed.txt --steps 1 --out /tmp/cordon-cwd.cmodel) > /tmp/cordon-cwd.err 2>&1; then
+    echo "FAIL - cwd=/tmp trained on embedded heldout text"; cat /tmp/cordon-cwd.err; exit 1
+fi
+grep -q "DATASET ISOLATION VIOLATION" /tmp/cordon-cwd.err || { echo "FAIL - cwd isolation message missing"; cat /tmp/cordon-cwd.err; exit 1; }
+ok "isolation: embedded heldout refused even when train runs from /tmp"
+
+# distil --eval is pinned to evalproto-1 unless --research is explicit.
+if "$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 1 --out /tmp/cordon-distil-unpinned.cmodel --eval tests/corpus.txt > /tmp/cordon-distil-unpinned.log 2>&1; then
+    echo "FAIL - distil --eval accepted unpinned data"; cat /tmp/cordon-distil-unpinned.log; exit 1
+fi
+grep -q "DISTIL REFUSED" /tmp/cordon-distil-unpinned.log || { echo "FAIL - distil pin refusal missing"; cat /tmp/cordon-distil-unpinned.log; exit 1; }
+ok "distil --eval: unpinned corpus refused by default"
+"$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 5 --width 16 --out /tmp/cordon-distil-research.cmodel --eval tests/corpus.txt --epsilon 100 --research > /tmp/cordon-distil-research.log 2>&1 || { echo "FAIL - distil --research run"; cat /tmp/cordon-distil-research.log; exit 1; }
+grep -q "DISTIL RESEARCH" /tmp/cordon-distil-research.log || { echo "FAIL - distil research label missing"; cat /tmp/cordon-distil-research.log; exit 1; }
+grep -q "ESSENCE PROOF (research)" /tmp/cordon-distil-research.log || { echo "FAIL - research score labelled as protocol"; cat /tmp/cordon-distil-research.log; exit 1; }
+if grep -q "ESSENCE PROOF (evalproto-1)" /tmp/cordon-distil-research.log; then
+    echo "FAIL - research distil claimed evalproto-1"; cat /tmp/cordon-distil-research.log; exit 1
+fi
+ok "distil --eval --research: unpinned scoring labelled research, never evalproto-1"
+
+# genqual-2 scores only the sealed set and prints the true denominator.
+/tmp/cordon-genquality --ckpt /tmp/cordon-full.cmodel --vocab-data tests/corpus.txt --battery 2 > /tmp/cordon-genquality2.log 2>&1 || { echo "FAIL - genquality battery 2"; cat /tmp/cordon-genquality2.log; exit 1; }
+grep -q "SEALED BATTERY genqual-2" /tmp/cordon-genquality2.log || { echo "FAIL - genqual-2 header missing"; cat /tmp/cordon-genquality2.log; exit 1; }
+[ "$(grep -c 'battery [0-9]' /tmp/cordon-genquality2.log)" = "16" ] || { echo "FAIL - genqual-2 did not execute exactly 16 items"; cat /tmp/cordon-genquality2.log; exit 1; }
+grep -Eq "BATTERY TOTAL: [0-9]+/16$" /tmp/cordon-genquality2.log || { echo "FAIL - genqual-2 denominator"; cat /tmp/cordon-genquality2.log; exit 1; }
+ok "genquality --battery 2: scores only genqual-2, 16 items, denominator /16"
+
+# Reserve Cell: --reserve and --refs protect a budget share.
+printf 'quokka xylophone fjord unique rareterm\n' > /tmp/cordon-reserve-refs.txt
+/tmp/cordon-battery condense --in datasets/prepared/curriculum.txt --target 20000 --reserve 100 --refs /tmp/cordon-reserve-refs.txt --out /tmp/cordon-battery-reserve.txt --manifest /tmp/cordon-battery-reserve.manifest > /tmp/cordon-battery-reserve.log 2>&1 || { echo "FAIL - battery reserve condense"; cat /tmp/cordon-battery-reserve.log; exit 1; }
+RT=$(awk '/^reserve_target_bytes/{print $2}' /tmp/cordon-battery-reserve.manifest)
+[ "$RT" = "2000" ] || { echo "FAIL - reserve target bytes: $RT (want 2000 = 10% of 20000)"; cat /tmp/cordon-battery-reserve.manifest; exit 1; }
+grep -q "reserve bytes:" /tmp/cordon-battery-reserve.log || { echo "FAIL - reserve accounting missing from condense output"; cat /tmp/cordon-battery-reserve.log; exit 1; }
+ok "battery Reserve Cell: --reserve 100 --refs protects 2000 of 20000 bytes"
+
+# Script hygiene: portable repo root, no dummy protocol reference,
+# ratchet refuses to mint a promotion key by default.
+grep -q '/home/hatch/workspace/cordon' tools/run-arms.sh && { echo "FAIL - run-arms.sh still hardcodes a host path"; exit 1; }
+grep -q 'dirname' tools/run-arms.sh || { echo "FAIL - run-arms.sh does not resolve the repo root from the script"; exit 1; }
+grep -q -- '--reference 99' tools/run-arms.sh && { echo "FAIL - run-arms.sh still masks gate failures with --reference 99"; exit 1; }
+ok "run-arms.sh: repo-relative root, protocol scoring separated from research probes"
+if sh tools/ratchet-loop.sh > /tmp/cordon-ratchet-nokey.log 2>&1; then
+    echo "FAIL - ratchet-loop minted a promotion key by default"; cat /tmp/cordon-ratchet-nokey.log; exit 1
+fi
+grep -q "RATCHET REFUSED" /tmp/cordon-ratchet-nokey.log || { echo "FAIL - ratchet key refusal missing"; cat /tmp/cordon-ratchet-nokey.log; exit 1; }
+ok "ratchet-loop.sh: refuses to promote without an external key or explicit ephemeral opt-in"
+
+# C1000: native ultra-dense format, compressed inference, RAM, n-gram, unseen reasoning
+# The .c1000 stack is Cordon source only: no handwritten C++ for the feature.
+for f in runtime/c1000.cor runtime/c1000_train.cor tools/c1000.cor; do
+    test -f "$f" || { echo "FAIL - missing Cordon source $f"; exit 1; }
+done
+if ls runtime/c1000.cpp runtime/c1000.hpp tools/c1000.cpp 2>/dev/null | grep -q .; then
+    echo "FAIL - handwritten C++ .c1000 source is not allowed"; exit 1
+fi
+ok "c1000 stack is written in Cordon (.cor), compiled by cordon build"
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/c1000.cor runtime/c1000_train.cor tools/c1000.cor -o /tmp/cordon-c1000 > /dev/null || { echo "FAIL - c1000 build"; exit 1; }
+/tmp/cordon-c1000 prove > /tmp/cordon-c1000-prove.log 2>&1 || { echo "FAIL - c1000 prove"; cat /tmp/cordon-c1000-prove.log; exit 1; }
+grep -q "ok - range coder roundtrip" /tmp/cordon-c1000-prove.log || { echo "FAIL - c1000 range coder"; cat /tmp/cordon-c1000-prove.log; exit 1; }
+ok "c1000 codec: fp16 and Order-0 range coder round-trip"
+/tmp/cordon-c1000 train --data tests/corpus.txt --eval tests/corpus.txt --out /tmp/cordon-tiny.c1000 --steps 8 --L 2 --D 16 --H 2 --MLP 32 --S 16 --remb 4 --rpos 2 --rattn 3 --rmlp 3 --batch 2 > /tmp/cordon-c1000-train.log 2>&1 || { echo "FAIL - c1000 train"; cat /tmp/cordon-c1000-train.log; exit 1; }
+grep -q "SAVED /tmp/cordon-tiny.c1000" /tmp/cordon-c1000-train.log || { echo "FAIL - c1000 train did not save"; cat /tmp/cordon-c1000-train.log; exit 1; }
+test -f /tmp/cordon-tiny.c1000.prov || { echo "FAIL - c1000 provenance missing"; exit 1; }
+grep -q "ckpt_sha256" /tmp/cordon-tiny.c1000.prov || { echo "FAIL - c1000 provenance lacks hash"; exit 1; }
+ok "c1000 train/pack: tiny artifact + provenance written"
+if /tmp/cordon-c1000 train --data datasets/eval/heldout.txt --eval tests/corpus.txt --out /tmp/cordon-iso.c1000 --steps 1 > /tmp/cordon-c1000-iso.log 2>&1; then
+    echo "FAIL - c1000 trained on the frozen eval corpus"; exit 1
+fi
+grep -q "DATASET ISOLATION VIOLATION" /tmp/cordon-c1000-iso.log || { echo "FAIL - c1000 isolation message missing"; cat /tmp/cordon-c1000-iso.log; exit 1; }
+ok "c1000 isolation: training refuses the frozen eval corpus"
+/tmp/cordon-c1000 eval --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt --windows 8 > /tmp/cordon-c1000-eval.log 2>&1 || { echo "FAIL - c1000 eval"; cat /tmp/cordon-c1000-eval.log; exit 1; }
+grep -q "MODE native" /tmp/cordon-c1000-eval.log || { echo "FAIL - c1000 eval not native"; cat /tmp/cordon-c1000-eval.log; exit 1; }
+grep -q "PEAK_RSS_KB" /tmp/cordon-c1000-eval.log || { echo "FAIL - c1000 eval missing peak RSS"; exit 1; }
+ok "c1000 fresh-process native eval reports held-out loss and VmHWM"
+/tmp/cordon-c1000 equiv --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt > /tmp/cordon-c1000-equiv.log 2>&1 || { echo "FAIL - c1000 equiv"; cat /tmp/cordon-c1000-equiv.log; exit 1; }
+grep -q "EQUIV OK" /tmp/cordon-c1000-equiv.log || { echo "FAIL - c1000 equivalence"; cat /tmp/cordon-c1000-equiv.log; exit 1; }
+MX=$(awk '/^MAX_LOGIT_DIFF/{print $2}' /tmp/cordon-c1000-equiv.log)
+awk -v d="$MX" 'BEGIN { exit !(d <= 0.0001) }' || { echo "FAIL - logit diff $MX"; exit 1; }
+ok "c1000 native vs materialized dense: max logit diff $MX, loss match"
+/tmp/cordon-c1000 ram --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt --mode native > /tmp/cordon-c1000-ram-n.log 2>&1 || { echo "FAIL - c1000 ram native"; cat /tmp/cordon-c1000-ram-n.log; exit 1; }
+/tmp/cordon-c1000 ram --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt --mode dense > /tmp/cordon-c1000-ram-d.log 2>&1 || { echo "FAIL - c1000 ram dense"; cat /tmp/cordon-c1000-ram-d.log; exit 1; }
+RN=$(awk '/^PEAK_RSS_KB/{print $2}' /tmp/cordon-c1000-ram-n.log)
+RD=$(awk '/^PEAK_RSS_KB/{print $2}' /tmp/cordon-c1000-ram-d.log)
+[ "$RN" -gt 0 ] && [ "$RD" -gt 0 ] || { echo "FAIL - peak RSS not measured: native $RN dense $RD"; exit 1; }
+ok "c1000 peak RAM measured: native VmHWM ${RN} kB, materialized VmHWM ${RD} kB"
+/tmp/cordon-c1000 ngram --train datasets/prepared/english-books.txt --eval datasets/eval/heldout.txt --windows 8 > /tmp/cordon-c1000-ngram.log 2>&1 || { echo "FAIL - c1000 ngram"; cat /tmp/cordon-c1000-ngram.log; exit 1; }
+grep -q "BYTE_UNIGRAM_8W" /tmp/cordon-c1000-ngram.log || { echo "FAIL - ngram unigram missing"; exit 1; }
+grep -q "BYTE_FOURGRAM_8W" /tmp/cordon-c1000-ngram.log || { echo "FAIL - ngram 4-gram missing"; exit 1; }
+U=$(awk '/^BYTE_UNIGRAM_8W/{print $2}' /tmp/cordon-c1000-ngram.log)
+F=$(awk '/^BYTE_FOURGRAM_8W/{print $2}' /tmp/cordon-c1000-ngram.log)
+R=$(awk '/^BYTE_RANDOM/{print $2}' /tmp/cordon-c1000-ngram.log)
+awk -v u="$U" -v f="$F" -v r="$R" 'BEGIN { exit !(u < r && f < u) }' || { echo "FAIL - ngram control order random $R unigram $U 4gram $F"; cat /tmp/cordon-c1000-ngram.log; exit 1; }
+ok "n-gram control: 4-gram $F beats unigram $U beats random $R on held-out windows"
+/tmp/cordon-c1000 reason --ckpt /tmp/cordon-tiny.c1000 > /tmp/cordon-c1000-reason.log 2>&1 || { echo "FAIL - c1000 reason"; cat /tmp/cordon-c1000-reason.log; exit 1; }
+grep -q "REASON ISOLATION OK" /tmp/cordon-c1000-reason.log || { echo "FAIL - reason isolation"; cat /tmp/cordon-c1000-reason.log; exit 1; }
+grep -q "REASON TOTAL" /tmp/cordon-c1000-reason.log || { echo "FAIL - reason total missing"; cat /tmp/cordon-c1000-reason.log; exit 1; }
+grep -q "logprob=" /tmp/cordon-c1000-reason.log || { echo "FAIL - reason logprob missing"; exit 1; }
+ok "unseen reasoning harness scores .c1000 with isolation, pass/fail and log-prob"
+/tmp/cordon-c1000 reason --ckpt /tmp/cordon-full.cmodel > /tmp/cordon-c1000-reason-cm.log 2>&1 || { echo "FAIL - cmodel reason"; cat /tmp/cordon-c1000-reason-cm.log; exit 1; }
+grep -q "REASON TOTAL" /tmp/cordon-c1000-reason-cm.log || { echo "FAIL - cmodel reason total missing"; cat /tmp/cordon-c1000-reason-cm.log; exit 1; }
+ok "unseen reasoning harness scores .cmodel artifacts on the same suite"
+
+# Foundation language extensions: u8, bitwise, for/parallel-for, binary I/O
+"$CORDON" run tests/lang_ext.cor > /tmp/cordon-lang-ext.out || { echo "FAIL - language extensions"; cat /tmp/cordon-lang-ext.out; exit 1; }
+grep -q "LANG EXT OK" /tmp/cordon-lang-ext.out || { echo "FAIL - language extensions incomplete"; cat /tmp/cordon-lang-ext.out; exit 1; }
+ok "language extensions: u8, bitwise, for/parallel-for, binary I/O"
+
+# Foundation + Essence: synth engine, skill keys, multimodal smoke, distill, certify
+FD_FILES="foundation/nn.cor foundation/ckpt.cor foundation/model.cor foundation/train.cor foundation/bpe.cor foundation/infer.cor foundation/skillkeys.cor foundation/skills.cor foundation/relate.cor foundation/synth.cor foundation/data.cor foundation/modality.cor foundation/image.cor foundation/audio.cor foundation/video.cor foundation/recon.cor essence/distil.cor essence/certify.cor foundation/protocol.cor foundation/cli.cor"
+"$CORDON" check $FD_FILES > /dev/null || { echo "FAIL - check Foundation/Essence sources"; exit 1; }
+ok "check Foundation + Essence sources"
+"$CORDON" build $FD_FILES -o /tmp/cordon-foundation > /dev/null || { echo "FAIL - build Foundation CLI"; exit 1; }
+/tmp/cordon-foundation synth > /tmp/cordon-synth.log 2>&1 || { echo "FAIL - synthetic data engine"; cat /tmp/cordon-synth.log; exit 1; }
+grep -q "SYNTH OK" /tmp/cordon-synth.log || { echo "FAIL - synth verification"; cat /tmp/cordon-synth.log; exit 1; }
+ok "synthetic data engine: verified skill-keyed train/heldout with zero overlap"
+/tmp/cordon-foundation smoke > /tmp/cordon-fd-smoke.log 2>&1 || { echo "FAIL - Foundation/Essence smoke"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "FOUNDATION SMOKE OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - Foundation smoke incomplete"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "skill keys OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - skill keys"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "relate closure OK" /tmp/cordon-fd-smoke.log || { echo "FAIL - relation closure"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "CERT foundation" /tmp/cordon-fd-smoke.log || { echo "FAIL - foundation certification"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+grep -q "CERT essence" /tmp/cordon-fd-smoke.log || { echo "FAIL - essence certification"; cat /tmp/cordon-fd-smoke.log; exit 1; }
+ok "Foundation/Essence smoke: train, multimodal recon, distill, certify"
+
+# 4.72M BPE-768 protocol: config, tokenizer load, train/eval, TSV relate, 12 probes, Essence
+/tmp/cordon-foundation config > /tmp/cordon-fd-config.log 2>&1 || { echo "FAIL - Foundation protocol config"; cat /tmp/cordon-fd-config.log; exit 1; }
+grep -q "PROTOCOL V=768 L=6 D=256 H=8 MLP=640 S_max=128" /tmp/cordon-fd-config.log || { echo "FAIL - protocol dims"; cat /tmp/cordon-fd-config.log; exit 1; }
+grep -q "params=4721920" /tmp/cordon-fd-config.log || { echo "FAIL - 4.72M param count"; cat /tmp/cordon-fd-config.log; exit 1; }
+ok "Foundation protocol config: V=768 L=6 D=256 H=8 MLP=640 S_max=128, 4,721,920 params"
+/tmp/cordon-foundation bpe-train --data tests/corpus.txt --merges 64 --clip 2672 --out /tmp/cordon-bpe.merges > /tmp/cordon-bpe-train.log 2>&1 || { echo "FAIL - BPE train"; cat /tmp/cordon-bpe-train.log; exit 1; }
+grep -q "BPE TRAIN" /tmp/cordon-bpe-train.log || { echo "FAIL - BPE train output"; cat /tmp/cordon-bpe-train.log; exit 1; }
+# Same merge table can be loaded from a native .cmodel checkpoint.
+/tmp/cordon-foundation train --data tests/corpus.txt --cmodel /tmp/cordon-full.cmodel --V 768 --L 1 --D 16 --H 2 --MLP 32 --S 16 --steps 2 --out /tmp/cordon-fd-proto.cfnd --text-only 1 > /tmp/cordon-fd-proto-train.log 2>&1 || { echo "FAIL - protocol train from .cmodel tokenizer"; cat /tmp/cordon-fd-proto-train.log; exit 1; }
+grep -q "BPE loaded" /tmp/cordon-fd-proto-train.log || { echo "FAIL - .cmodel BPE load"; cat /tmp/cordon-fd-proto-train.log; exit 1; }
+grep -q "SAVED /tmp/cordon-fd-proto.cfnd" /tmp/cordon-fd-proto-train.log || { echo "FAIL - protocol CFND save"; cat /tmp/cordon-fd-proto-train.log; exit 1; }
+ok "Foundation loads BPE merges from .cmodel and trains a CFND checkpoint"
+/tmp/cordon-foundation eval --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data datasets/eval/heldout.txt --S 64 --windows 8 > /tmp/cordon-fd-eval8.log 2>&1 || { echo "FAIL - heldout 8w"; cat /tmp/cordon-fd-eval8.log; exit 1; }
+grep -q "HELDOUT_8W" /tmp/cordon-fd-eval8.log || { echo "FAIL - 8w label"; cat /tmp/cordon-fd-eval8.log; exit 1; }
+/tmp/cordon-foundation eval --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data datasets/eval/heldout.txt --S 64 --windows 32 > /tmp/cordon-fd-eval32.log 2>&1 || { echo "FAIL - heldout 32w"; cat /tmp/cordon-fd-eval32.log; exit 1; }
+grep -q "HELDOUT_32W" /tmp/cordon-fd-eval32.log || { echo "FAIL - 32w label"; cat /tmp/cordon-fd-eval32.log; exit 1; }
+/tmp/cordon-foundation eval --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data datasets/eval/heldout.txt --S 64 --windows 0 > /tmp/cordon-fd-evalfull.log 2>&1 || { echo "FAIL - heldout full"; cat /tmp/cordon-fd-evalfull.log; exit 1; }
+grep -q "HELDOUT_FULL" /tmp/cordon-fd-evalfull.log || { echo "FAIL - full heldout label"; cat /tmp/cordon-fd-evalfull.log; exit 1; }
+ok "Foundation eval: S=64 8w / 32w / full heldout.txt"
+/tmp/cordon-foundation relate --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --tsv tests/relate_unseen.tsv > /tmp/cordon-fd-relate.log 2>&1 || { echo "FAIL - TSV relate"; cat /tmp/cordon-fd-relate.log; exit 1; }
+grep -q "RELATE TOTAL" /tmp/cordon-fd-relate.log || { echo "FAIL - relate total"; cat /tmp/cordon-fd-relate.log; exit 1; }
+ok "Foundation TSV relational-linkage eval on unseen suite"
+/tmp/cordon-foundation reason --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel > /tmp/cordon-fd-reason.log 2>&1 || { echo "FAIL - Foundation reason"; cat /tmp/cordon-fd-reason.log; exit 1; }
+grep -q "REASON ISOLATION OK" /tmp/cordon-fd-reason.log || { echo "FAIL - reason isolation"; cat /tmp/cordon-fd-reason.log; exit 1; }
+grep -q "REASON TOTAL" /tmp/cordon-fd-reason.log || { echo "FAIL - reason total"; cat /tmp/cordon-fd-reason.log; exit 1; }
+[ "$(grep -c '^REASON \(copy\|pattern\|sequence\|arithmetic\|syntax\) ' /tmp/cordon-fd-reason.log)" = "12" ] || { echo "FAIL - expected 12 reasoning probes"; cat /tmp/cordon-fd-reason.log; exit 1; }
+ok "Foundation scores the 12 unseen reasoning probes"
+/tmp/cordon-foundation distil --teacher /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data tests/corpus.txt --steps 2 --out /tmp/cordon-fd-ess.cfnd > /tmp/cordon-fd-distil.log 2>&1 || { echo "FAIL - Essence distil"; cat /tmp/cordon-fd-distil.log; exit 1; }
+grep -q "DISTIL SAVED" /tmp/cordon-fd-distil.log || { echo "FAIL - distil save"; cat /tmp/cordon-fd-distil.log; exit 1; }
+/tmp/cordon-foundation certify --ckpt /tmp/cordon-fd-proto.cfnd --cmodel /tmp/cordon-full.cmodel --data tests/corpus.txt --S 16 > /tmp/cordon-fd-cert.log 2>&1 || { echo "FAIL - certify foundation"; cat /tmp/cordon-fd-cert.log; exit 1; }
+grep -q "CERT foundation" /tmp/cordon-fd-cert.log || { echo "FAIL - certify foundation label"; cat /tmp/cordon-fd-cert.log; exit 1; }
+/tmp/cordon-foundation certify --ckpt /tmp/cordon-fd-ess.cfnd --cmodel /tmp/cordon-full.cmodel --data tests/corpus.txt --S 16 > /tmp/cordon-fd-cert-ess.log 2>&1 || { echo "FAIL - certify essence"; cat /tmp/cordon-fd-cert-ess.log; exit 1; }
+grep -q "CERT essence" /tmp/cordon-fd-cert-ess.log || { echo "FAIL - certify essence label"; cat /tmp/cordon-fd-cert-ess.log; exit 1; }
+ok "Essence distil + certify on the trained CFND checkpoint"
+
+# Capability-first research harness: documented source list must compile.
+"$CORDON" build foundation/nn.cor foundation/ckpt.cor foundation/model.cor foundation/train.cor foundation/infer.cor tools/foundation_capability.cor -o /tmp/cordon-foundation-capability > /dev/null || { echo "FAIL - foundation capability build"; exit 1; }
+ok "Foundation capability harness builds from the documented .cor sources"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

@@ -11,7 +11,7 @@
 // 14 IntLit, 15 FloatLit, 16 StrLit, 17 BoolLit, 18 Ident, 19 Binary,
 // 20 Unary, 21 Call, 22 Index, 23 Member, 24 ArrayLit, 25 StructLit,
 // 26 Type, 27 Param, 28 Field, 29 Block, 30 KwArg, 31 ReturnType, 32 DimList,
-// 33 Global
+// 33 Global, 34 For, 35 ParallelFor
 
 struct Token {
     kind: i64;
@@ -59,7 +59,7 @@ fn is_keyword(s: string) -> bool {
         || s == "false" || s == "struct" || s == "enum" || s == "trait"
         || s == "model" || s == "train" || s == "evaluate" || s == "improve"
         || s == "deploy" || s == "lifecycle" || s == "import" || s == "from" || s == "as"
-        || s == "break" || s == "continue" || s == "global";
+        || s == "break" || s == "continue" || s == "global" || s == "parallel";
 }
 
 fn is_two_char(s: string) -> bool {
@@ -71,7 +71,7 @@ fn is_one_char(s: string) -> bool {
     return s == "(" || s == ")" || s == "{" || s == "}" || s == "[" || s == "]"
         || s == "<" || s == ">" || s == ":" || s == ";" || s == "," || s == "."
         || s == "=" || s == "+" || s == "-" || s == "*" || s == "/" || s == "%"
-        || s == "!" || s == "@";
+        || s == "!" || s == "@" || s == "&" || s == "|" || s == "^" || s == "~";
 }
 
 fn lex(src: string) -> Array<Token> {
@@ -586,6 +586,44 @@ fn parse_stmt(var p: Parser) -> Node {
         s3 = add_child(s3, body);
         return s3;
     }
+    if t.kind == 5 && (t.text == "for" || t.text == "parallel") {
+        var par: bool = false;
+        if t.text == "parallel" {
+            par = true;
+            adv(p);
+            if !at_kw(p, "for") {
+                let badp: Token = pk(p);
+                fail_at(badp.line, badp.col, "expected 'for' after 'parallel'");
+            }
+        }
+        let fk: Token = adv(p);
+        var fs: Node = mk_node(34, fk);
+        if par {
+            fs.kind = 35;
+        }
+        let iname: Token = expect_ident(p, "loop variable");
+        fs.text = iname.text;
+        if !at_kw(p, "in") {
+            let badi: Token = pk(p);
+            fail_at(badi.line, badi.col, "expected 'in' in for-loop");
+        }
+        adv(p);
+        let savef: bool = p.nosl;
+        p.nosl = true;
+        let startx: Node = parse_expr(p);
+        if !at_sym(p, "..") {
+            let badr: Token = pk(p);
+            fail_at(badr.line, badr.col, "expected '..' in for-loop range");
+        }
+        adv(p);
+        let endx: Node = parse_expr(p);
+        p.nosl = savef;
+        fs = add_child(fs, startx);
+        fs = add_child(fs, endx);
+        let fbody: Node = parse_block(p);
+        fs = add_child(fs, fbody);
+        return fs;
+    }
     if t.kind == 5 && t.text == "break" {
         adv(p);
         expect_sym(p, ";");
@@ -651,12 +689,24 @@ fn op_in_level(level: i64, op: string) -> bool {
         return op == "&&";
     }
     if level == 2 {
-        return op == "==" || op == "!=";
+        return op == "|";
     }
     if level == 3 {
-        return op == "<" || op == "<=" || op == ">" || op == ">=";
+        return op == "^";
     }
     if level == 4 {
+        return op == "&";
+    }
+    if level == 5 {
+        return op == "==" || op == "!=";
+    }
+    if level == 6 {
+        return op == "<" || op == "<=" || op == ">" || op == ">=";
+    }
+    if level == 7 {
+        return op == "<<" || op == ">>";
+    }
+    if level == 8 {
         return op == "+" || op == "-";
     }
     return op == "*" || op == "/" || op == "%";
@@ -666,18 +716,40 @@ fn parse_expr(var p: Parser) -> Node {
     return parse_binary(p, 0);
 }
 
+fn shift_ahead(p: Parser) -> string {
+    let t: Token = pk(p);
+    if t.kind == 6 && (t.text == "<" || t.text == ">") {
+        let t2: Token = pk_at(p, 1);
+        if t2.kind == 6 && t2.text == t.text {
+            if t.text == "<" {
+                return "<<";
+            }
+            return ">>";
+        }
+    }
+    return "";
+}
+
 fn parse_binary(var p: Parser, level: i64) -> Node {
-    if level >= 6 {
+    if level >= 10 {
         return parse_unary(p);
     }
     var left: Node = parse_binary(p, level + 1);
     var scanning: bool = true;
     while scanning {
         let t: Token = pk(p);
-        if t.kind == 6 && op_in_level(level, t.text) {
+        var op: string = t.text;
+        let sh: string = shift_ahead(p);
+        if sh != "" {
+            op = sh;
+        }
+        if t.kind == 6 && op_in_level(level, op) {
             adv(p);
+            if op == "<<" || op == ">>" {
+                adv(p);
+            }
             var b: Node = mk_node(19, t);
-            b.text = t.text;
+            b.text = op;
             b = add_child(b, left);
             let right: Node = parse_binary(p, level + 1);
             b = add_child(b, right);
@@ -691,7 +763,7 @@ fn parse_binary(var p: Parser, level: i64) -> Node {
 
 fn parse_unary(var p: Parser) -> Node {
     let t: Token = pk(p);
-    if t.kind == 6 && (t.text == "-" || t.text == "!") {
+    if t.kind == 6 && (t.text == "-" || t.text == "!" || t.text == "~") {
         adv(p);
         var u: Node = mk_node(20, t);
         u.text = t.text;
@@ -874,11 +946,19 @@ fn is_builtin(n: string) -> bool {
         || n == "write_file" || n == "args" || n == "exit" || n == "system" || n == "file_exists" || n == "sha256"
         || n == "ord_at" || n == "chr" || n == "substring" || n == "join"
         || n == "str_i64" || n == "str_f64" || n == "to_i64" || n == "to_f64"
-        || n == "push" || n == "truncate" || n == "eprint";
+        || n == "push" || n == "truncate" || n == "eprint"
+        || n == "getenv" || n == "exe_path"
+        || n == "exp" || n == "read_bytes" || n == "write_bytes"
+        || n == "zeros_f32" || n == "zeros_i64" || n == "zeros_u8"
+        || n == "hw_threads";
 }
 
 fn is_numeric_t(t: string) -> bool {
-    return t == "i64" || t == "i32" || t == "f64" || t == "f32";
+    return t == "i64" || t == "i32" || t == "f64" || t == "f32" || t == "u8";
+}
+
+fn is_int_t(t: string) -> bool {
+    return t == "i64" || t == "i32" || t == "u8";
 }
 
 fn type_canon(ty: Node) -> string {
@@ -1152,6 +1232,12 @@ fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string, 
                     tt = "i64";
                 }
                 tname = "element";
+                if target.children[0].kind == 18 {
+                    let bidx: i64 = env_index(env, target.children[0].text);
+                    if bidx >= 0 && !env.muts[bidx] {
+                        fail_at(s.line, s.col, "cannot mutate immutable let array '" + target.children[0].text + "' (declare it with var)");
+                    }
+                }
             }
             if target.kind == 23 {
                 let bt2: string = check_expr(ctx, env, target.children[0], false);
@@ -1211,6 +1297,25 @@ fn check_stmt(ctx: Ctx, var env: Env, s: Node, fn_ret: string, fn_name: string, 
         if depth == 0 {
             fail_at(s.line, s.col, "continue outside a loop");
         }
+        return;
+    }
+    if s.kind == 34 || s.kind == 35 {
+        let st: string = check_expr(ctx, env, s.children[0], false);
+        let et: string = check_expr(ctx, env, s.children[1], false);
+        if st != "" && !is_int_t(st) {
+            fail_at(s.line, s.col, "for-loop start must be an integer, found " + st);
+        }
+        if et != "" && !is_int_t(et) {
+            fail_at(s.line, s.col, "for-loop end must be an integer, found " + et);
+        }
+        let markf: i64 = len(env.names);
+        push(env.names, s.text);
+        push(env.types, "i64");
+        push(env.muts, false);
+        check_block(ctx, env, s.children[2], fn_ret, fn_name, depth + 1);
+        truncate(env.names, markf);
+        truncate(env.types, markf);
+        truncate(env.muts, markf);
         return;
     }
 }
@@ -1307,6 +1412,15 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
         if e.text == "&&" || e.text == "||" {
             return "bool";
         }
+        if e.text == "&" || e.text == "|" || e.text == "^" || e.text == "<<" || e.text == ">>" {
+            if lt != "" && !is_int_t(lt) {
+                fail_at(e.line, e.col, "bitwise '" + e.text + "' needs integer operands, found " + lt);
+            }
+            if rt != "" && !is_int_t(rt) {
+                fail_at(e.line, e.col, "bitwise '" + e.text + "' needs integer operands, found " + rt);
+            }
+            return "i64";
+        }
         if lt != "" && rt != "" {
             if lt == "string" || rt == "string" {
                 if !(lt == "string" && rt == "string" && e.text == "+") {
@@ -1324,6 +1438,13 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
         return "";
     }
     if e.kind == 20 {
+        if e.text == "~" {
+            let ut: string = check_expr(ctx, env, e.children[0], in_ai);
+            if ut != "" && !is_int_t(ut) {
+                fail_at(e.line, e.col, "bitwise '~' needs an integer operand, found " + ut);
+            }
+            return "i64";
+        }
         return check_expr(ctx, env, e.children[0], in_ai);
     }
     if e.kind == 21 {
@@ -1425,6 +1546,15 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 return ctx.fn_rets[fi];
             }
             if is_builtin(callee.text) {
+                if (callee.text == "push" || callee.text == "truncate") && len(e.children) > 1 {
+                    let parg: Node = e.children[1];
+                    if parg.kind == 18 {
+                        let pidx: i64 = env_index(env, parg.text);
+                        if pidx >= 0 && !env.muts[pidx] {
+                            fail_at(e.line, e.col, "cannot mutate immutable let array '" + parg.text + "' (declare it with var)");
+                        }
+                    }
+                }
                 if callee.text == "print" {
                     return "void";
                 }
@@ -1469,6 +1599,30 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 }
                 if callee.text == "sha256" {
                     return "string";
+                }
+                if callee.text == "getenv" || callee.text == "exe_path" {
+                    return "string";
+                }
+                if callee.text == "exp" {
+                    return "f64";
+                }
+                if callee.text == "read_bytes" {
+                    return "Array<u8>";
+                }
+                if callee.text == "write_bytes" {
+                    return "bool";
+                }
+                if callee.text == "zeros_f32" {
+                    return "Array<f32>";
+                }
+                if callee.text == "zeros_i64" {
+                    return "Array<i64>";
+                }
+                if callee.text == "zeros_u8" {
+                    return "Array<u8>";
+                }
+                if callee.text == "hw_threads" {
+                    return "i64";
                 }
                 return "";
             }
@@ -1515,8 +1669,10 @@ fn prelude_lines() -> Array<string> {
     var lines: Array<string> = [];
     push(lines, "#include <bits/stdc++.h>");
     push(lines, "#include <thread>");
+    push(lines, "#include <omp.h>");
     push(lines, "using namespace std;");
     push(lines, "static vector<string> __cordon_args;");
+    push(lines, "static string __cordon_exe;");
     push(lines, "static string cordon_fmt(long long v) { return to_string(v); }");
     push(lines, "static string cordon_fmt(int v) { return to_string(v); }");
     push(lines, "static string cordon_fmt(bool v) { return v ? \"true\" : \"false\"; }");
@@ -1529,6 +1685,8 @@ fn prelude_lines() -> Array<string> {
     push(lines, "    if (s.find('.') == string::npos && s.find('e') == string::npos && s.find(\"inf\") == string::npos && s.find(\"nan\") == string::npos) s += \".0\";");
     push(lines, "    return s;");
     push(lines, "}");
+    push(lines, "static string cordon_fmt(unsigned char v) { return to_string((unsigned int)v); }");
+    push(lines, "static string cordon_fmt(float v) { return cordon_fmt((double)v); }");
     push(lines, "template <typename T> static string cordon_fmt(const vector<T>& v) {");
     push(lines, "    string out = \"[\";");
     push(lines, "    for (size_t i = 0; i < v.size(); i++) { if (i) out += \", \"; out += cordon_fmt(v[i]); }");
@@ -1599,10 +1757,16 @@ fn prelude_lines() -> Array<string> {
     push(lines, "static bool cordon_write_file(const string& path, const string& content) {");
     push(lines, "    ofstream out(path, ios::binary);");
     push(lines, "    if (!out) return false;");
-    push(lines, "    out << content; return true;");
+    push(lines, "    out << content;");
+    push(lines, "    out.flush();");
+    push(lines, "    return out.good() && !out.fail();");
     push(lines, "}");
+    push(lines, "// to_i64 / to_f64 return 0 on parse error: checkpoint loaders, field");
+    push(lines, "// parsers and CLI fallbacks across the tree rely on that contract.");
     push(lines, "static long long cordon_to_i64(const string& s) { try { return stoll(s); } catch (...) { return 0; } }");
     push(lines, "static double cordon_to_f64(const string& s) { try { return stod(s); } catch (...) { return 0.0; } }");
+    push(lines, "static string cordon_getenv(const string& name) { const char* v = std::getenv(name.c_str()); return v ? string(v) : string(); }");
+    push(lines, "static string cordon_exe_path() { return __cordon_exe; }");
     push(lines, "static string cordon_substring(const string& s, long long start, long long len) {");
     push(lines, "    if (start < 0) start = 0;");
     push(lines, "    if (start >= (long long)s.size()) return \"\";");
@@ -1625,6 +1789,21 @@ fn prelude_lines() -> Array<string> {
     push(lines, "static vector<float> cordon_par_matmul_f32(const vector<float>& A, const vector<long long>& ash, const vector<float>& B, const vector<long long>& bsh) { long long m = ash[0], kk = ash[1], n = bsh[1]; vector<float> C((size_t)(m * n), 0.0f); unsigned hw = thread::hardware_concurrency(); long long threads = hw == 0 ? 1 : (long long)hw; if (threads > m) threads = m; if (threads < 1) threads = 1; vector<thread> pool; for (long long t = 0; t < threads; t++) { long long r0 = m * t / threads, r1 = m * (t + 1) / threads; pool.emplace_back([&, r0, r1]() { for (long long i = r0; i < r1; i++) for (long long k = 0; k < kk; k++) { float aik = A[(size_t)(i * kk + k)]; for (long long j = 0; j < n; j++) C[(size_t)(i * n + j)] += aik * B[(size_t)(k * n + j)]; } }); } for (auto& th : pool) th.join(); return C; }");
     push(lines, "static vector<double> cordon_par_elem2(const vector<double>& A, const vector<double>& B, long long op) { size_t n = A.size(); vector<double> C(n); unsigned hw = thread::hardware_concurrency(); long long threads = hw == 0 ? 1 : (long long)hw; if (threads > 16) threads = 16; vector<thread> pool; for (long long t = 0; t < threads; t++) { size_t r0 = n * (size_t)t / (size_t)threads, r1 = n * (size_t)(t + 1) / (size_t)threads; pool.emplace_back([&, r0, r1]() { for (size_t i = r0; i < r1; i++) { if (op == 1) C[i] = A[i] + B[i]; else if (op == 2) C[i] = A[i] - B[i]; else if (op == 3) C[i] = A[i] * B[i]; else C[i] = A[i] / B[i]; } }); } for (auto& th : pool) th.join(); return C; }");
     push(lines, "static vector<double> cordon_par_elem1(const vector<double>& A, long long op, double aux) { size_t n = A.size(); vector<double> C(n); unsigned hw = thread::hardware_concurrency(); long long threads = hw == 0 ? 1 : (long long)hw; if (threads > 16) threads = 16; vector<thread> pool; for (long long t = 0; t < threads; t++) { size_t r0 = n * (size_t)t / (size_t)threads, r1 = n * (size_t)(t + 1) / (size_t)threads; pool.emplace_back([&, r0, r1]() { for (size_t i = r0; i < r1; i++) { double d = A[i]; if (op == 16) C[i] = 0.0 - d; else if (op == 6) C[i] = d > 0.0 ? d : 0.0; else if (op == 7) { double e2 = pow(2.718281828459045, d * 2.0); C[i] = (e2 - 1.0) / (e2 + 1.0); } else if (op == 8) C[i] = 1.0 / (1.0 + pow(2.718281828459045, 0.0 - d)); else if (op == 9) C[i] = pow(2.718281828459045, d); else if (op == 10) C[i] = log(d); else C[i] = pow(d, aux); } }); } for (auto& th : pool) th.join(); return C; }");
+    push(lines, "static vector<unsigned char> cordon_read_bytes(const string& path) {");
+    push(lines, "    ifstream in(path, ios::binary);");
+    push(lines, "    if (!in) { fprintf(stderr, \"error: cannot read bytes: %s\\n\", path.c_str()); exit(1); }");
+    push(lines, "    return vector<unsigned char>((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());");
+    push(lines, "}");
+    push(lines, "static bool cordon_write_bytes(const string& path, const vector<unsigned char>& data) {");
+    push(lines, "    ofstream out(path, ios::binary);");
+    push(lines, "    if (!out) return false;");
+    push(lines, "    if (!data.empty()) out.write(reinterpret_cast<const char*>(data.data()), (streamsize)data.size());");
+    push(lines, "    return (bool)out;");
+    push(lines, "}");
+    push(lines, "static vector<float> cordon_zeros_f32(long long n) { if (n < 0) n = 0; return vector<float>((size_t)n, 0.0f); }");
+    push(lines, "static vector<long long> cordon_zeros_i64(long long n) { if (n < 0) n = 0; return vector<long long>((size_t)n, 0); }");
+    push(lines, "static vector<unsigned char> cordon_zeros_u8(long long n) { if (n < 0) n = 0; return vector<unsigned char>((size_t)n, 0); }");
+    push(lines, "static long long cordon_hw_threads() { int n = omp_get_max_threads(); if (n < 1) n = 1; return (long long)n; }");
     return lines;
 }
 
@@ -1698,6 +1877,9 @@ fn cpp_type(cg: Cg, canon: string, at: Node) -> string {
     if canon == "i64" || canon == "i32" {
         return "long long";
     }
+    if canon == "u8" {
+        return "unsigned char";
+    }
     if canon == "f64" {
         return "double";
     }
@@ -1757,6 +1939,9 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
         if e.text == "==" || e.text == "!=" || e.text == "<" || e.text == "<=" || e.text == ">" || e.text == ">=" || e.text == "&&" || e.text == "||" {
             return "bool";
         }
+        if e.text == "&" || e.text == "|" || e.text == "^" || e.text == "<<" || e.text == ">>" {
+            return "i64";
+        }
         let lt: string = cg_typeof(cg, e.children[0]);
         if lt == "string" {
             return "string";
@@ -1765,11 +1950,17 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
         if lt == "f64" || rt == "f64" {
             return "f64";
         }
-        return lt;
+        if lt == "f32" || rt == "f32" {
+            return "f32";
+        }
+        return "i64";
     }
     if e.kind == 20 {
         if e.text == "!" {
             return "bool";
+        }
+        if e.text == "~" {
+            return "i64";
         }
         return cg_typeof(cg, e.children[0]);
     }
@@ -1818,7 +2009,7 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "len" {
                 return "i64";
             }
-            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" {
+            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" || n == "getenv" || n == "exe_path" {
                 return "string";
             }
             if n == "args" {
@@ -1845,8 +2036,23 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "par_matmul_f32" {
                 return "Array<f32>";
             }
-            if n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" {
+            if n == "to_f64" || n == "sqrt" || n == "pow" || n == "cos" || n == "sin" || n == "ln" || n == "exp" {
                 return "f64";
+            }
+            if n == "read_bytes" || n == "zeros_u8" {
+                return "Array<u8>";
+            }
+            if n == "write_bytes" {
+                return "bool";
+            }
+            if n == "zeros_f32" {
+                return "Array<f32>";
+            }
+            if n == "zeros_i64" {
+                return "Array<i64>";
+            }
+            if n == "hw_threads" {
+                return "i64";
             }
             if n == "abs" {
                 return cg_typeof(cg, e.children[1]);
@@ -2105,6 +2311,12 @@ fn gen_call(cg: Cg, e: Node) -> string {
     if n == "sha256" {
         return "cordon_sha256(" + args[0] + ")";
     }
+    if n == "getenv" {
+        return "cordon_getenv(" + args[0] + ")";
+    }
+    if n == "exe_path" {
+        return "cordon_exe_path()";
+    }
     if n == "args" {
         return "__cordon_args";
     }
@@ -2152,6 +2364,27 @@ fn gen_call(cg: Cg, e: Node) -> string {
     }
     if n == "ln" {
         return "std::log((double)(" + args[0] + "))";
+    }
+    if n == "exp" {
+        return "std::exp((double)(" + args[0] + "))";
+    }
+    if n == "read_bytes" {
+        return "cordon_read_bytes(" + args[0] + ")";
+    }
+    if n == "write_bytes" {
+        return "cordon_write_bytes(" + args[0] + ", " + args[1] + ")";
+    }
+    if n == "zeros_f32" {
+        return "cordon_zeros_f32(" + args[0] + ")";
+    }
+    if n == "zeros_i64" {
+        return "cordon_zeros_i64(" + args[0] + ")";
+    }
+    if n == "zeros_u8" {
+        return "cordon_zeros_u8(" + args[0] + ")";
+    }
+    if n == "hw_threads" {
+        return "cordon_hw_threads()";
     }
     if n == "now_ms" {
         return "cordon_now_ms()";
@@ -2294,6 +2527,21 @@ fn gen_stmt(var cg: Cg, s: Node) {
         let ce2: string = gen_expr(cg, s.children[0], "");
         push(cg.lines, "while (" + ce2 + ")");
         gen_block(cg, s.children[1]);
+        return;
+    }
+    if s.kind == 34 || s.kind == 35 {
+        let start_e: string = gen_expr(cg, s.children[0], "i64");
+        let end_e: string = gen_expr(cg, s.children[1], "i64");
+        if s.kind == 35 {
+            push(cg.lines, "#pragma omp parallel for schedule(static)");
+        }
+        push(cg.lines, "for (long long " + s.text + " = (long long)(" + start_e + "); " + s.text + " < (long long)(" + end_e + "); " + s.text + " = " + s.text + " + 1)");
+        let markf: i64 = len(cg.names);
+        push(cg.names, s.text);
+        push(cg.types, "i64");
+        gen_block(cg, s.children[2]);
+        truncate(cg.names, markf);
+        truncate(cg.types, markf);
         return;
     }
     fail_at(s.line, s.col, "codegen: unsupported statement kind " + str_i64(s.kind));
@@ -2449,6 +2697,7 @@ fn generate(prog: Node) -> string {
     }
     if cg_fn_index(cg, "main") >= 0 {
         push(cg.lines, "int main(int argc, char** argv) {");
+        push(cg.lines, "if (argc > 0) __cordon_exe = argv[0];");
         push(cg.lines, "__cordon_args.assign(argv + 1, argv + argc);");
         let mi: i64 = cg_fn_index(cg, "main");
         if cg.fn_rets[mi] == "void" {
@@ -2518,7 +2767,11 @@ fn do_build(files: Array<string>, out_path: string) {
     if !ok {
         fail_at(1, 1, "cannot write " + cpp_path);
     }
-    let rc: i64 = system("g++ -std=c++20 -O3 -march=native -ffp-contract=off -o " + out_path + " " + cpp_path);
+    var cxx: string = getenv("CXX");
+    if cxx == "" {
+        cxx = "g++";
+    }
+    let rc: i64 = system(cxx + " -std=c++20 -O3 -march=native -ffp-contract=off -fopenmp -o " + out_path + " " + cpp_path);
     if rc != 0 {
         fail_at(1, 1, "C++ build failed for " + join(files, " + "));
     }
@@ -2532,7 +2785,7 @@ fn main() {
     }
     let cmd: string = a[0];
     if cmd == "version" {
-        print("cordon 1.9.0 (self-hosted - written in Cordon; Pandora Scale: sub-4-bit CPAK packing, robust scales, group-wise quantisation, per-tensor Huffman entropy layer, entropy-constrained VQ, mixed-precision allocation, KV-cache modes, QAT; artifact integrity hardening; compiled text (CTXT); multimodality foundations)");
+        print("cordon 1.10.0 (self-hosted - written in Cordon; Foundation language: u8, bitwise ops, for/parallel-for, binary I/O; Pandora Scale: sub-4-bit CPAK packing, robust scales, group-wise quantisation, per-tensor Huffman entropy layer, entropy-constrained VQ, mixed-precision allocation, KV-cache modes, QAT; artifact integrity hardening; compiled text (CTXT); multimodality foundations; v1.9.0 audit hardening)");
         return;
     }
     if cmd == "infer" {
@@ -2560,7 +2813,7 @@ fn main() {
     if cmd == "distil" {
         // cordon distil <decl.cor> --teacher <ckpt> --data <corpus>
         //   --steps N --out <student.cmodel> [--width W] [--layers L]
-        //   [--temp T] [--alpha A] [--eval <frozen>] [--epsilon E]
+        //   [--temp T] [--alpha A] [--eval <frozen>] [--epsilon E] [--research]
         // Knowledge distillation (v1.7): a smaller student learns from
         // the teacher's soft answers plus the real data. With --eval,
         // the run ends with an ESSENCE PROOF: the student must score
@@ -2716,6 +2969,82 @@ fn iso_strip_trailing(s: string) -> string {
     return t;
 }
 
+fn iso_parent(path: string) -> string {
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if path[i] == 47 {
+            if i == 0 {
+                return "/";
+            }
+            return substring(path, 0, i);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn iso_join(a: string, b: string) -> string {
+    if a == "" {
+        return b;
+    }
+    if a[len(a) - 1] == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+// Read a pinned eval corpus if the file exists and its hash matches.
+fn iso_read_pinned(path: string, want: string) -> string {
+    if path == "" || !file_exists(path) {
+        return "";
+    }
+    let e: string = read_file(path);
+    if sha256(e) == want {
+        return e;
+    }
+    return "";
+}
+
+// Locate a frozen eval corpus independently of cwd: CORDON_ROOT,
+// cwd and its parents, then the compiler binary's directory and
+// its parents. Containment scanning therefore holds when train is
+// invoked from /tmp with an absolute path to the compiler.
+fn iso_find_eval(name: string, want: string) -> string {
+    let root: string = getenv("CORDON_ROOT");
+    if root != "" {
+        let hit: string = iso_read_pinned(iso_join(iso_join(root, "datasets/eval"), name), want);
+        if hit != "" {
+            return hit;
+        }
+    }
+    var rel: string = "datasets/eval/" + name;
+    var up: i64 = 0;
+    while up < 8 {
+        let hit2: string = iso_read_pinned(rel, want);
+        if hit2 != "" {
+            return hit2;
+        }
+        rel = "../" + rel;
+        up = up + 1;
+    }
+    var dir: string = iso_parent(exe_path());
+    var hops: i64 = 0;
+    while hops < 8 && dir != "" {
+        let hit3: string = iso_read_pinned(iso_join(iso_join(dir, "datasets/eval"), name), want);
+        if hit3 != "" {
+            return hit3;
+        }
+        let next: string = iso_parent(dir);
+        if next == dir {
+            hops = 8;
+        } else {
+            dir = next;
+        }
+        hops = hops + 1;
+    }
+    return "";
+}
+
 fn iso_violation(corpus: string) -> bool {
     let h1: string = "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a";
     let h2: string = "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
@@ -2726,18 +3055,15 @@ fn iso_violation(corpus: string) -> bool {
         let ts: string = sha256(t);
         if ts == h1 || ts == h2 { return true; }
     }
-    var paths: Array<string> = ["datasets/eval/heldout.txt", "datasets/eval/audit.txt"];
-    var i: i64 = 0;
-    while i < len(paths) {
-        if file_exists(paths[i]) {
-            let e: string = read_file(paths[i]);
-            let es: string = sha256(e);
-            if es == h1 || es == h2 {
-                if iso_contains_cr(corpus, e) { return true; }
-                if iso_contains_cr(corpus, iso_strip_trailing(e)) { return true; }
-            }
-        }
-        i = i + 1;
+    let held: string = iso_find_eval("heldout.txt", h1);
+    if held != "" {
+        if iso_contains_cr(corpus, held) { return true; }
+        if iso_contains_cr(corpus, iso_strip_trailing(held)) { return true; }
+    }
+    let audit: string = iso_find_eval("audit.txt", h2);
+    if audit != "" {
+        if iso_contains_cr(corpus, audit) { return true; }
+        if iso_contains_cr(corpus, iso_strip_trailing(audit)) { return true; }
     }
     return false;
 }
@@ -3039,6 +3365,7 @@ fn tokp_load(raw: string, head: TokpHead, tok: Tok, data_path: string) -> TokpDa
         eprint("DATASET ISOLATION VIOLATION: " + data_path + " decodes to a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
         exit(1);
     }
+    gq_refuse_if_contaminated(text, data_path);
     return TokpData { ids: ids, text: text };
 }
 
@@ -3725,6 +4052,21 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
         exit(1);
     }
     gq_refuse_if_contaminated(corpus, data_path);
+    let eval_path_early: string = flag_val(a, "--eval");
+    if eval_path_early != "" {
+        var research_early: i64 = 0;
+        var rai: i64 = 0;
+        while rai < len(a) {
+            if a[rai] == "--research" { research_early = 1; }
+            rai = rai + 1;
+        }
+        let early_sha: string = sha256(read_file(eval_path_early));
+        let early_pinned: bool = early_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || early_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+        if !early_pinned && research_early == 0 {
+            eprint("DISTIL REFUSED: --eval is not a frozen evalproto-1 corpus (sha256 " + early_sha + "). Essence proofs are pinned to the protocol; pass --research for non-protocol scoring.");
+            exit(1);
+        }
+    }
     let t0: i64 = now_ms();
     let loaded: LMLoad = lm_load_any(teacher_path);
     let teacher: LM = loaded.lm;
@@ -3872,13 +4214,30 @@ fn lm_run_distil(prog: Node, a: Array<string>) {
     print("provenance " + out + ".prov");
     let eval_path: string = flag_val(a, "--eval");
     if eval_path != "" {
+        var research: i64 = 0;
+        var ai: i64 = 0;
+        while ai < len(a) {
+            if a[ai] == "--research" { research = 1; }
+            ai = ai + 1;
+        }
+        let eval_sha: string = sha256(read_file(eval_path));
+        let pinned: bool = eval_sha == "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a" || eval_sha == "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+        if !pinned && research == 0 {
+            eprint("DISTIL REFUSED: --eval is not a frozen evalproto-1 corpus (sha256 " + eval_sha + "). Essence proofs are pinned to the protocol; pass --research for non-protocol scoring.");
+            exit(1);
+        }
         var epsilon: f64 = 0.10;
         if flag_val(a, "--epsilon") != "" {
             epsilon = to_f64(flag_val(a, "--epsilon"));
         }
         let tscore: f64 = lm_eval_ckpt(teacher_path, eval_path);
         let sscore: f64 = lm_eval_ckpt(out, eval_path);
-        print("ESSENCE PROOF (evalproto-1): teacher heldout " + str_f64(tscore) + ", student heldout " + str_f64(sscore) + ", gap " + str_f64(sscore - tscore) + ", epsilon " + str_f64(epsilon));
+        var proto_label: string = "evalproto-1";
+        if !pinned {
+            proto_label = "research";
+            print("DISTIL RESEARCH: unpinned eval data (sha256 " + eval_sha + ") - not an evalproto-1 measurement");
+        }
+        print("ESSENCE PROOF (" + proto_label + "): teacher heldout " + str_f64(tscore) + ", student heldout " + str_f64(sscore) + ", gap " + str_f64(sscore - tscore) + ", epsilon " + str_f64(epsilon));
         if sscore <= tscore + epsilon {
             print("ESSENCE PROOF: PASS - the student kept the essence within epsilon at " + str_f64(sp * 100.0 / (tp * 1.0)) + "% of the teacher's size");
         } else {

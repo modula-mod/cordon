@@ -1,0 +1,388 @@
+// foundation/protocol.cor — 4.72M BPE-768 reproduction CLI.
+// V=768, L=6, D=256, H=8, MLP=640, S_max=128, tied embeddings.
+
+fn fd_flag(a: Array<string>, name: string) -> string {
+    for i in 0..len(a) {
+        if a[i] == name && i + 1 < len(a) {
+            return a[i + 1];
+        }
+    }
+    return "";
+}
+
+fn fd_flag_i(a: Array<string>, name: string, fallback: i64) -> i64 {
+    let s: string = fd_flag(a, name);
+    if s == "" {
+        return fallback;
+    }
+    return to_i64(s);
+}
+
+fn fd_flag_f(a: Array<string>, name: string, fallback: f32) -> f32 {
+    let s: string = fd_flag(a, name);
+    if s == "" {
+        return fallback;
+    }
+    return to_f64(s);
+}
+
+fn fd_maybe_tok(a: Array<string>) {
+    var path: string = fd_flag(a, "--tok");
+    if path == "" {
+        path = fd_flag(a, "--cmodel");
+    }
+    if path == "" {
+        path = fd_flag(a, "--merges");
+    }
+    if path != "" {
+        let tok: FdBpe = fd_bpe_load(path);
+        fd_bpe_use(tok);
+        print("BPE loaded merges=" + str_i64(len(tok.ma)) + " vocab=" + str_i64(fd_bpe_vocab(tok)) + " from " + path);
+    }
+}
+
+fn fd_cmd_bpe_train(a: Array<string>) {
+    var data: string = fd_flag(a, "--data");
+    if data == "" {
+        data = "datasets/prepared/english-books.txt";
+    }
+    var out: string = fd_flag(a, "--out");
+    if out == "" {
+        out = "/tmp/cordon-bpe768.merges";
+    }
+    var merges: i64 = fd_flag_i(a, "--merges", 512);
+    if !file_exists(data) {
+        fd_fail("bpe-train data missing: " + data);
+    }
+    var text: string = read_file(data);
+    let clip: i64 = fd_flag_i(a, "--clip", 0);
+    if clip > 0 && len(text) > clip {
+        text = substring(text, 0, clip);
+    }
+    let tok: FdBpe = fd_bpe_train(text, merges);
+    if !fd_bpe_save(out, tok) {
+        fd_fail("cannot write merges " + out);
+    }
+    print("BPE TRAIN merges=" + str_i64(len(tok.ma)) + " vocab=" + str_i64(fd_bpe_vocab(tok)) + " out=" + out);
+}
+
+fn fd_cmd_config(a: Array<string>) {
+    let V: i64 = fd_flag_i(a, "--V", 768);
+    let L: i64 = fd_flag_i(a, "--L", 6);
+    let D: i64 = fd_flag_i(a, "--D", 256);
+    let H: i64 = fd_flag_i(a, "--H", 8);
+    let MLP: i64 = fd_flag_i(a, "--MLP", 640);
+    let S: i64 = fd_flag_i(a, "--S", 128);
+    var m: FdModel = fd_model_init_ex(V, D, L, H, S, 1, MLP, 0, 0, 7, 1);
+    print("PROTOCOL V=" + str_i64(V) + " L=" + str_i64(L) + " D=" + str_i64(D) + " H=" + str_i64(H) + " MLP=" + str_i64(MLP) + " S_max=" + str_i64(S));
+    print("tied=1 rmsnorm=1 rope=1 swiglu=1");
+    print("params=" + str_i64(fd_nparams(m)));
+    print("hw_threads=" + str_i64(hw_threads()));
+}
+
+fn fd_read_all(path: string) -> string {
+    if path == "" || !file_exists(path) {
+        fd_fail("missing file " + path);
+    }
+    return read_file(path);
+}
+
+fn fd_cmd_train(a: Array<string>) {
+    fd_maybe_tok(a);
+    var data: string = fd_flag(a, "--data");
+    if data == "" {
+        data = "datasets/prepared/english-books.txt";
+    }
+    var out: string = fd_flag(a, "--out");
+    if out == "" {
+        out = "/tmp/cordon-foundation.cfnd";
+    }
+    let V: i64 = fd_flag_i(a, "--V", 768);
+    let L: i64 = fd_flag_i(a, "--L", 6);
+    let D: i64 = fd_flag_i(a, "--D", 256);
+    let H: i64 = fd_flag_i(a, "--H", 8);
+    let MLP: i64 = fd_flag_i(a, "--MLP", 640);
+    let S: i64 = fd_flag_i(a, "--S", 128);
+    let steps: i64 = fd_flag_i(a, "--steps", 8);
+    let warmup: i64 = fd_flag_i(a, "--warmup", 4);
+    let seed: i64 = fd_flag_i(a, "--seed", 21);
+    let lr: f32 = fd_flag_f(a, "--lr", 0.0003);
+    let text_only: i64 = fd_flag_i(a, "--text-only", 1);
+    if FD_BPE_ON == 1 {
+        let vocab: i64 = 256 + len(FD_BPE_MA);
+        if vocab != V {
+            print("note: tokenizer vocab=" + str_i64(vocab) + " requested V=" + str_i64(V));
+        }
+    }
+    let corpus: string = fd_read_all(data);
+    let tokens: Array<i64> = fd_encode(corpus);
+    var mdl: FdModel = fd_model_init_ex(V, D, L, H, S, 1, MLP, 0, 0, seed, text_only);
+    var opt: FdAdam = fd_adam_init(mdl);
+    print("train params=" + str_i64(fd_nparams(mdl)) + " tokens=" + str_i64(len(tokens)) + " threads=" + str_i64(hw_threads()));
+    FD_WARMUP = warmup;
+    FD_TRAIN_STEPS = steps;
+    let last: f32 = fd_train_windows(mdl, opt, tokens, steps, S, lr, 0, 0);
+    if !fd_save_ckpt(out, mdl, opt, "foundation") {
+        fd_fail("save " + out);
+    }
+    print("SAVED " + out + " last_loss=" + str_f64(last));
+}
+
+fn fd_cmd_eval(a: Array<string>) {
+    fd_maybe_tok(a);
+    let ckpt: string = fd_flag(a, "--ckpt");
+    if ckpt == "" {
+        fd_fail("eval: --ckpt is required");
+    }
+    var data: string = fd_flag(a, "--data");
+    if data == "" {
+        data = "datasets/eval/heldout.txt";
+    }
+    let S: i64 = fd_flag_i(a, "--S", 64);
+    let windows: i64 = fd_flag_i(a, "--windows", 8);
+    let loaded: FdLoad = fd_load_ckpt(ckpt);
+    if loaded.ok != 1 {
+        fd_fail("cannot load " + ckpt);
+    }
+    let tokens: Array<i64> = fd_encode(fd_read_all(data));
+    let nll: f32 = fd_eval_loss_windows(loaded.mdl, tokens, S, windows);
+    print("EVAL S=" + str_i64(S) + " windows=" + str_i64(windows) + " nll=" + str_f64(nll) + " tokens=" + str_i64(len(tokens)));
+    if windows == 8 {
+        print("HELDOUT_8W " + str_f64(nll));
+    }
+    if windows == 32 {
+        print("HELDOUT_32W " + str_f64(nll));
+    }
+    if windows <= 0 {
+        print("HELDOUT_FULL " + str_f64(nll));
+    }
+}
+
+fn fd_tsv_rows(path: string) -> Array<string> {
+    return fd_split_lines(fd_read_all(path));
+}
+
+fn fd_cmd_relate(a: Array<string>) {
+    fd_maybe_tok(a);
+    let ckpt: string = fd_flag(a, "--ckpt");
+    let tsv: string = fd_flag(a, "--tsv");
+    if ckpt == "" || tsv == "" {
+        fd_fail("relate: --ckpt and --tsv are required");
+    }
+    let loaded: FdLoad = fd_load_ckpt(ckpt);
+    if loaded.ok != 1 {
+        fd_fail("cannot load " + ckpt);
+    }
+    let rows: Array<string> = fd_tsv_rows(tsv);
+    var hits: i64 = 0;
+    var n: i64 = 0;
+    skill_route(skill_bank_default(), "relations");
+    for i in 0..len(rows) {
+        let line: string = rows[i];
+        if len(line) == 0 || fd_starts(line, "#") == 1 {
+            continue;
+        }
+        var prompt: string = "";
+        var answer: string = "";
+        // prompt<TAB>answer  OR  a<TAB>op<TAB>b<TAB>c
+        var cols: Array<string> = [];
+        var cur: string = "";
+        for k in 0..len(line) {
+            if ord_at(line, k) == 9 {
+                push(cols, cur);
+                cur = "";
+            } else {
+                cur = cur + chr(ord_at(line, k));
+            }
+        }
+        push(cols, cur);
+        if len(cols) >= 4 {
+            prompt = cols[0] + " " + cols[1] + " " + cols[2] + " =";
+            answer = cols[3];
+        } else {
+            if len(cols) >= 2 {
+                prompt = cols[0];
+                answer = cols[1];
+            }
+        }
+        if prompt == "" {
+            continue;
+        }
+        let gen: string = fd_generate(loaded.mdl, "<key:relations>\n" + prompt, 8, 0.0, 1, 1.0, 1.0);
+        let hit: i64 = rel_score_generation(gen, answer);
+        hits = hits + hit;
+        n = n + 1;
+        print("RELATE " + prompt + " -> " + gen + " expect=" + answer + " hit=" + str_i64(hit));
+    }
+    print("RELATE TOTAL " + str_i64(hits) + "/" + str_i64(n));
+}
+
+fn fd_reason_prompts() -> Array<string> {
+    var p: Array<string> = [];
+    push(p, "Copy exactly: QX7M-19. Echo:");
+    push(p, "Copy exactly: nvr-kappa-42. Echo:");
+    push(p, "Pattern: 3 6 9 12 next:");
+    push(p, "Pattern: 5 10 15 20 next:");
+    push(p, "Sequence: 2 3 5 8 next:");
+    push(p, "Add integers: 17 plus 26 equals");
+    push(p, "Add integers: 41 plus 18 equals");
+    push(p, "The zorblax daxed the kelp. The zorblax daxed the");
+    push(p, "Copy exactly: plim-omega-77. Echo:");
+    push(p, "Pattern: 4 8 16 32 next:");
+    push(p, "Sequence: 1 1 2 3 5 next:");
+    push(p, "Multiply integers: 9 times 8 equals");
+    return p;
+}
+
+fn fd_reason_expect() -> Array<string> {
+    var p: Array<string> = [];
+    push(p, "QX7M-19");
+    push(p, "nvr-kappa-42");
+    push(p, "15");
+    push(p, "25");
+    push(p, "13");
+    push(p, "43");
+    push(p, "59");
+    push(p, "kelp");
+    push(p, "plim-omega-77");
+    push(p, "64");
+    push(p, "8");
+    push(p, "72");
+    return p;
+}
+
+fn fd_reason_kind() -> Array<string> {
+    var p: Array<string> = [];
+    push(p, "copy");
+    push(p, "copy");
+    push(p, "pattern");
+    push(p, "pattern");
+    push(p, "sequence");
+    push(p, "arithmetic");
+    push(p, "arithmetic");
+    push(p, "syntax");
+    push(p, "copy");
+    push(p, "pattern");
+    push(p, "sequence");
+    push(p, "arithmetic");
+    return p;
+}
+
+fn fd_contains(hay: string, needle: string) -> i64 {
+    if len(needle) == 0 {
+        return 1;
+    }
+    var i: i64 = 0;
+    while i + len(needle) <= len(hay) {
+        if substring(hay, i, len(needle)) == needle {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fd_cmd_reason(a: Array<string>) {
+    fd_maybe_tok(a);
+    let ckpt: string = fd_flag(a, "--ckpt");
+    if ckpt == "" {
+        fd_fail("reason: --ckpt is required");
+    }
+    let loaded: FdLoad = fd_load_ckpt(ckpt);
+    if loaded.ok != 1 {
+        fd_fail("cannot load " + ckpt);
+    }
+    let prompts: Array<string> = fd_reason_prompts();
+    let expect: Array<string> = fd_reason_expect();
+    let kinds: Array<string> = fd_reason_kind();
+    var paths: Array<string> = [];
+    push(paths, "datasets/prepared/english-books.txt");
+    push(paths, "datasets/eval/heldout.txt");
+    for pi in 0..len(paths) {
+        if file_exists(paths[pi]) {
+            let body: string = read_file(paths[pi]);
+            for i in 0..len(prompts) {
+                if fd_contains(body, prompts[i]) == 1 {
+                    fd_fail("REASON ISOLATION FAIL: " + prompts[i]);
+                }
+            }
+        }
+    }
+    print("REASON ISOLATION OK");
+    var pass: i64 = 0;
+    for i in 0..len(prompts) {
+        let gen: string = fd_generate(loaded.mdl, prompts[i], 16, 0.0, 1, 1.0, 1.0);
+        var cont: string = gen;
+        if len(gen) >= len(prompts[i]) {
+            cont = substring(gen, len(prompts[i]), len(gen) - len(prompts[i]));
+        }
+        var verdict: string = "FAIL";
+        if fd_contains(cont, expect[i]) == 1 {
+            verdict = "PASS";
+            pass = pass + 1;
+        }
+        print("REASON " + kinds[i] + " " + verdict + " expect=" + expect[i] + " cont=" + cont);
+    }
+    print("REASON TOTAL " + str_i64(pass) + "/" + str_i64(len(prompts)));
+}
+
+fn fd_cmd_distil(a: Array<string>) {
+    fd_maybe_tok(a);
+    let teacher_p: string = fd_flag(a, "--teacher");
+    if teacher_p == "" {
+        fd_fail("distil: --teacher is required");
+    }
+    var data: string = fd_flag(a, "--data");
+    if data == "" {
+        data = "tests/corpus.txt";
+    }
+    var out: string = fd_flag(a, "--out");
+    if out == "" {
+        out = "/tmp/cordon-essence.cfnd";
+    }
+    let steps: i64 = fd_flag_i(a, "--steps", 8);
+    let loaded: FdLoad = fd_load_ckpt(teacher_p);
+    if loaded.ok != 1 {
+        fd_fail("cannot load teacher " + teacher_p);
+    }
+    let teacher: FdModel = loaded.mdl;
+    var sD: i64 = teacher.width / 2;
+    if sD < teacher.heads {
+        sD = teacher.heads;
+    }
+    while sD % teacher.heads != 0 {
+        sD = sD + 1;
+    }
+    var sL: i64 = teacher.layers;
+    if sL > 1 {
+        sL = sL - 1;
+    }
+    var student: FdModel = fd_model_init_ex(teacher.vocab, sD, sL, teacher.heads, teacher.seq, 1, teacher.hidden / 2, 0, 0, 22, 1);
+    let tokens: Array<i64> = fd_encode(fd_read_all(data));
+    let last: f32 = ess_distil(teacher, student, tokens, steps, teacher.seq, 0.001);
+    var sopt: FdAdam = fd_adam_init(student);
+    if !fd_save_ckpt(out, student, sopt, "essence") {
+        fd_fail("save essence");
+    }
+    print("DISTIL SAVED " + out + " last=" + str_f64(last) + " student_params=" + str_i64(fd_nparams(student)));
+}
+
+fn fd_cmd_certify(a: Array<string>) {
+    fd_maybe_tok(a);
+    let ckpt: string = fd_flag(a, "--ckpt");
+    if ckpt == "" {
+        fd_fail("certify: --ckpt is required");
+    }
+    var data: string = fd_flag(a, "--data");
+    if data == "" {
+        data = "datasets/eval/heldout.txt";
+    }
+    let S: i64 = fd_flag_i(a, "--S", 64);
+    let loaded: FdLoad = fd_load_ckpt(ckpt);
+    if loaded.ok != 1 {
+        fd_fail("cannot load " + ckpt);
+    }
+    let tokens: Array<i64> = fd_encode(fd_read_all(data));
+    let nll: f32 = cert_report(loaded.mdl, tokens, S, loaded.kind);
+    print("CERTIFY nll=" + str_f64(nll));
+}

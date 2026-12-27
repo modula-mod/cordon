@@ -1,7 +1,8 @@
 #!/bin/sh
 # ratchet-loop.sh — the AUTOMATED RATCHET (Pandora wave 2, #10).
 #
-#   sh tools/ratchet-loop.sh
+#   sh tools/ratchet-loop.sh --key <keyfile>
+#   sh tools/ratchet-loop.sh --experiment-ephemeral-key
 #
 # One command runs the whole governed loop on the tiny curriculum
 # corpus, inside this scratch tree:
@@ -25,11 +26,12 @@
 # (ratchet/registry.txt) carries the signed lineage: proposals for
 # every generation, PROMOTE records only for accepted ones.
 #
-# Key custody, honestly: this bounded experiment's loop holds its
-# own scratch operator key (ratchet/operator.key, created on first
-# run, never leaves this tree) and signs as "auto-ratchet-operator".
-# In production, promotion keys are the human approver's custody
-# and the autonomous learner stays PAUSED under Andrei's hold.
+# Key custody: this loop never silently generates a promotion key.
+# Pass --key <file> (or RATCHET_KEY) for an external operator key.
+# --experiment-ephemeral-key opts into a scratch key labelled
+# NON-PRODUCTION so an automated loop cannot self-authorise a real
+# promotion. In production, promotion keys are the human approver's
+# custody and the autonomous learner stays PAUSED under Andrei's hold.
 # Nothing in this script touches that staging.
 #
 # Packing note: this tree's CPAK int4 uses the per-tensor maxabs
@@ -47,7 +49,25 @@ EPSILON=0.10
 mkdir -p "$WORK"
 LOG="$WORK/gate-log.txt"
 REG="$WORK/registry.txt"
-KEY="$WORK/operator.key"
+KEY="${RATCHET_KEY:-}"
+EPHEMERAL=0
+APPROVER="ratchet-operator"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --key)
+      KEY="$2"
+      shift 2
+      ;;
+    --experiment-ephemeral-key)
+      EPHEMERAL=1
+      shift
+      ;;
+    *)
+      echo "usage: sh tools/ratchet-loop.sh --key <keyfile> | --experiment-ephemeral-key" >&2
+      exit 2
+      ;;
+  esac
+done
 CORDON=./build/cordon
 
 say() { echo "$@" | tee -a "$LOG"; }
@@ -58,17 +78,27 @@ say "corpus: $DATA  frozen eval: $EVAL  epsilon: $EPSILON  gate metric: packed i
 
 # ---- tools -------------------------------------------------------------
 [ -x "$CORDON" ] || { say "BUILD MISSING: run sh bootstrap/build.sh first"; exit 1; }
+
+# Promotion key: external custody by default. An ephemeral scratch
+# key is allowed only with an explicit opt-in and is labelled
+# NON-PRODUCTION so this loop cannot self-authorise a real promotion.
+if [ "$EPHEMERAL" = 1 ]; then
+  KEY="$WORK/experiment-ephemeral.key"
+  if [ ! -f "$KEY" ]; then
+    head -c 24 /dev/urandom | od -A n -t x1 | tr -d ' \n' > "$KEY"
+    chmod 600 "$KEY" 2>/dev/null || true
+  fi
+  APPROVER="experiment-ephemeral-operator"
+  say "NON-PRODUCTION: --experiment-ephemeral-key created a scratch key; this loop cannot authorise a real promotion"
+elif [ -z "$KEY" ] || [ ! -f "$KEY" ]; then
+  say "RATCHET REFUSED: promotion requires an external key (--key <file> or RATCHET_KEY). Pass --experiment-ephemeral-key only for a labelled non-production experiment."
+  exit 1
+fi
+
 "$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor tools/pack.cor -o "$WORK/pack" >> "$LOG" 2>&1 \
   || { say "PACK TOOL BUILD FAILED"; exit 1; }
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/govern.cor -o "$WORK/govern" >> "$LOG" 2>&1 \
   || { say "GOVERN TOOL BUILD FAILED"; exit 1; }
-
-# Scratch operator key for THIS bounded experiment only (see header).
-if [ ! -f "$KEY" ]; then
-  head -c 24 /dev/urandom | od -A n -t x1 | tr -d ' \n' > "$KEY"
-  chmod 600 "$KEY" 2>/dev/null || true
-  say "operator key created in scratch (bounded experiment custody)"
-fi
 
 # pack_score <cmodel> <cpak> -> echoes the packed heldout, or empty
 pack_score() {
@@ -82,7 +112,7 @@ promote_signed() { # name — promote an already-proposed entry, verified
   # it and every promotion was BLOCKED while the log claimed
   # success — the assertion below exists so that can never happen
   # silently again.)
-  if ! "$WORK/govern" promote --registry "$REG" --name "$1" --data "$EVAL" --approve-by "auto-ratchet-operator" --key "$KEY" >> "$LOG" 2>&1; then
+  if ! "$WORK/govern" promote --registry "$REG" --name "$1" --data "$EVAL" --approve-by "$APPROVER" --key "$KEY" >> "$LOG" 2>&1; then
     say "PROMOTE FAILED for $1 (govern refused) — loop stops"
     exit 1
   fi

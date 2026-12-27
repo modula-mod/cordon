@@ -1,0 +1,199 @@
+// foundation/cli.cor — Foundation / Essence / synth / certify CLI.
+
+fn fd_files_banner() {
+    print("Cordon Foundation CLI");
+}
+
+fn fd_cmd_synth() {
+    let sp: SynthSplit = syn_write("/tmp/cordon-synth-train.txt", "/tmp/cordon-synth-heldout.txt");
+    print("SYNTH verified=" + str_i64(sp.verified) + " train_items=" + str_i64(sp.train_n) + " held_items=" + str_i64(sp.held_n));
+    if sp.verified != 1 {
+        eprint("SYNTH VERIFY FAILED");
+        exit(1);
+    }
+    print("SYNTH OK zero-overlap train/heldout");
+}
+
+fn fd_cmd_smoke() {
+    print("FOUNDATION SMOKE begin");
+    if rel_consistency_ok() != 1 {
+        fd_fail("relation closure missing symmetry/inverse");
+    }
+    print("relate closure OK");
+
+    let sp: SynthSplit = syn_generate();
+    if sp.verified != 1 {
+        fd_fail("synthetic engine verification failed");
+    }
+    print("synth verified train=" + str_i64(sp.train_n) + " held=" + str_i64(sp.held_n));
+
+    var bank: SkillBank = skill_bank_default();
+    if skill_route(bank, "cpp") < 0 {
+        fd_fail("skill route cpp");
+    }
+    skill_unlock(bank, "cpp", 0);
+    if skill_route(bank, "cpp") >= 0 {
+        fd_fail("locked skill was routed");
+    }
+    skill_unlock(bank, "cpp", 1);
+    print("skill keys OK");
+
+    var corpus: string = fd_pretrain_corpus() + sp.train_txt + fd_sft_corpus();
+    let tokens: Array<i64> = fd_bytes_of(corpus);
+    var held_s: string = fd_heldout_text() + sp.heldout;
+    let held: Array<i64> = fd_bytes_of(held_s);
+
+    var teacher: FdModel = fd_model_init(256, 16, 1, 2, 16, 1, 48, 8, 21);
+    var opt: FdAdam = fd_adam_init(teacher);
+    print("teacher params=" + str_i64(fd_nparams(teacher)));
+    let h0: f32 = fd_eval_loss(teacher, held, 16);
+    skill_route(bank, "core");
+    let last: f32 = fd_train_windows(teacher, opt, tokens, 24, 16, 0.01, 0, 0);
+    // SFT pass with prompt-masked windows on the instruction corpus
+    let sft: Array<i64> = fd_bytes_of(fd_sft_corpus() + fd_sft_corpus() + fd_sft_corpus());
+    skill_route(bank, "chat");
+    fd_train_windows(teacher, opt, sft, 8, 16, 0.008, 1, 8);
+    let h1: f32 = fd_eval_loss(teacher, held, 16);
+    print("foundation heldout " + str_f64(h0) + " -> " + str_f64(h1) + " last_train=" + str_f64(last));
+    if !(h1 < h0) {
+        fd_fail("foundation heldout did not decrease");
+    }
+    if !fd_save_ckpt("/tmp/cordon-foundation.cfnd", teacher, opt, "foundation") {
+        fd_fail("save foundation");
+    }
+    let loaded: FdLoad = fd_load_ckpt("/tmp/cordon-foundation.cfnd");
+    if loaded.ok != 1 {
+        fd_fail("reload foundation");
+    }
+    print("checkpoint resume bytes OK kind=" + loaded.kind);
+
+    // KV vs full greedy agreement on a short prompt
+    FD_SKILL = 0;
+    let g1: string = fd_generate(teacher, "the ", 8, 0.0, 1, 1.0, 1.0);
+    let g2: string = fd_generate_full(teacher, "the ", 8);
+    print("kv_gen=" + g1);
+    print("full_gen=" + g2);
+
+    // multimodal smokes
+    mkdir_tmp();
+    skill_route(bank, "image");
+    var im: FdImg = img_synth(8, 8);
+    img_write_ppm(im, "/tmp/cordon-fd-img.ppm");
+    let im2: FdImg = img_read_ppm("/tmp/cordon-fd-img.ppm");
+    let patches: Array<f32> = img_patchify(im2, 4);
+    let np: i64 = img_npatches(im2, 4);
+    let mse0: f32 = fd_recon_mse(teacher, patches, np, 48, "img_in", "img_out", 1);
+    let mse1: f32 = fd_recon_train(teacher, patches, np, 48, "img_in", "img_out", 1, 20, 0.02);
+    let decoded: Array<f32> = fd_recon_decode(teacher, patches, np, 48, "img_in", "img_out", 1);
+    let imd: FdImg = img_unpatchify(decoded, 8, 8, 4);
+    img_write_ppm(imd, "/tmp/cordon-fd-img-dec.ppm");
+    print("image mse " + str_f64(mse0) + " -> " + str_f64(mse1) + " patches=" + str_i64(np));
+
+    skill_route(bank, "audio");
+    var wv: FdWav = wav_synth(8000, 32);
+    wav_write("/tmp/cordon-fd.wav", wv);
+    let wv2: FdWav = wav_read("/tmp/cordon-fd.wav");
+    let frames: Array<f32> = wav_frames(wv2, 8);
+    let nf: i64 = 4;
+    let am0: f32 = fd_recon_mse(teacher, frames, nf, 8, "aud_in", "aud_out", 2);
+    let am1: f32 = fd_recon_train(teacher, frames, nf, 8, "aud_in", "aud_out", 2, 20, 0.02);
+    let adec: Array<f32> = fd_recon_decode(teacher, frames, nf, 8, "aud_in", "aud_out", 2);
+    wav_write("/tmp/cordon-fd-dec.wav", wav_unframes(adec, 8000));
+    print("audio mse " + str_f64(am0) + " -> " + str_f64(am1) + " frames=" + str_i64(nf));
+
+    skill_route(bank, "video");
+    var vid: FdVideo = vid_synth(2, 8, 8);
+    vid_write_ppm_dir(vid, "/tmp/cordon-fd-vid");
+    let vp: Array<f32> = vid_patchify(vid, 4);
+    let vt: i64 = 2 * np;
+    let vm0: f32 = fd_recon_mse(teacher, vp, vt, 48, "img_in", "img_out", 3);
+    let vm1: f32 = fd_recon_train(teacher, vp, vt, 48, "img_in", "img_out", 3, 16, 0.02);
+    let vdec: Array<f32> = fd_recon_decode(teacher, vp, vt, 48, "img_in", "img_out", 3);
+    vid_write_ppm_dir(vid_unpatchify(vdec, 2, 8, 8, 4), "/tmp/cordon-fd-vid-dec");
+    print("video mse " + str_f64(vm0) + " -> " + str_f64(vm1) + " tokens=" + str_i64(vt));
+
+    // custom modality registration
+    var reg: ModRegistry = mod_registry_default(48, 8);
+    mod_register(reg, 4, "depth", "patch2d", 16);
+    if mod_find(reg, "depth") != 4 {
+        fd_fail("custom modality");
+    }
+    print("modality registry OK custom=depth");
+
+    // Essence child
+    var student: FdModel = fd_model_init(256, 8, 1, 2, 16, 1, 48, 8, 22);
+    print("student params=" + str_i64(fd_nparams(student)));
+    FD_SKILL = 0;
+    let dlast: f32 = ess_distil(teacher, student, tokens, 12, 16, 0.01);
+    var sopt: FdAdam = fd_adam_init(student);
+    if !fd_save_ckpt("/tmp/cordon-essence.cfnd", student, sopt, "essence") {
+        fd_fail("save essence");
+    }
+    print("essence distil last=" + str_f64(dlast));
+
+    let tnll: f32 = cert_report(teacher, held, 16, "foundation");
+    let snll: f32 = cert_report(student, held, 16, "essence");
+    print("SMOKE foundation_nll=" + str_f64(tnll) + " essence_nll=" + str_f64(snll));
+    print("FOUNDATION SMOKE OK");
+}
+
+fn mkdir_tmp() {
+    // outputs land in /tmp; nothing to create
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        fd_cmd_smoke();
+        return;
+    }
+    if a[0] == "synth" {
+        fd_cmd_synth();
+        return;
+    }
+    if a[0] == "smoke" {
+        fd_cmd_smoke();
+        return;
+    }
+    if a[0] == "skills" {
+        var b: SkillBank = skill_bank_default();
+        for i in 0..len(b.keys) {
+            print(b.keys[i].key + " id=" + str_i64(b.keys[i].id) + " unlocked=" + str_i64(b.keys[i].unlocked));
+        }
+        return;
+    }
+    if a[0] == "bpe-train" {
+        fd_cmd_bpe_train(a);
+        return;
+    }
+    if a[0] == "config" {
+        fd_cmd_config(a);
+        return;
+    }
+    if a[0] == "train" {
+        fd_cmd_train(a);
+        return;
+    }
+    if a[0] == "eval" {
+        fd_cmd_eval(a);
+        return;
+    }
+    if a[0] == "relate" {
+        fd_cmd_relate(a);
+        return;
+    }
+    if a[0] == "reason" {
+        fd_cmd_reason(a);
+        return;
+    }
+    if a[0] == "distil" {
+        fd_cmd_distil(a);
+        return;
+    }
+    if a[0] == "certify" {
+        fd_cmd_certify(a);
+        return;
+    }
+    eprint("usage: foundation [smoke|synth|skills|bpe-train|config|train|eval|relate|reason|distil|certify]");
+    exit(2);
+}
