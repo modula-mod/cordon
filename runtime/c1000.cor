@@ -1,0 +1,1956 @@
+// c1000.cor — native .c1000 ultra-dense model format (C1K1).
+//
+// Cross-layer tied low-rank factorized Transformer:
+//   embeddings  V x D  = embA (V x r_emb)  @ embB (r_emb x D)
+//   positions   S x D  = sinusoidal and/or posA @ posB
+//   attention   D x D  = q/k/v/o factors (D x r_attn) @ (r_attn x D),
+//                        tied across layers, per-layer gain g_att[l]
+//   MLP         D x MLP / MLP x D similarly with r_mlp, gain g_mlp[l]
+//   optional per-layer adapter radapt on the attention output
+//   tied output head: logits = wts * (h @ emb^T) + bout
+//
+// Weights are ternary (3) or 5-level, output bias 15-level, scales
+// stored as IEEE fp16, symbols packed with an exact Order-0 32-bit
+// carryless range coder. Native inference multiplies through the
+// compact factors ((x @ A) @ B) and never materialises D x D or
+// D x MLP matrices. A dense materialisation path exists only as the
+// equivalence oracle.
+//
+// Format magic: C1K1. All multi-byte integers are little-endian.
+// Rank fields are u8; architecture fields are u16, so a 100M+
+// logical-parameter Transformer (e.g. V=768 L=16 D=1024 H=16
+// MLP=4096 S=256) fits without a format change. Compressed streams
+// longer than 65535 bytes are refused (the verified C1K1 length
+// field is u16); the 100 KB research budget sits well inside that.
+
+// ---------------- small helpers ----------------
+
+fn c1k_pow2(n: i64) -> i64 {
+    var v: i64 = 1;
+    var i: i64 = 0;
+    while i < n {
+        v = v * 2;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn c1k_u32(x: i64) -> i64 {
+    var v: i64 = x % 4294967296;
+    if v < 0 {
+        v = v + 4294967296;
+    }
+    return v;
+}
+
+fn c1k_xor32(a: i64, b: i64) -> i64 {
+    var x: i64 = 0;
+    var bit: i64 = 1;
+    var i: i64 = 0;
+    var aa: i64 = c1k_u32(a);
+    var bb: i64 = c1k_u32(b);
+    while i < 32 {
+        let abit: i64 = aa % 2;
+        let bbit: i64 = bb % 2;
+        if abit != bbit {
+            x = x + bit;
+        }
+        aa = aa / 2;
+        bb = bb / 2;
+        bit = bit * 2;
+        i = i + 1;
+    }
+    return x;
+}
+
+fn c1k_zeros_f(n: i64) -> Array<f64> {
+    var a: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(a, 0.0);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn c1k_empty_f() -> Array<f64> {
+    var a: Array<f64> = [];
+    return a;
+}
+
+fn c1k_empty_i() -> Array<i64> {
+    var a: Array<i64> = [];
+    return a;
+}
+
+fn c1k_empty_ff() -> Array<Array<f64>> {
+    var a: Array<Array<f64>> = [];
+    return a;
+}
+
+fn c1k_empty_ii() -> Array<Array<i64>> {
+    var a: Array<Array<i64>> = [];
+    return a;
+}
+
+fn c1k_zeros_i(n: i64) -> Array<i64> {
+    var a: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(a, 0);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn c1k_fill_f(var a: Array<f64>, v: f64) {
+    var i: i64 = 0;
+    while i < len(a) {
+        a[i] = v;
+        i = i + 1;
+    }
+}
+
+fn c1k_copy_f(src: Array<f64>) -> Array<f64> {
+    var a: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(src) {
+        push(a, src[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn c1k_exp(x: f64) -> f64 {
+    if x > 80.0 {
+        return pow(2.718281828459045, 80.0);
+    }
+    if x < 0.0 - 80.0 {
+        return 0.0;
+    }
+    return pow(2.718281828459045, x);
+}
+
+fn c1k_fabs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+
+fn c1k_round(x: f64) -> i64 {
+    if x >= 0.0 {
+        return ftrunc(x + 0.5);
+    }
+    return 0 - ftrunc(0.0 - x + 0.5);
+}
+
+fn c1k_clamp_i(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fn c1k_bytes_to_str(b: Array<i64>) -> string {
+    var parts: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(b) {
+        cur = cur + chr(b[i] % 256);
+        if len(cur) >= 4096 {
+            push(parts, cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    if len(cur) > 0 {
+        push(parts, cur);
+    }
+    return join(parts, "");
+}
+
+fn c1k_str_to_bytes(s: string) -> Array<i64> {
+    var b: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        push(b, ord_at(s, i));
+        i = i + 1;
+    }
+    return b;
+}
+
+fn c1k_fail(msg: string) {
+    eprint("c1000: " + msg);
+    exit(1);
+}
+
+// ---------------- IEEE fp16 ----------------
+// Convert via f32 (Cordon f32 assignment) then to half, matching the
+// verified codec's f32_to_f16 / f16_to_f32 pair.
+
+fn c1k_as_f32(x: f64) -> f64 {
+    let f: f32 = x;
+    return f;
+}
+
+fn c1k_f32_bits(x: f64) -> i64 {
+    // x is assumed to be exactly an f32 value stored in f64.
+    let bits: i64 = f64_bits(x);
+    var sign: i64 = 0;
+    if bits < 0 {
+        sign = 1;
+    }
+    var ubits: i64 = bits;
+    if ubits < 0 {
+        ubits = ubits + 9223372036854775807 + 1;
+    }
+    let exp64: i64 = (ubits / c1k_pow2(52)) % 2048;
+    let mant64: i64 = ubits % c1k_pow2(52);
+    if exp64 == 0 && mant64 == 0 {
+        return sign * 2147483648;
+    }
+    if exp64 == 2047 {
+        var m32: i64 = mant64 / c1k_pow2(29);
+        return sign * 2147483648 + 255 * 8388608 + m32;
+    }
+    // f32 value: rebuild from f64 fields. A finite f32 stored as f64
+    // is either zero, a normal, or (rarely) a denormal.
+    if exp64 == 0 {
+        // f64 denormal — not produced by f32 promotion of a normal;
+        // treat as signed zero after flushing.
+        return sign * 2147483648;
+    }
+    let exp32: i64 = exp64 - 1023 + 127;
+    if exp32 <= 0 {
+        // f32 denormal / underflow
+        var mant: i64 = mant64 / c1k_pow2(29);
+        mant = mant + 8388608;
+        var shift: i64 = 1 - exp32;
+        if shift > 24 {
+            return sign * 2147483648;
+        }
+        mant = mant / c1k_pow2(shift);
+        return sign * 2147483648 + mant;
+    }
+    if exp32 >= 255 {
+        return sign * 2147483648 + 255 * 8388608;
+    }
+    let mant32: i64 = mant64 / c1k_pow2(29);
+    return sign * 2147483648 + exp32 * 8388608 + mant32;
+}
+
+fn c1k_bits_f32(bits: i64) -> f64 {
+    let sign: i64 = bits / 2147483648;
+    let rest: i64 = bits % 2147483648;
+    let exp32: i64 = rest / 8388608;
+    let mant32: i64 = rest % 8388608;
+    var signbit: i64 = 0;
+    if sign != 0 {
+        signbit = 1;
+    }
+    if exp32 == 0 && mant32 == 0 {
+        if signbit == 1 {
+            return bits_f64(0 - 9223372036854775807 - 1);
+        }
+        return 0.0;
+    }
+    if exp32 == 255 {
+        // Inf / NaN — clamp to a large finite matching the codec's sat
+        if signbit == 1 {
+            return 0.0 - 3.4028234663852886e38;
+        }
+        return 3.4028234663852886e38;
+    }
+    var exp64: i64 = 0;
+    var mant64: i64 = 0;
+    if exp32 == 0 {
+        // f32 denormal
+        var m: i64 = mant32;
+        var e: i64 = -126;
+        while m < 8388608 {
+            m = m * 2;
+            e = e - 1;
+        }
+        m = m - 8388608;
+        exp64 = e + 1023;
+        mant64 = m * c1k_pow2(29);
+    } else {
+        exp64 = exp32 - 127 + 1023;
+        mant64 = mant32 * c1k_pow2(29);
+    }
+    var out: i64 = exp64 * c1k_pow2(52) + mant64;
+    if signbit == 1 {
+        // set sign bit on the i64 bit pattern
+        out = out - 9223372036854775807 - 1;
+    }
+    return bits_f64(out);
+}
+
+fn c1k_f32_to_f16(f: f64) -> i64 {
+    let x: i64 = c1k_f32_bits(c1k_as_f32(f));
+    let sign: i64 = (x / 65536) % 65536;
+    let sign16: i64 = (sign / 32768) * 32768; // not used; rebuild from f32 sign
+    let fsign: i64 = x / 2147483648;
+    var exp: i64 = ((x / 8388608) % 256) - 127 + 15;
+    var mant: i64 = x % 8388608;
+    var sbit: i64 = 0;
+    if fsign != 0 {
+        sbit = 32768;
+    }
+    if exp <= 0 {
+        if exp < 0 - 10 {
+            return sbit;
+        }
+        mant = (mant + 8388608) / c1k_pow2(1 - exp);
+        return sbit + ((mant + 4096) / 8192);
+    }
+    if exp >= 31 {
+        return sbit + 31743;
+    }
+    let packed: i64 = sbit + exp * 1024 + ((mant + 4096) / 8192);
+    // rounding may overflow mantissa into exponent
+    return packed;
+}
+
+fn c1k_f16_to_f32(h: i64) -> f64 {
+    let sbit: i64 = (h / 32768) % 2;
+    let exp: i64 = (h / 1024) % 32;
+    var mant: i64 = h % 1024;
+    var sign32: i64 = 0;
+    if sbit == 1 {
+        sign32 = 2147483648;
+    }
+    var bits: i64 = 0;
+    if exp == 0 {
+        if mant == 0 {
+            bits = sign32;
+        } else {
+            var e: i64 = 1;
+            while (mant / 1024) % 2 == 0 {
+                mant = mant * 2;
+                e = e - 1;
+            }
+            mant = mant % 1024;
+            bits = sign32 + (e + 127 - 15) * 8388608 + mant * 8192;
+        }
+    } else {
+        if exp == 31 {
+            bits = sign32 + 255 * 8388608 + mant * 8192;
+        } else {
+            bits = sign32 + (exp + 127 - 15) * 8388608 + mant * 8192;
+        }
+    }
+    return c1k_bits_f32(bits);
+}
+
+fn c1k_round_f16(f: f64) -> f64 {
+    return c1k_f16_to_f32(c1k_f32_to_f16(f));
+}
+
+// ---------------- byte cursor ----------------
+
+struct C1kBuf {
+    b: Array<i64>;
+}
+
+fn c1k_buf() -> C1kBuf {
+    return C1kBuf { b: c1k_empty_i() };
+}
+
+fn c1k_u8(var w: C1kBuf, v: i64) {
+    push(w.b, v % 256);
+}
+
+fn c1k_u16(var w: C1kBuf, v: i64) {
+    push(w.b, v % 256);
+    push(w.b, (v / 256) % 256);
+}
+
+fn c1k_f16(var w: C1kBuf, v: f64) {
+    c1k_u16(w, c1k_f32_to_f16(v));
+}
+
+fn c1k_put_bytes(var w: C1kBuf, src: Array<i64>) {
+    var i: i64 = 0;
+    while i < len(src) {
+        push(w.b, src[i] % 256);
+        i = i + 1;
+    }
+}
+
+struct C1kRd {
+    p: Array<i64>;
+    pos: i64;
+}
+
+fn c1k_rd(p: Array<i64>) -> C1kRd {
+    return C1kRd { p: p, pos: 0 };
+}
+
+fn c1k_need(r: C1kRd, n: i64) {
+    if r.pos + n > len(r.p) {
+        c1k_fail("truncated artifact");
+    }
+}
+
+fn c1k_get_u8(var r: C1kRd) -> i64 {
+    c1k_need(r, 1);
+    let v: i64 = r.p[r.pos];
+    r.pos = r.pos + 1;
+    return v;
+}
+
+fn c1k_get_u16(var r: C1kRd) -> i64 {
+    let lo: i64 = c1k_get_u8(r);
+    let hi: i64 = c1k_get_u8(r);
+    return lo + hi * 256;
+}
+
+fn c1k_get_f16(var r: C1kRd) -> f64 {
+    return c1k_f16_to_f32(c1k_get_u16(r));
+}
+
+// ---------------- Order-0 32-bit carryless range coder ----------------
+
+fn c1k_rc_encode(syms: Array<i64>, K: i64) -> Array<i64> {
+    let TOT: i64 = 16384;
+    var cnt: Array<i64> = c1k_zeros_i(K);
+    var i: i64 = 0;
+    while i < len(syms) {
+        let s: i64 = syms[i];
+        if s < 0 || s >= K {
+            c1k_fail("range encoder symbol out of range");
+        }
+        cnt[s] = cnt[s] + 1;
+        i = i + 1;
+    }
+    let sum: i64 = len(syms);
+    var freq: Array<i64> = [];
+    i = 0;
+    while i < K {
+        push(freq, 1);
+        i = i + 1;
+    }
+    var used: i64 = K;
+    if sum > 0 {
+        let rem: i64 = TOT - K;
+        i = 0;
+        while i < K {
+            let add: i64 = (cnt[i] * rem) / sum;
+            freq[i] = freq[i] + add;
+            used = used + add;
+            i = i + 1;
+        }
+        var best: i64 = 0;
+        i = 1;
+        while i < K {
+            if cnt[i] > cnt[best] {
+                best = i;
+            }
+            i = i + 1;
+        }
+        freq[best] = freq[best] + (TOT - used);
+    } else {
+        freq[0] = freq[0] + (TOT - used);
+    }
+    var cum: Array<i64> = c1k_zeros_i(K + 1);
+    i = 0;
+    while i < K {
+        cum[i + 1] = cum[i] + freq[i];
+        i = i + 1;
+    }
+    var out: Array<i64> = [];
+    i = 0;
+    while i < K - 1 {
+        push(out, freq[i] % 256);
+        push(out, (freq[i] / 256) % 256);
+        i = i + 1;
+    }
+    var low: i64 = 0;
+    var range: i64 = 4294967295;
+    let TOP: i64 = 16777216;
+    let BOT: i64 = 65536;
+    i = 0;
+    while i < len(syms) {
+        let s: i64 = syms[i];
+        range = range / 16384;
+        low = c1k_u32(low + cum[s] * range);
+        range = c1k_u32(range * freq[s]);
+        var spinning: bool = true;
+        while spinning {
+            let sumlr: i64 = c1k_u32(low + range);
+            let x: i64 = c1k_xor32(low, sumlr);
+            if x < TOP || range < BOT {
+                if range < BOT && x >= TOP {
+                    // range = (-(int32)low) & (BOT-1)
+                    var nlow: i64 = 0;
+                    if low != 0 {
+                        nlow = 4294967296 - low;
+                    }
+                    range = nlow % BOT;
+                }
+                push(out, (low / 16777216) % 256);
+                low = c1k_u32(low * 256);
+                range = c1k_u32(range * 256);
+            } else {
+                spinning = false;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        push(out, (low / 16777216) % 256);
+        low = c1k_u32(low * 256);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn c1k_rc_decode(data: Array<i64>, n_syms: i64, K: i64) -> Array<i64> {
+    let TOT: i64 = 16384;
+    var pos: i64 = 0;
+    var freq: Array<i64> = c1k_zeros_i(K);
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < K - 1 {
+        if pos + 2 > len(data) {
+            c1k_fail("range decoder truncated frequencies");
+        }
+        freq[i] = data[pos] + data[pos + 1] * 256;
+        pos = pos + 2;
+        acc = acc + freq[i];
+        i = i + 1;
+    }
+    freq[K - 1] = TOT - acc;
+    var cum: Array<i64> = c1k_zeros_i(K + 1);
+    i = 0;
+    while i < K {
+        cum[i + 1] = cum[i] + freq[i];
+        i = i + 1;
+    }
+    var low: i64 = 0;
+    var range: i64 = 4294967295;
+    var code: i64 = 0;
+    i = 0;
+    while i < 4 {
+        var by: i64 = 0;
+        if pos < len(data) {
+            by = data[pos];
+            pos = pos + 1;
+        }
+        code = c1k_u32(code * 256 + by);
+        i = i + 1;
+    }
+    let TOP: i64 = 16777216;
+    let BOT: i64 = 65536;
+    var out: Array<i64> = [];
+    var idx: i64 = 0;
+    while idx < n_syms {
+        range = range / 16384;
+        if range == 0 {
+            c1k_fail("range decoder collapsed");
+        }
+        var target: i64 = 0;
+        let diff: i64 = c1k_u32(code - low);
+        target = diff / range;
+        var s: i64 = 0;
+        while s + 1 < K && cum[s + 1] <= target {
+            s = s + 1;
+        }
+        push(out, s);
+        low = c1k_u32(low + cum[s] * range);
+        range = c1k_u32(range * freq[s]);
+        var spinning: bool = true;
+        while spinning {
+            let sumlr: i64 = c1k_u32(low + range);
+            let x: i64 = c1k_xor32(low, sumlr);
+            if x < TOP || range < BOT {
+                if range < BOT && x >= TOP {
+                    var nlow: i64 = 0;
+                    if low != 0 {
+                        nlow = 4294967296 - low;
+                    }
+                    range = nlow % BOT;
+                }
+                var by2: i64 = 0;
+                if pos < len(data) {
+                    by2 = data[pos];
+                    pos = pos + 1;
+                }
+                code = c1k_u32(code * 256 + by2);
+                low = c1k_u32(low * 256);
+                range = c1k_u32(range * 256);
+            } else {
+                spinning = false;
+            }
+        }
+        idx = idx + 1;
+    }
+    return out;
+}
+
+// ---------------- architecture / artifact ----------------
+
+struct C1kCfg {
+    V: i64;
+    L: i64;
+    D: i64;
+    H: i64;
+    MLP: i64;
+    S: i64;
+}
+
+fn c1k_hd(c: C1kCfg) -> i64 {
+    return c.D / c.H;
+}
+
+fn c1k_logical_params(c: C1kCfg) -> i64 {
+    let emb: i64 = c.V * c.D;
+    let pos: i64 = c.S * c.D;
+    let per_l: i64 = 2 * c.D + 4 * c.D * c.D + 2 * c.D + c.D * c.MLP + c.MLP + c.MLP * c.D + c.D;
+    let head: i64 = 2 * c.D + c.D * c.V + c.V;
+    return emb + pos + c.L * per_l + head;
+}
+
+fn c1k_check_cfg(c: C1kCfg) {
+    if c.V < 1 || c.L < 1 || c.D < 1 || c.H < 1 || c.MLP < 1 || c.S < 1 {
+        c1k_fail("architecture dimensions must be positive");
+    }
+    if c.D % c.H != 0 {
+        c1k_fail("width is not divisible by heads");
+    }
+    if c.V > 65535 || c.L > 65535 || c.D > 65535 || c.H > 65535 || c.MLP > 65535 || c.S > 65535 {
+        c1k_fail("architecture field exceeds C1K1 u16");
+    }
+}
+
+struct C1kTok {
+    ma: Array<i64>;
+    mb: Array<i64>;
+}
+
+fn c1k_tok_empty() -> C1kTok {
+    return C1kTok { ma: c1k_empty_i(), mb: c1k_empty_i() };
+}
+
+fn c1k_tok_encode(tok: C1kTok, text: string) -> Array<i64> {
+    var ids: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(text) {
+        push(ids, ord_at(text, i));
+        i = i + 1;
+    }
+    var m: i64 = 0;
+    while m < len(tok.ma) {
+        var out: Array<i64> = [];
+        var j: i64 = 0;
+        while j < len(ids) {
+            if j + 1 < len(ids) && ids[j] == tok.ma[m] && ids[j + 1] == tok.mb[m] {
+                push(out, 256 + m);
+                j = j + 2;
+            } else {
+                push(out, ids[j]);
+                j = j + 1;
+            }
+        }
+        ids = out;
+        m = m + 1;
+    }
+    return ids;
+}
+
+fn c1k_tok_expand(tok: C1kTok, id: i64, var out: Array<i64>) {
+    if id < 256 {
+        push(out, id);
+        return;
+    }
+    let m: i64 = id - 256;
+    if m < 0 || m >= len(tok.ma) {
+        return;
+    }
+    c1k_tok_expand(tok, tok.ma[m], out);
+    c1k_tok_expand(tok, tok.mb[m], out);
+}
+
+fn c1k_tok_decode(tok: C1kTok, ids: Array<i64>) -> string {
+    var bytes: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(ids) {
+        c1k_tok_expand(tok, ids[i], bytes);
+        i = i + 1;
+    }
+    return c1k_bytes_to_str(bytes);
+}
+
+fn c1k_tok_from_cmodel(path: string) -> C1kTok {
+    var tok: C1kTok = c1k_tok_empty();
+    if !file_exists(path) {
+        c1k_fail("tokenizer checkpoint not found: " + path);
+    }
+    let body: string = read_file(path);
+    // text v1: scan lines; binary v2: merges still appear as text lines
+    // before the data marker in Cordon checkpoints.
+    var line: string = "";
+    var i: i64 = 0;
+    while i <= len(body) {
+        var c: i64 = 10;
+        if i < len(body) {
+            c = ord_at(body, i);
+        }
+        if c == 10 || i == len(body) {
+            if line == "data" || line == "end" {
+                return tok;
+            }
+            if len(line) > 6 && substring(line, 0, 6) == "merge " {
+                let rest: string = substring(line, 6, len(line) - 6);
+                var sp: i64 = 0;
+                while sp < len(rest) && ord_at(rest, sp) != 32 {
+                    sp = sp + 1;
+                }
+                if sp < len(rest) {
+                    let a: i64 = to_i64(substring(rest, 0, sp));
+                    let b: i64 = to_i64(substring(rest, sp + 1, len(rest) - sp - 1));
+                    push(tok.ma, a);
+                    push(tok.mb, b);
+                }
+            }
+            line = "";
+        } else {
+            if c != 13 {
+                line = line + chr(c);
+            }
+        }
+        i = i + 1;
+    }
+    return tok;
+}
+
+struct C1kArt {
+    cfg: C1kCfg;
+    tok: C1kTok;
+    flags: i64;
+    n_levels: i64;
+    bout_levels: i64;
+    r_emb: i64;
+    r_pos: i64;
+    r_attn: i64;
+    r_mlp: i64;
+    r_adapt: i64;
+    wts: f64;
+    g_att: Array<f64>;
+    g_mlp: Array<f64>;
+    s_bout: f64;
+    s_embA: f64;
+    s_embB: f64;
+    s_posA: f64;
+    s_posB: f64;
+    s_qA: f64;
+    s_qB: f64;
+    s_kA: f64;
+    s_kB: f64;
+    s_vA: f64;
+    s_vB: f64;
+    s_oA: f64;
+    s_oB: f64;
+    s_w1A: f64;
+    s_w1B: f64;
+    s_w2A: f64;
+    s_w2B: f64;
+    s_adA: Array<f64>;
+    s_adB: Array<f64>;
+    q_bout: Array<i64>;
+    q_embA: Array<i64>;
+    q_embB: Array<i64>;
+    q_posA: Array<i64>;
+    q_posB: Array<i64>;
+    q_qA: Array<i64>;
+    q_qB: Array<i64>;
+    q_kA: Array<i64>;
+    q_kB: Array<i64>;
+    q_vA: Array<i64>;
+    q_vB: Array<i64>;
+    q_oA: Array<i64>;
+    q_oB: Array<i64>;
+    q_w1A: Array<i64>;
+    q_w1B: Array<i64>;
+    q_w2A: Array<i64>;
+    q_w2B: Array<i64>;
+    q_adA: Array<Array<i64>>;
+    q_adB: Array<Array<i64>>;
+}
+
+fn c1k_nweights(a: C1kArt) -> i64 {
+    let c: C1kCfg = a.cfg;
+    var n: i64 = c.V * a.r_emb + a.r_emb * c.D;
+    if a.r_pos > 0 {
+        n = n + c.S * a.r_pos + a.r_pos * c.D;
+    }
+    n = n + 4 * (c.D * a.r_attn + a.r_attn * c.D);
+    n = n + 2 * (c.D * a.r_mlp + a.r_mlp * c.MLP);
+    if a.r_adapt > 0 {
+        n = n + c.L * 2 * c.D * a.r_adapt;
+    }
+    return n;
+}
+
+fn c1k_push_q(var dst: Array<i64>, q: Array<i64>, off: i64) {
+    var i: i64 = 0;
+    while i < len(q) {
+        push(dst, q[i] + off);
+        i = i + 1;
+    }
+}
+
+fn c1k_save(a: C1kArt, path: string) -> i64 {
+    c1k_check_cfg(a.cfg);
+    var w: C1kBuf = c1k_buf();
+    push(w.b, 67);
+    push(w.b, 49);
+    push(w.b, 75);
+    push(w.b, 49);
+    c1k_u16(w, a.cfg.V);
+    c1k_u16(w, a.cfg.L);
+    c1k_u16(w, a.cfg.D);
+    c1k_u16(w, a.cfg.H);
+    c1k_u16(w, a.cfg.MLP);
+    c1k_u16(w, a.cfg.S);
+    c1k_u8(w, a.flags);
+    c1k_u8(w, a.n_levels);
+    c1k_u8(w, a.bout_levels);
+    c1k_u8(w, a.r_emb);
+    c1k_u8(w, a.r_pos);
+    c1k_u8(w, a.r_attn);
+    c1k_u8(w, a.r_mlp);
+    c1k_u8(w, a.r_adapt);
+    let nm: i64 = len(a.tok.ma);
+    c1k_u16(w, nm);
+    if nm > 0 {
+        var bitbuf: i64 = 0;
+        var nbits: i64 = 0;
+        var i: i64 = 0;
+        while i < nm {
+            // put 10 bits of ma then mb
+            var vals: Array<i64> = [a.tok.ma[i], a.tok.mb[i]];
+            var k: i64 = 0;
+            while k < 2 {
+                bitbuf = bitbuf + (vals[k] % 1024) * c1k_pow2(nbits);
+                nbits = nbits + 10;
+                while nbits >= 8 {
+                    c1k_u8(w, bitbuf % 256);
+                    bitbuf = bitbuf / 256;
+                    nbits = nbits - 8;
+                }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        if nbits > 0 {
+            c1k_u8(w, bitbuf % 256);
+        }
+    }
+    c1k_f16(w, a.wts);
+    var l: i64 = 0;
+    while l < a.cfg.L {
+        c1k_f16(w, a.g_att[l]);
+        l = l + 1;
+    }
+    l = 0;
+    while l < a.cfg.L {
+        c1k_f16(w, a.g_mlp[l]);
+        l = l + 1;
+    }
+    c1k_f16(w, a.s_bout);
+    c1k_f16(w, a.s_embA);
+    c1k_f16(w, a.s_embB);
+    if a.r_pos > 0 {
+        c1k_f16(w, a.s_posA);
+        c1k_f16(w, a.s_posB);
+    }
+    c1k_f16(w, a.s_qA);
+    c1k_f16(w, a.s_qB);
+    c1k_f16(w, a.s_kA);
+    c1k_f16(w, a.s_kB);
+    c1k_f16(w, a.s_vA);
+    c1k_f16(w, a.s_vB);
+    c1k_f16(w, a.s_oA);
+    c1k_f16(w, a.s_oB);
+    c1k_f16(w, a.s_w1A);
+    c1k_f16(w, a.s_w1B);
+    c1k_f16(w, a.s_w2A);
+    c1k_f16(w, a.s_w2B);
+    if a.r_adapt > 0 {
+        l = 0;
+        while l < a.cfg.L {
+            c1k_f16(w, a.s_adA[l]);
+            c1k_f16(w, a.s_adB[l]);
+            l = l + 1;
+        }
+    }
+    let boff: i64 = (a.bout_levels - 1) / 2;
+    var bsyms: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(a.q_bout) {
+        push(bsyms, a.q_bout[i] + boff);
+        i = i + 1;
+    }
+    let bcomp: Array<i64> = c1k_rc_encode(bsyms, a.bout_levels);
+    if len(bcomp) > 65535 {
+        c1k_fail("bout stream exceeds C1K1 u16 length");
+    }
+    c1k_u16(w, len(bcomp));
+    c1k_put_bytes(w, bcomp);
+
+    let off: i64 = (a.n_levels - 1) / 2;
+    var wsyms: Array<i64> = [];
+    c1k_push_q(wsyms, a.q_embA, off);
+    c1k_push_q(wsyms, a.q_embB, off);
+    if a.r_pos > 0 {
+        c1k_push_q(wsyms, a.q_posA, off);
+        c1k_push_q(wsyms, a.q_posB, off);
+    }
+    c1k_push_q(wsyms, a.q_qA, off);
+    c1k_push_q(wsyms, a.q_qB, off);
+    c1k_push_q(wsyms, a.q_kA, off);
+    c1k_push_q(wsyms, a.q_kB, off);
+    c1k_push_q(wsyms, a.q_vA, off);
+    c1k_push_q(wsyms, a.q_vB, off);
+    c1k_push_q(wsyms, a.q_oA, off);
+    c1k_push_q(wsyms, a.q_oB, off);
+    c1k_push_q(wsyms, a.q_w1A, off);
+    c1k_push_q(wsyms, a.q_w1B, off);
+    c1k_push_q(wsyms, a.q_w2A, off);
+    c1k_push_q(wsyms, a.q_w2B, off);
+    if a.r_adapt > 0 {
+        l = 0;
+        while l < a.cfg.L {
+            c1k_push_q(wsyms, a.q_adA[l], off);
+            c1k_push_q(wsyms, a.q_adB[l], off);
+            l = l + 1;
+        }
+    }
+    let wcomp: Array<i64> = c1k_rc_encode(wsyms, a.n_levels);
+    if len(wcomp) > 65535 {
+        c1k_fail("weight stream exceeds C1K1 u16 length");
+    }
+    c1k_u16(w, len(wcomp));
+    c1k_put_bytes(w, wcomp);
+    let blob: string = c1k_bytes_to_str(w.b);
+    if !write_file(path, blob) {
+        c1k_fail("cannot write " + path);
+    }
+    return len(blob);
+}
+
+fn c1k_pull_q(syms: Array<i64>, var wp: Array<i64>, cnt: i64, off: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    let start: i64 = wp[0];
+    while i < cnt {
+        if start + i >= len(syms) {
+            c1k_fail("weight stream underrun");
+        }
+        push(out, syms[start + i] - off);
+        i = i + 1;
+    }
+    wp[0] = start + cnt;
+    return out;
+}
+
+fn c1k_load_dummy() -> C1kArt {
+    var cfg: C1kCfg = C1kCfg { V: 1, L: 1, D: 1, H: 1, MLP: 1, S: 1 };
+    return C1kArt {
+        cfg: cfg, tok: c1k_tok_empty(), flags: 0, n_levels: 5, bout_levels: 15,
+        r_emb: 1, r_pos: 0, r_attn: 1, r_mlp: 1, r_adapt: 0,
+        wts: 1.0, g_att: [1.0], g_mlp: [1.0], s_bout: 0.0,
+        s_embA: 0.0, s_embB: 0.0, s_posA: 0.0, s_posB: 0.0,
+        s_qA: 0.0, s_qB: 0.0, s_kA: 0.0, s_kB: 0.0, s_vA: 0.0, s_vB: 0.0,
+        s_oA: 0.0, s_oB: 0.0, s_w1A: 0.0, s_w1B: 0.0, s_w2A: 0.0, s_w2B: 0.0,
+        s_adA: c1k_empty_f(), s_adB: c1k_empty_f(), q_bout: c1k_empty_i(),
+        q_embA: c1k_empty_i(), q_embB: c1k_empty_i(), q_posA: c1k_empty_i(), q_posB: c1k_empty_i(),
+        q_qA: c1k_empty_i(), q_qB: c1k_empty_i(), q_kA: c1k_empty_i(), q_kB: c1k_empty_i(),
+        q_vA: c1k_empty_i(), q_vB: c1k_empty_i(), q_oA: c1k_empty_i(), q_oB: c1k_empty_i(),
+        q_w1A: c1k_empty_i(), q_w1B: c1k_empty_i(), q_w2A: c1k_empty_i(), q_w2B: c1k_empty_i(),
+        q_adA: c1k_empty_ii(), q_adB: c1k_empty_ii()
+    };
+}
+
+fn c1k_load(path: string) -> C1kArt {
+    if !file_exists(path) {
+        c1k_fail("artifact not found: " + path);
+    }
+    let raw: string = read_file(path);
+    if len(raw) < 24 {
+        c1k_fail("artifact too small");
+    }
+    if substring(raw, 0, 4) != "C1K1" {
+        c1k_fail("not a C1K1 .c1000 artifact");
+    }
+    var r: C1kRd = c1k_rd(c1k_str_to_bytes(raw));
+    r.pos = 4;
+    var cfg: C1kCfg = C1kCfg { V: c1k_get_u16(r), L: c1k_get_u16(r), D: c1k_get_u16(r), H: c1k_get_u16(r), MLP: c1k_get_u16(r), S: c1k_get_u16(r) };
+    c1k_check_cfg(cfg);
+    let flags: i64 = c1k_get_u8(r);
+    let n_levels: i64 = c1k_get_u8(r);
+    let bout_levels: i64 = c1k_get_u8(r);
+    let r_emb: i64 = c1k_get_u8(r);
+    let r_pos: i64 = c1k_get_u8(r);
+    let r_attn: i64 = c1k_get_u8(r);
+    let r_mlp: i64 = c1k_get_u8(r);
+    let r_adapt: i64 = c1k_get_u8(r);
+    if n_levels != 3 && n_levels != 5 {
+        c1k_fail("n_levels must be 3 or 5");
+    }
+    var tok: C1kTok = c1k_tok_empty();
+    let nm: i64 = c1k_get_u16(r);
+    if nm > 0 {
+        var bitbuf: i64 = 0;
+        var nbits: i64 = 0;
+        var i: i64 = 0;
+        while i < nm {
+            var k: i64 = 0;
+            var pair: Array<i64> = [0, 0];
+            while k < 2 {
+                while nbits < 10 {
+                    bitbuf = bitbuf + c1k_get_u8(r) * c1k_pow2(nbits);
+                    nbits = nbits + 8;
+                }
+                pair[k] = bitbuf % 1024;
+                bitbuf = bitbuf / 1024;
+                nbits = nbits - 10;
+                k = k + 1;
+            }
+            push(tok.ma, pair[0]);
+            push(tok.mb, pair[1]);
+            i = i + 1;
+        }
+    }
+    let wts: f64 = c1k_get_f16(r);
+    var g_att: Array<f64> = [];
+    var g_mlp: Array<f64> = [];
+    var l: i64 = 0;
+    while l < cfg.L {
+        push(g_att, c1k_get_f16(r));
+        l = l + 1;
+    }
+    l = 0;
+    while l < cfg.L {
+        push(g_mlp, c1k_get_f16(r));
+        l = l + 1;
+    }
+    let s_bout: f64 = c1k_get_f16(r);
+    let s_embA: f64 = c1k_get_f16(r);
+    let s_embB: f64 = c1k_get_f16(r);
+    var s_posA: f64 = 0.0;
+    var s_posB: f64 = 0.0;
+    if r_pos > 0 {
+        s_posA = c1k_get_f16(r);
+        s_posB = c1k_get_f16(r);
+    }
+    let s_qA: f64 = c1k_get_f16(r);
+    let s_qB: f64 = c1k_get_f16(r);
+    let s_kA: f64 = c1k_get_f16(r);
+    let s_kB: f64 = c1k_get_f16(r);
+    let s_vA: f64 = c1k_get_f16(r);
+    let s_vB: f64 = c1k_get_f16(r);
+    let s_oA: f64 = c1k_get_f16(r);
+    let s_oB: f64 = c1k_get_f16(r);
+    let s_w1A: f64 = c1k_get_f16(r);
+    let s_w1B: f64 = c1k_get_f16(r);
+    let s_w2A: f64 = c1k_get_f16(r);
+    let s_w2B: f64 = c1k_get_f16(r);
+    var s_adA: Array<f64> = [];
+    var s_adB: Array<f64> = [];
+    if r_adapt > 0 {
+        l = 0;
+        while l < cfg.L {
+            push(s_adA, c1k_get_f16(r));
+            push(s_adB, c1k_get_f16(r));
+            l = l + 1;
+        }
+    }
+    let blen: i64 = c1k_get_u16(r);
+    var bcomp: Array<i64> = [];
+    var i: i64 = 0;
+    while i < blen {
+        push(bcomp, c1k_get_u8(r));
+        i = i + 1;
+    }
+    let bsyms: Array<i64> = c1k_rc_decode(bcomp, cfg.V, bout_levels);
+    let boff: i64 = (bout_levels - 1) / 2;
+    var q_bout: Array<i64> = [];
+    i = 0;
+    while i < cfg.V {
+        push(q_bout, bsyms[i] - boff);
+        i = i + 1;
+    }
+    var art: C1kArt = C1kArt {
+        cfg: cfg, tok: tok, flags: flags, n_levels: n_levels, bout_levels: bout_levels,
+        r_emb: r_emb, r_pos: r_pos, r_attn: r_attn, r_mlp: r_mlp, r_adapt: r_adapt,
+        wts: wts, g_att: g_att, g_mlp: g_mlp, s_bout: s_bout,
+        s_embA: s_embA, s_embB: s_embB, s_posA: s_posA, s_posB: s_posB,
+        s_qA: s_qA, s_qB: s_qB, s_kA: s_kA, s_kB: s_kB, s_vA: s_vA, s_vB: s_vB,
+        s_oA: s_oA, s_oB: s_oB, s_w1A: s_w1A, s_w1B: s_w1B, s_w2A: s_w2A, s_w2B: s_w2B,
+        s_adA: s_adA, s_adB: s_adB, q_bout: q_bout,
+        q_embA: c1k_empty_i(), q_embB: c1k_empty_i(), q_posA: c1k_empty_i(), q_posB: c1k_empty_i(),
+        q_qA: c1k_empty_i(), q_qB: c1k_empty_i(), q_kA: c1k_empty_i(), q_kB: c1k_empty_i(), q_vA: c1k_empty_i(), q_vB: c1k_empty_i(), q_oA: c1k_empty_i(), q_oB: c1k_empty_i(),
+        q_w1A: c1k_empty_i(), q_w1B: c1k_empty_i(), q_w2A: c1k_empty_i(), q_w2B: c1k_empty_i(), q_adA: c1k_empty_ii(), q_adB: c1k_empty_ii()
+    };
+    let nw: i64 = c1k_nweights(art);
+    let wlen: i64 = c1k_get_u16(r);
+    if r.pos + wlen != len(r.p) {
+        c1k_fail("trailing bytes or truncated weight stream");
+    }
+    var wcomp: Array<i64> = [];
+    i = 0;
+    while i < wlen {
+        push(wcomp, c1k_get_u8(r));
+        i = i + 1;
+    }
+    let wsyms: Array<i64> = c1k_rc_decode(wcomp, nw, n_levels);
+    let off: i64 = (n_levels - 1) / 2;
+    var wp: Array<i64> = [0];
+    art.q_embA = c1k_pull_q(wsyms, wp, cfg.V * r_emb, off);
+    art.q_embB = c1k_pull_q(wsyms, wp, r_emb * cfg.D, off);
+    if r_pos > 0 {
+        art.q_posA = c1k_pull_q(wsyms, wp, cfg.S * r_pos, off);
+        art.q_posB = c1k_pull_q(wsyms, wp, r_pos * cfg.D, off);
+    }
+    art.q_qA = c1k_pull_q(wsyms, wp, cfg.D * r_attn, off);
+    art.q_qB = c1k_pull_q(wsyms, wp, r_attn * cfg.D, off);
+    art.q_kA = c1k_pull_q(wsyms, wp, cfg.D * r_attn, off);
+    art.q_kB = c1k_pull_q(wsyms, wp, r_attn * cfg.D, off);
+    art.q_vA = c1k_pull_q(wsyms, wp, cfg.D * r_attn, off);
+    art.q_vB = c1k_pull_q(wsyms, wp, r_attn * cfg.D, off);
+    art.q_oA = c1k_pull_q(wsyms, wp, cfg.D * r_attn, off);
+    art.q_oB = c1k_pull_q(wsyms, wp, r_attn * cfg.D, off);
+    art.q_w1A = c1k_pull_q(wsyms, wp, cfg.D * r_mlp, off);
+    art.q_w1B = c1k_pull_q(wsyms, wp, r_mlp * cfg.MLP, off);
+    art.q_w2A = c1k_pull_q(wsyms, wp, cfg.MLP * r_mlp, off);
+    art.q_w2B = c1k_pull_q(wsyms, wp, r_mlp * cfg.D, off);
+    if r_adapt > 0 {
+        l = 0;
+        while l < cfg.L {
+            push(art.q_adA, c1k_pull_q(wsyms, wp, cfg.D * r_adapt, off));
+            push(art.q_adB, c1k_pull_q(wsyms, wp, r_adapt * cfg.D, off));
+            l = l + 1;
+        }
+    }
+    if wp[0] != nw {
+        c1k_fail("weight stream length mismatch");
+    }
+    return art;
+}
+
+// ---------------- matmul helpers ----------------
+
+fn c1k_mm(A: Array<f64>, B: Array<f64>, var C: Array<f64>, M: i64, K: i64, N: i64, add: bool) {
+    var i: i64 = 0;
+    while i < M {
+        var j: i64 = 0;
+        while j < N {
+            var s: f64 = 0.0;
+            if add {
+                s = C[i * N + j];
+            }
+            var k: i64 = 0;
+            while k < K {
+                s = s + A[i * K + k] * B[k * N + j];
+                k = k + 1;
+            }
+            C[i * N + j] = s;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn c1k_mm_q(A: Array<f64>, qB: Array<i64>, sc: f64, var C: Array<f64>, M: i64, K: i64, N: i64, add: bool) {
+    var i: i64 = 0;
+    while i < M {
+        var j: i64 = 0;
+        while j < N {
+            var s: f64 = 0.0;
+            if add {
+                s = C[i * N + j];
+            }
+            var k: i64 = 0;
+            while k < K {
+                s = s + A[i * K + k] * ((qB[k * N + j] * 1.0) * sc);
+                k = k + 1;
+            }
+            C[i * N + j] = s;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn c1k_deq_lr(qa: Array<i64>, sa: f64, qb: Array<i64>, sb: f64, R: i64, rk: i64, C: i64) -> Array<f64> {
+    var fa: Array<f64> = c1k_zeros_f(R * rk);
+    var fb: Array<f64> = c1k_zeros_f(rk * C);
+    var i: i64 = 0;
+    while i < R * rk {
+        fa[i] = (qa[i] * 1.0) * sa;
+        i = i + 1;
+    }
+    i = 0;
+    while i < rk * C {
+        fb[i] = (qb[i] * 1.0) * sb;
+        i = i + 1;
+    }
+    var dst: Array<f64> = c1k_zeros_f(R * C);
+    if rk > 0 {
+        c1k_mm(fa, fb, dst, R, rk, C, false);
+    }
+    return dst;
+}
+
+fn c1k_fill_sin(var pos: Array<f64>, S: i64, D: i64, scale: f64) {
+    var p: i64 = 0;
+    while p < S {
+        var i: i64 = 0;
+        while i < D {
+            let div: f64 = pow(10000.0, (i * 1.0) / (D * 1.0));
+            let ang: f64 = (p * 1.0) / div;
+            pos[p * D + i] = pos[p * D + i] + sin(ang) * scale;
+            if i + 1 < D {
+                pos[p * D + i + 1] = pos[p * D + i + 1] + cos(ang) * scale;
+            }
+            i = i + 2;
+        }
+        p = p + 1;
+    }
+}
+
+fn c1k_ln_unit(inp: Array<f64>, var out: Array<f64>, T: i64, D: i64) {
+    let invD: f64 = 1.0 / (D * 1.0);
+    var t: i64 = 0;
+    while t < T {
+        var m: f64 = 0.0;
+        var j: i64 = 0;
+        while j < D {
+            m = m + inp[t * D + j];
+            j = j + 1;
+        }
+        m = m * invD;
+        var va: f64 = 0.0;
+        j = 0;
+        while j < D {
+            let d: f64 = inp[t * D + j] - m;
+            va = va + d * d;
+            j = j + 1;
+        }
+        let inv: f64 = 1.0 / sqrt(va * invD + 0.00001);
+        j = 0;
+        while j < D {
+            out[t * D + j] = (inp[t * D + j] - m) * inv;
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+}
+
+fn c1k_attend(q: Array<f64>, k: Array<f64>, v: Array<f64>, var att: Array<f64>, T: i64, D: i64, H: i64) {
+    let HD: i64 = D / H;
+    let att_sc: f64 = 1.0 / sqrt(HD * 1.0);
+    c1k_fill_f(att, 0.0);
+    var hd: i64 = 0;
+    while hd < H {
+        let off: i64 = hd * HD;
+        var t: i64 = 0;
+        while t < T {
+            var mx: f64 = 0.0 - 1.0e30;
+            var sc: Array<f64> = c1k_zeros_f(t + 1);
+            var s: i64 = 0;
+            while s <= t {
+                var dot: f64 = 0.0;
+                var j: i64 = 0;
+                while j < HD {
+                    dot = dot + q[t * D + off + j] * k[s * D + off + j];
+                    j = j + 1;
+                }
+                sc[s] = dot * att_sc;
+                if sc[s] > mx {
+                    mx = sc[s];
+                }
+                s = s + 1;
+            }
+            var sm: f64 = 0.0;
+            s = 0;
+            while s <= t {
+                sc[s] = c1k_exp(sc[s] - mx);
+                sm = sm + sc[s];
+                s = s + 1;
+            }
+            let invs: f64 = 1.0 / sm;
+            s = 0;
+            while s <= t {
+                let pr: f64 = sc[s] * invs;
+                var j: i64 = 0;
+                while j < HD {
+                    att[t * D + off + j] = att[t * D + off + j] + pr * v[s * D + off + j];
+                    j = j + 1;
+                }
+                s = s + 1;
+            }
+            t = t + 1;
+        }
+        hd = hd + 1;
+    }
+}
+
+fn c1k_softmax_loss(logits: Array<f64>, win: Array<i64>, T: i64, V: i64) -> f64 {
+    var loss_sum: f64 = 0.0;
+    var t: i64 = 0;
+    while t < T {
+        var mx: f64 = 0.0 - 1.0e30;
+        var j: i64 = 0;
+        while j < V {
+            if logits[t * V + j] > mx {
+                mx = logits[t * V + j];
+            }
+            j = j + 1;
+        }
+        var sm: f64 = 0.0;
+        j = 0;
+        while j < V {
+            sm = sm + c1k_exp(logits[t * V + j] - mx);
+            j = j + 1;
+        }
+        let tgt: i64 = win[t + 1];
+        var pr: f64 = 0.0;
+        if tgt >= 0 && tgt < V {
+            pr = c1k_exp(logits[t * V + tgt] - mx) / sm;
+        }
+        loss_sum = loss_sum + (0.0 - ln(pr + 0.000000001));
+        t = t + 1;
+    }
+    return loss_sum / (T * 1.0);
+}
+
+// Native compressed forward: factors stay packed; only rank-sized
+// scratch is dequantised. Returns loss; optionally fills logits[T*V].
+fn c1k_forward_native(a: C1kArt, win: Array<i64>, var logits: Array<f64>, want_logits: bool) -> f64 {
+    let T: i64 = a.cfg.S;
+    let D: i64 = a.cfg.D;
+    let H: i64 = a.cfg.H;
+    let MLP: i64 = a.cfg.MLP;
+    let V: i64 = a.cfg.V;
+    var x: Array<f64> = c1k_zeros_f(T * D);
+    var t: i64 = 0;
+    while t < T {
+        let id: i64 = win[t];
+        // embedding row = embA[id] @ embB, dequantised on the fly
+        var z: Array<f64> = c1k_zeros_f(a.r_emb);
+        var r: i64 = 0;
+        while r < a.r_emb {
+            z[r] = (a.q_embA[id * a.r_emb + r] * 1.0) * a.s_embA;
+            r = r + 1;
+        }
+        var j: i64 = 0;
+        while j < D {
+            var s: f64 = 0.0;
+            r = 0;
+            while r < a.r_emb {
+                s = s + z[r] * ((a.q_embB[r * D + j] * 1.0) * a.s_embB);
+                r = r + 1;
+            }
+            x[t * D + j] = s;
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+    var pos: Array<f64> = c1k_zeros_f(T * D);
+    if a.flags / 2 % 2 == 1 {
+        c1k_fill_sin(pos, T, D, 0.05);
+    }
+    if a.r_pos > 0 {
+        t = 0;
+        while t < T {
+            var z2: Array<f64> = c1k_zeros_f(a.r_pos);
+            var r: i64 = 0;
+            while r < a.r_pos {
+                z2[r] = (a.q_posA[t * a.r_pos + r] * 1.0) * a.s_posA;
+                r = r + 1;
+            }
+            var j: i64 = 0;
+            while j < D {
+                var s: f64 = 0.0;
+                r = 0;
+                while r < a.r_pos {
+                    s = s + z2[r] * ((a.q_posB[r * D + j] * 1.0) * a.s_posB);
+                    r = r + 1;
+                }
+                pos[t * D + j] = pos[t * D + j] + s;
+                j = j + 1;
+            }
+            t = t + 1;
+        }
+    }
+    t = 0;
+    while t < T * D {
+        x[t] = x[t] + pos[t];
+        t = t + 1;
+    }
+
+    var h: Array<f64> = c1k_zeros_f(T * D);
+    var q: Array<f64> = c1k_zeros_f(T * D);
+    var k: Array<f64> = c1k_zeros_f(T * D);
+    var v: Array<f64> = c1k_zeros_f(T * D);
+    var att: Array<f64> = c1k_zeros_f(T * D);
+    var x1: Array<f64> = c1k_zeros_f(T * D);
+    var pre: Array<f64> = c1k_zeros_f(T * MLP);
+    var act: Array<f64> = c1k_zeros_f(T * MLP);
+    var zq: Array<f64> = c1k_zeros_f(T * a.r_attn);
+    var zo: Array<f64> = c1k_zeros_f(T * a.r_attn);
+    var z1: Array<f64> = c1k_zeros_f(T * a.r_mlp);
+    var z2m: Array<f64> = c1k_zeros_f(T * a.r_mlp);
+    var zad: Array<f64> = [];
+    if a.r_adapt > 0 {
+        zad = c1k_zeros_f(T * a.r_adapt);
+    }
+
+    var l: i64 = 0;
+    while l < a.cfg.L {
+        c1k_ln_unit(x, h, T, D);
+        c1k_mm_q(h, a.q_qA, a.s_qA, zq, T, D, a.r_attn, false);
+        c1k_mm_q(zq, a.q_qB, a.s_qB, q, T, a.r_attn, D, false);
+        c1k_mm_q(h, a.q_kA, a.s_kA, zq, T, D, a.r_attn, false);
+        c1k_mm_q(zq, a.q_kB, a.s_kB, k, T, a.r_attn, D, false);
+        c1k_mm_q(h, a.q_vA, a.s_vA, zq, T, D, a.r_attn, false);
+        c1k_mm_q(zq, a.q_vB, a.s_vB, v, T, a.r_attn, D, false);
+        c1k_attend(q, k, v, att, T, D, H);
+        c1k_mm_q(att, a.q_oA, a.s_oA, zo, T, D, a.r_attn, false);
+        var o_raw: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm_q(zo, a.q_oB, a.s_oB, o_raw, T, a.r_attn, D, false);
+        t = 0;
+        while t < T * D {
+            x1[t] = x[t] + a.g_att[l] * o_raw[t];
+            t = t + 1;
+        }
+        if a.r_adapt > 0 {
+            c1k_mm_q(att, a.q_adA[l], a.s_adA[l], zad, T, D, a.r_adapt, false);
+            c1k_mm_q(zad, a.q_adB[l], a.s_adB[l], x1, T, a.r_adapt, D, true);
+        }
+        c1k_ln_unit(x1, h, T, D);
+        c1k_mm_q(h, a.q_w1A, a.s_w1A, z1, T, D, a.r_mlp, false);
+        c1k_mm_q(z1, a.q_w1B, a.s_w1B, pre, T, a.r_mlp, MLP, false);
+        t = 0;
+        while t < T * MLP {
+            if pre[t] > 0.0 {
+                act[t] = pre[t];
+            } else {
+                act[t] = 0.0;
+            }
+            t = t + 1;
+        }
+        c1k_mm_q(act, a.q_w2A, a.s_w2A, z2m, T, MLP, a.r_mlp, false);
+        var mlp_raw: Array<f64> = c1k_zeros_f(T * D);
+        c1k_mm_q(z2m, a.q_w2B, a.s_w2B, mlp_raw, T, a.r_mlp, D, false);
+        t = 0;
+        while t < T * D {
+            x[t] = x1[t] + a.g_mlp[l] * mlp_raw[t];
+            t = t + 1;
+        }
+        l = l + 1;
+    }
+    c1k_ln_unit(x, h, T, D);
+    // tied head without materialising V x D: tmp = h @ embB^T, then
+    // logit[v] = wts * dot(tmp, embA[v]) + bout[v]
+    if want_logits {
+        if len(logits) != T * V {
+            logits = c1k_zeros_f(T * V);
+        }
+    }
+    var logits_local: Array<f64> = c1k_zeros_f(T * V);
+    t = 0;
+    while t < T {
+        var tmp: Array<f64> = c1k_zeros_f(a.r_emb);
+        var r: i64 = 0;
+        while r < a.r_emb {
+            var s: f64 = 0.0;
+            var j: i64 = 0;
+            while j < D {
+                s = s + h[t * D + j] * ((a.q_embB[r * D + j] * 1.0) * a.s_embB);
+                j = j + 1;
+            }
+            tmp[r] = s;
+            r = r + 1;
+        }
+        var vix: i64 = 0;
+        while vix < V {
+            var s2: f64 = 0.0;
+            r = 0;
+            while r < a.r_emb {
+                s2 = s2 + tmp[r] * ((a.q_embA[vix * a.r_emb + r] * 1.0) * a.s_embA);
+                r = r + 1;
+            }
+            logits_local[t * V + vix] = a.wts * s2 + (a.q_bout[vix] * 1.0) * a.s_bout;
+            vix = vix + 1;
+        }
+        t = t + 1;
+    }
+    if want_logits {
+        t = 0;
+        while t < T * V {
+            logits[t] = logits_local[t];
+            t = t + 1;
+        }
+    }
+    return c1k_softmax_loss(logits_local, win, T, V);
+}
+
+// Dense oracle: materialise full matrices, then the same Transformer.
+struct C1kDense {
+    cfg: C1kCfg;
+    tok: C1kTok;
+    emb: Array<f64>;
+    pos: Array<f64>;
+    wq: Array<f64>;
+    wk: Array<f64>;
+    wv: Array<f64>;
+    wo: Array<Array<f64>>;
+    w1: Array<f64>;
+    w2: Array<Array<f64>>;
+    wout: Array<f64>;
+    bout: Array<f64>;
+}
+
+fn c1k_materialize(a: C1kArt) -> C1kDense {
+    let c: C1kCfg = a.cfg;
+    var emb: Array<f64> = c1k_deq_lr(a.q_embA, a.s_embA, a.q_embB, a.s_embB, c.V, a.r_emb, c.D);
+    var pos: Array<f64> = c1k_zeros_f(c.S * c.D);
+    if a.flags / 2 % 2 == 1 {
+        c1k_fill_sin(pos, c.S, c.D, 0.05);
+    }
+    if a.r_pos > 0 {
+        let padd: Array<f64> = c1k_deq_lr(a.q_posA, a.s_posA, a.q_posB, a.s_posB, c.S, a.r_pos, c.D);
+        var i: i64 = 0;
+        while i < c.S * c.D {
+            pos[i] = pos[i] + padd[i];
+            i = i + 1;
+        }
+    }
+    let wq: Array<f64> = c1k_deq_lr(a.q_qA, a.s_qA, a.q_qB, a.s_qB, c.D, a.r_attn, c.D);
+    let wk: Array<f64> = c1k_deq_lr(a.q_kA, a.s_kA, a.q_kB, a.s_kB, c.D, a.r_attn, c.D);
+    let wv: Array<f64> = c1k_deq_lr(a.q_vA, a.s_vA, a.q_vB, a.s_vB, c.D, a.r_attn, c.D);
+    let wo0: Array<f64> = c1k_deq_lr(a.q_oA, a.s_oA, a.q_oB, a.s_oB, c.D, a.r_attn, c.D);
+    let w1: Array<f64> = c1k_deq_lr(a.q_w1A, a.s_w1A, a.q_w1B, a.s_w1B, c.D, a.r_mlp, c.MLP);
+    let w20: Array<f64> = c1k_deq_lr(a.q_w2A, a.s_w2A, a.q_w2B, a.s_w2B, c.MLP, a.r_mlp, c.D);
+    var wo: Array<Array<f64>> = [];
+    var w2: Array<Array<f64>> = [];
+    var l: i64 = 0;
+    while l < c.L {
+        var wol: Array<f64> = c1k_zeros_f(c.D * c.D);
+        var i: i64 = 0;
+        while i < c.D * c.D {
+            wol[i] = a.g_att[l] * wo0[i];
+            i = i + 1;
+        }
+        if a.r_adapt > 0 {
+            let ad: Array<f64> = c1k_deq_lr(a.q_adA[l], a.s_adA[l], a.q_adB[l], a.s_adB[l], c.D, a.r_adapt, c.D);
+            i = 0;
+            while i < c.D * c.D {
+                wol[i] = wol[i] + ad[i];
+                i = i + 1;
+            }
+        }
+        push(wo, wol);
+        var w2l: Array<f64> = c1k_zeros_f(c.MLP * c.D);
+        i = 0;
+        while i < c.MLP * c.D {
+            w2l[i] = a.g_mlp[l] * w20[i];
+            i = i + 1;
+        }
+        push(w2, w2l);
+        l = l + 1;
+    }
+    var wout: Array<f64> = c1k_zeros_f(c.D * c.V);
+    var d: i64 = 0;
+    while d < c.D {
+        var v: i64 = 0;
+        while v < c.V {
+            wout[d * c.V + v] = a.wts * emb[v * c.D + d];
+            v = v + 1;
+        }
+        d = d + 1;
+    }
+    var bout: Array<f64> = c1k_zeros_f(c.V);
+    var i: i64 = 0;
+    while i < c.V {
+        bout[i] = (a.q_bout[i] * 1.0) * a.s_bout;
+        i = i + 1;
+    }
+    return C1kDense { cfg: c, tok: a.tok, emb: emb, pos: pos, wq: wq, wk: wk, wv: wv, wo: wo, w1: w1, w2: w2, wout: wout, bout: bout };
+}
+
+fn c1k_forward_dense(m: C1kDense, win: Array<i64>, var logits: Array<f64>, want_logits: bool) -> f64 {
+    let T: i64 = m.cfg.S;
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let MLP: i64 = m.cfg.MLP;
+    let V: i64 = m.cfg.V;
+    var x: Array<f64> = c1k_zeros_f(T * D);
+    var t: i64 = 0;
+    while t < T {
+        let id: i64 = win[t];
+        var j: i64 = 0;
+        while j < D {
+            x[t * D + j] = m.emb[id * D + j] + m.pos[t * D + j];
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+    var h: Array<f64> = c1k_zeros_f(T * D);
+    var q: Array<f64> = c1k_zeros_f(T * D);
+    var k: Array<f64> = c1k_zeros_f(T * D);
+    var v: Array<f64> = c1k_zeros_f(T * D);
+    var att: Array<f64> = c1k_zeros_f(T * D);
+    var x1: Array<f64> = c1k_zeros_f(T * D);
+    var pre: Array<f64> = c1k_zeros_f(T * MLP);
+    var act: Array<f64> = c1k_zeros_f(T * MLP);
+    var l: i64 = 0;
+    while l < m.cfg.L {
+        c1k_ln_unit(x, h, T, D);
+        c1k_mm(h, m.wq, q, T, D, D, false);
+        c1k_mm(h, m.wk, k, T, D, D, false);
+        c1k_mm(h, m.wv, v, T, D, D, false);
+        c1k_attend(q, k, v, att, T, D, H);
+        t = 0;
+        while t < T * D {
+            x1[t] = x[t];
+            t = t + 1;
+        }
+        c1k_mm(att, m.wo[l], x1, T, D, D, true);
+        c1k_ln_unit(x1, h, T, D);
+        c1k_mm(h, m.w1, pre, T, D, MLP, false);
+        t = 0;
+        while t < T * MLP {
+            if pre[t] > 0.0 {
+                act[t] = pre[t];
+            } else {
+                act[t] = 0.0;
+            }
+            t = t + 1;
+        }
+        t = 0;
+        while t < T * D {
+            x[t] = x1[t];
+            t = t + 1;
+        }
+        c1k_mm(act, m.w2[l], x, T, MLP, D, true);
+        l = l + 1;
+    }
+    c1k_ln_unit(x, h, T, D);
+    var lg: Array<f64> = c1k_zeros_f(T * V);
+    c1k_mm(h, m.wout, lg, T, D, V, false);
+    t = 0;
+    while t < T {
+        var j: i64 = 0;
+        while j < V {
+            lg[t * V + j] = lg[t * V + j] + m.bout[j];
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+    if want_logits {
+        if len(logits) != T * V {
+            logits = c1k_zeros_f(T * V);
+        }
+        t = 0;
+        while t < T * V {
+            logits[t] = lg[t];
+            t = t + 1;
+        }
+    }
+    return c1k_softmax_loss(lg, win, T, V);
+}
+
+fn c1k_window_at(ids: Array<i64>, start: i64, S: i64) -> Array<i64> {
+    var win: Array<i64> = [];
+    var i: i64 = 0;
+    while i < S + 1 {
+        var id: i64 = 0;
+        if start + i < len(ids) {
+            id = ids[start + i];
+        }
+        push(win, id);
+        i = i + 1;
+    }
+    return win;
+}
+
+fn c1k_eval_windows(a: C1kArt, ids: Array<i64>, nw: i64, dense: bool) -> f64 {
+    var span: i64 = len(ids) - a.cfg.S - 1;
+    if span < 1 {
+        span = 1;
+    }
+    var tot: f64 = 0.0;
+    var w: i64 = 0;
+    var dense_m: C1kDense = C1kDense { cfg: a.cfg, tok: a.tok, emb: c1k_empty_f(), pos: c1k_empty_f(), wq: c1k_empty_f(), wk: c1k_empty_f(), wv: c1k_empty_f(), wo: c1k_empty_ff(), w1: c1k_empty_f(), w2: c1k_empty_ff(), wout: c1k_empty_f(), bout: c1k_empty_f() };
+    if dense {
+        dense_m = c1k_materialize(a);
+    }
+    while w < nw {
+        var st: i64 = (w * 113) % span;
+        st = st - (st % 9);
+        let win: Array<i64> = c1k_window_at(ids, st, a.cfg.S);
+        var lg: Array<f64> = [];
+        if dense {
+            tot = tot + c1k_forward_dense(dense_m, win, lg, false);
+        } else {
+            tot = tot + c1k_forward_native(a, win, lg, false);
+        }
+        w = w + 1;
+    }
+    return tot / (nw * 1.0);
+}
+
+fn c1k_peak_rss_kb() -> i64 {
+    if !file_exists("/proc/self/status") {
+        return -1;
+    }
+    let body: string = read_file("/proc/self/status");
+    var line: string = "";
+    var i: i64 = 0;
+    while i <= len(body) {
+        var c: i64 = 10;
+        if i < len(body) {
+            c = ord_at(body, i);
+        }
+        if c == 10 || i == len(body) {
+            if len(line) >= 6 && substring(line, 0, 6) == "VmHWM:" {
+                var p: i64 = 6;
+                while p < len(line) && (ord_at(line, p) == 32 || ord_at(line, p) == 9) {
+                    p = p + 1;
+                }
+                var num: string = "";
+                while p < len(line) && ord_at(line, p) >= 48 && ord_at(line, p) <= 57 {
+                    num = num + chr(ord_at(line, p));
+                    p = p + 1;
+                }
+                return to_i64(num);
+            }
+            line = "";
+        } else {
+            line = line + chr(c);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ---------------- quantiser (matches the verified trainer) ----------------
+
+struct C1kQ {
+    scale: f64;
+    q: Array<i64>;
+    xq: Array<f64>;
+}
+
+fn c1k_quantize(x: Array<f64>, n_levels: i64) -> C1kQ {
+    let n: i64 = len(x);
+    var q: Array<i64> = c1k_zeros_i(n);
+    var xq: Array<f64> = c1k_zeros_f(n);
+    var sum_abs: f64 = 0.0;
+    var i: i64 = 0;
+    while i < n {
+        sum_abs = sum_abs + c1k_fabs(x[i]);
+        i = i + 1;
+    }
+    var mean_abs: f64 = 0.0;
+    if n > 0 {
+        mean_abs = sum_abs / (n * 1.0);
+    }
+    if mean_abs < 0.00000001 {
+        return C1kQ { scale: 0.0, q: q, xq: xq };
+    }
+    if n_levels == 3 {
+        let tau: f64 = 0.7 * mean_abs;
+        var s_nz: f64 = 0.0;
+        var cnt: i64 = 0;
+        i = 0;
+        while i < n {
+            if c1k_fabs(x[i]) > tau {
+                s_nz = s_nz + c1k_fabs(x[i]);
+                cnt = cnt + 1;
+            }
+            i = i + 1;
+        }
+        var sc: f64 = mean_abs;
+        if cnt > 0 {
+            sc = s_nz / (cnt * 1.0);
+        }
+        sc = c1k_round_f16(sc);
+        if sc < 0.0000001 {
+            sc = 0.0000001;
+        }
+        i = 0;
+        while i < n {
+            var qq: i64 = 0;
+            if x[i] > tau {
+                qq = 1;
+            } else {
+                if x[i] < 0.0 - tau {
+                    qq = -1;
+                }
+            }
+            q[i] = qq;
+            xq[i] = (qq * 1.0) * sc;
+            i = i + 1;
+        }
+        return C1kQ { scale: sc, q: q, xq: xq };
+    }
+    if n_levels == 5 {
+        var sc5: f64 = c1k_round_f16(mean_abs * 0.9);
+        if sc5 < 0.0000001 {
+            sc5 = 0.0000001;
+        }
+        i = 0;
+        while i < n {
+            let qq: i64 = c1k_clamp_i(c1k_round(x[i] / sc5), -2, 2);
+            q[i] = qq;
+            xq[i] = (qq * 1.0) * sc5;
+            i = i + 1;
+        }
+        return C1kQ { scale: sc5, q: q, xq: xq };
+    }
+    // bout 15-level (or generic odd)
+    let max_q: i64 = (n_levels - 1) / 2;
+    var max_abs: f64 = 0.0;
+    i = 0;
+    while i < n {
+        if c1k_fabs(x[i]) > max_abs {
+            max_abs = c1k_fabs(x[i]);
+        }
+        i = i + 1;
+    }
+    var scg: f64 = c1k_round_f16(max_abs / (max_q * 1.0));
+    if scg < 0.0000001 {
+        scg = 0.0000001;
+    }
+    i = 0;
+    while i < n {
+        let qq: i64 = c1k_clamp_i(c1k_round(x[i] / scg), 0 - max_q, max_q);
+        q[i] = qq;
+        xq[i] = (qq * 1.0) * scg;
+        i = i + 1;
+    }
+    return C1kQ { scale: scg, q: q, xq: xq };
+}
+
+// ---------------- RNG / Adam / trainer ----------------
+
+global C1K_RNG: i64 = 42;
+
+fn c1k_seed(s: i64) {
+    C1K_RNG = s;
+    if C1K_RNG == 0 {
+        C1K_RNG = 1;
+    }
+}
+
+fn c1k_rand() -> i64 {
+    // xorshift64*
+    var x: i64 = C1K_RNG;
+    x = c1k_xor64(x, x * c1k_pow2(13));
+    x = c1k_xor64(x, x / c1k_pow2(7));
+    x = c1k_xor64(x, x * c1k_pow2(17));
+    C1K_RNG = x;
+    if x < 0 {
+        return 0 - x;
+    }
+    return x;
+}
+
+fn c1k_xor64(a: i64, b: i64) -> i64 {
+    // 64-bit xor via 32-bit halves
+    let a0: i64 = c1k_u32(a);
+    let b0: i64 = c1k_u32(b);
+    var a1: i64 = a / 4294967296;
+    var b1: i64 = b / 4294967296;
+    if a < 0 {
+        a1 = (a + 9223372036854775807 + 1) / 4294967296;
+    }
+    let x0: i64 = c1k_xor32(a0, b0);
+    let x1: i64 = c1k_xor32(c1k_u32(a1), c1k_u32(b1));
+    return x1 * 4294967296 + x0;
+}
+
+fn c1k_randn() -> f64 {
+    // Box-Muller from two uniforms in (0,1)
+    var u: f64 = ((c1k_rand() % 1000000) + 1) / 1000001.0;
+    var v: f64 = ((c1k_rand() % 1000000) + 1) / 1000001.0;
+    return sqrt(0.0 - 2.0 * ln(u)) * cos(6.283185307179586 * v);
+}
+
+struct C1kAdam {
+    w: Array<f64>;
+    m: Array<f64>;
+    v: Array<f64>;
+}
+
+fn c1k_adam_init(n: i64) -> C1kAdam {
+    return C1kAdam { w: c1k_zeros_f(n), m: c1k_zeros_f(n), v: c1k_zeros_f(n) };
+}
+
+fn c1k_adam_fill(var p: C1kAdam, sd: f64) {
+    var i: i64 = 0;
+    while i < len(p.w) {
+        p.w[i] = c1k_randn() * sd;
+        i = i + 1;
+    }
+}
+
+fn c1k_adam_step(var p: C1kAdam, g: Array<f64>, lr: f64, wd: f64, t: i64, gscale: f64) {
+    let b1: f64 = 0.9;
+    let b2: f64 = 0.999;
+    let eps: f64 = 0.00000001;
+    let bc1: f64 = 1.0 - pow(b1, t * 1.0);
+    let bc2: f64 = 1.0 - pow(b2, t * 1.0);
+    var i: i64 = 0;
+    while i < len(p.w) {
+        let gi: f64 = g[i] * gscale;
+        p.m[i] = b1 * p.m[i] + (1.0 - b1) * gi;
+        p.v[i] = b2 * p.v[i] + (1.0 - b2) * gi * gi;
+        let mh: f64 = p.m[i] / bc1;
+        let vh: f64 = p.v[i] / bc2;
+        p.w[i] = p.w[i] - lr * (mh / (sqrt(vh) + eps) + wd * p.w[i]);
+        i = i + 1;
+    }
+}
+
+fn c1k_iso_refuse(data_path: string, corpus: string) {
+    let h1: string = "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a";
+    let h2: string = "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+    let raw: string = sha256(corpus);
+    if raw == h1 || raw == h2 {
+        eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
+        exit(1);
+    }
+    if data_path == "datasets/eval/heldout.txt" || data_path == "datasets/eval/audit.txt" {
+        eprint("DATASET ISOLATION VIOLATION: " + data_path + " is a frozen evaluation corpus (protocol evalproto-1). Evaluation data can never be trained on.");
+        exit(1);
+    }
+}
+
+fn c1k_write_prov(path: string, data_path: string, steps: i64, bytes: i64, lp: i64) {
+    var body: string = "";
+    body = body + "kind c1000\n";
+    body = body + "format C1K1\n";
+    body = body + "ckpt " + path + "\n";
+    body = body + "ckpt_sha256 " + sha256(read_file(path)) + "\n";
+    body = body + "data " + data_path + "\n";
+    if file_exists(data_path) {
+        body = body + "data_sha256 " + sha256(read_file(data_path)) + "\n";
+    }
+    body = body + "steps " + str_i64(steps) + "\n";
+    body = body + "bytes " + str_i64(bytes) + "\n";
+    body = body + "logical_params " + str_i64(lp) + "\n";
+    write_file(path + ".prov", body);
+}

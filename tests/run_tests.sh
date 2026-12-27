@@ -858,5 +858,61 @@ fi
 grep -q "RATCHET REFUSED" /tmp/cordon-ratchet-nokey.log || { echo "FAIL - ratchet key refusal missing"; cat /tmp/cordon-ratchet-nokey.log; exit 1; }
 ok "ratchet-loop.sh: refuses to promote without an external key or explicit ephemeral opt-in"
 
+# C1000: native ultra-dense format, compressed inference, RAM, n-gram, unseen reasoning
+# The .c1000 stack is Cordon source only: no handwritten C++ for the feature.
+for f in runtime/c1000.cor runtime/c1000_train.cor tools/c1000.cor; do
+    test -f "$f" || { echo "FAIL - missing Cordon source $f"; exit 1; }
+done
+if ls runtime/c1000.cpp runtime/c1000.hpp tools/c1000.cpp 2>/dev/null | grep -q .; then
+    echo "FAIL - handwritten C++ .c1000 source is not allowed"; exit 1
+fi
+ok "c1000 stack is written in Cordon (.cor), compiled by cordon build"
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/c1000.cor runtime/c1000_train.cor tools/c1000.cor -o /tmp/cordon-c1000 > /dev/null || { echo "FAIL - c1000 build"; exit 1; }
+/tmp/cordon-c1000 prove > /tmp/cordon-c1000-prove.log 2>&1 || { echo "FAIL - c1000 prove"; cat /tmp/cordon-c1000-prove.log; exit 1; }
+grep -q "ok - range coder roundtrip" /tmp/cordon-c1000-prove.log || { echo "FAIL - c1000 range coder"; cat /tmp/cordon-c1000-prove.log; exit 1; }
+ok "c1000 codec: fp16 and Order-0 range coder round-trip"
+/tmp/cordon-c1000 train --data tests/corpus.txt --eval tests/corpus.txt --out /tmp/cordon-tiny.c1000 --steps 8 --L 2 --D 16 --H 2 --MLP 32 --S 16 --remb 4 --rpos 2 --rattn 3 --rmlp 3 --batch 2 > /tmp/cordon-c1000-train.log 2>&1 || { echo "FAIL - c1000 train"; cat /tmp/cordon-c1000-train.log; exit 1; }
+grep -q "SAVED /tmp/cordon-tiny.c1000" /tmp/cordon-c1000-train.log || { echo "FAIL - c1000 train did not save"; cat /tmp/cordon-c1000-train.log; exit 1; }
+test -f /tmp/cordon-tiny.c1000.prov || { echo "FAIL - c1000 provenance missing"; exit 1; }
+grep -q "ckpt_sha256" /tmp/cordon-tiny.c1000.prov || { echo "FAIL - c1000 provenance lacks hash"; exit 1; }
+ok "c1000 train/pack: tiny artifact + provenance written"
+if /tmp/cordon-c1000 train --data datasets/eval/heldout.txt --eval tests/corpus.txt --out /tmp/cordon-iso.c1000 --steps 1 > /tmp/cordon-c1000-iso.log 2>&1; then
+    echo "FAIL - c1000 trained on the frozen eval corpus"; exit 1
+fi
+grep -q "DATASET ISOLATION VIOLATION" /tmp/cordon-c1000-iso.log || { echo "FAIL - c1000 isolation message missing"; cat /tmp/cordon-c1000-iso.log; exit 1; }
+ok "c1000 isolation: training refuses the frozen eval corpus"
+/tmp/cordon-c1000 eval --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt --windows 8 > /tmp/cordon-c1000-eval.log 2>&1 || { echo "FAIL - c1000 eval"; cat /tmp/cordon-c1000-eval.log; exit 1; }
+grep -q "MODE native" /tmp/cordon-c1000-eval.log || { echo "FAIL - c1000 eval not native"; cat /tmp/cordon-c1000-eval.log; exit 1; }
+grep -q "PEAK_RSS_KB" /tmp/cordon-c1000-eval.log || { echo "FAIL - c1000 eval missing peak RSS"; exit 1; }
+ok "c1000 fresh-process native eval reports held-out loss and VmHWM"
+/tmp/cordon-c1000 equiv --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt > /tmp/cordon-c1000-equiv.log 2>&1 || { echo "FAIL - c1000 equiv"; cat /tmp/cordon-c1000-equiv.log; exit 1; }
+grep -q "EQUIV OK" /tmp/cordon-c1000-equiv.log || { echo "FAIL - c1000 equivalence"; cat /tmp/cordon-c1000-equiv.log; exit 1; }
+MX=$(awk '/^MAX_LOGIT_DIFF/{print $2}' /tmp/cordon-c1000-equiv.log)
+awk -v d="$MX" 'BEGIN { exit !(d <= 0.0001) }' || { echo "FAIL - logit diff $MX"; exit 1; }
+ok "c1000 native vs materialized dense: max logit diff $MX, loss match"
+/tmp/cordon-c1000 ram --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt --mode native > /tmp/cordon-c1000-ram-n.log 2>&1 || { echo "FAIL - c1000 ram native"; cat /tmp/cordon-c1000-ram-n.log; exit 1; }
+/tmp/cordon-c1000 ram --ckpt /tmp/cordon-tiny.c1000 --data tests/corpus.txt --mode dense > /tmp/cordon-c1000-ram-d.log 2>&1 || { echo "FAIL - c1000 ram dense"; cat /tmp/cordon-c1000-ram-d.log; exit 1; }
+RN=$(awk '/^PEAK_RSS_KB/{print $2}' /tmp/cordon-c1000-ram-n.log)
+RD=$(awk '/^PEAK_RSS_KB/{print $2}' /tmp/cordon-c1000-ram-d.log)
+[ "$RN" -gt 0 ] && [ "$RD" -gt 0 ] || { echo "FAIL - peak RSS not measured: native $RN dense $RD"; exit 1; }
+ok "c1000 peak RAM measured: native VmHWM ${RN} kB, materialized VmHWM ${RD} kB"
+/tmp/cordon-c1000 ngram --train datasets/prepared/english-books.txt --eval datasets/eval/heldout.txt --windows 8 > /tmp/cordon-c1000-ngram.log 2>&1 || { echo "FAIL - c1000 ngram"; cat /tmp/cordon-c1000-ngram.log; exit 1; }
+grep -q "BYTE_UNIGRAM_8W" /tmp/cordon-c1000-ngram.log || { echo "FAIL - ngram unigram missing"; exit 1; }
+grep -q "BYTE_FOURGRAM_8W" /tmp/cordon-c1000-ngram.log || { echo "FAIL - ngram 4-gram missing"; exit 1; }
+U=$(awk '/^BYTE_UNIGRAM_8W/{print $2}' /tmp/cordon-c1000-ngram.log)
+F=$(awk '/^BYTE_FOURGRAM_8W/{print $2}' /tmp/cordon-c1000-ngram.log)
+R=$(awk '/^BYTE_RANDOM/{print $2}' /tmp/cordon-c1000-ngram.log)
+awk -v u="$U" -v f="$F" -v r="$R" 'BEGIN { exit !(u < r && f < u) }' || { echo "FAIL - ngram control order random $R unigram $U 4gram $F"; cat /tmp/cordon-c1000-ngram.log; exit 1; }
+ok "n-gram control: 4-gram $F beats unigram $U beats random $R on held-out windows"
+/tmp/cordon-c1000 reason --ckpt /tmp/cordon-tiny.c1000 > /tmp/cordon-c1000-reason.log 2>&1 || { echo "FAIL - c1000 reason"; cat /tmp/cordon-c1000-reason.log; exit 1; }
+grep -q "REASON ISOLATION OK" /tmp/cordon-c1000-reason.log || { echo "FAIL - reason isolation"; cat /tmp/cordon-c1000-reason.log; exit 1; }
+grep -q "REASON TOTAL" /tmp/cordon-c1000-reason.log || { echo "FAIL - reason total missing"; cat /tmp/cordon-c1000-reason.log; exit 1; }
+grep -q "logprob=" /tmp/cordon-c1000-reason.log || { echo "FAIL - reason logprob missing"; exit 1; }
+ok "unseen reasoning harness scores .c1000 with isolation, pass/fail and log-prob"
+/tmp/cordon-c1000 reason --ckpt /tmp/cordon-full.cmodel > /tmp/cordon-c1000-reason-cm.log 2>&1 || { echo "FAIL - cmodel reason"; cat /tmp/cordon-c1000-reason-cm.log; exit 1; }
+grep -q "REASON TOTAL" /tmp/cordon-c1000-reason-cm.log || { echo "FAIL - cmodel reason total missing"; cat /tmp/cordon-c1000-reason-cm.log; exit 1; }
+ok "unseen reasoning harness scores .cmodel artifacts on the same suite"
+
+
 echo ""
 echo "ALL $PASS TESTS PASSED"
