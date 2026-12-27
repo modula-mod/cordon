@@ -53,6 +53,18 @@ struct VQModel {
     index: string;
     tok: Tok;
     tensors: Array<VQTensor>;
+    // Prepared-runtime caches, built once by pvq_ensure (empty =
+    // not prepared; every access falls back to the PVQ1 string
+    // paths, so an unprepared model is still fully correct).
+    // indices: the packed index stream decoded once into i64 per
+    // block. cbf: the codebook dequantised once into f64.
+    // embflat / posflat: the embedding and position rows gathered
+    // once into flat row caches (reused across the whole batch
+    // and every generation step).
+    indices: Array<i64>;
+    cbf: Array<f64>;
+    embflat: Array<f64>;
+    posflat: Array<f64>;
     ibsize: i64;
     iboff: Array<i64>;
     iblen: Array<i64>;
@@ -717,6 +729,9 @@ fn pvq2_block(vm: VQModel, t: VQTensor, blk: i64) -> i64 {
 // (LSB-first packing; a bounds-checked 3-byte window covers any
 // idxbits <= 16 at any bit offset).
 fn pvq_index_at(vm: VQModel, blk: i64) -> i64 {
+    if blk < len(vm.indices) {
+        return vm.indices[blk];
+    }
     let bitpos: i64 = blk * vm.idxbits;
     let byte_i: i64 = bitpos / 8;
     let shift: i64 = bitpos % 8;
@@ -730,6 +745,124 @@ fn pvq_index_at(vm: VQModel, blk: i64) -> i64 {
     return (acc / pvq_pow2(shift)) % pvq_pow2(vm.idxbits);
 }
 
+// Decode the whole packed index stream ONCE into an i64 per
+// block (the speed lever the PVQ report identified and
+// deliberately did not take: ~2 MB of RAM for B4/K4096 in
+// exchange for removing the per-access bit math — two pvq_pow2
+// loops, up to three ord_at calls and two divisions — from
+// every segment of every matmul). Implemented and measured in
+// the pvq-speed work: on this VM it made forward passes
+// slower, not faster (REPORT.md), so it is opt-in only. The
+// decode performs exactly the arithmetic pvq_index_at
+// performs, so the decoded values are identical by
+// construction.
+fn pvq_decode_indices(vm: VQModel) -> Array<i64> {
+    var total: i64 = 0;
+    var ti: i64 = 0;
+    while ti < len(vm.tensors) {
+        let end: i64 = vm.tensors[ti].flat + vm.tensors[ti].rows * vm.tensors[ti].cols;
+        if end > total {
+            total = end;
+        }
+        ti = ti + 1;
+    }
+    let nblocks: i64 = (total + vm.block - 1) / vm.block;
+    var p2: Array<i64> = [];
+    var pv: i64 = 1;
+    var pi: i64 = 0;
+    while pi < 17 {
+        push(p2, pv);
+        pv = pv * 2;
+        pi = pi + 1;
+    }
+    let idxs: string = vm.index;
+    let nidx: i64 = len(idxs);
+    var out: Array<i64> = zeros_i64(nblocks);
+    var blk: i64 = 0;
+    while blk < nblocks {
+        let bitpos: i64 = blk * vm.idxbits;
+        let byte_i: i64 = bitpos / 8;
+        let shift: i64 = bitpos % 8;
+        var acc: i64 = ord_at(idxs, byte_i);
+        if byte_i + 1 < nidx {
+            acc = acc + ord_at(idxs, byte_i + 1) * 256;
+        }
+        if byte_i + 2 < nidx {
+            acc = acc + ord_at(idxs, byte_i + 2) * 65536;
+        }
+        out[blk] = (acc / p2[shift]) % p2[vm.idxbits];
+        blk = blk + 1;
+    }
+    return out;
+}
+
+// Gather every row of one tensor into a single flat array —
+// the bounded row cache for tensors whose rows are reused
+// across the whole batch and every generation step (the
+// embedding table and the position table). Bounded by
+// construction: rows*cols f64 per cached tensor, two tensors.
+fn pvq_flatten_rows(m: VQModel, t: VQTensor) -> Array<f64> {
+    var flat: Array<f64> = zeros_arr(t.rows * t.cols);
+    var rr: i64 = 0;
+    while rr < t.rows {
+        let row: Array<f64> = pvq_row(m, t, rr);
+        var jj: i64 = 0;
+        while jj < t.cols {
+            flat[rr * t.cols + jj] = row[jj];
+            jj = jj + 1;
+        }
+        rr = rr + 1;
+    }
+    return flat;
+}
+
+// Prepare a loaded model with the optional prepared-state
+// caches: the dequantised f64 codebook and the embedding/
+// position row caches (pvq_decode_indices can additionally
+// decode the index stream into an i64 array). The prepared
+// values are the identical f64 products (q - 128) * cbscale,
+// computed once instead of per access, and every hot path
+// falls back to the PVQ1 string paths when a cache is empty,
+// so preparation is purely a performance experiment, never a
+// semantic one.
+//
+// MEASURED OUTCOME (pvq-speed work, see REPORT.md): on this
+// VM every prepared-state variant was SLOWER than the plain
+// restructured loops — the packed model's whole working set
+// (~130-390 KB) sits inside L2, and each prepared array
+// (indices 1-2 MB, embflat ~0.8 MB, cbf 16-131 KB) streams
+// through and evicts it, while the C++ compiler had already
+// strength-reduced the packed extraction to shifts and masks.
+// pvq_ensure is therefore OPT-IN: no hot path calls it by
+// default. On hardware with larger caches the balance may
+// flip; the measurements to re-run are in REPORT.md.
+// Idempotent; returns the model value with caches filled.
+fn pvq_ensure(vm: VQModel) -> VQModel {
+    var m: VQModel = vm;
+    if len(m.cbf) == 0 {
+        var cb: Array<f64> = zeros_arr(len(m.codebook));
+        var ci2: i64 = 0;
+        while ci2 < len(m.codebook) {
+            cb[ci2] = (ord_at(m.codebook, ci2) - 128) * m.cbscale;
+            ci2 = ci2 + 1;
+        }
+        m.cbf = cb;
+    }
+    if len(m.embflat) == 0 {
+        let ei2: i64 = pvq_find(m, "emb");
+        if ei2 >= 0 {
+            m.embflat = pvq_flatten_rows(m, m.tensors[ei2]);
+        }
+    }
+    if len(m.posflat) == 0 {
+        let pi2: i64 = pvq_find(m, "pos");
+        if pi2 >= 0 {
+            m.posflat = pvq_flatten_rows(m, m.tensors[pi2]);
+        }
+    }
+    return m;
+}
+
 // The value of one weight, gathered from its shared pattern:
 // flat position -> block -> centroid slot -> dequantised code.
 fn pvq_at(vm: VQModel, t: VQTensor, local: i64) -> f64 {
@@ -737,14 +870,25 @@ fn pvq_at(vm: VQModel, t: VQTensor, local: i64) -> f64 {
     let blk: i64 = f / vm.block;
     let pos: i64 = f % vm.block;
     let ci: i64 = pvq2_block(vm, t, blk);
+    if len(vm.cbf) > 0 {
+        return vm.cbf[ci * vm.block + pos];
+    }
     return (ord_at(vm.codebook, ci * vm.block + pos) - 128) * vm.cbscale;
 }
 
 // Gather row r of a tensor into a fresh row buffer, consuming
 // the row one centroid block at a time (scratch: one block).
+// The buffer is allocated at full size once and filled by
+// direct assignment (the PVQ1 version push-grew it element by
+// element); values come from the prepared f64 codebook when
+// present, else from the string codebook exactly as PVQ1 did.
 fn pvq_row(vm: VQModel, t: VQTensor, r: i64) -> Array<f64> {
-    var out: Array<f64> = [];
+    var out: Array<f64> = zeros_arr(t.cols);
     let base: i64 = t.flat + r * t.cols;
+    var usecb: i64 = 0;
+    if len(vm.cbf) > 0 {
+        usecb = 1;
+    }
     var j: i64 = 0;
     while j < t.cols {
         let f: i64 = base + j;
@@ -755,9 +899,14 @@ fn pvq_row(vm: VQModel, t: VQTensor, r: i64) -> Array<f64> {
         if take > t.cols - j {
             take = t.cols - j;
         }
+        let cb0: i64 = ci * vm.block + pos;
         var u: i64 = 0;
         while u < take {
-            push(out, (ord_at(vm.codebook, ci * vm.block + pos + u) - 128) * vm.cbscale);
+            if usecb == 1 {
+                out[j + u] = vm.cbf[cb0 + u];
+            } else {
+                out[j + u] = (ord_at(vm.codebook, cb0 + u) - 128) * vm.cbscale;
+            }
             u = u + 1;
         }
         j = j + take;
@@ -793,6 +942,16 @@ fn pvq_matmul(vm: VQModel, a: Array<f64>, n: i64, name: string) -> Array<f64> {
     let inn: i64 = w.rows;
     let out: i64 = w.cols;
     var res: Array<f64> = zeros_arr(n * out);
+    // The block scratch is allocated ONCE per matmul and refilled
+    // by direct assignment per segment (PVQ1 allocated a fresh
+    // push-grown array for every segment — ~221k allocations per
+    // forward pass at B4). Segment values come from the prepared
+    // f64 codebook when present, else from the string codebook.
+    var seg: Array<f64> = zeros_arr(vm.block);
+    var usecb: i64 = 0;
+    if len(vm.cbf) > 0 {
+        usecb = 1;
+    }
     var i: i64 = 0;
     while i < inn {
         let base: i64 = w.flat + i * out;
@@ -810,19 +969,24 @@ fn pvq_matmul(vm: VQModel, a: Array<f64>, n: i64, name: string) -> Array<f64> {
             // the block scratch (bounded: B f64), then apply the
             // segment to every activation row — the same order of
             // accumulation as gathering the full row would give.
-            var seg: Array<f64> = [];
+            let cb0: i64 = ci * vm.block + pos;
             var u0: i64 = 0;
             while u0 < take {
-                push(seg, (ord_at(vm.codebook, ci * vm.block + pos + u0) - 128) * vm.cbscale);
+                if usecb == 1 {
+                    seg[u0] = vm.cbf[cb0 + u0];
+                } else {
+                    seg[u0] = (ord_at(vm.codebook, cb0 + u0) - 128) * vm.cbscale;
+                }
                 u0 = u0 + 1;
             }
             var r: i64 = 0;
             while r < n {
                 let av: f64 = a[r * inn + i];
                 if av != 0.0 {
+                    let rbase: i64 = r * out + j;
                     var u: i64 = 0;
                     while u < take {
-                        res[r * out + j + u] = res[r * out + j + u] + av * seg[u];
+                        res[rbase + u] = res[rbase + u] + av * seg[u];
                         u = u + 1;
                     }
                 }
@@ -943,11 +1107,20 @@ fn pvq_forward(vm: VQModel, ids: Array<i64>) -> Array<f64> {
     var x: Array<f64> = zeros_arr(t * d);
     var i: i64 = 0;
     while i < t {
-        let row: Array<f64> = pvq_row(vm, vm.tensors[ei], ids[i]);
-        var j: i64 = 0;
-        while j < d {
-            x[i * d + j] = row[j];
-            j = j + 1;
+        if len(vm.embflat) > 0 {
+            let src: i64 = ids[i] * d;
+            var j: i64 = 0;
+            while j < d {
+                x[i * d + j] = vm.embflat[src + j];
+                j = j + 1;
+            }
+        } else {
+            let row: Array<f64> = pvq_row(vm, vm.tensors[ei], ids[i]);
+            var j2: i64 = 0;
+            while j2 < d {
+                x[i * d + j2] = row[j2];
+                j2 = j2 + 1;
+            }
         }
         i = i + 1;
     }
@@ -955,11 +1128,20 @@ fn pvq_forward(vm: VQModel, ids: Array<i64>) -> Array<f64> {
     if pi >= 0 {
         i = 0;
         while i < t {
-            let prow: Array<f64> = pvq_row(vm, vm.tensors[pi], i);
-            var j2: i64 = 0;
-            while j2 < d {
-                x[i * d + j2] = x[i * d + j2] + prow[j2];
-                j2 = j2 + 1;
+            if len(vm.posflat) > 0 {
+                let src2: i64 = i * d;
+                var j2: i64 = 0;
+                while j2 < d {
+                    x[i * d + j2] = x[i * d + j2] + vm.posflat[src2 + j2];
+                    j2 = j2 + 1;
+                }
+            } else {
+                let prow: Array<f64> = pvq_row(vm, vm.tensors[pi], i);
+                var j3: i64 = 0;
+                while j3 < d {
+                    x[i * d + j3] = x[i * d + j3] + prow[j3];
+                    j3 = j3 + 1;
+                }
             }
             i = i + 1;
         }
@@ -1037,12 +1219,21 @@ fn pvq_forward(vm: VQModel, ids: Array<i64>) -> Array<f64> {
         while r2 < t {
             var tv: i64 = 0;
             while tv < v {
-                let erow: Array<f64> = pvq_row(vm, emb, tv);
                 var s2: f64 = 0.0;
-                var j3: i64 = 0;
-                while j3 < d {
-                    s2 = s2 + xf[r2 * d + j3] * erow[j3];
-                    j3 = j3 + 1;
+                if len(vm.embflat) > 0 {
+                    let ebase: i64 = tv * d;
+                    var j3: i64 = 0;
+                    while j3 < d {
+                        s2 = s2 + xf[r2 * d + j3] * vm.embflat[ebase + j3];
+                        j3 = j3 + 1;
+                    }
+                } else {
+                    let erow: Array<f64> = pvq_row(vm, emb, tv);
+                    var j4: i64 = 0;
+                    while j4 < d {
+                        s2 = s2 + xf[r2 * d + j4] * erow[j4];
+                        j4 = j4 + 1;
+                    }
                 }
                 logits[r2 * v + tv] = s2;
                 tv = tv + 1;
@@ -1292,7 +1483,7 @@ fn pvq_load(path: string) -> VQModel {
     }
     let hdr: string = substring(body, 0, pos);
     let payload: string = substring(body, pos + 7, len(body) - pos - 7);
-    var vm: VQModel = VQModel { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, block: 0, clusters: 0, idxbits: 0, cbscale: 1.0, codebook: "", index: "", tok: Tok { ma: [], mb: [] }, tensors: [], ibsize: 0, iboff: [], iblen: [], ibcoded: [], ibcount: [], ibblk0: [] };
+    var vm: VQModel = VQModel { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, block: 0, clusters: 0, idxbits: 0, cbscale: 1.0, codebook: "", index: "", tok: Tok { ma: [], mb: [] }, tensors: [], indices: [], cbf: [], embflat: [], posflat: [], ibsize: 0, iboff: [], iblen: [], ibcoded: [], ibcount: [], ibblk0: [] };
     let lines: Array<string> = str_split(hdr, 10);
     var cblen: i64 = -1;
     var idxlen: i64 = -1;

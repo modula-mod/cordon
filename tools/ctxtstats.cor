@@ -1,0 +1,353 @@
+// ctxtstats - entropy context + structure-layer headroom for CTXT.
+//
+//   ctxtstats --ckpt <ckpt> --in <corpus.txt> [--bpt <bits>]
+//
+// Reports, over the corpus's BPE token stream:
+//   H0  zero-order entropy of the token distribution (what a
+//       static zero-order entropy coder approaches),
+//   H1  first-order conditional entropy H(next | prev) (the
+//       headroom a context model could still win),
+//   and for span lengths L in {4, 8, 16, 32}: how much of the
+//   stream is repeated token spans (dual-mod rolling hash +
+//   sort + run counting), and the modelled net saving if every
+//   repeat beyond the first occurrence were replaced by a
+//   24-bit dictionary reference -- the structure layer's
+//   addressable headroom. Overlapping occurrences are counted,
+//   so the repeat mass is an upper bound; the assumptions are
+//   printed with the numbers.
+
+fn cs_fail(msg: string) {
+    eprint("ctxtstats: " + msg);
+    exit(1);
+}
+
+
+// Load ONLY the tokeniser from a BIN2 checkpoint header (the
+// merges live in header lines before "data"); lm_load_any would
+// parse every weight byte-by-byte. Identical Tok, far less CPU.
+// Falls back to lm_load_any for non-BIN2 checkpoints.
+fn cs_load_tok(ckpt: string) -> Tok {
+    let content: string = read_file(ckpt);
+    if substring(content, 0, 19) != "CORDON-CMODEL-BIN 2" {
+        let loaded: LMLoad = lm_load_any(ckpt);
+        return loaded.lm.tok;
+    }
+    var payload_start: i64 = 0 - 1;
+    var pos: i64 = 0;
+    var line_start: i64 = 0;
+    while pos < len(content) && payload_start < 0 {
+        if ord_at(content, pos) == 10 {
+            let line: string = substring(content, line_start, pos - line_start);
+            if line == "data" {
+                payload_start = pos + 1;
+            }
+            line_start = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if payload_start < 0 {
+        cs_fail("corrupt binary checkpoint (no data section): " + ckpt);
+    }
+    let header: string = substring(content, 0, payload_start);
+    let lines: Array<string> = str_split(header, 10);
+    var tok: Tok = Tok { ma: [], mb: [] };
+    var li: i64 = 0;
+    while li < len(lines) {
+        let words: Array<string> = str_words(lines[li]);
+        if len(words) >= 3 && words[0] == "merge" {
+            push(tok.ma, to_i64(words[1]));
+            push(tok.mb, to_i64(words[2]));
+        }
+        li = li + 1;
+    }
+    return tok;
+}
+
+fn cs_arg(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cs_msort(var v: Array<i64>, var aux: Array<i64>, lo: i64, hi: i64) {
+    // sorts v[lo..hi)
+    if hi - lo <= 1 {
+        return;
+    }
+    let mid: i64 = (lo + hi) / 2;
+    cs_msort(v, aux, lo, mid);
+    cs_msort(v, aux, mid, hi);
+    var i: i64 = lo;
+    var j: i64 = mid;
+    var k: i64 = lo;
+    while i < mid && j < hi {
+        if v[i] <= v[j] {
+            aux[k] = v[i];
+            i = i + 1;
+        } else {
+            aux[k] = v[j];
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    while i < mid {
+        aux[k] = v[i];
+        i = i + 1;
+        k = k + 1;
+    }
+    while j < hi {
+        aux[k] = v[j];
+        j = j + 1;
+        k = k + 1;
+    }
+    k = lo;
+    while k < hi {
+        v[k] = aux[k];
+        k = k + 1;
+    }
+}
+
+fn cs_powmod(b: i64, e: i64, p: i64) -> i64 {
+    var r: i64 = 1;
+    var i: i64 = 0;
+    while i < e {
+        r = (r * b) % p;
+        i = i + 1;
+    }
+    return r;
+}
+
+// one headroom row for span length L
+fn cs_span(ids: Array<i64>, n: i64, L: i64, bpt: f64) {
+    let p1: i64 = 2147483647;
+    let p2: i64 = 2147483629;
+    let base: i64 = 1000003;
+    let bp1: i64 = cs_powmod(base, L - 1, p1);
+    let bp2: i64 = cs_powmod(base, L - 1, p2);
+    var hashes: Array<i64> = [];
+    var h1: i64 = 0;
+    var h2: i64 = 0;
+    var i: i64 = 0;
+    while i < L {
+        h1 = (h1 * base + (ids[i] + 1)) % p1;
+        h2 = (h2 * base + (ids[i] + 1)) % p2;
+        i = i + 1;
+    }
+    push(hashes, h1 * 2147483648 + h2);
+    i = L;
+    while i < n {
+        var d1: i64 = (h1 - (ids[i - L] + 1) * bp1) % p1;
+        if d1 < 0 {
+            d1 = d1 + p1;
+        }
+        h1 = (d1 * base + (ids[i] + 1)) % p1;
+        var d2: i64 = (h2 - (ids[i - L] + 1) * bp2) % p2;
+        if d2 < 0 {
+            d2 = d2 + p2;
+        }
+        h2 = (d2 * base + (ids[i] + 1)) % p2;
+        push(hashes, h1 * 2147483648 + h2);
+        i = i + 1;
+    }
+    let m: i64 = len(hashes);
+    var aux: Array<i64> = [];
+    i = 0;
+    while i < m {
+        push(aux, 0);
+        i = i + 1;
+    }
+    cs_msort(hashes, aux, 0, m);
+    var distinct_repeated: i64 = 0;
+    var extra: i64 = 0;
+    var covered: i64 = 0;
+    var run: i64 = 1;
+    i = 1;
+    while i <= m {
+        if i < m && hashes[i] == hashes[i - 1] {
+            run = run + 1;
+        } else {
+            if run >= 2 {
+                distinct_repeated = distinct_repeated + 1;
+                extra = extra + (run - 1);
+                covered = covered + run * L;
+            }
+            run = 1;
+        }
+        i = i + 1;
+    }
+    let repeat_tokens: i64 = extra * L;
+    let saving_bits: f64 = (extra * 1.0) * ((L * 1.0) * bpt - 24.0);
+    print("SPAN L " + str_i64(L));
+    print("SPAN L" + str_i64(L) + " distinct_repeated_spans " + str_i64(distinct_repeated));
+    print("SPAN L" + str_i64(L) + " extra_occurrences " + str_i64(extra));
+    print("SPAN L" + str_i64(L) + " repeat_tokens_upper " + str_i64(repeat_tokens));
+    print("SPAN L" + str_i64(L) + " repeat_pct " + str_f64((repeat_tokens * 100.0) / (n * 1.0)));
+    print("SPAN L" + str_i64(L) + " covered_pct_upper " + str_f64((covered * 100.0) / (n * 1.0)));
+    print("SPAN L" + str_i64(L) + " modelled_saving_bytes " + str_i64(ftrunc(saving_bits / 8.0)));
+}
+
+
+// TOKP1 reader (same rationale as tools/ctxt.cor): reuse the
+// canonical stream instead of re-encoding a huge corpus.
+fn cs_tokp_ids(path: string) -> Array<i64> {
+    let content: string = read_file(path);
+    var he: i64 = 0 - 1;
+    var i: i64 = 0;
+    let n0: i64 = len(content);
+    while i + 7 < n0 {
+        if substring(content, i, 7) == "ENDHDR\n" {
+            he = i + 7;
+            i = n0;
+        }
+        i = i + 1;
+    }
+    if he < 0 {
+        cs_fail("no ENDHDR in " + path);
+    }
+    let words: Array<string> = str_words(substring(content, 0, he));
+    if len(words) < 1 || words[0] != "TOKP1" {
+        cs_fail("not a TOKP1 file: " + path);
+    }
+    var bits: i64 = 0;
+    var n: i64 = 0;
+    i = 0;
+    while i + 1 < len(words) {
+        if words[i] == "bits" { bits = to_i64(words[i + 1]); }
+        if words[i] == "tokens" { n = to_i64(words[i + 1]); }
+        i = i + 1;
+    }
+    if bits == 0 || n == 0 {
+        cs_fail("tokp header missing bits/tokens");
+    }
+    let payload: string = substring(content, he, len(content) - he);
+    var ids: Array<i64> = [];
+    var acc: i64 = 0;
+    var filled: i64 = 0;
+    var pos: i64 = 0;
+    var k: i64 = 0;
+    var mask: i64 = 1;
+    var bi: i64 = 0;
+    while bi < bits {
+        mask = mask * 2;
+        bi = bi + 1;
+    }
+    while k < n {
+        while filled < bits {
+            var pw: i64 = 1;
+            var pj: i64 = 0;
+            while pj < filled {
+                pw = pw * 2;
+                pj = pj + 1;
+            }
+            acc = acc + payload[pos] * pw;
+            filled = filled + 8;
+            pos = pos + 1;
+        }
+        push(ids, acc % mask);
+        acc = acc / mask;
+        filled = filled - bits;
+        k = k + 1;
+    }
+    return ids;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = cs_arg(a, "--ckpt");
+    let inp: string = cs_arg(a, "--in");
+    if ckpt == "" || inp == "" {
+        cs_fail("usage: ctxtstats --ckpt <ckpt> --in <corpus> [--bpt <bits>]");
+    }
+    let tok: Tok = cs_load_tok(ckpt);
+    let t0: i64 = now_ms();
+    var ids: Array<i64> = [];
+    let tokp_path: string = cs_arg(a, "--tokp");
+    if tokp_path != "" {
+        ids = cs_tokp_ids(tokp_path);
+    } else {
+        let corpus: string = read_file(inp);
+        ids = tok_encode_fast(tok, corpus);
+    }
+    let t1: i64 = now_ms();
+    let vocab: i64 = 256 + len(tok.ma);
+    let n: i64 = len(ids);
+    var freq: Array<i64> = [];
+    var i: i64 = 0;
+    while i < vocab {
+        push(freq, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        freq[ids[i]] = freq[ids[i]] + 1;
+        i = i + 1;
+    }
+    var h0: f64 = 0.0;
+    i = 0;
+    while i < vocab {
+        if freq[i] > 0 {
+            let p: f64 = (freq[i] * 1.0) / (n * 1.0);
+            h0 = h0 - p * (ln(p) / ln(2.0));
+        }
+        i = i + 1;
+    }
+    var bpt: f64 = h0;
+    let bs: string = cs_arg(a, "--bpt");
+    if bs != "" {
+        bpt = to_f64(bs);
+    }
+    print("STATS tokens " + str_i64(n));
+    print("STATS vocab " + str_i64(vocab));
+    print("STATS encode_ms " + str_i64(t1 - t0));
+    print("STATS entropy_h0_bits " + str_f64(h0));
+    print("STATS model_bpt " + str_f64(bpt));
+    if vocab <= 2048 {
+        var big: Array<i64> = [];
+        i = 0;
+        while i < vocab * vocab {
+            push(big, 0);
+            i = i + 1;
+        }
+        i = 0;
+        while i + 1 < n {
+            big[ids[i] * vocab + ids[i + 1]] = big[ids[i] * vocab + ids[i + 1]] + 1;
+            i = i + 1;
+        }
+        var h1: f64 = 0.0;
+        var a2: i64 = 0;
+        while a2 < vocab {
+            var rowsum: i64 = 0;
+            var b2: i64 = 0;
+            while b2 < vocab {
+                rowsum = rowsum + big[a2 * vocab + b2];
+                b2 = b2 + 1;
+            }
+            if rowsum > 0 {
+                b2 = 0;
+                while b2 < vocab {
+                    let c: i64 = big[a2 * vocab + b2];
+                    if c > 0 {
+                        let pc: f64 = (c * 1.0) / (rowsum * 1.0);
+                        let pj: f64 = (c * 1.0) / ((n - 1) * 1.0);
+                        h1 = h1 - pj * (ln(pc) / ln(2.0));
+                    }
+                    b2 = b2 + 1;
+                }
+            }
+            a2 = a2 + 1;
+        }
+        print("STATS entropy_h1_bits " + str_f64(h1));
+    } else {
+        print("STATS entropy_h1_bits SKIPPED (vocab too large)");
+    }
+    cs_span(ids, n, 4, bpt);
+    cs_span(ids, n, 8, bpt);
+    cs_span(ids, n, 16, bpt);
+    cs_span(ids, n, 32, bpt);
+    print("STATS done_ms " + str_i64(now_ms() - t0));
+}

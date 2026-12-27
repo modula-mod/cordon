@@ -1,0 +1,1582 @@
+// ctxt - CTXT1 compiled text: a corpus that is born tokenised,
+// entropy-coded, blocked and hash-chained. Never plain .txt.
+//
+// A .txt corpus costs 1 byte per character and must be re-encoded
+// by every consumer. A TOKP1 pack stores the BPE token stream at a
+// flat ceil(log2(vocab)) bits per id. CTXT1 goes further:
+//
+//   layer 1  TOKEN   BPE ids (as TOKP1), header binds the artifact
+//                    to corpus sha256 + merges sha256.
+//   layer 2  ENTROPY the token stream is entropy-coded per block
+//                    with a corpus-global model: canonical Huffman
+//                    (coder huff0) or a static-model range coder
+//                    (coder range0). The code table / model is
+//                    stored in the artifact and counted.
+//   layer 3  BLOCK   fixed-token-count blocks, each independently
+//                    decodable; an index of absolute payload
+//                    offsets gives random access (decode block N
+//                    without decoding 1..N-1); every block carries
+//                    a sha256 hash chain (.prov discipline):
+//                    chain_i = sha256(chain_{i-1} || payload_i),
+//                    chain_{-1} = corpus_sha.
+//   layer 4  STRUCT  reserved in the header (dict_entries /
+//                    dict_bytes, 0 in v1). The repeated-span
+//                    headroom is measured by tools/ctxtstats.cor
+//                    and reported in docs/CTXT.md.
+//
+//   ctxt pack      --ckpt <ckpt> --in <corpus.txt> --out <file.ctxt>
+//                  [--coder huff0|range0] [--block 8192]
+//   ctxt unpack    --ckpt <ckpt> --in <file.ctxt> --out <corpus.txt>
+//   ctxt info      --in <file.ctxt>
+//   ctxt block     --in <file.ctxt> --index <i> [--ckpt <ckpt>]
+//   ctxt randbench --in <file.ctxt> --n 200 --seed 12345
+//   ctxt blob      --ctxt <file.ctxt> --in <block.bin> --ntok <n>
+//   ctxt stream    --in <file.ctxt> --n 1000000
+//   ctxt textids   --ckpt <ckpt> --in <corpus.txt> --n 1000000
+//
+// unpack verifies the decoded text against the header corpus
+// sha256 and every block against the hash chain, and prints
+// ROUNDTRIP: MATCH or MISMATCH.
+
+// ---------- small helpers (tokpack lineage) ----------
+
+fn cx_pow2(n: i64) -> i64 {
+    var r: i64 = 1;
+    var i: i64 = 0;
+    while i < n {
+        r = r * 2;
+        i = i + 1;
+    }
+    return r;
+}
+
+fn cx_bits_for(vocab: i64) -> i64 {
+    var b: i64 = 1;
+    while cx_pow2(b) < vocab {
+        b = b + 1;
+    }
+    return b;
+}
+
+// Load ONLY the tokeniser from a checkpoint. lm_load_any parses
+// every weight and Adam value byte-by-byte (minutes of CPU on a
+// 21 MB checkpoint); CTXT never needs the weights, only the
+// merges, which live in the BIN2 header lines before "data".
+// Falls back to lm_load_any for non-BIN2 checkpoints. The Tok
+// produced is identical to lm_load_any(...).lm.tok.
+fn cx_load_tok(ckpt: string) -> Tok {
+    let content: string = read_file(ckpt);
+    if substring(content, 0, 19) != "CORDON-CMODEL-BIN 2" {
+        let loaded: LMLoad = lm_load_any(ckpt);
+        return loaded.lm.tok;
+    }
+    var payload_start: i64 = 0 - 1;
+    var pos: i64 = 0;
+    var line_start: i64 = 0;
+    while pos < len(content) && payload_start < 0 {
+        if ord_at(content, pos) == 10 {
+            let line: string = substring(content, line_start, pos - line_start);
+            if line == "data" {
+                payload_start = pos + 1;
+            }
+            line_start = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if payload_start < 0 {
+        cx_fail("corrupt binary checkpoint (no data section): " + ckpt);
+    }
+    let header: string = substring(content, 0, payload_start);
+    let lines: Array<string> = str_split(header, 10);
+    var tok: Tok = Tok { ma: [], mb: [] };
+    var li: i64 = 0;
+    while li < len(lines) {
+        let words: Array<string> = str_words(lines[li]);
+        if len(words) >= 3 && words[0] == "merge" {
+            push(tok.ma, to_i64(words[1]));
+            push(tok.mb, to_i64(words[2]));
+        }
+        li = li + 1;
+    }
+    return tok;
+}
+
+fn cx_merges_hash(tok: Tok) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(tok.ma) {
+        push(parts, str_i64(tok.ma[i]) + "," + str_i64(tok.mb[i]) + ";");
+        i = i + 1;
+    }
+    return sha256(join(parts, ""));
+}
+
+fn cx_fail(msg: string) {
+    eprint("ctxt: " + msg);
+    exit(1);
+}
+
+fn cx_arg(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cx_header_end(content: string) -> i64 {
+    var i: i64 = 0;
+    let n: i64 = len(content);
+    while i + 7 < n {
+        if substring(content, i, 7) == "ENDHDR\n" {
+            return i + 7;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cx_u32le(v: i64) -> string {
+    var s: string = "";
+    s = s + chr(v % 256);
+    s = s + chr((v / 256) % 256);
+    s = s + chr((v / 65536) % 256);
+    s = s + chr((v / 16777216) % 256);
+    return s;
+}
+
+fn cx_rd_u32le(s: string, pos: i64) -> i64 {
+    return s[pos] + s[pos + 1] * 256 + s[pos + 2] * 65536 + s[pos + 3] * 16777216;
+}
+
+fn cx_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0;
+}
+
+fn cx_hex_to_bytes(hex: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i + 1 < len(hex) {
+        out = out + chr(cx_hexval(hex[i]) * 16 + cx_hexval(hex[i + 1]));
+        i = i + 2;
+    }
+    return out;
+}
+
+fn cx_hex_digit(v: i64) -> string {
+    if v < 10 {
+        return chr(48 + v);
+    }
+    return chr(87 + v);
+}
+
+fn cx_bytes_to_hex(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        out = out + cx_hex_digit(s[i] / 16) + cx_hex_digit(s[i] % 16);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- header ----------
+
+struct CxHdr {
+    vocab: i64;
+    bits: i64;
+    tokens: i64;
+    block_tokens: i64;
+    blocks: i64;
+    coder: string;
+    corpus_sha: string;
+    merges_sha: string;
+    table_bytes: i64;
+    index_bytes: i64;
+    payload_bytes: i64;
+    total_bytes: i64;
+    dict_entries: i64;
+    dict_bytes: i64;
+    chain_head: string;
+    hdr_bytes: i64;
+}
+
+fn cx_parse_hdr(content: string) -> CxHdr {
+    let he: i64 = cx_header_end(content);
+    if he < 0 {
+        cx_fail("no ENDHDR in file");
+    }
+    let words: Array<string> = str_words(substring(content, 0, he));
+    if len(words) < 1 || words[0] != "CTXT1" {
+        cx_fail("not a CTXT1 file");
+    }
+    var h: CxHdr = CxHdr { vocab: 0, bits: 0, tokens: 0, block_tokens: 0, blocks: 0, coder: "", corpus_sha: "", merges_sha: "", table_bytes: 0, index_bytes: 0, payload_bytes: 0, total_bytes: 0, dict_entries: 0, dict_bytes: 0, chain_head: "", hdr_bytes: he };
+    var i: i64 = 0;
+    while i + 1 < len(words) {
+        let k: string = words[i];
+        let v: string = words[i + 1];
+        if k == "vocab" { h.vocab = to_i64(v); }
+        if k == "bits" { h.bits = to_i64(v); }
+        if k == "tokens" { h.tokens = to_i64(v); }
+        if k == "block_tokens" { h.block_tokens = to_i64(v); }
+        if k == "blocks" { h.blocks = to_i64(v); }
+        if k == "coder" { h.coder = v; }
+        if k == "corpus_sha" { h.corpus_sha = v; }
+        if k == "merges_sha" { h.merges_sha = v; }
+        if k == "table_bytes" { h.table_bytes = to_i64(v); }
+        if k == "index_bytes" { h.index_bytes = to_i64(v); }
+        if k == "payload_bytes" { h.payload_bytes = to_i64(v); }
+        if k == "total_bytes" { h.total_bytes = to_i64(v); }
+        if k == "dict_entries" { h.dict_entries = to_i64(v); }
+        if k == "dict_bytes" { h.dict_bytes = to_i64(v); }
+        if k == "chain_head" { h.chain_head = v; }
+        i = i + 1;
+    }
+    if h.vocab == 0 || h.tokens == 0 || h.blocks == 0 {
+        cx_fail("header missing vocab/tokens/blocks");
+    }
+    return h;
+}
+
+fn cx_build_hdr(h: CxHdr) -> string {
+    // single-line header, TOKP1 discipline (str_words splits on
+    // spaces only): CTXT1 key value key value ... ENDHDR\n
+    var s: string = "CTXT1";
+    s = s + " vocab " + str_i64(h.vocab);
+    s = s + " bits " + str_i64(h.bits);
+    s = s + " tokens " + str_i64(h.tokens);
+    s = s + " block_tokens " + str_i64(h.block_tokens);
+    s = s + " blocks " + str_i64(h.blocks);
+    s = s + " coder " + h.coder;
+    s = s + " corpus_sha " + h.corpus_sha;
+    s = s + " merges_sha " + h.merges_sha;
+    s = s + " table_bytes " + str_i64(h.table_bytes);
+    s = s + " index_bytes " + str_i64(h.index_bytes);
+    s = s + " payload_bytes " + str_i64(h.payload_bytes);
+    s = s + " total_bytes " + str_i64(h.total_bytes);
+    s = s + " dict_entries " + str_i64(h.dict_entries);
+    s = s + " dict_bytes " + str_i64(h.dict_bytes);
+    s = s + " chain_head " + h.chain_head;
+    s = s + " ENDHDR\n";
+    return s;
+}
+
+// ---------- index ----------
+// entry: u32le offset (payload-relative), u32le length,
+//        u32le token count, 32-byte chain hash  = 44 bytes
+
+fn cx_index_off(h: CxHdr) -> i64 {
+    return h.hdr_bytes + h.table_bytes;
+}
+
+fn cx_payload_off(h: CxHdr) -> i64 {
+    return h.hdr_bytes + h.table_bytes + h.index_bytes;
+}
+
+fn cx_idx_offset(content: string, h: CxHdr, b: i64) -> i64 {
+    return cx_rd_u32le(content, cx_index_off(h) + b * 44);
+}
+
+fn cx_idx_length(content: string, h: CxHdr, b: i64) -> i64 {
+    return cx_rd_u32le(content, cx_index_off(h) + b * 44 + 4);
+}
+
+fn cx_idx_ntok(content: string, h: CxHdr, b: i64) -> i64 {
+    return cx_rd_u32le(content, cx_index_off(h) + b * 44 + 8);
+}
+
+fn cx_idx_chain(content: string, h: CxHdr, b: i64) -> string {
+    return substring(content, cx_index_off(h) + b * 44 + 12, 32);
+}
+
+// ---------- canonical Huffman (packed.cor lineage) ----------
+
+// two-queue Huffman code lengths over the used symbols.
+// Returns one length per symbol (0 = unused). No depth cap:
+// lengths are stored in a byte and codes in an i64, and real
+// token distributions stay far below either limit.
+fn cx_huff_lengths(freq: Array<i64>, alpha: i64) -> Array<i64> {
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(lens, 0);
+        i = i + 1;
+    }
+    var ssym: Array<i64> = [];
+    var sfrq: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            push(ssym, i);
+            push(sfrq, freq[i]);
+        }
+        i = i + 1;
+    }
+    let n: i64 = len(ssym);
+    if n == 0 {
+        return lens;
+    }
+    if n == 1 {
+        lens[ssym[0]] = 1;
+        return lens;
+    }
+    // sort leaves by (freq, symbol): selection sort, n <= vocab
+    var a: i64 = 0;
+    while a < n {
+        var b: i64 = a + 1;
+        while b < n {
+            var swap: bool = false;
+            if sfrq[b] < sfrq[a] || (sfrq[b] == sfrq[a] && ssym[b] < ssym[a]) {
+                swap = true;
+            }
+            if swap {
+                let tf: i64 = sfrq[a]; sfrq[a] = sfrq[b]; sfrq[b] = tf;
+                let ts: i64 = ssym[a]; ssym[a] = ssym[b]; ssym[b] = ts;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var nf: Array<i64> = [];
+    var nl: Array<i64> = [];
+    var nr: Array<i64> = [];
+    i = 0;
+    while i < n {
+        push(nf, sfrq[i]);
+        push(nl, 0 - 1);
+        push(nr, 0 - 1);
+        i = i + 1;
+    }
+    var li: i64 = 0;
+    var ii: i64 = n;
+    var created: i64 = n;
+    while created < 2 * n - 1 {
+        var x: i64 = 0 - 1;
+        var y: i64 = 0 - 1;
+        var pick: i64 = 0;
+        while pick < 2 {
+            var take_leaf: bool = false;
+            if li < n && ii >= created {
+                take_leaf = true;
+            }
+            if li < n && ii < created && nf[li] <= nf[ii] {
+                take_leaf = true;
+            }
+            if li >= n {
+                take_leaf = false;
+            }
+            if take_leaf {
+                if pick == 0 { x = li; } else { y = li; }
+                li = li + 1;
+            } else {
+                if pick == 0 { x = ii; } else { y = ii; }
+                ii = ii + 1;
+            }
+            pick = pick + 1;
+        }
+        push(nf, nf[x] + nf[y]);
+        push(nl, x);
+        push(nr, y);
+        created = created + 1;
+    }
+    // depths by stack traversal from the root (2n-2)
+    var st_node: Array<i64> = [];
+    var st_dep: Array<i64> = [];
+    push(st_node, 2 * n - 2);
+    push(st_dep, 0);
+    var top: i64 = 1;
+    while top > 0 {
+        top = top - 1;
+        let nd: i64 = st_node[top];
+        let dp: i64 = st_dep[top];
+        if nl[nd] < 0 {
+            lens[ssym[nd]] = dp;
+        } else {
+            st_node[top] = nl[nd];
+            st_dep[top] = dp + 1;
+            top = top + 1;
+            if top == len(st_node) {
+                push(st_node, nr[nd]);
+                push(st_dep, dp + 1);
+            } else {
+                st_node[top] = nr[nd];
+                st_dep[top] = dp + 1;
+            }
+            top = top + 1;
+        }
+    }
+    return lens;
+}
+
+fn cx_huff_codes(lens: Array<i64>, alpha: i64) -> Array<i64> {
+    var codes: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(codes, 0);
+        i = i + 1;
+    }
+    var order: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 {
+            push(order, i);
+        }
+        i = i + 1;
+    }
+    var a: i64 = 0;
+    while a < len(order) {
+        var b: i64 = a + 1;
+        while b < len(order) {
+            var swap: bool = false;
+            if lens[order[b]] < lens[order[a]] || (lens[order[b]] == lens[order[a]] && order[b] < order[a]) {
+                swap = true;
+            }
+            if swap {
+                let t: i64 = order[a]; order[a] = order[b]; order[b] = t;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var code: i64 = 0;
+    var prev_len: i64 = 0;
+    i = 0;
+    while i < len(order) {
+        let s: i64 = order[i];
+        code = code * cx_pow2(lens[s] - prev_len);
+        codes[s] = code;
+        code = code + 1;
+        prev_len = lens[s];
+        i = i + 1;
+    }
+    return codes;
+}
+
+struct CxTab {
+    count: Array<i64>;
+    first: Array<i64>;
+    offset: Array<i64>;
+    sorted: Array<i64>;
+    maxlen: i64;
+}
+
+fn cx_huff_tab(lens: Array<i64>, alpha: i64) -> CxTab {
+    var maxlen: i64 = 0;
+    var i: i64 = 0;
+    while i < alpha {
+        if lens[i] > maxlen {
+            maxlen = lens[i];
+        }
+        i = i + 1;
+    }
+    var count: Array<i64> = [];
+    var first: Array<i64> = [];
+    var offset: Array<i64> = [];
+    i = 0;
+    while i <= maxlen {
+        push(count, 0);
+        push(first, 0);
+        push(offset, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 {
+            count[lens[i]] = count[lens[i]] + 1;
+        }
+        i = i + 1;
+    }
+    var code: i64 = 0;
+    var off: i64 = 0;
+    var ln: i64 = 1;
+    while ln <= maxlen {
+        first[ln] = code;
+        offset[ln] = off;
+        off = off + count[ln];
+        code = (code + count[ln]) * 2;
+        ln = ln + 1;
+    }
+    var sorted: Array<i64> = [];
+    ln = 1;
+    while ln <= maxlen {
+        i = 0;
+        while i < alpha {
+            if lens[i] == ln {
+                push(sorted, i);
+            }
+            i = i + 1;
+        }
+        ln = ln + 1;
+    }
+    return CxTab { count: count, first: first, offset: offset, sorted: sorted, maxlen: maxlen };
+}
+
+// MSB-first Huffman encoding of ids[start .. start+ntok)
+fn cx_huff_encode_block(ids: Array<i64>, start: i64, ntok: i64, codes: Array<i64>, lens: Array<i64>) -> string {
+    var parts: Array<string> = [];
+    var cur: string = "";
+    var acc: i64 = 0;
+    var nbits: i64 = 0;
+    var i: i64 = 0;
+    while i < ntok {
+        let s: i64 = ids[start + i];
+        let ln: i64 = lens[s];
+        acc = acc * cx_pow2(ln) + codes[s];
+        nbits = nbits + ln;
+        while nbits >= 8 {
+            let sh: i64 = nbits - 8;
+            cur = cur + chr((acc / cx_pow2(sh)) % 256);
+            acc = acc % cx_pow2(sh);
+            nbits = sh;
+            if len(cur) >= 8192 {
+                push(parts, cur);
+                cur = "";
+            }
+        }
+        i = i + 1;
+    }
+    if nbits > 0 {
+        cur = cur + chr(acc * cx_pow2(8 - nbits));
+    }
+    push(parts, cur);
+    return join(parts, "");
+}
+
+fn cx_huff_decode_block(data: string, off: i64, blen: i64, ntok: i64, tab: CxTab) -> Array<i64> {
+    var out: Array<i64> = [];
+    var bytepos: i64 = off;
+    var bitpos: i64 = 0;
+    var cur_byte: i64 = 0;
+    if blen > 0 {
+        cur_byte = data[bytepos];
+    }
+    var produced: i64 = 0;
+    while produced < ntok {
+        var code: i64 = 0;
+        var cl: i64 = 0;
+        var sym: i64 = 0 - 1;
+        while sym < 0 {
+            let bit: i64 = (cur_byte / cx_pow2(7 - bitpos)) % 2;
+            bitpos = bitpos + 1;
+            if bitpos == 8 {
+                bitpos = 0;
+                bytepos = bytepos + 1;
+                if bytepos < off + blen {
+                    cur_byte = data[bytepos];
+                } else {
+                    cur_byte = 0;
+                }
+            }
+            code = code * 2 + bit;
+            cl = cl + 1;
+            if cl <= tab.maxlen && tab.count[cl] > 0 {
+                let d: i64 = code - tab.first[cl];
+                if d >= 0 && d < tab.count[cl] {
+                    sym = tab.sorted[tab.offset[cl] + d];
+                }
+            }
+            if cl > tab.maxlen {
+                cx_fail("huffman decode overrun");
+            }
+        }
+        push(out, sym);
+        produced = produced + 1;
+    }
+    return out;
+}
+
+// ---------- static-model range coder (coder range0) ----------
+// Zero-order model: corpus token frequencies scaled to a total
+// of 2^15, stored exactly in the table section (u32le per
+// symbol). Each block is coded independently from a fresh
+// coder state, so blocks stay randomly accessible.
+
+fn cx_range_model(freq: Array<i64>, alpha: i64, total_tokens: i64) -> Array<i64> {
+    let tot: i64 = 32768;
+    var scaled: Array<i64> = [];
+    var i: i64 = 0;
+    var amax: i64 = 0;
+    while i < alpha {
+        var sc: i64 = 0;
+        if freq[i] > 0 {
+            sc = (freq[i] * tot) / total_tokens;
+            if sc < 1 {
+                sc = 1;
+            }
+        }
+        push(scaled, sc);
+        if freq[i] > freq[amax] {
+            amax = i;
+        }
+        i = i + 1;
+    }
+    var cum: Array<i64> = [];
+    push(cum, 0);
+    i = 0;
+    while i < alpha {
+        push(cum, cum[i] + scaled[i]);
+        i = i + 1;
+    }
+    let diff: i64 = tot - cum[alpha];
+    scaled[amax] = scaled[amax] + diff;
+    if scaled[amax] < 1 {
+        cx_fail("range model scaling failed");
+    }
+    var cum2: Array<i64> = [];
+    push(cum2, 0);
+    i = 0;
+    while i < alpha {
+        push(cum2, cum2[i] + scaled[i]);
+        i = i + 1;
+    }
+    return cum2;
+}
+
+fn cx_range_encode_block(ids: Array<i64>, start: i64, ntok: i64, cum: Array<i64>) -> string {
+    let tot: i64 = 32768;
+    let half: i64 = 2147483648;
+    let quarter: i64 = 1073741824;
+    let threeq: i64 = 3221225472;
+    let mask: i64 = 4294967296;
+    var parts: Array<string> = [];
+    var cur: string = "";
+    var curbyte: i64 = 0;
+    var curbits: i64 = 0;
+    var low: i64 = 0;
+    var high: i64 = 4294967295;
+    var pending: i64 = 0;
+    var i: i64 = 0;
+    while i < ntok {
+        let s: i64 = ids[start + i];
+        let range: i64 = high - low + 1;
+        high = low + (range * cum[s + 1]) / tot - 1;
+        low = low + (range * cum[s]) / tot;
+        var done: bool = false;
+        while !done {
+            var emit: i64 = 0 - 1;
+            if high < half {
+                emit = 0;
+            } else {
+                if low >= half {
+                    emit = 1;
+                    low = low - half;
+                    high = high - half;
+                } else {
+                    if low >= quarter && high < threeq {
+                        pending = pending + 1;
+                        low = low - quarter;
+                        high = high - quarter;
+                    } else {
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                if emit >= 0 {
+                    // emit bit, then `pending` copies of its complement
+                    var b: i64 = emit;
+                    var reps: i64 = pending + 1;
+                    pending = 0;
+                    var r: i64 = 0;
+                    while r < reps {
+                        curbyte = curbyte * 2 + b;
+                        curbits = curbits + 1;
+                        if curbits == 8 {
+                            cur = cur + chr(curbyte);
+                            curbyte = 0;
+                            curbits = 0;
+                            if len(cur) >= 8192 {
+                                push(parts, cur);
+                                cur = "";
+                            }
+                        }
+                        b = 1 - emit;
+                        r = r + 1;
+                    }
+                }
+                low = (low * 2) % mask;
+                high = (high * 2 + 1) % mask;
+            }
+        }
+        i = i + 1;
+    }
+    // termination (WNC): pending++, then emit the distinguishing
+    // bit PLUS `pending` complement bits -- one bit fewer leaves
+    // the final symbol(s) ambiguous at the block tail.
+    pending = pending + 1;
+    var tb: i64 = 0;
+    if low >= quarter {
+        tb = 1;
+    }
+    var reps2: i64 = pending + 1;
+    pending = 0;
+    var r2: i64 = 0;
+    var bb: i64 = tb;
+    while r2 < reps2 {
+        curbyte = curbyte * 2 + bb;
+        curbits = curbits + 1;
+        if curbits == 8 {
+            cur = cur + chr(curbyte);
+            curbyte = 0;
+            curbits = 0;
+            if len(cur) >= 8192 {
+                push(parts, cur);
+                cur = "";
+            }
+        }
+        bb = 1 - tb;
+        r2 = r2 + 1;
+    }
+    if curbits > 0 {
+        cur = cur + chr(curbyte * cx_pow2(8 - curbits));
+    }
+    push(parts, cur);
+    return join(parts, "");
+}
+
+fn cx_range_decode_block(data: string, off: i64, blen: i64, ntok: i64, cum: Array<i64>, alpha: i64) -> Array<i64> {
+    let tot: i64 = 32768;
+    let half: i64 = 2147483648;
+    let quarter: i64 = 1073741824;
+    let threeq: i64 = 3221225472;
+    let mask: i64 = 4294967296;
+    var bytepos: i64 = off;
+    var bitpos: i64 = 0;
+    var cur_byte: i64 = 0;
+    if blen > 0 {
+        cur_byte = data[bytepos];
+    }
+    // prime the value register with 32 bits
+    var value: i64 = 0;
+    var k: i64 = 0;
+    while k < 32 {
+        let bit: i64 = (cur_byte / cx_pow2(7 - bitpos)) % 2;
+        bitpos = bitpos + 1;
+        if bitpos == 8 {
+            bitpos = 0;
+            bytepos = bytepos + 1;
+            if bytepos < off + blen {
+                cur_byte = data[bytepos];
+            } else {
+                cur_byte = 0;
+            }
+        }
+        value = value * 2 + bit;
+        k = k + 1;
+    }
+    var low: i64 = 0;
+    var high: i64 = 4294967295;
+    var out: Array<i64> = [];
+    var produced: i64 = 0;
+    while produced < ntok {
+        let range: i64 = high - low + 1;
+        let scaled: i64 = ((value - low + 1) * tot - 1) / range;
+        // binary search: largest s with cum[s] <= scaled
+        var lo: i64 = 0;
+        var hi: i64 = alpha - 1;
+        while lo < hi {
+            let mid: i64 = (lo + hi + 1) / 2;
+            if cum[mid] <= scaled {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let s: i64 = lo;
+        push(out, s);
+        high = low + (range * cum[s + 1]) / tot - 1;
+        low = low + (range * cum[s]) / tot;
+        var done: bool = false;
+        while !done {
+            if high < half {
+                // no adjustment
+            } else {
+                if low >= half {
+                    low = low - half;
+                    high = high - half;
+                    value = value - half;
+                } else {
+                    if low >= quarter && high < threeq {
+                        low = low - quarter;
+                        high = high - quarter;
+                        value = value - quarter;
+                    } else {
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                low = (low * 2) % mask;
+                high = (high * 2 + 1) % mask;
+                let bit: i64 = (cur_byte / cx_pow2(7 - bitpos)) % 2;
+                bitpos = bitpos + 1;
+                if bitpos == 8 {
+                    bitpos = 0;
+                    bytepos = bytepos + 1;
+                    if bytepos < off + blen {
+                        cur_byte = data[bytepos];
+                    } else {
+                        cur_byte = 0;
+                    }
+                }
+                value = (value * 2) % mask + bit;
+            }
+        }
+        produced = produced + 1;
+    }
+    return out;
+}
+
+// ---------- shared decode context ----------
+
+struct CxDec {
+    lens: Array<i64>;
+    tab: CxTab;
+    cum: Array<i64>;
+}
+
+fn cx_build_dec(content: string, h: CxHdr) -> CxDec {
+    let toff: i64 = h.hdr_bytes;
+    if h.coder == "huff0" {
+        var lens: Array<i64> = [];
+        var i: i64 = 0;
+        while i < h.vocab {
+            push(lens, content[toff + i]);
+            i = i + 1;
+        }
+        let tab: CxTab = cx_huff_tab(lens, h.vocab);
+        var nocum: Array<i64> = [];
+        return CxDec { lens: lens, tab: tab, cum: nocum };
+    }
+    if h.coder == "range0" {
+        var cum: Array<i64> = [];
+        push(cum, 0);
+        var i: i64 = 0;
+        while i < h.vocab {
+            let f: i64 = cx_rd_u32le(content, toff + i * 4);
+            push(cum, cum[i] + f);
+            i = i + 1;
+        }
+        var nolens: Array<i64> = [];
+        var notab: CxTab = CxTab { count: [], first: [], offset: [], sorted: [], maxlen: 0 };
+        return CxDec { lens: nolens, tab: notab, cum: cum };
+    }
+    cx_fail("unknown coder: " + h.coder);
+    var empty: CxTab = CxTab { count: [], first: [], offset: [], sorted: [], maxlen: 0 };
+    var noa: Array<i64> = [];
+    return CxDec { lens: noa, tab: empty, cum: noa };
+}
+
+fn cx_decode_block(content: string, h: CxHdr, dec: CxDec, b: i64) -> Array<i64> {
+    let poff: i64 = cx_payload_off(h) + cx_idx_offset(content, h, b);
+    let blen: i64 = cx_idx_length(content, h, b);
+    let ntok: i64 = cx_idx_ntok(content, h, b);
+    if h.coder == "huff0" {
+        return cx_huff_decode_block(content, poff, blen, ntok, dec.tab);
+    }
+    return cx_range_decode_block(content, poff, blen, ntok, dec.cum, h.vocab);
+}
+
+fn cx_verify_block(content: string, h: CxHdr, b: i64, prev_chain_hex: string) -> string {
+    let poff: i64 = cx_payload_off(h) + cx_idx_offset(content, h, b);
+    let blen: i64 = cx_idx_length(content, h, b);
+    let payload: string = substring(content, poff, blen);
+    let computed: string = sha256(prev_chain_hex + payload);
+    let stored: string = cx_bytes_to_hex(cx_idx_chain(content, h, b));
+    if computed != stored {
+        cx_fail("chain mismatch at block " + str_i64(b));
+    }
+    return computed;
+}
+
+
+// ---------- slice-based block access ----------
+// The whole-file helpers above take the file image by value; in
+// generated C++ that copies the string on every call. Per block
+// that was ~6 copies of a 26 MB image -- an O(blocks x size)
+// memcpy tax that made a library unpack take ~10 minutes of CPU
+// (~2.5 h of wall in a shared cell). The index is therefore
+// parsed ONCE with raw byte indexing, and each block is decoded
+// from its own small slice.
+
+struct CxIndex {
+    offs: Array<i64>;
+    lens: Array<i64>;
+    ntoks: Array<i64>;
+    chains: Array<string>;
+}
+
+fn cx_parse_index(content: string, h: CxHdr) -> CxIndex {
+    var offs: Array<i64> = [];
+    var lens: Array<i64> = [];
+    var ntoks: Array<i64> = [];
+    var chains: Array<string> = [];
+    let base: i64 = cx_index_off(h);
+    var b: i64 = 0;
+    while b < h.blocks {
+        let io: i64 = base + b * 44;
+        var v: i64 = content[io] + content[io + 1] * 256 + content[io + 2] * 65536 + content[io + 3] * 16777216;
+        push(offs, v);
+        v = content[io + 4] + content[io + 5] * 256 + content[io + 6] * 65536 + content[io + 7] * 16777216;
+        push(lens, v);
+        v = content[io + 8] + content[io + 9] * 256 + content[io + 10] * 65536 + content[io + 11] * 16777216;
+        push(ntoks, v);
+        push(chains, cx_bytes_to_hex(substring(content, io + 12, 32)));
+        b = b + 1;
+    }
+    return CxIndex { offs: offs, lens: lens, ntoks: ntoks, chains: chains };
+}
+
+fn cx_verify_slice(slice: string, stored_hex: string, prev_chain_hex: string) -> string {
+    let computed: string = sha256(prev_chain_hex + slice);
+    if computed != stored_hex {
+        cx_fail("chain mismatch (slice)");
+    }
+    return computed;
+}
+
+fn cx_decode_slice(slice: string, h: CxHdr, dec: CxDec, ntok: i64) -> Array<i64> {
+    if h.coder == "huff0" {
+        return cx_huff_decode_block(slice, 0, len(slice), ntok, dec.tab);
+    }
+    return cx_range_decode_block(slice, 0, len(slice), ntok, dec.cum, h.vocab);
+}
+
+fn cx_prev_chain(content: string, h: CxHdr, b: i64) -> string {
+    if b == 0 {
+        return h.corpus_sha;
+    }
+    return cx_bytes_to_hex(cx_idx_chain(content, h, b - 1));
+}
+
+// Chunked text decode. runtime tok_decode appends one byte at
+// a time to a single string (quadratic in the corpus size --
+// fine for prompts, fatal for 59 MB). Expanding to a byte array
+// and joining 1024-byte chunks keeps the cost linearithmic.
+fn cx_decode_text(tok: Tok, ids: Array<i64>) -> string {
+    var bytes: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(ids) {
+        tok_expand(tok, ids[i], bytes);
+        i = i + 1;
+    }
+    var parts: Array<string> = [];
+    var cur: string = "";
+    i = 0;
+    while i < len(bytes) {
+        cur = cur + chr(bytes[i]);
+        if len(cur) >= 1024 {
+            push(parts, cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    push(parts, cur);
+    return join(parts, "");
+}
+
+fn cx_ids_serial(ids: Array<i64>, start: i64, n: i64) -> string {
+    var parts: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < n {
+        cur = cur + str_i64(ids[start + i]) + ",";
+        if len(cur) >= 8192 {
+            push(parts, cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    push(parts, cur);
+    return join(parts, "");
+}
+
+// ---------- modes ----------
+
+
+// ---------- TOKP1 reader ----------
+// A TOKP1 pack already carries the canonical token stream
+// (tokpack pack encodes with the tok_encode oracle). Reading
+// ids back from it lets CTXT pack a large corpus without
+// re-running BPE -- whose fast encoder peaks at gigabytes of
+// transient arrays on a 59 MB corpus and OOMs in a shared cell.
+
+struct CxTokp {
+    ids: Array<i64>;
+    tokens: i64;
+    corpus_sha: string;
+    merges_sha: string;
+}
+
+fn cx_tokp_read(path: string) -> CxTokp {
+    let content: string = read_file(path);
+    let he: i64 = cx_header_end(content);
+    if he < 0 {
+        cx_fail("no ENDHDR in " + path);
+    }
+    let words: Array<string> = str_words(substring(content, 0, he));
+    if len(words) < 1 || words[0] != "TOKP1" {
+        cx_fail("not a TOKP1 file: " + path);
+    }
+    var bits: i64 = 0;
+    var n: i64 = 0;
+    var csha: string = "";
+    var msha: string = "";
+    var i: i64 = 0;
+    while i + 1 < len(words) {
+        if words[i] == "bits" { bits = to_i64(words[i + 1]); }
+        if words[i] == "tokens" { n = to_i64(words[i + 1]); }
+        if words[i] == "corpus_sha" { csha = words[i + 1]; }
+        if words[i] == "merges_sha" { msha = words[i + 1]; }
+        i = i + 1;
+    }
+    if bits == 0 || n == 0 {
+        cx_fail("tokp header missing bits/tokens");
+    }
+    let payload: string = substring(content, he, len(content) - he);
+    var ids: Array<i64> = [];
+    var acc: i64 = 0;
+    var filled: i64 = 0;
+    var pos: i64 = 0;
+    var k: i64 = 0;
+    let mask: i64 = cx_pow2(bits);
+    while k < n {
+        while filled < bits {
+            acc = acc + payload[pos] * cx_pow2(filled);
+            filled = filled + 8;
+            pos = pos + 1;
+        }
+        push(ids, acc % mask);
+        acc = acc / mask;
+        filled = filled - bits;
+        k = k + 1;
+    }
+    return CxTokp { ids: ids, tokens: n, corpus_sha: csha, merges_sha: msha };
+}
+
+fn cx_mode_pack(a: Array<string>) {
+    let ckpt: string = cx_arg(a, "--ckpt");
+    let inp: string = cx_arg(a, "--in");
+    let outp: string = cx_arg(a, "--out");
+    var coder: string = cx_arg(a, "--coder");
+    if coder == "" {
+        coder = "huff0";
+    }
+    var block_tokens: i64 = 8192;
+    let bs: string = cx_arg(a, "--block");
+    if bs != "" {
+        block_tokens = to_i64(bs);
+    }
+    if ckpt == "" || inp == "" || outp == "" {
+        cx_fail("pack needs --ckpt, --in and --out");
+    }
+    if coder != "huff0" && coder != "range0" {
+        cx_fail("unknown coder: " + coder);
+    }
+    let tok: Tok = cx_load_tok(ckpt);
+    let corpus: string = read_file(inp);
+    let csha: string = sha256(corpus);
+    let t0: i64 = now_ms();
+    var ids: Array<i64> = [];
+    let tokp_path: string = cx_arg(a, "--tokp");
+    if tokp_path != "" {
+        let tp: CxTokp = cx_tokp_read(tokp_path);
+        if tp.merges_sha != cx_merges_hash(tok) {
+            cx_fail("tokp tokeniser mismatch");
+        }
+        if tp.corpus_sha != csha {
+            cx_fail("tokp corpus_sha does not match --in corpus");
+        }
+        ids = tp.ids;
+        print("CTXT source tokp " + tokp_path);
+    } else {
+        ids = tok_encode_fast(tok, corpus);
+        print("CTXT source encode");
+    }
+    let t1: i64 = now_ms();
+    let vocab: i64 = 256 + len(tok.ma);
+    let n: i64 = len(ids);
+    var freq: Array<i64> = [];
+    var i: i64 = 0;
+    while i < vocab {
+        push(freq, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        freq[ids[i]] = freq[ids[i]] + 1;
+        i = i + 1;
+    }
+    // entropy of the token stream (zero order), for the record
+    var h0: f64 = 0.0;
+    i = 0;
+    while i < vocab {
+        if freq[i] > 0 {
+            let p: f64 = (freq[i] * 1.0) / (n * 1.0);
+            h0 = h0 - p * (ln(p) / ln(2.0));
+        }
+        i = i + 1;
+    }
+    // build the coding model + table section
+    var table: string = "";
+    var lens: Array<i64> = [];
+    var codes: Array<i64> = [];
+    var cum: Array<i64> = [];
+    var maxlen: i64 = 0;
+    if coder == "huff0" {
+        lens = cx_huff_lengths(freq, vocab);
+        codes = cx_huff_codes(lens, vocab);
+        var tp: Array<string> = [];
+        var tc: string = "";
+        i = 0;
+        while i < vocab {
+            if lens[i] > maxlen {
+                maxlen = lens[i];
+            }
+            tc = tc + chr(lens[i]);
+            if len(tc) >= 8192 {
+                push(tp, tc);
+                tc = "";
+            }
+            i = i + 1;
+        }
+        push(tp, tc);
+        table = join(tp, "");
+    } else {
+        cum = cx_range_model(freq, vocab, n);
+        var tp2: Array<string> = [];
+        var tc2: string = "";
+        i = 0;
+        while i < vocab {
+            tc2 = tc2 + cx_u32le(cum[i + 1] - cum[i]);
+            if len(tc2) >= 8192 {
+                push(tp2, tc2);
+                tc2 = "";
+            }
+            i = i + 1;
+        }
+        push(tp2, tc2);
+        table = join(tp2, "");
+    }
+    // encode blocks, build index + hash chain
+    var nb: i64 = (n + block_tokens - 1) / block_tokens;
+    if n == 0 {
+        nb = 0;
+    }
+    var payload_parts: Array<string> = [];
+    var payload_len: i64 = 0;
+    var idx_parts: Array<string> = [];
+    var idx_cur: string = "";
+    var prev_chain: string = csha;
+    var b: i64 = 0;
+    while b < nb {
+        let start: i64 = b * block_tokens;
+        var ntok: i64 = block_tokens;
+        if start + ntok > n {
+            ntok = n - start;
+        }
+        var blk: string = "";
+        if coder == "huff0" {
+            blk = cx_huff_encode_block(ids, start, ntok, codes, lens);
+        } else {
+            blk = cx_range_encode_block(ids, start, ntok, cum);
+        }
+        let chain: string = sha256(prev_chain + blk);
+        prev_chain = chain;
+        idx_cur = idx_cur + cx_u32le(payload_len) + cx_u32le(len(blk)) + cx_u32le(ntok) + cx_hex_to_bytes(chain);
+        if len(idx_cur) >= 8192 {
+            push(idx_parts, idx_cur);
+            idx_cur = "";
+        }
+        push(payload_parts, blk);
+        payload_len = payload_len + len(blk);
+        b = b + 1;
+    }
+    push(idx_parts, idx_cur);
+    let index: string = join(idx_parts, "");
+    let payload: string = join(payload_parts, "");
+    var h: CxHdr = CxHdr { vocab: vocab, bits: cx_bits_for(vocab), tokens: n, block_tokens: block_tokens, blocks: nb, coder: coder, corpus_sha: csha, merges_sha: cx_merges_hash(tok), table_bytes: len(table), index_bytes: len(index), payload_bytes: len(payload), total_bytes: 0, dict_entries: 0, dict_bytes: 0, chain_head: prev_chain, hdr_bytes: 0 };
+    // total_bytes is self-referential: iterate until stable
+    var hdr: string = "";
+    var iter: i64 = 0;
+    while iter < 4 {
+        h.total_bytes = len(hdr) + len(table) + len(index) + len(payload);
+        let nh: string = cx_build_hdr(h);
+        if len(nh) == len(hdr) && iter > 0 {
+            hdr = nh;
+            iter = 10;
+        } else {
+            hdr = nh;
+            iter = iter + 1;
+        }
+    }
+    h.total_bytes = len(hdr) + len(table) + len(index) + len(payload);
+    hdr = cx_build_hdr(h);
+    if !write_file(outp, hdr + table + index + payload) {
+        cx_fail("could not write " + outp);
+    }
+    let t2: i64 = now_ms();
+    let flat: i64 = (n * h.bits + 7) / 8;
+    print("CTXT tokens " + str_i64(n));
+    print("CTXT vocab " + str_i64(vocab));
+    print("CTXT coder " + coder);
+    print("CTXT encode_ms " + str_i64(t1 - t0));
+    print("CTXT build_ms " + str_i64(t2 - t1));
+    print("CTXT text_bytes " + str_i64(len(corpus)));
+    print("CTXT flat_payload_bytes " + str_i64(flat));
+    print("CTXT payload_bytes " + str_i64(len(payload)));
+    print("CTXT table_bytes " + str_i64(len(table)));
+    print("CTXT index_bytes " + str_i64(len(index)));
+    print("CTXT header_bytes " + str_i64(len(hdr)));
+    print("CTXT total_bytes " + str_i64(h.total_bytes));
+    print("CTXT ratio " + str_f64((len(corpus) * 1.0) / (h.total_bytes * 1.0)));
+    print("CTXT bits_per_token " + str_f64((len(payload) * 8.0) / (n * 1.0)));
+    print("CTXT entropy_h0_bits " + str_f64(h0));
+    print("CTXT max_code_len " + str_i64(maxlen));
+    print("CTXT chain_head " + prev_chain);
+}
+
+fn cx_load(a: Array<string>) -> string {
+    let inp: string = cx_arg(a, "--in");
+    if inp == "" || !file_exists(inp) {
+        cx_fail("needs --in <file.ctxt>");
+    }
+    return read_file(inp);
+}
+
+fn cx_mode_info(a: Array<string>) {
+    let content: string = cx_load(a);
+    let h: CxHdr = cx_parse_hdr(content);
+    print(substring(content, 0, h.hdr_bytes));
+    print("file_bytes " + str_i64(len(content)));
+    print("sections_end " + str_i64(cx_payload_off(h) + h.payload_bytes));
+}
+
+fn cx_mode_unpack(a: Array<string>) {
+    let ckpt: string = cx_arg(a, "--ckpt");
+    let outp: string = cx_arg(a, "--out");
+    if ckpt == "" || outp == "" {
+        cx_fail("unpack needs --ckpt and --out");
+    }
+    let content: string = cx_load(a);
+    let h: CxHdr = cx_parse_hdr(content);
+    let tok: Tok = cx_load_tok(ckpt);
+    if cx_merges_hash(tok) != h.merges_sha {
+        cx_fail("tokeniser mismatch: this pack was made with different merges");
+    }
+    let dec: CxDec = cx_build_dec(content, h);
+    let idx: CxIndex = cx_parse_index(content, h);
+    let poff0: i64 = cx_payload_off(h);
+    // block-wise: decode + expand one block at a time so the
+    // token/byte arrays stay block-sized, not corpus-sized
+    var text_parts: Array<string> = [];
+    var total_ids: i64 = 0;
+    var prev: string = h.corpus_sha;
+    var b: i64 = 0;
+    let t0: i64 = now_ms();
+    while b < h.blocks {
+        let slice: string = substring(content, poff0 + idx.offs[b], idx.lens[b]);
+        prev = cx_verify_slice(slice, idx.chains[b], prev);
+        let blk_ids: Array<i64> = cx_decode_slice(slice, h, dec, idx.ntoks[b]);
+        total_ids = total_ids + len(blk_ids);
+        push(text_parts, cx_decode_text(tok, blk_ids));
+        b = b + 1;
+    }
+    if prev != h.chain_head {
+        cx_fail("chain head mismatch");
+    }
+    if total_ids != h.tokens {
+        cx_fail("token count mismatch");
+    }
+    let text: string = join(text_parts, "");
+    let t1: i64 = now_ms();
+    if !write_file(outp, text) {
+        cx_fail("could not write " + outp);
+    }
+    let dsha: string = sha256(text);
+    print("CTXT decoded_tokens " + str_i64(total_ids));
+    print("CTXT decoded_bytes " + str_i64(len(text)));
+    print("CTXT decode_ms " + str_i64(t1 - t0));
+    print("CTXT header_corpus_sha " + h.corpus_sha);
+    print("CTXT decoded_sha " + dsha);
+    print("CHAIN: OK (" + str_i64(h.blocks) + " blocks)");
+    if dsha == h.corpus_sha {
+        print("ROUNDTRIP: MATCH");
+    } else {
+        print("ROUNDTRIP: MISMATCH");
+        exit(1);
+    }
+}
+
+fn cx_mode_block(a: Array<string>) {
+    let idxs: string = cx_arg(a, "--index");
+    if idxs == "" {
+        cx_fail("block needs --index <i>");
+    }
+    let bi: i64 = to_i64(idxs);
+    let content: string = cx_load(a);
+    let h: CxHdr = cx_parse_hdr(content);
+    if bi < 0 || bi >= h.blocks {
+        cx_fail("block index out of range");
+    }
+    let dec: CxDec = cx_build_dec(content, h);
+    let idx: CxIndex = cx_parse_index(content, h);
+    var prev: string = h.corpus_sha;
+    if bi > 0 {
+        prev = idx.chains[bi - 1];
+    }
+    let slice: string = substring(content, cx_payload_off(h) + idx.offs[bi], idx.lens[bi]);
+    let t0: i64 = now_ms();
+    let chain: string = cx_verify_slice(slice, idx.chains[bi], prev);
+    let ids: Array<i64> = cx_decode_slice(slice, h, dec, idx.ntoks[bi]);
+    let t1: i64 = now_ms();
+    print("BLOCK index " + str_i64(bi));
+    print("BLOCK tokens " + str_i64(len(ids)));
+    print("BLOCK payload_bytes " + str_i64(idx.lens[bi]));
+    print("BLOCK fetch_ms " + str_i64(t1 - t0));
+    print("BLOCK chain " + chain);
+    print("BLOCK ids_sha " + sha256(cx_ids_serial(ids, 0, len(ids))));
+    let ckpt: string = cx_arg(a, "--ckpt");
+    if ckpt != "" {
+        let text: string = cx_decode_text(cx_load_tok(ckpt), ids);
+        print("BLOCK text_sha " + sha256(text));
+        print("BLOCK text_head " + substring(text, 0, 100));
+    }
+}
+
+fn cx_mode_randbench(a: Array<string>) {
+    var n: i64 = 200;
+    let ns: string = cx_arg(a, "--n");
+    if ns != "" {
+        n = to_i64(ns);
+    }
+    var seed: i64 = 12345;
+    let ss: string = cx_arg(a, "--seed");
+    if ss != "" {
+        seed = to_i64(ss);
+    }
+    let inp: string = cx_arg(a, "--in");
+    if inp == "" || !file_exists(inp) {
+        cx_fail("randbench needs --in <file.ctxt>");
+    }
+    let lt0: i64 = now_ms();
+    let content: string = read_file(inp);
+    let lt1: i64 = now_ms();
+    let h: CxHdr = cx_parse_hdr(content);
+    let dec: CxDec = cx_build_dec(content, h);
+    let idx: CxIndex = cx_parse_index(content, h);
+    let poff0: i64 = cx_payload_off(h);
+    var lat: Array<i64> = [];
+    var state: i64 = seed % 2147483648;
+    if state <= 0 {
+        state = state + 2147483647;
+    }
+    var total_tok: i64 = 0;
+    var f: i64 = 0;
+    while f < n {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        let bi: i64 = state % h.blocks;
+        var prev: string = h.corpus_sha;
+        if bi > 0 {
+            prev = idx.chains[bi - 1];
+        }
+        let slice: string = substring(content, poff0 + idx.offs[bi], idx.lens[bi]);
+        let t0: i64 = now_ms();
+        let chain: string = cx_verify_slice(slice, idx.chains[bi], prev);
+        let ids: Array<i64> = cx_decode_slice(slice, h, dec, idx.ntoks[bi]);
+        let t1: i64 = now_ms();
+        total_tok = total_tok + len(ids);
+        if len(chain) != 64 {
+            cx_fail("chain verify failed");
+        }
+        push(lat, t1 - t0);
+        f = f + 1;
+    }
+    // sort latencies (selection sort, n is small)
+    var x: i64 = 0;
+    while x < n {
+        var y: i64 = x + 1;
+        while y < n {
+            if lat[y] < lat[x] {
+                let t: i64 = lat[x]; lat[x] = lat[y]; lat[y] = t;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    var sum: i64 = 0;
+    x = 0;
+    while x < n {
+        sum = sum + lat[x];
+        x = x + 1;
+    }
+    print("RANDBENCH fetches " + str_i64(n));
+    print("RANDBENCH load_ms " + str_i64(lt1 - lt0));
+    print("RANDBENCH tokens_decoded " + str_i64(total_tok));
+    print("RANDBENCH p50_ms " + str_i64(lat[n / 2]));
+    print("RANDBENCH p95_ms " + str_i64(lat[(n * 95) / 100]));
+    print("RANDBENCH mean_ms " + str_f64((sum * 1.0) / (n * 1.0)));
+    print("RANDBENCH min_ms " + str_i64(lat[0]));
+    print("RANDBENCH max_ms " + str_i64(lat[n - 1]));
+}
+
+fn cx_mode_blob(a: Array<string>) {
+    let ctxt_path: string = cx_arg(a, "--ctxt");
+    let inp: string = cx_arg(a, "--in");
+    let ns: string = cx_arg(a, "--ntok");
+    if ctxt_path == "" || inp == "" || ns == "" {
+        cx_fail("blob needs --ctxt, --in and --ntok");
+    }
+    let ntok: i64 = to_i64(ns);
+    let content: string = read_file(ctxt_path);
+    let h: CxHdr = cx_parse_hdr(content);
+    let dec: CxDec = cx_build_dec(content, h);
+    let blob: string = read_file(inp);
+    var ids: Array<i64> = [];
+    if h.coder == "huff0" {
+        ids = cx_huff_decode_block(blob, 0, len(blob), ntok, dec.tab);
+    } else {
+        ids = cx_range_decode_block(blob, 0, len(blob), ntok, dec.cum, h.vocab);
+    }
+    print("BLOB tokens " + str_i64(len(ids)));
+    print("BLOB ids_sha " + sha256(cx_ids_serial(ids, 0, len(ids))));
+}
+
+fn cx_mode_stream(a: Array<string>) {
+    var n: i64 = 1000000;
+    let ns: string = cx_arg(a, "--n");
+    if ns != "" {
+        n = to_i64(ns);
+    }
+    let content: string = cx_load(a);
+    let h: CxHdr = cx_parse_hdr(content);
+    let dec: CxDec = cx_build_dec(content, h);
+    let idx: CxIndex = cx_parse_index(content, h);
+    let poff0: i64 = cx_payload_off(h);
+    var parts: Array<string> = [];
+    var cur: string = "";
+    var got: i64 = 0;
+    var b: i64 = 0;
+    while got < n && b < h.blocks {
+        let slice: string = substring(content, poff0 + idx.offs[b], idx.lens[b]);
+        let ids: Array<i64> = cx_decode_slice(slice, h, dec, idx.ntoks[b]);
+        var i: i64 = 0;
+        while i < len(ids) && got < n {
+            cur = cur + str_i64(ids[i]) + ",";
+            if len(cur) >= 8192 {
+                push(parts, cur);
+                cur = "";
+            }
+            got = got + 1;
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+    push(parts, cur);
+    print("STREAM tokens " + str_i64(got));
+    print("STREAM ids_sha " + sha256(join(parts, "")));
+}
+
+fn cx_mode_textids(a: Array<string>) {
+    let ckpt: string = cx_arg(a, "--ckpt");
+    let inp: string = cx_arg(a, "--in");
+    var n: i64 = 1000000;
+    let ns: string = cx_arg(a, "--n");
+    if ns != "" {
+        n = to_i64(ns);
+    }
+    if ckpt == "" || inp == "" {
+        cx_fail("textids needs --ckpt and --in");
+    }
+    let tok: Tok = cx_load_tok(ckpt);
+    let corpus: string = read_file(inp);
+    var ids: Array<i64> = [];
+    if cx_arg(a, "--fast") != "" {
+        ids = tok_encode_fast(tok, corpus);
+    } else {
+        ids = tok_encode(tok, corpus);
+    }
+    if n > len(ids) {
+        n = len(ids);
+    }
+    print("TEXTIDS tokens " + str_i64(n));
+    print("TEXTIDS total_tokens " + str_i64(len(ids)));
+    print("TEXTIDS ids_sha " + sha256(cx_ids_serial(ids, 0, n)));
+}
+
+
+fn cx_mode_tokpids(a: Array<string>) {
+    let inp: string = cx_arg(a, "--in");
+    var n: i64 = 1000000;
+    let ns: string = cx_arg(a, "--n");
+    if ns != "" {
+        n = to_i64(ns);
+    }
+    if inp == "" {
+        cx_fail("tokpids needs --in <file.tokp>");
+    }
+    let tp: CxTokp = cx_tokp_read(inp);
+    if n > len(tp.ids) {
+        n = len(tp.ids);
+    }
+    print("TOKPIDS tokens " + str_i64(n));
+    print("TOKPIDS total_tokens " + str_i64(len(tp.ids)));
+    print("TOKPIDS ids_sha " + sha256(cx_ids_serial(tp.ids, 0, n)));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        cx_fail("usage: ctxt pack|unpack|info|block|randbench|blob|stream|textids ...");
+    }
+    let mode: string = a[0];
+    if mode == "pack" {
+        cx_mode_pack(a);
+        return;
+    }
+    if mode == "unpack" {
+        cx_mode_unpack(a);
+        return;
+    }
+    if mode == "info" {
+        cx_mode_info(a);
+        return;
+    }
+    if mode == "block" {
+        cx_mode_block(a);
+        return;
+    }
+    if mode == "randbench" {
+        cx_mode_randbench(a);
+        return;
+    }
+    if mode == "blob" {
+        cx_mode_blob(a);
+        return;
+    }
+    if mode == "stream" {
+        cx_mode_stream(a);
+        return;
+    }
+    if mode == "textids" {
+        cx_mode_textids(a);
+        return;
+    }
+    if mode == "tokpids" {
+        cx_mode_tokpids(a);
+        return;
+    }
+    cx_fail("unknown mode: " + mode);
+}

@@ -1,0 +1,365 @@
+// reason_common.cor — shared machinery for the verifiable-reasoning
+// experiment (capability 1). Used by BOTH the data generator
+// (reason_gen.cor) and the independent verifier (reason_verify.cor):
+//
+//   * a recursive-descent integer expression evaluator over
+//     + - * / and parentheses, with EXACT division (a / b is an
+//     error unless b != 0 and a % b == 0) — this is the toolchain's
+//     own arithmetic the verifier trusts, never the model's claims;
+//   * an atom-store reader: parses ATOM| records produced by
+//     tools/atoms.cor and answers LOOKUP queries (first atom for a
+//     term; its part of speech; its parsed synonym list) — this is
+//     the ground truth a LOOKUP step is checked against;
+//   * a deterministic RNG and small string helpers.
+//
+// All names carry the rc_ prefix so this file links cleanly next to
+// runtime/lm.cor (which defines its own unprefixed helpers).
+
+// ---------------- string helpers ----------------
+
+fn rc_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && (s[lo] == 32 || s[lo] == 10 || s[lo] == 13 || s[lo] == 9) { lo = lo + 1; }
+    while hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 10 || s[hi - 1] == 13 || s[hi - 1] == 9) { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+fn rc_starts(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn rc_find(s: string, needle: string) -> i64 {
+    if len(needle) > len(s) { return -1; }
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn rc_is_digit(c: i64) -> bool { return c >= 48 && c <= 57; }
+
+fn rc_is_lower(c: i64) -> bool { return c >= 97 && c <= 122; }
+
+// parse an optionally negative integer at s[pos..]; returns the
+// value and advances via RC_PARSE_POS; RC_PARSE_OK = 0 on failure.
+global RC_PARSE_POS: i64 = 0;
+global RC_PARSE_OK: i64 = 1;
+
+fn rc_parse_int_at(s: string, pos: i64) -> i64 {
+    var i: i64 = pos;
+    var neg: i64 = 0;
+    if i < len(s) && s[i] == 45 { neg = 1; i = i + 1; }
+    var v: i64 = 0;
+    var digits: i64 = 0;
+    while i < len(s) && rc_is_digit(s[i]) {
+        v = v * 10 + (s[i] - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    RC_PARSE_POS = i;
+    if digits == 0 { RC_PARSE_OK = 0; return 0; }
+    RC_PARSE_OK = 1;
+    if neg == 1 { return 0 - v; }
+    return v;
+}
+
+fn rc_skip_spaces(s: string, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len(s) && s[i] == 32 { i = i + 1; }
+    return i;
+}
+
+// ---------------- deterministic RNG ----------------
+
+global RC_STATE: i64 = 777001;
+
+fn rc_seed(seed: i64) {
+    RC_STATE = seed;
+    if RC_STATE <= 0 { RC_STATE = 1; }
+}
+
+fn rc_rand(n: i64) -> i64 {
+    RC_STATE = (RC_STATE * 1103515245 + 12345) % 2147483648;
+    if RC_STATE < 0 { RC_STATE = 0 - RC_STATE; }
+    return RC_STATE % n;
+}
+
+// range [lo, hi] inclusive
+fn rc_rand_range(lo: i64, hi: i64) -> i64 {
+    return lo + rc_rand(hi - lo + 1);
+}
+
+fn rc_hash_str(s: string) -> i64 {
+    var h: i64 = 5381;
+    var i: i64 = 0;
+    while i < len(s) {
+        h = (h * 33 + s[i]) % 1000003;
+        i = i + 1;
+    }
+    return h;
+}
+
+// ---------------- expression evaluator ----------------
+// Grammar: expr := term (('+'|'-') term)* ;
+//          term := factor (('*'|'/') factor)* ;
+//          factor := int | '(' expr ')' | '-' factor.
+// Division must be exact. RC_EVAL_OK = 0 on any error.
+
+global RC_TOKS: Array<string> = [];
+global RC_TPOS: i64 = 0;
+global RC_EVAL_OK: i64 = 1;
+
+fn rc_tokenise(s: string) {
+    RC_TOKS = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = s[i];
+        if c == 32 || c == 10 || c == 9 {
+            i = i + 1;
+        } else {
+            if rc_is_digit(c) {
+                var j: i64 = i;
+                while j < len(s) && rc_is_digit(s[j]) { j = j + 1; }
+                push(RC_TOKS, substring(s, i, j - i));
+                i = j;
+            } else {
+                if c == 40 || c == 41 || c == 43 || c == 45 || c == 42 || c == 47 {
+                    push(RC_TOKS, chr(c));
+                    i = i + 1;
+                } else {
+                    RC_EVAL_OK = 0;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn rc_peek() -> string {
+    if RC_TPOS >= len(RC_TOKS) { return ""; }
+    return RC_TOKS[RC_TPOS];
+}
+
+fn rc_parse_factor() -> i64 {
+    let t: string = rc_peek();
+    if t == "" { RC_EVAL_OK = 0; return 0; }
+    if t == "(" {
+        RC_TPOS = RC_TPOS + 1;
+        let v: i64 = rc_parse_expr();
+        if rc_peek() != ")" { RC_EVAL_OK = 0; return 0; }
+        RC_TPOS = RC_TPOS + 1;
+        return v;
+    }
+    if t == "-" {
+        RC_TPOS = RC_TPOS + 1;
+        let v2: i64 = rc_parse_factor();
+        return 0 - v2;
+    }
+    // number token
+    RC_PARSE_OK = 1;
+    let v3: i64 = rc_parse_int_at(t, 0);
+    if RC_PARSE_OK == 0 || RC_PARSE_POS != len(t) { RC_EVAL_OK = 0; return 0; }
+    RC_TPOS = RC_TPOS + 1;
+    return v3;
+}
+
+fn rc_parse_term() -> i64 {
+    var v: i64 = rc_parse_factor();
+    while RC_EVAL_OK == 1 && (rc_peek() == "*" || rc_peek() == "/") {
+        let op: string = rc_peek();
+        RC_TPOS = RC_TPOS + 1;
+        let rhs: i64 = rc_parse_factor();
+        if RC_EVAL_OK == 0 { return 0; }
+        if op == "*" {
+            v = v * rhs;
+        } else {
+            if rhs == 0 || v % rhs != 0 { RC_EVAL_OK = 0; return 0; }
+            v = v / rhs;
+        }
+    }
+    return v;
+}
+
+fn rc_parse_expr() -> i64 {
+    var v: i64 = rc_parse_term();
+    while RC_EVAL_OK == 1 && (rc_peek() == "+" || rc_peek() == "-") {
+        let op: string = rc_peek();
+        RC_TPOS = RC_TPOS + 1;
+        let rhs: i64 = rc_parse_term();
+        if RC_EVAL_OK == 0 { return 0; }
+        if op == "+" { v = v + rhs; } else { v = v - rhs; }
+    }
+    return v;
+}
+
+// Evaluate a complete expression string. Sets RC_EVAL_OK.
+fn rc_eval(s: string) -> i64 {
+    RC_EVAL_OK = 1;
+    rc_tokenise(s);
+    if RC_EVAL_OK == 0 { return 0; }
+    RC_TPOS = 0;
+    let v: i64 = rc_parse_expr();
+    if RC_TPOS != len(RC_TOKS) { RC_EVAL_OK = 0; return 0; }
+    return v;
+}
+
+// All leaf numbers appearing in an expression, in order.
+fn rc_expr_numbers(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    RC_EVAL_OK = 1;
+    rc_tokenise(s);
+    var i: i64 = 0;
+    while i < len(RC_TOKS) {
+        let t: string = RC_TOKS[i];
+        if len(t) > 0 && rc_is_digit(t[0]) {
+            RC_PARSE_OK = 1;
+            let v: i64 = rc_parse_int_at(t, 0);
+            if RC_PARSE_OK == 1 { push(out, v); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rc_apply_op(a: i64, op: string, b: i64) -> i64 {
+    // sets RC_EVAL_OK = 0 on inexact/zero division
+    RC_EVAL_OK = 1;
+    if op == "+" { return a + b; }
+    if op == "-" { return a - b; }
+    if op == "*" { return a * b; }
+    if op == "/" {
+        if b == 0 || a % b != 0 { RC_EVAL_OK = 0; return 0; }
+        return a / b;
+    }
+    RC_EVAL_OK = 0;
+    return 0;
+}
+
+// ---------------- atom store ----------------
+// Record: ATOM|id=...|concept=<term>|pos=<pos>|loc=<n>[|syn=<raw>]
+//         |meaning=<text>
+
+global RC_A_TERM: Array<string> = [];
+global RC_A_POS: Array<string> = [];
+global RC_A_SYN: Array<string> = [];
+global RC_A_MEAN: Array<string> = [];
+
+fn rc_field(line: string, key: string) -> string {
+    let pat: string = "|" + key + "=";
+    let at: i64 = rc_find(line, pat);
+    if at < 0 { return ""; }
+    let start: i64 = at + len(pat);
+    var end: i64 = len(line);
+    var i: i64 = start;
+    while i < len(line) {
+        if line[i] == 124 { end = i; i = len(line); } else { i = i + 1; }
+    }
+    return substring(line, start, end - start);
+}
+
+fn rc_load_atoms(path: string) -> i64 {
+    RC_A_TERM = [];
+    RC_A_POS = [];
+    RC_A_SYN = [];
+    RC_A_MEAN = [];
+    let text: string = read_file(path);
+    var lines: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(text) {
+        var c: i64 = -1;
+        if i < len(text) { c = text[i]; }
+        if c == 10 || i == len(text) {
+            push(lines, cur);
+            cur = "";
+        } else {
+            if c != 13 {
+                cur = cur + chr(c);
+            }
+        }
+        i = i + 1;
+    }
+    var n: i64 = 0;
+    i = 0;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        if rc_starts(ln, "ATOM|") {
+            push(RC_A_TERM, rc_field(ln, "concept"));
+            push(RC_A_POS, rc_field(ln, "pos"));
+            push(RC_A_SYN, rc_field(ln, "syn"));
+            // meaning is the last field; take it specially so a '|'
+            // inside the meaning text cannot truncate it.
+            let mp: string = "|meaning=";
+            let at: i64 = rc_find(ln, mp);
+            if at < 0 { push(RC_A_MEAN, ""); } else {
+                push(RC_A_MEAN, substring(ln, at + len(mp), len(ln) - at - len(mp)));
+            }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// Index of the FIRST atom with this concept (the store's own
+// resolution rule, mirroring tools/atoms.cor), or -1.
+fn rc_atom_first(term: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(RC_A_TERM) {
+        if RC_A_TERM[i] == term { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Parse the raw syn field into clean single-word synonyms:
+// cut usage notes after " -- ", split on commas, trim, drop a
+// trailing full stop, keep [a-z]+ tokens of length >= 3.
+fn rc_syn_list(raw: string) -> Array<string> {
+    var out: Array<string> = [];
+    var s: string = raw;
+    let cut: i64 = rc_find(s, " -- ");
+    if cut > 0 { s = substring(s, 0, cut); }
+    var parts: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(s) {
+        var c: i64 = -1;
+        if i < len(s) { c = s[i]; }
+        if c == 44 || i == len(s) {
+            push(parts, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(parts) {
+        var w: string = rc_trim(parts[i]);
+        if len(w) > 0 && w[len(w) - 1] == 46 { w = substring(w, 0, len(w) - 1); }
+        w = rc_trim(w);
+        var ok: bool = len(w) >= 3;
+        var j: i64 = 0;
+        while j < len(w) {
+            if !rc_is_lower(w[j]) { ok = false; }
+            j = j + 1;
+        }
+        if ok { push(out, w); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rc_in_list(xs: Array<string>, v: string) -> bool {
+    var i: i64 = 0;
+    while i < len(xs) {
+        if xs[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}

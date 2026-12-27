@@ -1,0 +1,54 @@
+// pvqbench.cor — in-process forward-pass benchmark for the PVQ
+// runtime. Loads a PVQ1 artifact once, optionally prepares it
+// (pvq_ensure: decoded indices + f64 codebook + row caches),
+// then runs pvq_forward on a fixed window N times and reports
+// wall time per forward. Process-level wall/CPU on this shared
+// VM is too noisy to attribute optimisation steps; a long
+// in-process loop amortises load/prepare and tightens the
+// comparison. The printed checksum (sum of the last-position
+// logit of one output element per iteration) must be identical
+// across runtime variants — it is a bit-identity check on the
+// forward math, not just a speed number.
+//   pvqbench --pvq m.pvq --iters 120 --ensure 1
+fn main() {
+    let a: Array<string> = args();
+    let pvq_path: string = flag_val(a, "--pvq");
+    if pvq_path == "" {
+        eprint("usage: pvqbench --pvq <m.pvq> --iters <n> --ensure <0|1>");
+        exit(2);
+    }
+    var iters: i64 = 120;
+    if flag_val(a, "--iters") != "" {
+        iters = to_i64(flag_val(a, "--iters"));
+    }
+    var ensure: i64 = 1;
+    if flag_val(a, "--ensure") != "" {
+        ensure = to_i64(flag_val(a, "--ensure"));
+    }
+    var vm: VQModel = pvq_load(pvq_path);
+    // BENCH-ENSURE-BEGIN
+    if ensure == 1 {
+        vm = pvq_ensure(vm);
+    }
+    // BENCH-ENSURE-END
+    let ids_all: Array<i64> = tok_encode(vm.tok, read_file("datasets/eval/heldout.txt"));
+    var window: Array<i64> = [];
+    var i: i64 = 0;
+    while i < vm.seq {
+        push(window, ids_all[i]);
+        i = i + 1;
+    }
+    // One warm forward (also the reference for the checksum).
+    let warm: Array<f64> = pvq_forward(vm, window);
+    var checksum: f64 = 0.0;
+    let t0: i64 = now_ms();
+    var k: i64 = 0;
+    while k < iters {
+        let logits: Array<f64> = pvq_forward(vm, window);
+        checksum = checksum + logits[(vm.seq - 1) * vm.vocab + 42];
+        k = k + 1;
+    }
+    let ms: i64 = now_ms() - t0;
+    print("bench iters " + str_i64(iters) + " total_ms " + str_i64(ms) + " ms_per_forward " + str_f64((ms * 1.0) / (iters * 1.0)) + " checksum " + str_f64(checksum) + " warm_last " + str_f64(warm[(vm.seq - 1) * vm.vocab + 42]));
+    print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+}

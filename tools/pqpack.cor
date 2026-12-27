@@ -1,0 +1,411 @@
+// pqpack.cor — Pandora Scale enhancement 4: product quantisation
+// (split dictionaries) of weight blocks.
+//
+// A block of B consecutive weights is split into S sub-vectors of
+// dimension D = B / S. Each subspace position s gets its OWN
+// dictionary of K centroids of dimension D, trained by deterministic
+// k-means (evenly spaced block initialisation, Lloyd iterations,
+// cap 60 rounds, empty clusters re-seeded from the worst-
+// reconstructed sub-vector) over the sub-vectors at that position
+// in every block. A block is then stored as S indices; the composite
+// pattern count is K^S while the stored codebook holds only S*K*D
+// = K*B values — the same value count as a flat K-centroid
+// dictionary over B-blocks, but addressing an exponentially larger
+// pattern space, coarsely.
+//
+// The model is rebuilt from the sub-dictionaries and evaluated on
+// the frozen evalproto-1 corpus with the exact oracle scorer
+// (lm_eval_windows, 8 windows), comparable to the CPAK ladder and
+// the flat-VQ grid (tools/vqpack.cor).
+//
+// Storage accounting counts everything: block indices at
+// ceil(log2(K)) bits per index (S indices per block), the
+// sub-codebooks stored two ways — (a) f32 per value, (b) int8 per
+// value + one f64 scale PER SUBSPACE — plus a flat 1 KB header
+// estimate.
+//
+// Usage:
+//   pqpack --ckpt <m.cmodel> --data <heldout.txt> \
+//          --block <B> --subdim <D> --clusters <K>
+
+fn pq_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+fn pq_bits_for(k: i64) -> i64 {
+    var b: i64 = 0;
+    var p: i64 = 1;
+    while p < k {
+        p = p * 2;
+        b = b + 1;
+    }
+    return b;
+}
+
+// Rebuild every parameter from the sub-dictionaries: block bi,
+// subspace s, component j takes cent[s][assign[bi*S+s]][j].
+// cent is one flat array of S*K*D values (subspace-major).
+fn pq_apply(lm: LM, orig: Array<Array<f64>>, cent: Array<f64>, assign: Array<i64>, blksz: i64, subdim: i64, nsub: i64, nclust: i64, nblocks: i64) {
+    var w2: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        var s: i64 = 0;
+        while s < nsub {
+            let cc: i64 = assign[bi * nsub + s];
+            let coff: i64 = (s * nclust + cc) * subdim;
+            var j: i64 = 0;
+            while j < subdim {
+                push(w2, cent[coff + j]);
+                j = j + 1;
+            }
+            s = s + 1;
+        }
+        bi = bi + 1;
+    }
+    var off: i64 = 0;
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let n: i64 = len(orig[pi]);
+        var slice: Array<f64> = [];
+        var j2: i64 = 0;
+        while j2 < n {
+            push(slice, w2[off + j2]);
+            j2 = j2 + 1;
+        }
+        tset_data(lm.params[pi], slice);
+        off = off + n;
+        pi = pi + 1;
+    }
+}
+
+fn pq_restore(lm: LM, orig: Array<Array<f64>>) {
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        tset_data(lm.params[pi], orig[pi]);
+        pi = pi + 1;
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data_path: string = flag_val(a, "--data");
+    let blksz: i64 = to_i64(flag_val(a, "--block"));
+    let subdim: i64 = to_i64(flag_val(a, "--subdim"));
+    let nclust: i64 = to_i64(flag_val(a, "--clusters"));
+    if ckpt == "" || data_path == "" || blksz <= 0 || subdim <= 0 || nclust <= 0 {
+        eprint("usage: pqpack --ckpt <m.cmodel> --data <heldout.txt> --block <B> --subdim <D> --clusters <K>");
+        exit(2);
+    }
+    if blksz % subdim != 0 {
+        eprint("pqpack: block size " + str_i64(blksz) + " not divisible by subdim " + str_i64(subdim));
+        exit(1);
+    }
+    let nsub: i64 = blksz / subdim;
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+
+    // Original per-tensor data (kept for restore) + one flat stream.
+    var orig: Array<Array<f64>> = [];
+    var w: Array<f64> = [];
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let d: Array<f64> = tdata_flat(lm.params[pi]);
+        push(orig, d);
+        var j: i64 = 0;
+        while j < len(d) {
+            push(w, d[j]);
+            j = j + 1;
+        }
+        pi = pi + 1;
+    }
+    let n: i64 = len(w);
+    if n % blksz != 0 {
+        eprint("pqpack: parameter count " + str_i64(n) + " not divisible by block size " + str_i64(blksz));
+        exit(1);
+    }
+    let nblocks: i64 = n / blksz;
+
+    let ids: Array<i64> = tok_encode(lm.tok, read_file(data_path));
+    let base: f64 = lm_eval_windows(lm, ids, 8);
+    print("PQBASE heldout " + str_f64(base) + " params " + str_i64(n) + " tensors " + str_i64(len(lm.params)));
+
+    // ---- deterministic k-means per subspace ----
+    // cent: flat S*K*D. assign: flat nblocks*S. errs: per sub-vector.
+    var cent: Array<f64> = [];
+    var total_rounds: i64 = 0;
+    var total_inertia: f64 = 0.0;
+    var assign_all: Array<i64> = [];
+    var bi0: i64 = 0;
+    while bi0 < nblocks * nsub {
+        push(assign_all, 0);
+        bi0 = bi0 + 1;
+    }
+    var s: i64 = 0;
+    while s < nsub {
+        let soff: i64 = s * subdim;
+        // init: evenly spaced blocks, this subspace's slice
+        var scent: Array<f64> = [];
+        var k: i64 = 0;
+        while k < nclust {
+            let src: i64 = (k * nblocks) / nclust;
+            var j2: i64 = 0;
+            while j2 < subdim {
+                push(scent, w[src * blksz + soff + j2]);
+                j2 = j2 + 1;
+            }
+            k = k + 1;
+        }
+        var assign: Array<i64> = [];
+        var errs: Array<f64> = [];
+        var bi: i64 = 0;
+        while bi < nblocks {
+            push(assign, 0);
+            push(errs, 0.0);
+            bi = bi + 1;
+        }
+        var rounds: i64 = 0;
+        var converged: bool = false;
+        var inertia: f64 = 0.0;
+        while rounds < 60 && !converged {
+            // assignment step
+            var changed: i64 = 0;
+            inertia = 0.0;
+            bi = 0;
+            while bi < nblocks {
+                var best: i64 = 0;
+                var bestd: f64 = 0.0 - 1.0;
+                var kk: i64 = 0;
+                let boff: i64 = bi * blksz + soff;
+                while kk < nclust {
+                    var d: f64 = 0.0;
+                    var j3: i64 = 0;
+                    let coff: i64 = kk * subdim;
+                    while j3 < subdim {
+                        let diff: f64 = w[boff + j3] - scent[coff + j3];
+                        d = d + diff * diff;
+                        j3 = j3 + 1;
+                    }
+                    if bestd < 0.0 || d < bestd {
+                        bestd = d;
+                        best = kk;
+                    }
+                    kk = kk + 1;
+                }
+                if assign[bi] != best {
+                    changed = changed + 1;
+                    assign[bi] = best;
+                }
+                errs[bi] = bestd;
+                inertia = inertia + bestd;
+                bi = bi + 1;
+            }
+            // update step
+            var sums: Array<f64> = [];
+            var counts: Array<i64> = [];
+            k = 0;
+            while k < nclust * subdim {
+                push(sums, 0.0);
+                k = k + 1;
+            }
+            k = 0;
+            while k < nclust {
+                push(counts, 0);
+                k = k + 1;
+            }
+            bi = 0;
+            while bi < nblocks {
+                let cc: i64 = assign[bi];
+                counts[cc] = counts[cc] + 1;
+                var j4: i64 = 0;
+                while j4 < subdim {
+                    sums[cc * subdim + j4] = sums[cc * subdim + j4] + w[bi * blksz + soff + j4];
+                    j4 = j4 + 1;
+                }
+                bi = bi + 1;
+            }
+            var movement: f64 = 0.0;
+            k = 0;
+            while k < nclust {
+                if counts[k] > 0 {
+                    var j5: i64 = 0;
+                    while j5 < subdim {
+                        let nv: f64 = sums[k * subdim + j5] / (counts[k] * 1.0);
+                        let dv: f64 = nv - scent[k * subdim + j5];
+                        movement = movement + dv * dv;
+                        scent[k * subdim + j5] = nv;
+                        j5 = j5 + 1;
+                    }
+                }
+                k = k + 1;
+            }
+            // empty clusters steal the worst-reconstructed sub-vector
+            k = 0;
+            while k < nclust {
+                if counts[k] == 0 {
+                    var worst: i64 = 0;
+                    var we: f64 = 0.0 - 1.0;
+                    var b2: i64 = 0;
+                    while b2 < nblocks {
+                        if errs[b2] > we {
+                            we = errs[b2];
+                            worst = b2;
+                        }
+                        b2 = b2 + 1;
+                    }
+                    var j6: i64 = 0;
+                    while j6 < subdim {
+                        scent[k * subdim + j6] = w[worst * blksz + soff + j6];
+                        j6 = j6 + 1;
+                    }
+                }
+                k = k + 1;
+            }
+            rounds = rounds + 1;
+            if changed == 0 || movement < 0.000000000001 {
+                converged = true;
+            }
+        }
+        // final assignment pass against the final centroids
+        var dead: i64 = 0;
+        var fcounts: Array<i64> = [];
+        k = 0;
+        while k < nclust {
+            push(fcounts, 0);
+            k = k + 1;
+        }
+        inertia = 0.0;
+        bi = 0;
+        while bi < nblocks {
+            var best: i64 = 0;
+            var bestd: f64 = 0.0 - 1.0;
+            var kk: i64 = 0;
+            let boff: i64 = bi * blksz + soff;
+            while kk < nclust {
+                var d: f64 = 0.0;
+                var j3: i64 = 0;
+                let coff: i64 = kk * subdim;
+                while j3 < subdim {
+                    let diff: f64 = w[boff + j3] - scent[coff + j3];
+                    d = d + diff * diff;
+                    j3 = j3 + 1;
+                }
+                if bestd < 0.0 || d < bestd {
+                    bestd = d;
+                    best = kk;
+                }
+                kk = kk + 1;
+            }
+            assign[bi] = best;
+            errs[bi] = bestd;
+            inertia = inertia + bestd;
+            fcounts[best] = fcounts[best] + 1;
+            bi = bi + 1;
+        }
+        k = 0;
+        while k < nclust {
+            if fcounts[k] == 0 {
+                dead = dead + 1;
+            }
+            k = k + 1;
+        }
+        // commit subspace results into the shared arrays
+        var ci: i64 = 0;
+        while ci < nclust * subdim {
+            push(cent, scent[ci]);
+            ci = ci + 1;
+        }
+        bi = 0;
+        while bi < nblocks {
+            assign_all[bi * nsub + s] = assign[bi];
+            bi = bi + 1;
+        }
+        total_rounds = total_rounds + rounds;
+        total_inertia = total_inertia + inertia;
+        print("  subspace " + str_i64(s) + " rounds " + str_i64(rounds) + " dead " + str_i64(dead) + " inertia " + str_f64(inertia));
+        s = s + 1;
+    }
+    let mse: f64 = total_inertia / (n * 1.0);
+
+    // ---- evaluate: (a) f32 sub-codebooks reconstruction ----
+    pq_apply(lm, orig, cent, assign_all, blksz, subdim, nsub, nclust, nblocks);
+    let h_f32: f64 = lm_eval_windows(lm, ids, 8);
+    pq_restore(lm, orig);
+
+    // ---- evaluate: (b) int8 sub-codebooks (one scale per subspace) ----
+    var centq: Array<f64> = [];
+    s = 0;
+    while s < nsub {
+        var mx: f64 = 0.0;
+        var ci: i64 = 0;
+        while ci < nclust * subdim {
+            var av: f64 = cent[(s * nclust) * subdim + ci];
+            if av < 0.0 {
+                av = 0.0 - av;
+            }
+            if av > mx {
+                mx = av;
+            }
+            ci = ci + 1;
+        }
+        var gs: f64 = mx / 127.0;
+        if gs == 0.0 {
+            gs = 1.0;
+        }
+        ci = 0;
+        while ci < nclust * subdim {
+            var q: i64 = pq_round(cent[(s * nclust) * subdim + ci] / gs);
+            if q > 127 {
+                q = 127;
+            }
+            if q < -127 {
+                q = -127;
+            }
+            push(centq, (q * 1.0) * gs);
+            ci = ci + 1;
+        }
+        s = s + 1;
+    }
+    pq_apply(lm, orig, centq, assign_all, blksz, subdim, nsub, nclust, nblocks);
+    let h_i8: f64 = lm_eval_windows(lm, ids, 8);
+    pq_restore(lm, orig);
+
+    // ---- storage accounting (everything counted) ----
+    let idx_bits: i64 = pq_bits_for(nclust);
+    let idx_bytes: i64 = (nblocks * nsub * idx_bits + 7) / 8;
+    let cb_values: i64 = nsub * nclust * subdim;
+    let cb_f32_bytes: i64 = cb_values * 4;
+    let cb_i8_bytes: i64 = cb_values + 8 * nsub;
+    let header: i64 = 1024;
+    let total_f32: i64 = idx_bytes + cb_f32_bytes + header;
+    let total_i8: i64 = idx_bytes + cb_i8_bytes + header;
+    let ppb_f32: f64 = (n * 1.0) / (total_f32 * 1.0);
+    let ppb_i8: f64 = (n * 1.0) / (total_i8 * 1.0);
+    let rss: i64 = mem_peak_rss_kb();
+
+    print("PQRESULT block " + str_i64(blksz)
+        + " subdim " + str_i64(subdim)
+        + " subspaces " + str_i64(nsub)
+        + " clusters " + str_i64(nclust)
+        + " rounds_total " + str_i64(total_rounds)
+        + " mse_per_weight " + str_f64(mse)
+        + " baseline " + str_f64(base)
+        + " heldout_f32cb " + str_f64(h_f32)
+        + " dev_f32cb " + str_f64(h_f32 - base)
+        + " heldout_i8cb " + str_f64(h_i8)
+        + " dev_i8cb " + str_f64(h_i8 - base)
+        + " idx_bits " + str_i64(idx_bits)
+        + " idx_bytes " + str_i64(idx_bytes)
+        + " cb_f32_bytes " + str_i64(cb_f32_bytes)
+        + " cb_i8_bytes " + str_i64(cb_i8_bytes)
+        + " header_bytes " + str_i64(header)
+        + " total_f32 " + str_i64(total_f32)
+        + " total_i8 " + str_i64(total_i8)
+        + " params_per_byte_f32 " + str_f64(ppb_f32)
+        + " params_per_byte_i8 " + str_f64(ppb_i8)
+        + " unique_params " + str_i64(cb_values)
+        + " vmhwm_kb " + str_i64(rss));
+}

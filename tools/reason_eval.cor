@@ -1,0 +1,131 @@
+// reason_eval.cor — generation harness for the verifiable-reasoning
+// experiment. Loads a checkpoint, runs every prompt in test.tsv,
+// and writes the raw completions to a file for the verifier.
+//
+//   reason_eval --ckpt m.cmodel --test test.tsv --out comp.tsv
+//               --tokens N --temp T --seed S
+//
+// test.tsv columns: id \t kind \t template \t prompt \t expected \t meta
+// (the prompt field itself ends with a newline byte).
+// Output rows: id \t <completion with newline escaped as \n>
+// temp <= 0 is greedy (argmax); temp > 0 samples (seeded by --seed).
+
+fn re_split_tab(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(s) {
+        var c: i64 = -1;
+        if i < len(s) { c = s[i]; }
+        if c == 9 || i == len(s) {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn re_escape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = s[i];
+        if c == 10 {
+            out = out + "\\n";
+        } else {
+            if c == 92 {
+                out = out + "\\\\";
+            } else {
+                if c != 13 { out = out + chr(c); }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let test_path: string = flag_val(a, "--test");
+    let out_path: string = flag_val(a, "--out");
+    var ntok: i64 = 140;
+    if flag_val(a, "--tokens") != "" { ntok = to_i64(flag_val(a, "--tokens")); }
+    var temp: f64 = 0.0;
+    if flag_val(a, "--temp") != "" { temp = to_f64(flag_val(a, "--temp")); }
+    var seed: i64 = 42;
+    if flag_val(a, "--seed") != "" { seed = to_i64(flag_val(a, "--seed")); }
+    if ckpt == "" || test_path == "" || out_path == "" {
+        eprint("usage: reason_eval --ckpt <m.cmodel> --test <test.tsv> --out <comp.tsv> [--tokens N] [--temp T] [--seed S]");
+        exit(2);
+    }
+    tseed(seed);
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let text: string = read_file(test_path);
+    // split into records on newline; a record's prompt field contains
+    // an escaped-in-file real newline at its end, so records are
+    // actually separated by "\n" AFTER the meta field — the file was
+    // written with join(lines, "\n") where each line's prompt field
+    // ends in a literal newline, making each record span 2 physical
+    // lines: "id\tkind\ttmpl\tQ: ...\n" + "\texpected\tmeta".
+    // Parse accordingly: accumulate until a line contains 4 tabs.
+    var rows: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    var phys: Array<string> = [];
+    var pcur: string = "";
+    while i <= len(text) {
+        var c: i64 = -1;
+        if i < len(text) { c = text[i]; }
+        if c == 10 || i == len(text) {
+            push(phys, pcur);
+            pcur = "";
+        } else {
+            if c != 13 {
+                pcur = pcur + chr(c);
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(phys) {
+        if cur == "" {
+            cur = phys[i];
+        } else {
+            cur = cur + "\n" + phys[i];
+        }
+        // count tabs in cur
+        var tabs: i64 = 0;
+        var j: i64 = 0;
+        while j < len(cur) {
+            if cur[j] == 9 { tabs = tabs + 1; }
+            j = j + 1;
+        }
+        if tabs >= 5 {
+            push(rows, cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    print("prompts: " + str_i64(len(rows)));
+    var out_lines: Array<string> = [];
+    i = 0;
+    while i < len(rows) {
+        let f: Array<string> = re_split_tab(rows[i]);
+        let id: string = f[0];
+        let prompt: string = f[3] + "\n";
+        // KV-cached generation: the runtime's own cached path
+        // (bit-identical to the sliding-window generator within the
+        // window; on window slide it rebuilds exactly that window).
+        let gen: Array<i64> = lm_generate_cached(loaded.lm, tok_encode(loaded.lm.tok, prompt), ntok, temp);
+        let comp: string = tok_decode(loaded.lm.tok, gen);
+        push(out_lines, id + "\t" + re_escape(comp));
+        i = i + 1;
+        if i % 25 == 0 { print("  generated " + str_i64(i) + "/" + str_i64(len(rows))); }
+    }
+    write_file(out_path, join(out_lines, "\n") + "\n");
+    print("wrote " + out_path);
+}

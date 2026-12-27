@@ -1,0 +1,528 @@
+// reason_verify.cor — the AKI-side verifier for the verifiable-
+// reasoning experiment. It trusts NOTHING the models wrote:
+//
+//   * for arithmetic it re-evaluates the question expression with
+//     its own evaluator (reason_common.cor) and checks every CALC
+//     step's claimed value, the derivation chain (step 1 must start
+//     from the question's own numbers; each later step must consume
+//     the previous step's result), and the final ANSWER;
+//   * for lookups it re-reads the atom store and checks the LOOKUP
+//     claim against the store's actual record for that term;
+//   * a trace is ACCEPTED only if every check passes. Verified
+//     accuracy is then measured on accepted answers only.
+//
+//   reason_verify --atoms atoms.txt --test test.tsv
+//                 --direct comp_direct.tsv
+//                 --tracer1 comp_tracer_greedy.tsv
+//                 --tracer2 comp_tracer_retry.tsv
+//                 --samples samples.txt
+
+fn rv_arg(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn rv_lines(text: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(text) {
+        var c: i64 = -1;
+        if i < len(text) { c = text[i]; }
+        if c == 10 || i == len(text) {
+            push(out, cur);
+            cur = "";
+        } else {
+            if c != 13 {
+                cur = cur + chr(c);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rv_split_tab(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(s) {
+        var c: i64 = -1;
+        if i < len(s) { c = s[i]; }
+        if c == 9 || i == len(s) {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rv_unescape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if s[i] == 92 && i + 1 < len(s) && s[i + 1] == 110 {
+            out = out + "\n";
+            i = i + 2;
+        } else {
+            if s[i] == 92 && i + 1 < len(s) && s[i + 1] == 92 {
+                out = out + "\\";
+                i = i + 2;
+            } else {
+                out = out + chr(s[i]);
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+
+// The loaded test table (globals: Cordon Array parameters are
+// const references, so loaders cannot push into parameters).
+global T_IDS: Array<string> = [];
+global T_KINDS: Array<string> = [];
+global T_TMPLS: Array<string> = [];
+global T_PROMPTS: Array<string> = [];
+global T_EXPS: Array<string> = [];
+global T_METAS: Array<string> = [];
+global C_IDS: Array<string> = [];
+global C_COMPS: Array<string> = [];
+
+// load a test.tsv (records span 2 physical lines; see reason_eval)
+fn rv_load_test(path: string) {
+    let text: string = read_file(path);
+    let phys: Array<string> = rv_lines(text);
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(phys) {
+        if cur == "" { cur = phys[i]; } else { cur = cur + "\n" + phys[i]; }
+        var tabs: i64 = 0;
+        var j: i64 = 0;
+        while j < len(cur) {
+            if cur[j] == 9 { tabs = tabs + 1; }
+            j = j + 1;
+        }
+        if tabs >= 5 {
+            let f: Array<string> = rv_split_tab(cur);
+            push(T_IDS, f[0]);
+            push(T_KINDS, f[1]);
+            push(T_TMPLS, f[2]);
+            push(T_PROMPTS, f[3]);
+            push(T_EXPS, f[4]);
+            push(T_METAS, f[5]);
+            cur = "";
+        }
+        i = i + 1;
+    }
+}
+
+fn rv_load_comp(path: string) {
+    C_IDS = [];
+    C_COMPS = [];
+    let text: string = read_file(path);
+    let lines: Array<string> = rv_lines(text);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        if len(ln) > 0 {
+            let tab: i64 = rc_find(ln, "\t");
+            if tab > 0 {
+                push(C_IDS, substring(ln, 0, tab));
+                push(C_COMPS, rv_unescape(substring(ln, tab + 1, len(ln) - tab - 1)));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn rv_get(ids: Array<string>, comps: Array<string>, id: string) -> string {
+    var i: i64 = 0;
+    while i < len(ids) {
+        if ids[i] == id { return comps[i]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---- truth, derived by the verifier itself ----
+// Returns the canonical true answer string; for syn, ANY member of
+// the store's synonym list is true (checked via rv_truth_match).
+global RV_TRUTH: string = "";
+
+fn rv_truth(kind: string, meta: string) -> bool {
+    // sets RV_TRUTH for arith/pos; returns false on internal error
+    if kind == "arith" {
+        let v: i64 = rc_eval(meta);
+        if RC_EVAL_OK == 0 { return false; }
+        RV_TRUTH = str_i64(v);
+        return true;
+    }
+    if kind == "pos" {
+        let idx: i64 = rc_atom_first(meta);
+        if idx < 0 { return false; }
+        RV_TRUTH = RC_A_POS[idx];
+        return true;
+    }
+    RV_TRUTH = "";
+    return true;
+}
+
+fn rv_answer_is_true(kind: string, meta: string, ans: string) -> bool {
+    if kind == "syn" {
+        let idx: i64 = rc_atom_first(meta);
+        if idx < 0 { return false; }
+        return rc_in_list(rc_syn_list(RC_A_SYN[idx]), ans);
+    }
+    return ans == RV_TRUTH;
+}
+
+// ---- trace parsing ----
+// Parse "a op b = v" starting at pos in s. On success returns 1 and
+// sets RV_PA/RV_PB/RV_PV/RV_POP. 
+global RV_PA: i64 = 0;
+global RV_PB: i64 = 0;
+global RV_PV: i64 = 0;
+global RV_POP: string = "";
+
+fn rv_parse_calc(s: string, pos: i64) -> i64 {
+    var p: i64 = rc_skip_spaces(s, pos);
+    let av: i64 = rc_parse_int_at(s, p);
+    if RC_PARSE_OK == 0 { return 0; }
+    p = rc_skip_spaces(s, RC_PARSE_POS);
+    if p >= len(s) { return 0; }
+    let opc: i64 = s[p];
+    if opc != 43 && opc != 45 && opc != 42 && opc != 47 { return 0; }
+    RV_POP = chr(opc);
+    p = rc_skip_spaces(s, p + 1);
+    let bv: i64 = rc_parse_int_at(s, p);
+    if RC_PARSE_OK == 0 { return 0; }
+    p = rc_skip_spaces(s, RC_PARSE_POS);
+    if p >= len(s) || s[p] != 61 { return 0; }
+    p = rc_skip_spaces(s, p + 1);
+    let vv: i64 = rc_parse_int_at(s, p);
+    if RC_PARSE_OK == 0 { return 0; }
+    p = rc_skip_spaces(s, RC_PARSE_POS);
+    if p != len(s) { return 0; }
+    RV_PA = av;
+    RV_PB = bv;
+    RV_PV = vv;
+    return 1;
+}
+
+// Verify one tracer completion. Returns "" if accepted, else the
+// rejection reason. Sets RV_ANSWER (the ANSWER line's value, or ""
+// if absent) for raw-accuracy scoring.
+global RV_ANSWER: string = "";
+
+fn rv_verify_trace(kind: string, meta: string, comp: string) -> string {
+    RV_ANSWER = "";
+    let lines: Array<string> = rv_lines(comp);
+    var step_lines: Array<string> = [];
+    var answer: string = "";
+    var have_answer: bool = false;
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ln: string = rc_trim(lines[i]);
+        if rc_starts(ln, "STEP:") {
+            push(step_lines, ln);
+        } else {
+            if rc_starts(ln, "ANSWER:") {
+                answer = rc_trim(substring(ln, 7, len(ln) - 7));
+                have_answer = true;
+                i = len(lines);  // stop at the first ANSWER line
+            }
+        }
+        i = i + 1;
+    }
+    if !have_answer { return "no-answer-line"; }
+    RV_ANSWER = answer;
+    if len(step_lines) == 0 { return "no-steps"; }
+
+    if kind == "arith" {
+        let nums: Array<i64> = rc_expr_numbers(meta);
+        var prev: i64 = 0;
+        var si: i64 = 0;
+        while si < len(step_lines) {
+            let ln: string = step_lines[si];
+            if !rc_starts(ln, "STEP: CALC ") { return "malformed-step"; }
+            if rv_parse_calc(ln, 11) == 0 { return "malformed-step"; }
+            let want: i64 = rc_apply_op(RV_PA, RV_POP, RV_PB);
+            if RC_EVAL_OK == 0 { return "bad-step-value"; }
+            if want != RV_PV { return "bad-step-value"; }
+            if si == 0 {
+                // both operands must come from the question itself
+                var pool: Array<i64> = [];
+                var ni: i64 = 0;
+                while ni < len(nums) { push(pool, nums[ni]); ni = ni + 1; }
+                var used_a: bool = false;
+                var used_b: bool = false;
+                ni = 0;
+                while ni < len(pool) {
+                    if !used_a && pool[ni] == RV_PA { used_a = true; pool[ni] = 0 - 999999; }
+                    ni = ni + 1;
+                }
+                ni = 0;
+                while ni < len(pool) {
+                    if !used_b && pool[ni] == RV_PB { used_b = true; pool[ni] = 0 - 999999; }
+                    ni = ni + 1;
+                }
+                if !used_a || !used_b { return "foreign-operand"; }
+            } else {
+                if RV_PA != prev { return "broken-chain"; }
+            }
+            prev = RV_PV;
+            si = si + 1;
+        }
+        if answer != str_i64(prev) { return "answer-not-last-step"; }
+        if answer != RV_TRUTH { return "wrong-answer"; }
+        return "";
+    }
+
+    // lookup kinds: exactly one LOOKUP step expected; extra steps
+    // are ignored only if the first step is the lookup (strict:
+    // any non-LOOKUP step rejects).
+    var claim: string = "";
+    var li: i64 = 0;
+    while li < len(step_lines) {
+        let ln: string = step_lines[li];
+        if !rc_starts(ln, "STEP: LOOKUP ") { return "malformed-step"; }
+        let body: string = substring(ln, 13, len(ln) - 13);
+        let eq: i64 = rc_find(body, " = ");
+        if eq < 0 { return "malformed-step"; }
+        let term: string = rc_trim(substring(body, 0, eq));
+        let val: string = rc_trim(substring(body, eq + 3, len(body) - eq - 3));
+        if term != meta { return "wrong-term"; }
+        claim = val;
+        li = li + 1;
+    }
+    let idx: i64 = rc_atom_first(meta);
+    if idx < 0 { return "unknown-term"; }
+    if kind == "pos" {
+        if claim != RC_A_POS[idx] { return "lookup-mismatch"; }
+    } else {
+        if !rc_in_list(rc_syn_list(RC_A_SYN[idx]), claim) { return "lookup-mismatch"; }
+    }
+    if answer != claim { return "answer-not-claim"; }
+    if !rv_answer_is_true(kind, meta, answer) { return "wrong-answer"; }
+    return "";
+}
+
+// Extract the raw answer from a DIRECT completion: first non-empty
+// line, optional "A:" prefix stripped.
+fn rv_direct_answer(comp: string) -> string {
+    let lines: Array<string> = rv_lines(comp);
+    var i: i64 = 0;
+    while i < len(lines) {
+        var ln: string = rc_trim(lines[i]);
+        if len(ln) > 0 {
+            if rc_starts(ln, "A:") { ln = rc_trim(substring(ln, 2, len(ln) - 2)); }
+            return ln;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn rv_pct(n: i64, d: i64) -> string {
+    if d == 0 { return "n/a"; }
+    let v: f64 = (n * 100.0) / (d * 1.0);
+    return str_f64(v);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let atoms_path: string = rv_arg(a, "--atoms");
+    let test_path: string = rv_arg(a, "--test");
+    let direct_path: string = rv_arg(a, "--direct");
+    let t1_path: string = rv_arg(a, "--tracer1");
+    let t2_path: string = rv_arg(a, "--tracer2");
+    let samples_path: string = rv_arg(a, "--samples");
+    if atoms_path == "" || test_path == "" || direct_path == "" || t1_path == "" {
+        eprint("usage: reason_verify --atoms A --test T --direct C --tracer1 C [--tracer2 C] [--samples F]");
+        exit(2);
+    }
+    let natoms: i64 = rc_load_atoms(atoms_path);
+    print("atoms: " + str_i64(natoms));
+
+    rv_load_test(test_path);
+    var ids: Array<string> = T_IDS;
+    var kinds: Array<string> = T_KINDS;
+    var tmpls: Array<string> = T_TMPLS;
+    var prompts: Array<string> = T_PROMPTS;
+    var exps: Array<string> = T_EXPS;
+    var metas: Array<string> = T_METAS;
+    let n: i64 = len(ids);
+    print("test questions: " + str_i64(n));
+
+    rv_load_comp(direct_path);
+    var d_ids: Array<string> = C_IDS;
+    var d_comp: Array<string> = C_COMPS;
+    rv_load_comp(t1_path);
+    var t1_ids: Array<string> = C_IDS;
+    var t1_comp: Array<string> = C_COMPS;
+    var t2_ids: Array<string> = [];
+    var t2_comp: Array<string> = [];
+    var have_t2: bool = false;
+    if t2_path != "" {
+        rv_load_comp(t2_path);
+        t2_ids = C_IDS;
+        t2_comp = C_COMPS;
+        have_t2 = true;
+    }
+
+    // consistency: generator's expected column vs verifier truth
+    var disagree: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if rv_truth(kinds[i], metas[i]) {
+            if kinds[i] == "syn" {
+                if !rv_answer_is_true(kinds[i], metas[i], exps[i]) { disagree = disagree + 1; }
+            } else {
+                if RV_TRUTH != exps[i] { disagree = disagree + 1; }
+            }
+        } else {
+            disagree = disagree + 1;
+        }
+        i = i + 1;
+    }
+    print("generator/verifier truth disagreements: " + str_i64(disagree));
+
+    // ---- scoring ----
+    var d_correct: i64 = 0;
+    var t_raw: i64 = 0;
+    var t_acc: i64 = 0;
+    var t_acc_correct: i64 = 0;
+    var retry_cov: i64 = 0;
+    var retry_correct: i64 = 0;
+    // per-kind raw / accepted
+    var k_d_n: Array<i64> = [0, 0, 0];
+    var k_d_c: Array<i64> = [0, 0, 0];
+    var k_t_n: Array<i64> = [0, 0, 0];
+    var k_t_raw: Array<i64> = [0, 0, 0];
+    var k_t_acc: Array<i64> = [0, 0, 0];
+    var k_t_accc: Array<i64> = [0, 0, 0];
+    // rejection reasons
+    var r_names: Array<string> = [];
+    var r_counts: Array<i64> = [];
+    var samples: Array<string> = [];
+    var n_acc_samples: i64 = 0;
+    var n_rej_samples: i64 = 0;
+
+    i = 0;
+    while i < n {
+        let kind: string = kinds[i];
+        var ki: i64 = 0;
+        if kind == "pos" { ki = 1; }
+        if kind == "syn" { ki = 2; }
+        rv_truth(kind, metas[i]);
+
+        // DIRECT
+        let dc: string = rv_get(d_ids, d_comp, ids[i]);
+        let dans: string = rv_direct_answer(dc);
+        let d_ok: bool = rv_answer_is_true(kind, metas[i], dans);
+        k_d_n[ki] = k_d_n[ki] + 1;
+        if d_ok { d_correct = d_correct + 1; k_d_c[ki] = k_d_c[ki] + 1; }
+
+        // TRACER pass 1
+        let tc: string = rv_get(t1_ids, t1_comp, ids[i]);
+        let reason: string = rv_verify_trace(kind, metas[i], tc);
+        let raw_ans: string = RV_ANSWER;
+        let raw_ok: bool = raw_ans != "" && rv_answer_is_true(kind, metas[i], raw_ans);
+        k_t_n[ki] = k_t_n[ki] + 1;
+        if raw_ok { t_raw = t_raw + 1; k_t_raw[ki] = k_t_raw[ki] + 1; }
+        var accepted: bool = reason == "";
+        var acc_ok: bool = false;
+        if accepted {
+            acc_ok = rv_answer_is_true(kind, metas[i], raw_ans);
+            t_acc = t_acc + 1;
+            k_t_acc[ki] = k_t_acc[ki] + 1;
+            if acc_ok { t_acc_correct = t_acc_correct + 1; k_t_accc[ki] = k_t_accc[ki] + 1; }
+        } else {
+            var ri: i64 = 0;
+            var found: bool = false;
+            while ri < len(r_names) {
+                if r_names[ri] == reason { r_counts[ri] = r_counts[ri] + 1; found = true; }
+                ri = ri + 1;
+            }
+            if !found { push(r_names, reason); push(r_counts, 1); }
+        }
+
+        // retry: if pass 1 rejected and a pass-2 completion exists
+        var resolved: bool = accepted;
+        var resolved_ok: bool = acc_ok;
+        if !accepted && have_t2 {
+            let tc2: string = rv_get(t2_ids, t2_comp, ids[i]);
+            if tc2 != "" {
+                let reason2: string = rv_verify_trace(kind, metas[i], tc2);
+                if reason2 == "" {
+                    resolved = true;
+                    resolved_ok = rv_answer_is_true(kind, metas[i], RV_ANSWER);
+                }
+            }
+        }
+        if resolved {
+            retry_cov = retry_cov + 1;
+            if resolved_ok { retry_correct = retry_correct + 1; }
+        }
+
+        // samples
+        if accepted && n_acc_samples < 3 {
+            push(samples, "=== ACCEPTED [" + kind + "/" + tmpls[i] + "] " + prompts[i] + "\n" + tc);
+            n_acc_samples = n_acc_samples + 1;
+        }
+        if !accepted && n_rej_samples < 4 {
+            push(samples, "=== REJECTED (" + reason + ") [" + kind + "/" + tmpls[i] + "] " + prompts[i] + "\n" + tc);
+            n_rej_samples = n_rej_samples + 1;
+        }
+        i = i + 1;
+    }
+
+    print("");
+    print("RESULTS (n = " + str_i64(n) + ")");
+    print("DIRECT  raw accuracy:            " + str_i64(d_correct) + "/" + str_i64(n) + " = " + rv_pct(d_correct, n) + "%");
+    print("TRACER  raw accuracy (greedy):   " + str_i64(t_raw) + "/" + str_i64(n) + " = " + rv_pct(t_raw, n) + "%");
+    print("TRACER  accepted:                " + str_i64(t_acc) + "/" + str_i64(n) + " = " + rv_pct(t_acc, n) + "%  (rejection rate " + rv_pct(n - t_acc, n) + "%)");
+    print("TRACER  VERIFIED accuracy:       " + str_i64(t_acc_correct) + "/" + str_i64(t_acc) + " = " + rv_pct(t_acc_correct, t_acc) + "%  (correct among accepted)");
+    print("TRACER  verified yield:          " + str_i64(t_acc_correct) + "/" + str_i64(n) + " = " + rv_pct(t_acc_correct, n) + "%  (verified-correct per question)");
+    if have_t2 {
+        print("RETRY   coverage after 1 retry:  " + str_i64(retry_cov) + "/" + str_i64(n) + " = " + rv_pct(retry_cov, n) + "%");
+        print("RETRY   VERIFIED accuracy:       " + str_i64(retry_correct) + "/" + str_i64(retry_cov) + " = " + rv_pct(retry_correct, retry_cov) + "%");
+        print("RETRY   verified yield:          " + str_i64(retry_correct) + "/" + str_i64(n) + " = " + rv_pct(retry_correct, n) + "%");
+    }
+    print("");
+    print("per-kind (arith / pos / syn):");
+    var kn: Array<string> = ["arith", "pos", "syn"];
+    var ki2: i64 = 0;
+    while ki2 < 3 {
+        print("  " + kn[ki2] + ": direct " + str_i64(k_d_c[ki2]) + "/" + str_i64(k_d_n[ki2]) + " (" + rv_pct(k_d_c[ki2], k_d_n[ki2]) + "%)"
+            + " | tracer raw " + str_i64(k_t_raw[ki2]) + "/" + str_i64(k_t_n[ki2]) + " (" + rv_pct(k_t_raw[ki2], k_t_n[ki2]) + "%)"
+            + " | accepted " + str_i64(k_t_acc[ki2]) + "/" + str_i64(k_t_n[ki2])
+            + " | verified " + str_i64(k_t_accc[ki2]) + "/" + str_i64(k_t_acc[ki2]) + " (" + rv_pct(k_t_accc[ki2], k_t_acc[ki2]) + "%)");
+        ki2 = ki2 + 1;
+    }
+    print("");
+    print("rejection reasons (pass 1):");
+    var ri2: i64 = 0;
+    while ri2 < len(r_names) {
+        print("  " + r_names[ri2] + ": " + str_i64(r_counts[ri2]));
+        ri2 = ri2 + 1;
+    }
+    if samples_path != "" {
+        write_file(samples_path, join(samples, "\n\n") + "\n");
+        print("samples written to " + samples_path);
+    }
+    print("");
+    i = 0;
+    while i < len(samples) {
+        print(samples[i]);
+        print("");
+        i = i + 1;
+    }
+}

@@ -1,0 +1,570 @@
+// genweights.cor — Pandora Scale enhancement 5: GENERATED WEIGHTS.
+//
+// The first proof that a byte can stop storing weights and start
+// producing them. The medium model (996,864 params) is chopped into
+// blocks of 8 consecutive weights within each tensor. A small
+// generator network, trained in Cordon on the tensor runtime, maps
+// an ADDRESS to the 8 weights that live there:
+//
+//   address = ( learned embedding of the tensor,
+//               smooth coordinate features of the block:
+//               sinusoidal features of the row and of the
+//               column-block position inside the tensor )
+//
+// The address scheme is the crux of the experiment: there are NO
+// per-block parameters. The stored model is the generator plus one
+// small embedding per tensor plus a per-tensor (mean, std)
+// normalisation pair. Everything else is regenerated on demand.
+//
+// Targets are per-tensor normalised: the generator predicts
+// (w - mean_t) / std_t and reconstruction multiplies back, so the
+// wildly different scales of emb / attention / norms do not fight
+// inside one MSE.
+//
+// Evaluation rebuilds every tensor from the generator, loads the
+// rebuilt weights into the LM and scores the frozen evalproto-1
+// corpus with lm_eval_windows (8 windows), exactly like the VQ
+// ladder, so numbers are comparable across Pandora experiments.
+//
+// Usage:
+//   genweights --ckpt <m.cmodel> --data <heldout.txt> \
+//              --steps N --batch B --hidden H --embdim D \
+//              --lr R --seed S
+
+fn gw_suffix(name: string) -> string {
+    var last: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i < len(name) {
+        if ord_at(name, i) == 46 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last < 0 {
+        return name;
+    }
+    return substring(name, last + 1, len(name) - last - 1);
+}
+
+// 0 token-embedding, 1 positional, 2 attention, 3 mlp,
+// 4 norms, 5 head, 6 biases
+fn gw_family(name: string) -> i64 {
+    if name == "emb" {
+        return 0;
+    }
+    if name == "pos" {
+        return 1;
+    }
+    if name == "wout" || name == "bout" {
+        return 5;
+    }
+    if name == "lnfg" || name == "lnfb" {
+        return 4;
+    }
+    let s: string = gw_suffix(name);
+    if s == "wq" || s == "wk" || s == "wv" || s == "wo" {
+        return 2;
+    }
+    if s == "w1" || s == "w2" {
+        return 3;
+    }
+    if s == "ln1g" || s == "ln1b" || s == "ln2g" || s == "ln2b" {
+        return 4;
+    }
+    return 6;
+}
+
+fn gw_family_name(f: i64) -> string {
+    if f == 0 {
+        return "token_embedding";
+    }
+    if f == 1 {
+        return "positional";
+    }
+    if f == 2 {
+        return "attention";
+    }
+    if f == 3 {
+        return "mlp";
+    }
+    if f == 4 {
+        return "norms";
+    }
+    if f == 5 {
+        return "head";
+    }
+    return "biases";
+}
+
+// Plain (tape-free) generator forward for one feature row.
+// weights are passed as flat arrays extracted from the tape.
+fn gw_forward_plain(emb: Array<f64>, w1: Array<f64>, b1: Array<f64>, w2: Array<f64>, b2: Array<f64>, w3: Array<f64>, b3: Array<f64>, t: i64, feat: Array<f64>, foff: i64, d_emb: i64, nf: i64, hid: i64, var out8: Array<f64>) {
+    let in_dim: i64 = d_emb + nf;
+    var x: Array<f64> = [];
+    var i: i64 = 0;
+    while i < d_emb {
+        push(x, emb[t * d_emb + i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < nf {
+        push(x, feat[foff + i]);
+        i = i + 1;
+    }
+    var h1: Array<f64> = [];
+    var a: i64 = 0;
+    while a < hid {
+        var acc: f64 = b1[a];
+        var j: i64 = 0;
+        while j < in_dim {
+            acc = acc + x[j] * w1[j * hid + a];
+            j = j + 1;
+        }
+        if acc < 0.0 {
+            acc = 0.0;
+        }
+        push(h1, acc);
+        a = a + 1;
+    }
+    var h2: Array<f64> = [];
+    a = 0;
+    while a < hid {
+        var acc2: f64 = b2[a];
+        var j2: i64 = 0;
+        while j2 < hid {
+            acc2 = acc2 + h1[j2] * w2[j2 * hid + a];
+            j2 = j2 + 1;
+        }
+        if acc2 < 0.0 {
+            acc2 = 0.0;
+        }
+        push(h2, acc2);
+        a = a + 1;
+    }
+    i = 0;
+    while i < 8 {
+        var acc3: f64 = b3[i];
+        var j3: i64 = 0;
+        while j3 < hid {
+            acc3 = acc3 + h2[j3] * w3[j3 * 8 + i];
+            j3 = j3 + 1;
+        }
+        out8[i] = acc3;
+        i = i + 1;
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data_path: string = flag_val(a, "--data");
+    let steps: i64 = to_i64(flag_val(a, "--steps"));
+    let batch: i64 = to_i64(flag_val(a, "--batch"));
+    let hid: i64 = to_i64(flag_val(a, "--hidden"));
+    let d_emb: i64 = to_i64(flag_val(a, "--embdim"));
+    let lr: f64 = to_f64(flag_val(a, "--lr"));
+    let seed: i64 = to_i64(flag_val(a, "--seed"));
+    if ckpt == "" || data_path == "" || steps <= 0 || batch <= 0 || hid <= 0 || d_emb <= 0 {
+        eprint("usage: genweights --ckpt <m.cmodel> --data <heldout.txt> --steps N --batch B --hidden H --embdim D --lr R --seed S");
+        exit(2);
+    }
+    let blk: i64 = 8;
+    let nf: i64 = 26;
+    let pi2: f64 = 6.283185307179586;
+
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+    let nt: i64 = len(lm.params);
+
+    // ---- dataset construction: per-tensor blocks of 8 ----
+    var orig: Array<Array<f64>> = [];
+    var tmean_v: Array<f64> = [];
+    var tstd_v: Array<f64> = [];
+    var tblocks: Array<i64> = [];
+    var trows: Array<i64> = [];
+    var tcols: Array<i64> = [];
+    var tfam: Array<i64> = [];
+    var total_params: i64 = 0;
+    var pi: i64 = 0;
+    while pi < nt {
+        let d: Array<f64> = tdata_flat(lm.params[pi]);
+        let shp: Array<i64> = TAPE[lm.params[pi]].shape;
+        var rows: i64 = 1;
+        var cols: i64 = len(d);
+        if len(shp) == 2 {
+            rows = shp[0];
+            cols = shp[1];
+        }
+        if len(d) % blk != 0 {
+            eprint("genweights: tensor " + lm.names[pi] + " size " + str_i64(len(d)) + " not divisible by 8");
+            exit(1);
+        }
+        var m: f64 = 0.0;
+        var j: i64 = 0;
+        while j < len(d) {
+            m = m + d[j];
+            j = j + 1;
+        }
+        m = m / (len(d) * 1.0);
+        var v: f64 = 0.0;
+        j = 0;
+        while j < len(d) {
+            let df: f64 = d[j] - m;
+            v = v + df * df;
+            j = j + 1;
+        }
+        v = v / (len(d) * 1.0);
+        var sd: f64 = sqrt(v);
+        if sd < 0.000000000001 {
+            sd = 1.0;
+        }
+        push(orig, d);
+        push(tmean_v, m);
+        push(tstd_v, sd);
+        push(tblocks, len(d) / blk);
+        push(trows, rows);
+        push(tcols, cols);
+        push(tfam, gw_family(lm.names[pi]));
+        total_params = total_params + len(d);
+        pi = pi + 1;
+    }
+    var nblocks: i64 = 0;
+    pi = 0;
+    while pi < nt {
+        nblocks = nblocks + tblocks[pi];
+        pi = pi + 1;
+    }
+
+    // Block table: tensor id, and the flat feature matrix.
+    var blk_t: Array<i64> = [];
+    var feat: Array<f64> = [];
+    var freqs: Array<f64> = [];
+    push(freqs, 1.0);
+    push(freqs, 2.0);
+    push(freqs, 4.0);
+    push(freqs, 8.0);
+    push(freqs, 16.0);
+    push(freqs, 32.0);
+    pi = 0;
+    while pi < nt {
+        let rows: i64 = trows[pi];
+        let cols: i64 = tcols[pi];
+        let ncb: i64 = cols / blk;
+        var b: i64 = 0;
+        while b < tblocks[pi] {
+            let flat0: i64 = b * blk;
+            let row: i64 = flat0 / cols;
+            let cb: i64 = (flat0 % cols) / blk;
+            var u: f64 = 0.0;
+            if rows > 1 {
+                u = (row * 1.0) / ((rows - 1) * 1.0);
+            }
+            var vv: f64 = 0.0;
+            if ncb > 1 {
+                vv = (cb * 1.0) / ((ncb - 1) * 1.0);
+            }
+            push(blk_t, pi);
+            var fi: i64 = 0;
+            while fi < 6 {
+                push(feat, sin(pi2 * freqs[fi] * u));
+                push(feat, cos(pi2 * freqs[fi] * u));
+                fi = fi + 1;
+            }
+            fi = 0;
+            while fi < 6 {
+                push(feat, sin(pi2 * freqs[fi] * vv));
+                push(feat, cos(pi2 * freqs[fi] * vv));
+                fi = fi + 1;
+            }
+            push(feat, u);
+            push(feat, vv);
+            b = b + 1;
+        }
+        pi = pi + 1;
+    }
+
+    let ids: Array<i64> = tok_encode(lm.tok, read_file(data_path));
+    let base: f64 = lm_eval_windows(lm, ids, 8);
+    print("GWBASE heldout " + str_f64(base) + " params " + str_i64(total_params) + " tensors " + str_i64(nt) + " blocks " + str_i64(nblocks));
+
+    // ---- analytic baselines (no training): per-family MSE of
+    // tensor-mean, row-mean and column-mean predictors ----
+    var fam_n: Array<i64> = [];
+    var fam_tm: Array<f64> = [];
+    var fam_rm: Array<f64> = [];
+    var fam_cm: Array<f64> = [];
+    var fi0: i64 = 0;
+    while fi0 < 7 {
+        push(fam_n, 0);
+        push(fam_tm, 0.0);
+        push(fam_rm, 0.0);
+        push(fam_cm, 0.0);
+        fi0 = fi0 + 1;
+    }
+    pi = 0;
+    while pi < nt {
+        let d: Array<f64> = orig[pi];
+        let rows: i64 = trows[pi];
+        let cols: i64 = tcols[pi];
+        let f: i64 = tfam[pi];
+        // row means and column means
+        var rmean: Array<f64> = [];
+        var r: i64 = 0;
+        while r < rows {
+            var s: f64 = 0.0;
+            var c: i64 = 0;
+            while c < cols {
+                s = s + d[r * cols + c];
+                c = c + 1;
+            }
+            push(rmean, s / (cols * 1.0));
+            r = r + 1;
+        }
+        var cmean: Array<f64> = [];
+        var c2: i64 = 0;
+        while c2 < cols {
+            var s2: f64 = 0.0;
+            var r2: i64 = 0;
+            while r2 < rows {
+                s2 = s2 + d[r2 * cols + c2];
+                r2 = r2 + 1;
+            }
+            push(cmean, s2 / (rows * 1.0));
+            c2 = c2 + 1;
+        }
+        var j: i64 = 0;
+        while j < len(d) {
+            let rr: i64 = j / cols;
+            let cc: i64 = j % cols;
+            let e0: f64 = d[j] - tmean_v[pi];
+            let e1: f64 = d[j] - rmean[rr];
+            let e2: f64 = d[j] - cmean[cc];
+            fam_tm[f] = fam_tm[f] + e0 * e0;
+            fam_rm[f] = fam_rm[f] + e1 * e1;
+            fam_cm[f] = fam_cm[f] + e2 * e2;
+            fam_n[f] = fam_n[f] + 1;
+            j = j + 1;
+        }
+        pi = pi + 1;
+    }
+    var f: i64 = 0;
+    while f < 7 {
+        if fam_n[f] > 0 {
+            print("GWBASELINE family " + gw_family_name(f)
+                + " n " + str_i64(fam_n[f])
+                + " mse_tensor_mean " + str_f64(fam_tm[f] / (fam_n[f] * 1.0))
+                + " mse_row_mean " + str_f64(fam_rm[f] / (fam_n[f] * 1.0))
+                + " mse_col_mean " + str_f64(fam_cm[f] / (fam_n[f] * 1.0)));
+        }
+        f = f + 1;
+    }
+
+    // ---- generator parameters ----
+    tseed(seed);
+    let in_dim: i64 = d_emb + nf;
+    let emb_h: i64 = trandn(shape2d(nt, d_emb), 0.1, true);
+    let w1_h: i64 = trandn(shape2d(in_dim, hid), 1.0 / sqrt(in_dim * 1.0), true);
+    let b1_h: i64 = t_zeros(shape1d(hid), true);
+    let w2_h: i64 = trandn(shape2d(hid, hid), 1.0 / sqrt(hid * 1.0), true);
+    let b2_h: i64 = t_zeros(shape1d(hid), true);
+    let w3_h: i64 = trandn(shape2d(hid, blk), 1.0 / sqrt(hid * 1.0), true);
+    let b3_h: i64 = t_zeros(shape1d(blk), true);
+    var gparams: Array<i64> = [];
+    push(gparams, emb_h);
+    push(gparams, w1_h);
+    push(gparams, b1_h);
+    push(gparams, w2_h);
+    push(gparams, b2_h);
+    push(gparams, w3_h);
+    push(gparams, b3_h);
+    var opt: AdamW = adamw_new(gparams, lr, 0.0);
+    var stored: i64 = nt * d_emb + in_dim * hid + hid + hid * hid + hid + hid * blk + blk + 2 * nt;
+    print("GWSETUP hidden " + str_i64(hid) + " embdim " + str_i64(d_emb) + " stored_params " + str_i64(stored) + " lr " + str_f64(lr) + " batch " + str_i64(batch));
+
+    // fixed probe set for comparable progress readings
+    var probe: Array<i64> = [];
+    var pz: i64 = 0;
+    while pz < 8192 {
+        push(probe, ftrunc(rand_uniform() * (nblocks * 1.0)));
+        pz = pz + 1;
+    }
+
+    // tensor prefix offsets over blocks (gid -> tensor, local block)
+    var boff: Array<i64> = [];
+    var run: i64 = 0;
+    pi = 0;
+    while pi < nt {
+        push(boff, run);
+        run = run + tblocks[pi];
+        pi = pi + 1;
+    }
+    push(boff, run);
+
+    var step: i64 = 0;
+    var last_loss: f64 = 0.0;
+    while step < steps {
+        let mark: i64 = tape_mark();
+        // sample the batch
+        var idx: Array<i64> = [];
+        var bx: Array<f64> = [];
+        var by: Array<f64> = [];
+        var s: i64 = 0;
+        while s < batch {
+            let gid: i64 = ftrunc(rand_uniform() * (nblocks * 1.0));
+            // locate tensor by linear scan over prefix offsets
+            var t: i64 = 0;
+            while boff[t + 1] <= gid {
+                t = t + 1;
+            }
+            let lb: i64 = gid - boff[t];
+            push(idx, t);
+            var q: i64 = 0;
+            while q < nf {
+                push(bx, feat[gid * nf + q]);
+                q = q + 1;
+            }
+            q = 0;
+            while q < blk {
+                push(by, (orig[t][lb * blk + q] - tmean_v[t]) / tstd_v[t]);
+                q = q + 1;
+            }
+            s = s + 1;
+        }
+        let erows: i64 = tgather_rows(emb_h, idx);
+        let xf: i64 = t_from(bx, shape2d(batch, nf), false);
+        let x: i64 = tconcat_cols(erows, xf);
+        let h1: i64 = relu(tadd(matmul(x, w1_h), b1_h));
+        let h2: i64 = relu(tadd(matmul(h1, w2_h), b2_h));
+        let out: i64 = tadd(matmul(h2, w3_h), b3_h);
+        let tgt: i64 = t_from(by, shape2d(batch, blk), false);
+        let diff: i64 = tsub(out, tgt);
+        let loss: i64 = tmean(tmul(diff, diff));
+        last_loss = titem(loss);
+        tbackward(loss);
+        adamw_step(opt);
+        var gi: i64 = 0;
+        while gi < len(gparams) {
+            let gp: i64 = gparams[gi];
+            TAPE[gp].grad = zeros_arr(len(TAPE[gp].data));
+            gi = gi + 1;
+        }
+        tape_rewind(mark);
+        step = step + 1;
+        if step % 100 == 0 || step == steps {
+            // probe MSE with the plain forward
+            let emb_d: Array<f64> = tdata_flat(emb_h);
+            let w1_d: Array<f64> = tdata_flat(w1_h);
+            let b1_d: Array<f64> = tdata_flat(b1_h);
+            let w2_d: Array<f64> = tdata_flat(w2_h);
+            let b2_d: Array<f64> = tdata_flat(b2_h);
+            let w3_d: Array<f64> = tdata_flat(w3_h);
+            let b3_d: Array<f64> = tdata_flat(b3_h);
+            var se: f64 = 0.0;
+            var pz2: i64 = 0;
+            while pz2 < len(probe) {
+                let gid: i64 = probe[pz2];
+                let t: i64 = blk_t[gid];
+                let lb: i64 = gid - boff[t];
+                var out8: Array<f64> = [];
+                var oq: i64 = 0;
+                while oq < 8 {
+                    push(out8, 0.0);
+                    oq = oq + 1;
+                }
+                gw_forward_plain(emb_d, w1_d, b1_d, w2_d, b2_d, w3_d, b3_d, t, feat, gid * nf, d_emb, nf, hid, out8);
+                var q2: i64 = 0;
+                while q2 < blk {
+                    let tv: f64 = (orig[t][lb * blk + q2] - tmean_v[t]) / tstd_v[t];
+                    let e: f64 = out8[q2] - tv;
+                    se = se + e * e;
+                    q2 = q2 + 1;
+                }
+                pz2 = pz2 + 1;
+            }
+            let pmse: f64 = se / ((len(probe) * blk) * 1.0);
+            print("GWSTEP step " + str_i64(step) + " train_mse_norm " + str_f64(last_loss) + " probe_mse_norm " + str_f64(pmse));
+        }
+    }
+
+    // ---- full regeneration + per-family raw errors + heldout ----
+    let emb_d: Array<f64> = tdata_flat(emb_h);
+    let w1_d: Array<f64> = tdata_flat(w1_h);
+    let b1_d: Array<f64> = tdata_flat(b1_h);
+    let w2_d: Array<f64> = tdata_flat(w2_h);
+    let b2_d: Array<f64> = tdata_flat(b2_h);
+    let w3_d: Array<f64> = tdata_flat(w3_h);
+    let b3_d: Array<f64> = tdata_flat(b3_h);
+    var fam_gn: Array<i64> = [];
+    var fam_gse: Array<f64> = [];
+    var fi1: i64 = 0;
+    while fi1 < 7 {
+        push(fam_gn, 0);
+        push(fam_gse, 0.0);
+        fi1 = fi1 + 1;
+    }
+    var tot_se: f64 = 0.0;
+    pi = 0;
+    while pi < nt {
+        var rebuilt: Array<f64> = [];
+        var b: i64 = 0;
+        while b < tblocks[pi] {
+            let gid: i64 = boff[pi] + b;
+            var out8: Array<f64> = [];
+            var oq2: i64 = 0;
+            while oq2 < 8 {
+                push(out8, 0.0);
+                oq2 = oq2 + 1;
+            }
+            gw_forward_plain(emb_d, w1_d, b1_d, w2_d, b2_d, w3_d, b3_d, pi, feat, gid * nf, d_emb, nf, hid, out8);
+            var q: i64 = 0;
+            while q < blk {
+                let rv: f64 = out8[q] * tstd_v[pi] + tmean_v[pi];
+                push(rebuilt, rv);
+                let e: f64 = rv - orig[pi][b * blk + q];
+                fam_gse[tfam[pi]] = fam_gse[tfam[pi]] + e * e;
+                fam_gn[tfam[pi]] = fam_gn[tfam[pi]] + 1;
+                tot_se = tot_se + e * e;
+                q = q + 1;
+            }
+            b = b + 1;
+        }
+        tset_data(lm.params[pi], rebuilt);
+        pi = pi + 1;
+    }
+    let gen_mse: f64 = tot_se / (total_params * 1.0);
+    let held: f64 = lm_eval_windows(lm, ids, 8);
+    // restore originals (the LM is not used after this, but keep the
+    // process honest for any later code in this tool)
+    pi = 0;
+    while pi < nt {
+        tset_data(lm.params[pi], orig[pi]);
+        pi = pi + 1;
+    }
+    f = 0;
+    while f < 7 {
+        if fam_gn[f] > 0 {
+            print("GWFAMILY family " + gw_family_name(f)
+                + " n " + str_i64(fam_gn[f])
+                + " mse_gen " + str_f64(fam_gse[f] / (fam_gn[f] * 1.0))
+                + " rmse_gen " + str_f64(sqrt(fam_gse[f] / (fam_gn[f] * 1.0)))
+                + " mse_tensor_mean " + str_f64(fam_tm[f] / (fam_n[f] * 1.0)));
+        }
+        f = f + 1;
+    }
+    let header: i64 = 1024;
+    let bytes_f64: i64 = stored * 8 + header;
+    let bytes_f32: i64 = stored * 4 + header;
+    let bytes_i8: i64 = stored + 16 + header;
+    print("GWRESULT heldout_base " + str_f64(base)
+        + " heldout_gen " + str_f64(held)
+        + " dev " + str_f64(held - base)
+        + " mse_per_weight " + str_f64(gen_mse)
+        + " stored_params " + str_i64(stored)
+        + " bytes_f64 " + str_i64(bytes_f64)
+        + " bytes_f32 " + str_i64(bytes_f32)
+        + " bytes_i8 " + str_i64(bytes_i8)
+        + " ppb_f64 " + str_f64((total_params * 1.0) / (bytes_f64 * 1.0))
+        + " ppb_f32 " + str_f64((total_params * 1.0) / (bytes_f32 * 1.0))
+        + " ppb_i8 " + str_f64((total_params * 1.0) / (bytes_i8 * 1.0))
+        + " vmhwm_kb " + str_i64(mem_peak_rss_kb()));
+}
