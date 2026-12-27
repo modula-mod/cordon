@@ -1,0 +1,308 @@
+// ckptguard.cor — artifact-integrity acceptance fixture.
+// Deliberately corrupted checkpoints (.cmodel v1 text and v2
+// binary), CPAK artifacts and paged chunks must be REFUSED
+// cleanly: a named diagnostic and a nonzero exit from the
+// loading tool — never a crash, never silently wrong weights.
+// Covers the improvement-hunt findings A1 (loader arity/bounds),
+// A2 (CPAK magic + payload accounting + bit-width validation)
+// and A3 (chunk metadata bound into integrity).
+//   ckptguard --ckpt v1.cmodel --bin v2.cmodel --pak m.cpak
+//             --chunks dir --pack ./pack --pinfer ./pinfer
+//             --eval data.txt
+global CG_CHECKS: i64 = 0;
+
+fn cg_dir() -> string {
+    return "/tmp/cordon-ckptguard";
+}
+
+fn cg_check(name: string, cond: bool) {
+    CG_CHECKS = CG_CHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+fn cg_find(s: string, needle: string, start: i64) -> i64 {
+    var i: i64 = start;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Run cmd, capturing output; return the child's exit code.
+fn cg_run(cmd: string, tag: string) -> i64 {
+    let rc0: i64 = system(cmd + " > " + cg_dir() + "/" + tag + ".out 2>&1; echo $? > " + cg_dir() + "/" + tag + ".rc");
+    return to_i64(read_file(cg_dir() + "/" + tag + ".rc"));
+}
+
+fn cg_out(tag: string) -> string {
+    return read_file(cg_dir() + "/" + tag + ".out");
+}
+
+// A clean refusal: nonzero exit, but not a signal death (a
+// segfault surfaces through the shell as 139, a clean exit(1)
+// as 1). When needle is non-empty the diagnostic must name it.
+fn cg_refused(name: string, tag: string, rc: i64, needle: string) {
+    var good: bool = rc >= 1 && rc <= 125;
+    if needle != "" {
+        good = good && cg_find(cg_out(tag), needle, 0) >= 0;
+    }
+    cg_check(name, good);
+}
+
+// Replace the value of key=<n> in a config-style line.
+fn cg_set_kv(line: string, key: string, val: string) -> string {
+    let k: i64 = cg_find(line, key + "=", 0);
+    if k < 0 {
+        return line;
+    }
+    let vs: i64 = k + len(key) + 1;
+    var e: i64 = vs;
+    while e < len(line) && substring(line, e, 1) != " " {
+        e = e + 1;
+    }
+    return substring(line, 0, vs) + val + substring(line, e, len(line) - e);
+}
+
+// Extract the line starting at byte offset ls (no newline kept).
+fn cg_line(body: string, ls: i64) -> string {
+    var le: i64 = cg_find(body, "\n", ls);
+    if le < 0 {
+        le = len(body);
+    }
+    return substring(body, ls, le - ls);
+}
+
+// Replace the line starting at ls with new_line.
+fn cg_splice_line(body: string, ls: i64, new_line: string) -> string {
+    var le: i64 = cg_find(body, "\n", ls);
+    if le < 0 {
+        le = len(body);
+    }
+    return substring(body, 0, ls) + new_line + substring(body, le, len(body) - le);
+}
+
+fn cg_write(name: string, body: string) -> string {
+    let path: string = cg_dir() + "/" + name;
+    let ok: bool = write_file(path, body);
+    if !ok {
+        print("FAIL - cannot write " + path);
+        exit(1);
+    }
+    return path;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let bin: string = flag_val(a, "--bin");
+    let pak: string = flag_val(a, "--pak");
+    let chunks: string = flag_val(a, "--chunks");
+    let pack: string = flag_val(a, "--pack");
+    let pinfer: string = flag_val(a, "--pinfer");
+    let eval_path: string = flag_val(a, "--eval");
+    let rc0: i64 = system("rm -rf " + cg_dir() + " && mkdir -p " + cg_dir());
+
+    let pak_body: string = read_file(pak);
+    let ck_body: string = read_file(ckpt);
+    let bin_body: string = read_file(bin);
+
+    // ---- positive controls: the valid artifacts still load ----
+    var rc: i64 = cg_run(pinfer + " --pak " + pak + " --eval " + eval_path, "good-pak");
+    cg_check("control: valid CPAK loads and evaluates", rc == 0);
+    rc = cg_run(pack + " --ckpt " + ckpt + " --out " + cg_dir() + "/good.cpak --bits 8", "good-ckpt");
+    cg_check("control: valid v1 checkpoint loads", rc == 0);
+    rc = cg_run(pack + " --ckpt " + bin + " --out " + cg_dir() + "/good2.cpak --bits 8", "good-bin");
+    cg_check("control: valid v2 binary checkpoint loads", rc == 0);
+
+    // ---- CPAK (A2) ----
+    // truncated: payload accounting must refuse
+    let f1: string = cg_write("trunc.cpak", substring(pak_body, 0, len(pak_body) * 2 / 5));
+    rc = cg_run(pinfer + " --pak " + f1 + " --eval " + eval_path, "cpak-trunc");
+    cg_refused("CPAK truncated mid-payload is refused", "cpak-trunc", rc, "corrupt");
+
+    // bad magic: byte 4 of "CPAK1" flipped
+    var b2: string = substring(pak_body, 0, 4) + "9" + substring(pak_body, 5, len(pak_body) - 5);
+    let f2: string = cg_write("magic.cpak", b2);
+    rc = cg_run(pinfer + " --pak " + f2 + " --eval " + eval_path, "cpak-magic");
+    cg_refused("CPAK with a wrong magic is refused", "cpak-magic", rc, "not a CPAK1");
+
+    // bogus bit width on the first tensor line (8 -> 3)
+    let tm: i64 = cg_find(pak_body, "\ntensor ", 0);
+    let tls: i64 = tm + 1;
+    let tline: string = cg_line(pak_body, tls);
+    let tws: Array<string> = str_words(tline);
+    var nt: string = tws[0] + " " + tws[1] + " " + tws[2] + " " + tws[3] + " 3 " + tws[5] + " " + tws[6];
+    let f3: string = cg_write("bits3.cpak", cg_splice_line(pak_body, tls, nt));
+    rc = cg_run(pinfer + " --pak " + f3 + " --eval " + eval_path, "cpak-bits");
+    cg_refused("CPAK with bit width 3 is refused", "cpak-bits", rc, "bit width");
+
+    // declared payload length inflated: accounting must refuse
+    var nt2: string = tws[0] + " " + tws[1] + " " + tws[2] + " " + tws[3] + " " + tws[4] + " " + tws[5] + " " + str_i64(to_i64(tws[6]) + 7);
+    let f4: string = cg_write("plen.cpak", cg_splice_line(pak_body, tls, nt2));
+    rc = cg_run(pinfer + " --pak " + f4 + " --eval " + eval_path, "cpak-plen");
+    cg_refused("CPAK with an inflated payload length is refused", "cpak-plen", rc, "corrupt");
+
+    // config geometry: heads set beyond width -> width % heads != 0
+    let cm: i64 = cg_find(pak_body, "\nconfig ", 0);
+    let cls: i64 = cm + 1;
+    let cline: string = cg_line(pak_body, cls);
+    let wdt: i64 = cfg_val(cline, "width");
+    let f5: string = cg_write("heads.cpak", cg_splice_line(pak_body, cls, cg_set_kv(cline, "heads", str_i64(wdt + 1))));
+    rc = cg_run(pinfer + " --pak " + f5 + " --eval " + eval_path, "cpak-heads");
+    cg_refused("CPAK with width % heads != 0 is refused", "cpak-heads", rc, "divisible");
+
+    // ---- .cmodel v1 text (A1) ----
+    // truncated mid-line
+    let g1: string = cg_write("trunc.cmodel", substring(ck_body, 0, len(ck_body) * 2 / 5));
+    rc = cg_run(pack + " --ckpt " + g1 + " --out " + cg_dir() + "/x.cpak --bits 8", "ck-trunc");
+    cg_refused("v1 checkpoint truncated mid-line is refused", "ck-trunc", rc, "corrupt");
+
+    // the end sentinel removed (otherwise byte-valid prefix)
+    let ck_lines: Array<string> = str_split(ck_body, 10);
+    var kept: Array<string> = [];
+    var li: i64 = 0;
+    while li < len(ck_lines) {
+        if ck_lines[li] != "end" {
+            push(kept, ck_lines[li]);
+        }
+        li = li + 1;
+    }
+    let g2: string = cg_write("noend.cmodel", join(kept, "\n"));
+    rc = cg_run(pack + " --ckpt " + g2 + " --out " + cg_dir() + "/x.cpak --bits 8", "ck-noend");
+    cg_refused("v1 checkpoint without its end line is refused", "ck-noend", rc, "end line");
+
+    // one value dropped from the first param line: count != shape
+    let pm2: i64 = cg_find(ck_body, "\nparam ", 0);
+    let pls: i64 = pm2 + 1;
+    let pline: string = cg_line(ck_body, pls);
+    let pws: Array<string> = str_words(pline);
+    var np: string = "";
+    var wi: i64 = 0;
+    while wi < len(pws) - 1 {
+        if wi > 0 {
+            np = np + " ";
+        }
+        np = np + pws[wi];
+        wi = wi + 1;
+    }
+    let g3: string = cg_write("short.cmodel", cg_splice_line(ck_body, pls, np));
+    rc = cg_run(pack + " --ckpt " + g3 + " --out " + cg_dir() + "/x.cpak --bits 8", "ck-count");
+    cg_refused("v1 checkpoint with a dropped param value is refused", "ck-count", rc, "carries");
+
+    // config geometry on the checkpoint: heads beyond width
+    let km: i64 = cg_find(ck_body, "\nconfig ", 0);
+    let kls: i64 = km + 1;
+    let kline: string = cg_line(ck_body, kls);
+    let kw: i64 = cfg_val(kline, "width");
+    let g4: string = cg_write("heads.cmodel", cg_splice_line(ck_body, kls, cg_set_kv(kline, "heads", str_i64(kw + 1))));
+    rc = cg_run(pack + " --ckpt " + g4 + " --out " + cg_dir() + "/x.cpak --bits 8", "ck-heads");
+    cg_refused("v1 checkpoint with width % heads != 0 is refused", "ck-heads", rc, "divisible");
+
+    // ---- .cmodel v2 binary (A1) ----
+    // truncated inside the payload
+    let h1: string = cg_write("truncbin.cmodel", substring(bin_body, 0, len(bin_body) * 3 / 5));
+    rc = cg_run(pack + " --ckpt " + h1 + " --out " + cg_dir() + "/x.cpak --bits 8", "bin-trunc");
+    cg_refused("v2 binary checkpoint truncated in its payload is refused", "bin-trunc", rc, "corrupt");
+
+    // unknown payload mode on the first param line (f64 -> zzz)
+    var bmode: string = bin_body;
+    let fm: i64 = cg_find(bin_body, " f64 ", 0);
+    if fm >= 0 {
+        bmode = substring(bin_body, 0, fm) + " zzz " + substring(bin_body, fm + 5, len(bin_body) - fm - 5);
+    } else {
+        let im: i64 = cg_find(bin_body, " i8 ", 0);
+        bmode = substring(bin_body, 0, im) + " zz " + substring(bin_body, im + 4, len(bin_body) - im - 4);
+    }
+    let h2f: string = cg_write("modebin.cmodel", bmode);
+    rc = cg_run(pack + " --ckpt " + h2f + " --out " + cg_dir() + "/x.cpak --bits 8", "bin-mode");
+    cg_refused("v2 binary checkpoint with an unknown payload mode is refused", "bin-mode", rc, "payload mode");
+
+    // ---- paged chunks (A3) ----
+    // locate the first chunk in the manifest
+    let man: string = read_file(chunks + "/manifest.txt");
+    let mlines: Array<string> = str_split(man, 10);
+    var cname: string = "";
+    var cfile: string = "";
+    var mi: i64 = 0;
+    while mi < len(mlines) {
+        let ws: Array<string> = str_words(mlines[mi]);
+        if len(ws) >= 9 && ws[0] == "chunk" && cname == "" {
+            cname = ws[1];
+            cfile = ws[2];
+        }
+        mi = mi + 1;
+    }
+    // control: the untouched chunk admits
+    var good: PModel = pk_open_paged(chunks, 100000000);
+    let gidx: i64 = pk_find(good, cname);
+    cg_check("control: valid chunk admits through the page cache", gidx >= 0 && pk_ensure(good, gidx));
+
+    // tampered scale inside the chunk header: the digest binds
+    // the metadata, so this is refused like a payload tamper
+    let bad1: string = cg_dir() + "/badscale";
+    let rc1: i64 = system("cp -r " + chunks + " " + bad1);
+    var cbody: string = read_file(bad1 + "/" + cfile);
+    let sm: i64 = cg_find(cbody, "\nscale ", 0);
+    let svs: i64 = sm + 7;
+    var sve: i64 = svs;
+    while sve < len(cbody) && substring(cbody, sve, 1) != "\n" {
+        sve = sve + 1;
+    }
+    cbody = substring(cbody, 0, svs) + "999.25" + substring(cbody, sve, len(cbody) - sve);
+    let wok1: bool = write_file(bad1 + "/" + cfile, cbody);
+    var badpm1: PModel = pk_open_paged(bad1, 100000000);
+    let bidx1: i64 = pk_find(badpm1, cname);
+    cg_check("chunk with a tampered scale is refused (metadata-bound digest)", bidx1 >= 0 && !pk_ensure(badpm1, bidx1));
+
+    // tampered shape inside the chunk header
+    let bad2: string = cg_dir() + "/badshape";
+    let rc2: i64 = system("cp -r " + chunks + " " + bad2);
+    var cbody2: string = read_file(bad2 + "/" + cfile);
+    let hm: i64 = cg_find(cbody2, "\nshape ", 0);
+    let hls: i64 = hm + 1;
+    let hline: string = cg_line(cbody2, hls);
+    let hws: Array<string> = str_words(hline);
+    cbody2 = cg_splice_line(cbody2, hls, "shape " + str_i64(to_i64(hws[1]) + 1) + " " + hws[2]);
+    let wok2: bool = write_file(bad2 + "/" + cfile, cbody2);
+    var badpm2: PModel = pk_open_paged(bad2, 100000000);
+    let bidx2: i64 = pk_find(badpm2, cname);
+    cg_check("chunk with a tampered shape is refused (metadata-bound digest)", bidx2 >= 0 && !pk_ensure(badpm2, bidx2));
+
+    // tampered scale in the MANIFEST only: the chunk itself is
+    // internally consistent, so only the pk_ensure cross-check
+    // against the manifest record can catch it
+    let bad3: string = cg_dir() + "/badmanifest";
+    let rc3: i64 = system("cp -r " + chunks + " " + bad3);
+    var man3: string = read_file(bad3 + "/manifest.txt");
+    let mm3: i64 = cg_find(man3, "\nchunk " + cname + " ", 0);
+    let mls: i64 = mm3 + 1;
+    let mline: string = cg_line(man3, mls);
+    let mws: Array<string> = str_words(mline);
+    var nm: string = "";
+    var mwi: i64 = 0;
+    while mwi < len(mws) {
+        if mwi > 0 {
+            nm = nm + " ";
+        }
+        if mwi == 8 {
+            nm = nm + "999.25";
+        } else {
+            nm = nm + mws[mwi];
+        }
+        mwi = mwi + 1;
+    }
+    man3 = cg_splice_line(man3, mls, nm);
+    let wok3: bool = write_file(bad3 + "/manifest.txt", man3);
+    var badpm3: PModel = pk_open_paged(bad3, 100000000);
+    let bidx3: i64 = pk_find(badpm3, cname);
+    cg_check("manifest scale that disagrees with its chunk is refused (cross-check)", bidx3 >= 0 && !pk_ensure(badpm3, bidx3));
+
+    print("ALL CKPTGUARD PROOFS PASSED (" + str_i64(CG_CHECKS) + " checks)");
+}

@@ -21,6 +21,18 @@
 // (experts=0, rope=0); MoE/RoPE packed inference is future work
 // and such checkpoints are refused, loudly.
 //
+// Per-tensor scheme field (Pandora enhancement 3, mixed
+// precision): a tensor line may instead carry v=<B> k=<K>,
+// marking a dictionary tensor — B consecutive weights are
+// represented by one index byte into a per-tensor codebook of
+// K blocks of B int8 values stored at the head of the payload
+// (the header scale field holds the codebook's global int8
+// scale). pk_at gathers through the codebook; the rest of the
+// forward path is unchanged. A model may mix plain, grouped,
+// Huffman-coded and dictionary tensors freely — the scheme is
+// per tensor, recorded in the header, and every byte (codebook
+// included) is counted in the payload length.
+//
 // Entropy layer (Pandora Scale): a tensor line may carry h=1,
 // meaning its payload region is not the raw quantised bytes but
 // a per-tensor canonical Huffman coding of the quantised symbol
@@ -50,6 +62,8 @@ struct PTensor {
     scale: f64;
     gsize: i64;
     huff: i64;
+    vq: i64;
+    vqk: i64;
     payload: string;
     resident: bool;
 }
@@ -78,6 +92,52 @@ struct PModel {
     evictions: i64;
     rejected: i64;
     loads: i64;
+}
+
+// ---------- artifact integrity (A1/A2/A3 hardening) ----------
+// Every loader in this file treats its input as untrusted: a
+// corrupt or hand-edited artifact must produce a clean refusal
+// (named diagnostic, exit 1), never undefined behaviour or
+// silently wrong weights. Bit widths are validated against the
+// known set {1, 2, 4, 8}; payload lengths must match the exact
+// byte count the declared shape and width imply; the CPAK1 magic
+// is verified; and a chunk's integrity digest binds its header
+// metadata (name, shape, bits, scale, size) to its payload, so a
+// tampered scale or shape fails validation exactly like a
+// tampered payload byte does.
+
+fn pk_die(why: string) {
+    eprint("packed: corrupt artifact: " + why);
+    exit(1);
+}
+
+fn pk_bits_ok(bits: i64) -> bool {
+    return bits == 1 || bits == 2 || bits == 4 || bits == 8;
+}
+
+// Exact payload byte count for n values at the given width.
+fn pk_expected_len(n: i64, bits: i64) -> i64 {
+    if bits == 8 {
+        return n;
+    }
+    if bits == 4 {
+        return (n + 1) / 2;
+    }
+    if bits == 2 {
+        return (n + 3) / 4;
+    }
+    return (n + 7) / 8;
+}
+
+// The chunk integrity digest: SHA-256 over a canonical rendering
+// of every header field the runtime trusts (name, rows, cols,
+// bits, scale, payload size) followed by the payload itself.
+// chunk_write (core/chunks.cor) stamps this digest; pk_read_chunk
+// recomputes it; the manifest records it. Changing any covered
+// field — a scale, a shape, a byte — invalidates the chunk.
+fn pk_chunk_digest(pt: PTensor) -> string {
+    let meta: string = pt.name + "|" + str_i64(pt.rows) + "|" + str_i64(pt.cols) + "|" + str_i64(pt.bits) + "|" + str_f64(pt.scale) + "|" + str_i64(len(pt.payload)) + "|";
+    return sha256(meta + pt.payload);
 }
 
 fn pk_round(v: f64) -> i64 {
@@ -183,6 +243,9 @@ fn pk_quantise(data: Array<f64>, bits: i64) -> PTensor {
 }
 
 fn pk_quantise_sm(data: Array<f64>, bits: i64, smode: i64) -> PTensor {
+    if !pk_bits_ok(bits) {
+        pk_die("pk_quantise: unsupported bit width " + str_i64(bits));
+    }
     var mx: f64 = 0.0;
     var sumabs: f64 = 0.0;
     var i: i64 = 0;
@@ -226,6 +289,110 @@ fn pk_quantise_sm(data: Array<f64>, bits: i64, smode: i64) -> PTensor {
     if scale == 0.0 {
         scale = 1.0;
     }
+    return pk_pack_with_scale(data, bits, scale);
+}
+
+// Bottom-up mergesort of |data| (for the clip percentile).
+fn pk_sort_abs64(data: Array<f64>) -> Array<f64> {
+    var a: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(data) {
+        var v: f64 = data[i];
+        if v < 0.0 {
+            v = 0.0 - v;
+        }
+        push(a, v);
+        i = i + 1;
+    }
+    let n: i64 = len(a);
+    var b: Array<f64> = [];
+    i = 0;
+    while i < n {
+        push(b, 0.0);
+        i = i + 1;
+    }
+    var width: i64 = 1;
+    while width < n {
+        var lo: i64 = 0;
+        while lo < n {
+            var mid: i64 = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            var hi: i64 = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            var x: i64 = lo;
+            var y: i64 = mid;
+            var z: i64 = lo;
+            while x < mid && y < hi {
+                if a[y] < a[x] {
+                    b[z] = a[y];
+                    y = y + 1;
+                } else {
+                    b[z] = a[x];
+                    x = x + 1;
+                }
+                z = z + 1;
+            }
+            while x < mid {
+                b[z] = a[x];
+                x = x + 1;
+                z = z + 1;
+            }
+            while y < hi {
+                b[z] = a[y];
+                y = y + 1;
+                z = z + 1;
+            }
+            lo = lo + 2 * width;
+        }
+        i = 0;
+        while i < n {
+            a[i] = b[i];
+            i = i + 1;
+        }
+        width = width * 2;
+    }
+    return a;
+}
+
+// Clip scale (the fixed-cliff winner at 4 bits): the 99.9th
+// percentile of |w| plays the role of maxabs, so one outlier weight
+// cannot stretch the grid; values beyond it clamp at the grid edge.
+fn pk_clip_scale(data: Array<f64>, bits: i64) -> f64 {
+    let n: i64 = len(data);
+    if n == 0 {
+        return 1.0;
+    }
+    let sorted: Array<f64> = pk_sort_abs64(data);
+    var k: i64 = ftrunc(0.999 * ((n - 1) * 1.0));
+    if k < 0 {
+        k = 0;
+    }
+    if k > n - 1 {
+        k = n - 1;
+    }
+    var scale: f64 = sorted[k] / 7.0;
+    if bits == 8 {
+        scale = sorted[k] / 127.0;
+    }
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+    return scale;
+}
+
+fn pk_quantise_mode(data: Array<f64>, bits: i64, mode: i64) -> PTensor {
+    if mode == 0 {
+        return pk_quantise(data, bits);
+    }
+    return pk_pack_with_scale(data, bits, pk_clip_scale(data, bits));
+}
+
+fn pk_pack_with_scale(data: Array<f64>, bits: i64, scale: f64) -> PTensor {
+    var i: i64 = 0;
     var payload: string = "";
     if bits == 8 {
         i = 0;
@@ -320,7 +487,7 @@ fn pk_quantise_sm(data: Array<f64>, bits: i64, smode: i64) -> PTensor {
             }
         }
     }
-    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, gsize: 0, huff: 0, payload: payload, resident: true };
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: scale, gsize: 0, huff: 0, vq: 0, vqk: 0, payload: payload, resident: true };
 }
 
 // Group-wise quantisation: consecutive groups of gsize weights
@@ -505,7 +672,7 @@ fn pk_quantise_grp(data: Array<f64>, bits: i64, gsize: i64, gclip: f64, gmean: i
         blob = blob + chr(u / 16777216) + chr((u / 65536) % 256) + chr((u / 256) % 256) + chr(u % 256);
         g = g + 1;
     }
-    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: big, gsize: gsize, huff: 0, payload: payload + blob, resident: true };
+    return PTensor { name: "", rows: 0, cols: 0, bits: bits, scale: big, gsize: gsize, huff: 0, vq: 0, vqk: 0, payload: payload + blob, resident: true };
 }
 
 // Bytes of packed weights in a tensor's payload (group scale
@@ -534,6 +701,18 @@ fn pk_elem_step(pt: PTensor, idx: i64) -> f64 {
 }
 
 fn pk_at(pt: PTensor, idx: i64) -> f64 {
+    if pt.vq > 0 {
+        // Dictionary tensor (scheme field v=<B> k=<K>): the
+        // payload is the int8 codebook (K blocks of B values,
+        // offset-stored +128, dequantised with the tensor's scale
+        // field, which holds the codebook's global int8 scale)
+        // followed by one index byte per block of B consecutive
+        // weights (K = 256, so an index is exactly one byte).
+        let blk: i64 = idx / pt.vq;
+        let pos: i64 = idx % pt.vq;
+        let c: i64 = ord_at(pt.payload, pt.vqk * pt.vq + blk);
+        return (ord_at(pt.payload, c * pt.vq + pos) - 128) * pt.scale;
+    }
     let sc: f64 = pk_elem_step(pt, idx);
     if pt.bits == 8 {
         return (ord_at(pt.payload, idx) - 128) * sc;
@@ -565,6 +744,36 @@ fn pk_at(pt: PTensor, idx: i64) -> f64 {
         }
         return 0.0 - sc;
     }
+    if pt.bits == 2 {
+        let byte2: i64 = ord_at(pt.payload, idx / 4);
+        let pos2: i64 = idx % 4;
+        var div2: i64 = 1;
+        var e: i64 = 0;
+        while e < 3 - pos2 {
+            div2 = div2 * 4;
+            e = e + 1;
+        }
+        let v2: i64 = (byte2 / div2) % 4;
+        return (v2 - 2) * pt.scale;
+    }
+    if pt.bits == 1 {
+        let byte1: i64 = ord_at(pt.payload, idx / 8);
+        let pos1: i64 = idx % 8;
+        var div1: i64 = 1;
+        var e1: i64 = 0;
+        while e1 < 7 - pos1 {
+            div1 = div1 * 2;
+            e1 = e1 + 1;
+        }
+        let b1: i64 = (byte1 / div1) % 2;
+        if b1 == 1 {
+            return pt.scale;
+        }
+        return 0.0 - pt.scale;
+    }
+    // bits == 4 is the only remaining validated width; loaders
+    // refuse anything outside {1, 2, 4, 8} before a tensor can
+    // reach this function.
     let byte: i64 = ord_at(pt.payload, idx / 2);
     var nib: i64 = byte % 16;
     if idx % 2 == 0 {
@@ -605,7 +814,7 @@ fn pk_payload_len(pt: PTensor) -> i64 {
 // tensor comes back non-resident with an empty payload and the
 // caller must refuse it. Validation happens BEFORE admission.
 fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
-    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, gsize: 0, huff: 0, payload: "", resident: false };
+    let bad: PTensor = PTensor { name: "", rows: 0, cols: 0, bits: 0, scale: 0.0, gsize: 0, huff: 0, vq: 0, vqk: 0, payload: "", resident: false };
     if !file_exists(path) {
         return bad;
     }
@@ -639,11 +848,14 @@ fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
         if len(ws) >= 2 && ws[0] == "tensor" {
             name = ws[1];
         }
-        if len(ws) >= 2 && ws[0] == "shape" {
+        if len(ws) >= 3 && ws[0] == "shape" {
             rows = to_i64(ws[1]);
             cols = to_i64(ws[2]);
         }
         if len(ws) >= 2 && ws[0] == "encoding" {
+            if len(ws[1]) <= 3 || substring(ws[1], 0, 3) != "int" {
+                return bad;
+            }
             bits = to_i64(substring(ws[1], 3, len(ws[1]) - 3));
         }
         if len(ws) >= 2 && ws[0] == "scale" {
@@ -657,13 +869,28 @@ fn pk_read_chunk(path: string, want_digest: string) -> PTensor {
         }
         i = i + 1;
     }
-    if len(payload) != size {
+    // Every field the runtime is about to trust must be present,
+    // sane, and consistent with the payload that actually arrived.
+    if name == "" || rows <= 0 || cols <= 0 {
         return bad;
     }
-    if sha256(payload) != digest || digest != want_digest {
+    if !pk_bits_ok(bits) {
         return bad;
     }
-    return PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, gsize: 0, huff: 0, payload: payload, resident: true };
+    if size < 0 || len(payload) != size {
+        return bad;
+    }
+    if size != pk_expected_len(rows * cols, bits) {
+        return bad;
+    }
+    // The digest binds the header metadata to the payload (A3):
+    // a tampered scale, shape, or encoding invalidates the chunk
+    // exactly like a tampered payload byte.
+    let pt: PTensor = PTensor { name: name, rows: rows, cols: cols, bits: bits, scale: scale, gsize: 0, huff: 0, vq: 0, vqk: 0, payload: payload, resident: true };
+    if pk_chunk_digest(pt) != digest || digest != want_digest {
+        return bad;
+    }
+    return pt;
 }
 
 // Ensure tensor idx is resident, admitting it through the bounded
@@ -679,6 +906,15 @@ fn pk_ensure(var pm: PModel, idx: i64) -> bool {
     pm.misses = pm.misses + 1;
     let pt: PTensor = pk_read_chunk(pm.chunkdir + "/" + pm.chunkfile[idx], pm.digest[idx]);
     if !pt.resident {
+        pm.rejected = pm.rejected + 1;
+        return false;
+    }
+    // Defence in depth (A3): the chunk's own header must agree
+    // with the manifest record made at chunkify time. A chunk
+    // whose digest was recomputed after tampering still fails
+    // here unless the manifest was tampered with identically.
+    let want: PTensor = pm.tensors[idx];
+    if pt.name != want.name || pt.rows != want.rows || pt.cols != want.cols || pt.bits != want.bits || pt.scale != want.scale {
         pm.rejected = pm.rejected + 1;
         return false;
     }
@@ -1733,6 +1969,29 @@ fn pk_from_lm_grp(lm: LM, bits: i64, gsize: i64, gclip: f64, gmean: i64) -> PMod
     return pm;
 }
 
+// pk_from_lm with a scale mode: 0 = maxabs (the original), 1 = clip.
+fn pk_from_lm_mode(lm: LM, bits: i64, mode: i64) -> PModel {
+    var pm: PModel = PModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, bits: bits, tok: lm.tok, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    var i: i64 = 0;
+    while i < len(lm.params) {
+        let td: TNode = TAPE[lm.params[i]];
+        var pt: PTensor = pk_quantise_mode(td.data, bits, mode);
+        pt.name = lm.names[i];
+        pt.rows = td.shape[0];
+        pt.cols = 1;
+        if len(td.shape) > 1 {
+            pt.cols = td.shape[1];
+        }
+        push(pm.tensors, pt);
+        push(pm.chunkfile, "");
+        push(pm.digest, "");
+        push(pm.last_used, 0);
+        push(pm.pinned, false);
+        i = i + 1;
+    }
+    return pm;
+}
+
 fn pk_from_lm_sm(lm: LM, bits: i64, smode: i64) -> PModel {
     var pm: PModel = PModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, bits: bits, tok: lm.tok, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
     var i: i64 = 0;
@@ -1775,7 +2034,11 @@ fn pk_save(pm: PModel, path: string) -> bool {
         if pt.huff == 1 {
             hpart = " h=1";
         }
-        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + gpart + hpart + "\n";
+        var vpart: string = "";
+        if pt.vq > 0 {
+            vpart = " v=" + str_i64(pt.vq) + " k=" + str_i64(pt.vqk);
+        }
+        hdr = hdr + "tensor " + pt.name + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + " " + str_i64(len(pt.payload)) + gpart + hpart + vpart + "\n";
         payloads = payloads + pt.payload;
         i = i + 1;
     }
@@ -1797,6 +2060,9 @@ fn pk_find_marker(body: string, marker: string) -> i64 {
 fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
     var pm: PModel = PModel { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, bits: 8, tok: Tok { ma: [], mb: [] }, tensors: [], chunkdir: "", chunkfile: [], digest: [], capacity: 0, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
     let lines: Array<string> = str_split(hdr, 10);
+    if len(lines) == 0 || lines[0] != "CPAK1" {
+        pk_die("missing CPAK1 magic line");
+    }
     var off: i64 = 0;
     var i: i64 = 0;
     while i < len(lines) {
@@ -1812,13 +2078,36 @@ fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
         }
         if len(line) > 6 && substring(line, 0, 6) == "merge " {
             let ws: Array<string> = str_words(line);
-            push(pm.tok.ma, to_i64(ws[1]));
-            push(pm.tok.mb, to_i64(ws[2]));
+            if len(ws) < 3 {
+                pk_die("truncated merge line in CPAK header");
+            }
+            let ma: i64 = to_i64(ws[1]);
+            let mb: i64 = to_i64(ws[2]);
+            if ma < 0 || mb < 0 {
+                pk_die("negative merge id in CPAK header");
+            }
+            push(pm.tok.ma, ma);
+            push(pm.tok.mb, mb);
         }
         if len(line) > 7 && substring(line, 0, 7) == "tensor " {
             let ws: Array<string> = str_words(line);
+            if len(ws) < 7 {
+                pk_die("truncated tensor line in CPAK header");
+            }
+            let trows: i64 = to_i64(ws[2]);
+            let tcols: i64 = to_i64(ws[3]);
+            let tbits: i64 = to_i64(ws[4]);
             let plen: i64 = to_i64(ws[6]);
-            var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[2]), cols: to_i64(ws[3]), bits: to_i64(ws[4]), scale: to_f64(ws[5]), gsize: 0, huff: 0, payload: substring(payload_region, off, plen), resident: true };
+            if trows <= 0 || tcols <= 0 {
+                pk_die("tensor " + ws[1] + " has a non-positive shape");
+            }
+            if !pk_bits_ok(tbits) {
+                pk_die("tensor " + ws[1] + " has unsupported bit width " + str_i64(tbits));
+            }
+            if plen < 0 || off + plen > len(payload_region) {
+                pk_die("tensor " + ws[1] + " payload overruns the payload region (truncated file?)");
+            }
+            var pt: PTensor = PTensor { name: ws[1], rows: trows, cols: tcols, bits: tbits, scale: to_f64(ws[5]), gsize: 0, huff: 0, vq: 0, vqk: 0, payload: substring(payload_region, off, plen), resident: true };
             var wi: i64 = 7;
             while wi < len(ws) {
                 if len(ws[wi]) > 2 && substring(ws[wi], 0, 2) == "g=" {
@@ -1826,6 +2115,12 @@ fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
                 }
                 if len(ws[wi]) > 2 && substring(ws[wi], 0, 2) == "h=" {
                     pt.huff = to_i64(substring(ws[wi], 2, len(ws[wi]) - 2));
+                }
+                if len(ws[wi]) > 2 && substring(ws[wi], 0, 2) == "v=" {
+                    pt.vq = to_i64(substring(ws[wi], 2, len(ws[wi]) - 2));
+                }
+                if len(ws[wi]) > 2 && substring(ws[wi], 0, 2) == "k=" {
+                    pt.vqk = to_i64(substring(ws[wi], 2, len(ws[wi]) - 2));
                 }
                 wi = wi + 1;
             }
@@ -1835,6 +2130,26 @@ fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
                 // tensor is indistinguishable from an uncoded one
                 pt.payload = pk_huff_decode(pt.payload, pt.bits, pt.rows * pt.cols);
                 pt.huff = 0;
+                if (pt.bits == 8 || pt.bits == 4) && len(pt.payload) != pk_expected_len(trows * tcols, tbits) {
+                    pk_die("tensor " + ws[1] + " decoded payload length does not match its shape and bit width");
+                }
+            } else {
+                if pt.vq > 0 {
+                    if plen != pt.vqk * pt.vq + (trows * tcols + pt.vq - 1) / pt.vq {
+                        pk_die("tensor " + ws[1] + " payload length does not match its dictionary shape");
+                    }
+                } else {
+                    if pt.gsize > 0 {
+                        let ngroups: i64 = (trows * tcols + pt.gsize - 1) / pt.gsize;
+                        if plen != pk_expected_len(trows * tcols, tbits) + 4 * ngroups {
+                            pk_die("tensor " + ws[1] + " payload length does not match its shape, bit width and group count");
+                        }
+                    } else {
+                        if plen != pk_expected_len(trows * tcols, tbits) {
+                            pk_die("tensor " + ws[1] + " payload length does not match its shape and bit width");
+                        }
+                    }
+                }
             }
             off = off + plen;
             push(pm.tensors, pt);
@@ -1845,11 +2160,44 @@ fn pk_parse_header(hdr: string, payload_region: string) -> PModel {
         }
         i = i + 1;
     }
+    // Payload accounting (A2): the declared tensor payloads must
+    // consume the payload region exactly — no shortfall (missing
+    // bytes) and no surplus (undeclared trailing bytes).
+    if off != len(payload_region) {
+        pk_die("payload accounting mismatch: tensor payloads total " + str_i64(off) + " bytes but the payload region is " + str_i64(len(payload_region)) + " bytes");
+    }
+    // Config consistency: the same geometry rules the checker
+    // enforces on declared models, enforced here on parsed ones.
+    if pm.vocab <= 0 || pm.width <= 0 || pm.heads <= 0 || pm.seq <= 0 || pm.layers < 0 {
+        pk_die("CPAK config has non-positive vocab/width/heads/seq");
+    }
+    if pm.width % pm.heads != 0 {
+        pk_die("CPAK config width is not divisible by heads");
+    }
+    if !pk_bits_ok(pm.bits) {
+        pk_die("CPAK config has unsupported bit width " + str_i64(pm.bits));
+    }
+    if pm.tied != 0 && pm.tied != 1 {
+        pk_die("CPAK config tied flag is not 0 or 1");
+    }
+    var mi: i64 = 0;
+    while mi < len(pm.tok.ma) {
+        if pm.tok.ma[mi] >= pm.vocab || pm.tok.mb[mi] >= pm.vocab {
+            pk_die("merge id out of range for the declared vocab");
+        }
+        mi = mi + 1;
+    }
     return pm;
 }
 
 fn pk_load(path: string) -> PModel {
     let body: string = read_file(path);
+    // The magic is verified, not assumed (A2): the file must
+    // literally begin with the CPAK1 line pk_save writes.
+    if len(body) < 6 || substring(body, 0, 6) != "CPAK1\n" {
+        eprint("packed: not a CPAK1 file: " + path);
+        exit(1);
+    }
     let pos: i64 = pk_find_marker(body, "ENDHDR\n");
     if pos < 0 {
         eprint("packed: not a CPAK1 file: " + path);

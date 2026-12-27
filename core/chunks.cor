@@ -7,7 +7,11 @@
 // validation; this file produces chunks and opens paged models.
 
 fn chunk_write(dir: string, model_id: string, pt: PTensor) -> string {
-    let digest: string = sha256(pt.payload);
+    // The digest binds the header metadata (name, shape, bits,
+    // scale, size) to the payload — see pk_chunk_digest. A chunk
+    // written before this binding existed (payload-only digest)
+    // is refused by the current reader and must be re-chunkified.
+    let digest: string = pk_chunk_digest(pt);
     var hdr: string = "CHUNK1\n";
     hdr = hdr + "model " + model_id + "\n";
     hdr = hdr + "tensor " + pt.name + "\n";
@@ -44,7 +48,7 @@ fn chunkify_model(pm: PModel, dir: string, model_id: string) -> bool {
     while i < len(pm.tensors) {
         let pt: PTensor = pm.tensors[i];
         let fname: string = chunk_write(dir, model_id, pt);
-        man = man + "chunk " + pt.name + " " + fname + " " + str_i64(len(pt.payload)) + " " + sha256(pt.payload) + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + "\n";
+        man = man + "chunk " + pt.name + " " + fname + " " + str_i64(len(pt.payload)) + " " + pk_chunk_digest(pt) + " " + str_i64(pt.rows) + " " + str_i64(pt.cols) + " " + str_i64(pt.bits) + " " + str_f64(pt.scale) + "\n";
         i = i + 1;
     }
     return write_file(dir + "/manifest.txt", man);
@@ -67,11 +71,34 @@ fn pk_open_paged(dir: string, capacity: i64) -> PModel {
             if ws[0] == "seq" { pm.seq = to_i64(ws[1]); }
             if ws[0] == "tied" { pm.tied = to_i64(ws[1]); }
             if ws[0] == "merge" {
-                push(pm.tok.ma, to_i64(ws[1]));
-                push(pm.tok.mb, to_i64(ws[2]));
+                if len(ws) < 3 {
+                    pk_die("truncated merge line in chunk manifest");
+                }
+                let ma: i64 = to_i64(ws[1]);
+                let mb: i64 = to_i64(ws[2]);
+                if ma < 0 || mb < 0 {
+                    pk_die("negative merge id in chunk manifest");
+                }
+                push(pm.tok.ma, ma);
+                push(pm.tok.mb, mb);
             }
             if ws[0] == "chunk" {
-                var pt: PTensor = PTensor { name: ws[1], rows: to_i64(ws[5]), cols: to_i64(ws[6]), bits: to_i64(ws[7]), scale: to_f64(ws[8]), gsize: 0, huff: 0, payload: "", resident: false };
+                if len(ws) < 9 {
+                    pk_die("truncated chunk line in chunk manifest");
+                }
+                let crows: i64 = to_i64(ws[5]);
+                let ccols: i64 = to_i64(ws[6]);
+                let cbits: i64 = to_i64(ws[7]);
+                if crows <= 0 || ccols <= 0 {
+                    pk_die("chunk " + ws[1] + " has a non-positive shape in the manifest");
+                }
+                if !pk_bits_ok(cbits) {
+                    pk_die("chunk " + ws[1] + " has unsupported bit width " + str_i64(cbits) + " in the manifest");
+                }
+                if to_i64(ws[3]) != pk_expected_len(crows * ccols, cbits) {
+                    pk_die("chunk " + ws[1] + " size in the manifest does not match its shape and bit width");
+                }
+                var pt: PTensor = PTensor { name: ws[1], rows: crows, cols: ccols, bits: cbits, scale: to_f64(ws[8]), gsize: 0, huff: 0, vq: 0, vqk: 0, payload: "", resident: false };
                 push(pm.tensors, pt);
                 push(pm.chunkfile, ws[2]);
                 push(pm.digest, ws[4]);
@@ -80,6 +107,19 @@ fn pk_open_paged(dir: string, capacity: i64) -> PModel {
             }
         }
         i = i + 1;
+    }
+    if pm.vocab <= 0 || pm.width <= 0 || pm.heads <= 0 || pm.seq <= 0 || pm.layers < 0 {
+        pk_die("chunk manifest has non-positive vocab/width/heads/seq");
+    }
+    if pm.width % pm.heads != 0 {
+        pk_die("chunk manifest width is not divisible by heads");
+    }
+    var mi: i64 = 0;
+    while mi < len(pm.tok.ma) {
+        if pm.tok.ma[mi] >= pm.vocab || pm.tok.mb[mi] >= pm.vocab {
+            pk_die("merge id out of range for the manifest vocab");
+        }
+        mi = mi + 1;
     }
     return pm;
 }

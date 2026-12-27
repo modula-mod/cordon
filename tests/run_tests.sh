@@ -14,7 +14,7 @@ ok "bootstrap build + fixpoint (stage2 == stage3)"
 CORDON=./build/cordon
 
 # positive checks
-for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor examples/tensor_kernel.cor examples/lm_train.cor examples/lm_tied.cor; do
+for f in examples/hello.cor examples/numeric_kernel.cor examples/tiny_lm.cor examples/tensor_kernel.cor examples/lm_train.cor examples/lm_tied.cor examples/lm_medium.cor examples/lifecycle_medium.cor; do
     "$CORDON" check "$f" > /dev/null || { echo "FAIL - check $f"; exit 1; }
     ok "check $f"
 done
@@ -101,12 +101,21 @@ REG=/tmp/cordon-registry.txt
 rm -f "$REG"
 printf 'suite-approver-secret\n' > /tmp/cordon-key.txt
 printf 'attacker-key\n' > /tmp/cordon-badkey.txt
-"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-gbase.cmodel > /dev/null 2>&1 || { echo "FAIL - govern base training"; exit 1; }
-# The candidate is a 20-step model: on the frozen protocol corpus it
-# scores 5.075 against the 60-step base's 5.477 (the tiny training
-# corpus overfits quickly - measured, not assumed). govern v3 judges
-# only the frozen corpus, so the candidate must win there.
-"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 20 --out /tmp/cordon-gcand.cmodel > /dev/null 2>&1 || { echo "FAIL - govern candidate training"; exit 1; }
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 0 --out /tmp/cordon-gbase.cmodel > /dev/null 2>&1 || { echo "FAIL - govern base training"; exit 1; }
+# REDESIGNED (coverage pass): the pair used to be base=60 steps vs
+# candidate=20 steps, and promotion only passed because MORE training
+# on the tiny corpus scores WORSE on the frozen corpus (5.075 at 20
+# steps vs 5.477 at 60) — a property of this corpus's overfitting
+# curve, not of the gate; any change to corpus, schedule or model
+# could silently invert it. The pair is now base = UNTRAINED (0 steps,
+# frozen loss 6.406) vs candidate = 60 steps (5.477): the ordering
+# rests on the structural fact that a model trained on English prose
+# beats an untrained one on held-out English prose (margin ~0.93,
+# more than twice the old inversion margin ~0.40). What the test
+# proves is unchanged: the gate's decision logic over the signed
+# chain — promote on a real improvement, refuse regressions, byte
+# swaps, unsigned baselines and provenance-less candidates.
+"$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 60 --out /tmp/cordon-gcand.cmodel > /dev/null 2>&1 || { echo "FAIL - govern candidate training"; exit 1; }
 "$GOV" propose --registry "$REG" --name base --ckpt /tmp/cordon-gbase.cmodel --data datasets/eval/heldout.txt > /dev/null || { echo "FAIL - propose base"; exit 1; }
 if "$GOV" promote --registry "$REG" --name base --approve-by Andrei --data datasets/eval/heldout.txt 2> /tmp/cordon-gov0.err; then
     echo "FAIL - promotion without a key was allowed"; exit 1
@@ -233,6 +242,38 @@ if "$CORDON" train examples/lm_train.cor --data datasets/eval/heldout.txt --step
 fi
 grep -q "DATASET ISOLATION VIOLATION" /tmp/cordon-iso.err || { echo "FAIL - isolation message missing"; cat /tmp/cordon-iso.err; exit 1; }
 ok "isolation: the toolchain refuses to train on a frozen evaluation corpus"
+
+# genqual isolation: the frozen battery prompts are refused as
+# training data on every corpus-consuming entry point (train f64,
+# train --f32, distil — lifecycle delegates to the train drivers).
+# The boundary is exact, mirroring the eval-corpus scan: a verbatim
+# prompt embedded in other text refuses; the same corpus with the
+# prompt removed trains; a one-word near-miss trains.
+printf 'the river runs cold and the wind blows over the hills. people in the village tell stories by the fire. John has three apples. He gives one apple to Mary. John now has two apples in his basket. the seasons turn and the village goes on with its days.\n' > /tmp/cordon-gq-bad.txt
+if "$CORDON" train examples/lm_train.cor --data /tmp/cordon-gq-bad.txt --steps 5 --out /tmp/cordon-gq.cmodel 2> /tmp/cordon-gq.err; then
+    echo "FAIL - training on a corpus containing a genqual-1 prompt was allowed"; exit 1
+fi
+grep -q "GENQUAL ISOLATION VIOLATION" /tmp/cordon-gq.err || { echo "FAIL - genqual isolation message missing"; cat /tmp/cordon-gq.err; exit 1; }
+grep -q "genqual-1 #1" /tmp/cordon-gq.err || { echo "FAIL - genqual refusal did not name the prompt"; cat /tmp/cordon-gq.err; exit 1; }
+ok "genqual isolation: train refuses a corpus containing a genqual-1 prompt"
+if "$CORDON" train examples/lm_train.cor --data /tmp/cordon-gq-bad.txt --steps 5 --f32 1 --out /tmp/cordon-gq.cmodel 2> /tmp/cordon-gq32.err; then
+    echo "FAIL - f32 training on a genqual-contaminated corpus was allowed"; exit 1
+fi
+grep -q "GENQUAL ISOLATION VIOLATION" /tmp/cordon-gq32.err || { echo "FAIL - genqual f32 isolation message missing"; cat /tmp/cordon-gq32.err; exit 1; }
+ok "genqual isolation: train --f32 refuses the same corpus"
+printf 'words about numbers and sums. Four plus five equals nine, and that is a fact worth learning. more words follow here to fill the page with ordinary text.\n' > /tmp/cordon-gq-bad2.txt
+if "$CORDON" distil examples/lm_train.cor --teacher /tmp/cordon-no-teacher.cmodel --data /tmp/cordon-gq-bad2.txt --steps 5 --out /tmp/cordon-gq-student.cmodel 2> /tmp/cordon-gq-distil.err; then
+    echo "FAIL - distil on a corpus containing a genqual-2 prompt was allowed"; exit 1
+fi
+grep -q "GENQUAL ISOLATION VIOLATION" /tmp/cordon-gq-distil.err || { echo "FAIL - genqual distil isolation message missing"; cat /tmp/cordon-gq-distil.err; exit 1; }
+grep -q "genqual-2 #9" /tmp/cordon-gq-distil.err || { echo "FAIL - genqual distil refusal did not name the prompt"; cat /tmp/cordon-gq-distil.err; exit 1; }
+ok "genqual isolation: distil refuses a corpus containing a genqual-2 prompt (refusal precedes teacher load)"
+printf 'the river runs cold and the wind blows over the hills. people in the village tell stories by the fire. the seasons turn and the village goes on with its days, and the days are long and full of small work.\n' > /tmp/cordon-gq-clean.txt
+"$CORDON" train examples/lm_train.cor --data /tmp/cordon-gq-clean.txt --steps 5 --out /tmp/cordon-gq-ok.cmodel > /dev/null 2>&1 || { echo "FAIL - clean corpus (prompt removed) was refused"; exit 1; }
+ok "genqual isolation: the same corpus with the prompt removed trains"
+printf 'the river runs cold and the wind blows over the hills. people in the village tell stories by the fire. John has four apples. He gives one apple to Mary. John now has two apples in his basket. the seasons turn and the village goes on with its days.\n' > /tmp/cordon-gq-near.txt
+"$CORDON" train examples/lm_train.cor --data /tmp/cordon-gq-near.txt --steps 5 --out /tmp/cordon-gq-near.cmodel > /dev/null 2>&1 || { echo "FAIL - near-miss corpus (one word changed) was refused"; exit 1; }
+ok "genqual isolation: a one-word near-miss trains (the boundary is exact)"
 "$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 20 --out /tmp/cordon-p1.cmodel > /dev/null 2>&1 || { echo "FAIL - prov train 1"; exit 1; }
 "$CORDON" train examples/lm_train.cor --data tests/corpus.txt --steps 20 --resume /tmp/cordon-p1.cmodel --out /tmp/cordon-p2.cmodel > /dev/null 2>&1 || { echo "FAIL - prov train 2"; exit 1; }
 P1SHA=$(sha256sum /tmp/cordon-p1.cmodel | awk '{print $1}')
@@ -314,6 +355,20 @@ awk "BEGIN { exit !($F32H < 5.0) }" || { echo "FAIL - f32 LM heldout too high: $
 [ -f /tmp/cordon-f32lm.cmodel.prov ] || { echo "FAIL - f32 LM provenance missing"; exit 1; }
 grep -q "precision f32" /tmp/cordon-f32lm.cmodel.prov || { echo "FAIL - f32 provenance does not record precision"; exit 1; }
 ok "f32 language model: trains (heldout $F32H), standard checkpoint + provenance, lifecycle now defaults to it"
+
+# f32/f64 cross-runtime parity: the SAME declaration, data, seed and
+# step count through both runtimes must land at nearly the same
+# frozen-corpus loss. /tmp/cmp_bin.cmodel (compression section above)
+# is the identical f64 run — 60 steps, --binary 1 — so no extra
+# training is needed. Measured on the frozen corpus with the govern
+# evaluator: f64 5.4768 vs f32 5.3953, |diff| = 0.0815. Tolerance 0.25
+# (~3x headroom): far tighter than the ~0.93 gap to the untrained
+# model, and the bug class this guards (v1.7's t32sum_axis1 shape
+# error) produced losses that were visibly wrong, not marginal.
+P64=$("$GOV" evaluate --ckpt /tmp/cmp_bin.cmodel --data datasets/eval/heldout.txt | awk 'NR==1 {print $2}')
+P32=$("$GOV" evaluate --ckpt /tmp/cordon-f32lm.cmodel --data datasets/eval/heldout.txt | awk 'NR==1 {print $2}')
+awk "BEGIN { d = $P64 - $P32; if (d < 0) d = -d; exit !(d < 0.25) }" || { echo "FAIL - f32/f64 parity: f64 $P64 vs f32 $P32"; exit 1; }
+ok "f32/f64 cross-runtime parity: identical training agrees within 0.25 on the frozen corpus (f64 $P64, f32 $P32)"
 
 # v1.7: distillation with an essence proof (AKI proves)
 "$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 60 --width 16 --out /tmp/cordon-student.cmodel --eval datasets/eval/heldout.txt > /tmp/cordon-distil.log 2>&1 || { echo "FAIL - distil run"; cat /tmp/cordon-distil.log; exit 1; }
@@ -460,6 +515,273 @@ ok "MISSION-03 retrieval reasoning: governed fact learned with weights untouched
 /tmp/cordon-bench03 --ckpt /tmp/cordon-gbase.cmodel --pak8 /tmp/cordon-tiny8.cpak --pak4 /tmp/cordon-tiny4.cpak --chunks /tmp/cordon-tinychunks --eval datasets/eval/heldout.txt --prompt "the " --pinfer /tmp/cordon-pinfer > /tmp/cordon-bench03.log 2>&1 || { echo "FAIL - bench03"; cat /tmp/cordon-bench03.log; exit 1; }
 grep -q "MISSION-03 BENCHMARK" /tmp/cordon-bench03.log || { echo "FAIL - bench03 table missing"; exit 1; }
 ok "MISSION-03 benchmark table produced (dense vs packed vs paged on identical inputs)"
+
+# --- coverage pass: the shipped tools the suite never invoked --------
+# Twelve shipped tools had ZERO suite references. Each test below is a
+# smoke run plus at least one behavioural assertion, on fixtures whose
+# expected outputs were measured against the tools themselves.
+
+# dataset: Gutenberg preparation. The expected bytes pin the tool's
+# real cleaning semantics exactly: header/footer cut at the markers,
+# CR becomes LF (so each CRLF pair yields a blank line, runs capped at
+# two), tab becomes space, non-ASCII bytes dropped. The shipped
+# corpora in datasets/prepared/ are double-spaced the same way — these
+# ARE the semantics the pipeline runs on.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/dataset.cor -o /tmp/cordon-dataset > /dev/null || { echo "FAIL - dataset build"; exit 1; }
+printf 'Header junk line\r\n*** START OF THE PROJECT GUTENBERG EBOOK FIXTURE ***\r\nFirst line of the book.\r\nA line\twith a tab and caf\303\251 bytes.\r\n\r\n\r\n\r\nLast line of the book.\r\n*** END OF THE PROJECT GUTENBERG EBOOK FIXTURE ***\r\nFooter junk line\r\n' > /tmp/cordon-ds-raw.txt
+printf 'First line of the book.\n\nA line with a tab and caf bytes.\n\nLast line of the book.\n\n' > /tmp/cordon-ds-expected.txt
+/tmp/cordon-dataset --in /tmp/cordon-ds-raw.txt --out /tmp/cordon-ds-out.txt > /dev/null || { echo "FAIL - dataset run"; exit 1; }
+cmp -s /tmp/cordon-ds-expected.txt /tmp/cordon-ds-out.txt || { echo "FAIL - dataset cleaning semantics changed"; diff /tmp/cordon-ds-expected.txt /tmp/cordon-ds-out.txt; exit 1; }
+ok "dataset tool: Gutenberg cut + cleaning rules produce the exact expected bytes"
+
+# curriculum: the generator is fixed-seed, so its output must remain
+# byte-identical to the shipped corpus, and its built-in exclusion
+# self-check (no genqual battery fragments) must pass.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/curriculum.cor -o /tmp/cordon-curriculum > /dev/null || { echo "FAIL - curriculum build"; exit 1; }
+/tmp/cordon-curriculum --out /tmp/cordon-curriculum-regen.txt > /tmp/cordon-curriculum.log 2>&1 || { echo "FAIL - curriculum run"; cat /tmp/cordon-curriculum.log; exit 1; }
+grep -q "CURRICULUM EXCLUSION CHECK: PASS" /tmp/cordon-curriculum.log || { echo "FAIL - curriculum exclusion check"; cat /tmp/cordon-curriculum.log; exit 1; }
+cmp -s /tmp/cordon-curriculum-regen.txt datasets/prepared/curriculum.txt || { echo "FAIL - curriculum output no longer byte-identical to the shipped corpus"; exit 1; }
+ok "curriculum tool: regenerated corpus is byte-identical to the shipped one, exclusion check passes"
+
+# atoms: Webster's fixture — 3 terms, 4 definition atoms, one synonym
+# link resolved (synonyms are links, never merges).
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/atoms.cor -o /tmp/cordon-atoms > /dev/null || { echo "FAIL - atoms build"; exit 1; }
+cat > /tmp/cordon-websters.txt <<'EOF'
+APPLE
+Ap"ple, n.
+Defn: The round fruit of the apple tree, with red or green skin and crisp flesh.
+Defn: The tree itself, widely grown in orchards for its fruit.
+
+BANANA
+Ba*na"na, n.
+Defn: A long curved fruit with a yellow skin and soft sweet flesh.
+
+ORANGE
+Or"ange, n.
+Defn: A round citrus fruit with a tough orange rind and juicy segments.
+Syn. -- Apple.
+EOF
+/tmp/cordon-atoms extract --dict /tmp/cordon-websters.txt --out /tmp/cordon-atoms.txt --card /tmp/cordon-atoms.card > /dev/null || { echo "FAIL - atoms extract"; exit 1; }
+grep -q "^terms 3$" /tmp/cordon-atoms.card || { echo "FAIL - atoms term count"; cat /tmp/cordon-atoms.card; exit 1; }
+grep -q "^atoms 4$" /tmp/cordon-atoms.card || { echo "FAIL - atoms atom count"; cat /tmp/cordon-atoms.card; exit 1; }
+grep -q "^links_resolved 1$" /tmp/cordon-atoms.card || { echo "FAIL - atoms synonym link not resolved"; cat /tmp/cordon-atoms.card; exit 1; }
+[ "$(grep -c '^ATOM|' /tmp/cordon-atoms.txt)" = "4" ] || { echo "FAIL - atoms store line count"; exit 1; }
+grep -q "concept=apple" /tmp/cordon-atoms.txt || { echo "FAIL - atoms store missing apple"; exit 1; }
+ok "atoms tool: 3 terms -> 4 atoms, synonym link resolved, store well-formed"
+/tmp/cordon-atoms discharge --atoms /tmp/cordon-atoms.txt --n 6 --out /tmp/cordon-discharge.txt > /dev/null || { echo "FAIL - atoms discharge"; exit 1; }
+[ "$(wc -l < /tmp/cordon-discharge.txt)" = "6" ] || { echo "FAIL - discharge line count"; exit 1; }
+grep -qi "apple" /tmp/cordon-discharge.txt || { echo "FAIL - discharge content"; exit 1; }
+ok "atoms discharge: exactly 6 training lines sampled from the store"
+
+# cap v1: the lossless pack must verify and round-trip byte-identically.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/cap.cor -o /tmp/cordon-cap > /dev/null || { echo "FAIL - cap build"; exit 1; }
+/tmp/cordon-cap verify --in /tmp/cordon-atoms.txt > /tmp/cordon-cap.log 2>&1 || { echo "FAIL - cap verify"; cat /tmp/cordon-cap.log; exit 1; }
+grep -q "LOSSLESS: PASS" /tmp/cordon-cap.log || { echo "FAIL - cap not lossless"; cat /tmp/cordon-cap.log; exit 1; }
+/tmp/cordon-cap pack --in /tmp/cordon-atoms.txt --out /tmp/cordon-atoms.cap > /dev/null || { echo "FAIL - cap pack"; exit 1; }
+/tmp/cordon-cap unpack --in /tmp/cordon-atoms.cap --out /tmp/cordon-atoms-back.txt > /dev/null || { echo "FAIL - cap unpack"; exit 1; }
+cmp -s /tmp/cordon-atoms.txt /tmp/cordon-atoms-back.txt || { echo "FAIL - cap round trip differs"; exit 1; }
+ok "CAP v1: verify lossless, pack/unpack round trip byte-identical"
+
+# cap2: the frozen baseline format — verify, hash agreement with the
+# store, per-concept lookup (hit and miss), and the bench harness.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/cap2.cor -o /tmp/cordon-cap2 > /dev/null || { echo "FAIL - cap2 build"; exit 1; }
+/tmp/cordon-cap2 verify --in /tmp/cordon-atoms.txt > /tmp/cordon-cap2.log 2>&1 || { echo "FAIL - cap2 verify"; cat /tmp/cordon-cap2.log; exit 1; }
+grep -q "LOSSLESS: PASS" /tmp/cordon-cap2.log || { echo "FAIL - cap2 not lossless"; cat /tmp/cordon-cap2.log; exit 1; }
+CAPSHA=$(grep "sha256:" /tmp/cordon-cap2.log | awk '{print $2}')
+STORESHA=$(sha256sum /tmp/cordon-atoms.txt | awk '{print $1}')
+[ "$CAPSHA" = "$STORESHA" ] || { echo "FAIL - cap2 sha does not match the store"; exit 1; }
+/tmp/cordon-cap2 pack --in /tmp/cordon-atoms.txt --out /tmp/cordon-atoms.cap2 > /dev/null || { echo "FAIL - cap2 pack"; exit 1; }
+/tmp/cordon-cap2 get --in /tmp/cordon-atoms.cap2 --concept apple > /tmp/cordon-cap2-get.log 2>&1 || { echo "FAIL - cap2 get apple"; exit 1; }
+grep -q "CAP2 GET: 2 atom(s) for 'apple'" /tmp/cordon-cap2-get.log || { echo "FAIL - cap2 get apple result"; cat /tmp/cordon-cap2-get.log; exit 1; }
+/tmp/cordon-cap2 get --in /tmp/cordon-atoms.cap2 --concept kumquat > /tmp/cordon-cap2-miss.log 2>&1 || { echo "FAIL - cap2 get kumquat"; exit 1; }
+grep -q "no atoms for concept 'kumquat'" /tmp/cordon-cap2-miss.log || { echo "FAIL - cap2 get miss result"; cat /tmp/cordon-cap2-miss.log; exit 1; }
+/tmp/cordon-cap2 bench --in /tmp/cordon-atoms.cap2 --n 20 > /tmp/cordon-cap2-bench.log 2>&1 || { echo "FAIL - cap2 bench"; exit 1; }
+grep -q "CAP2 BENCH" /tmp/cordon-cap2-bench.log || { echo "FAIL - cap2 bench output"; exit 1; }
+ok "CAP v2: verify lossless + hash-bound, concept lookup hits and misses, bench runs"
+
+# battery: analyse must report the corpus's true byte count; condense
+# manifests must tell the truth (source hash, battery size). Selection
+# is passage-granular (20 unique lines), so the size contract is
+# structural: fill to the target, overshoot by less than one passage.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/battery.cor -o /tmp/cordon-battery > /dev/null || { echo "FAIL - battery build"; exit 1; }
+/tmp/cordon-battery analyse --in tests/corpus.txt > /tmp/cordon-battery.log 2>&1 || { echo "FAIL - battery analyse"; exit 1; }
+grep -q "CBC ANALYSE" /tmp/cordon-battery.log || { echo "FAIL - battery analyse output"; exit 1; }
+ANBYTES=$(awk '/^  bytes:/{print $2}' /tmp/cordon-battery.log)
+[ "$ANBYTES" = "$(stat -c %s tests/corpus.txt)" ] || { echo "FAIL - battery analyse byte count: $ANBYTES"; exit 1; }
+ok "battery analyse: header + true byte count of the corpus"
+/tmp/cordon-battery condense --in tests/corpus.txt --target 3000 --out /tmp/cordon-battery.txt --manifest /tmp/cordon-battery.manifest > /dev/null || { echo "FAIL - battery condense"; exit 1; }
+grep -q "^cbc-battery v2$" /tmp/cordon-battery.manifest || { echo "FAIL - battery manifest header"; exit 1; }
+MSHA=$(awk '/^source_sha256/{print $2}' /tmp/cordon-battery.manifest)
+[ "$MSHA" = "$(sha256sum tests/corpus.txt | awk '{print $1}')" ] || { echo "FAIL - battery manifest source hash"; exit 1; }
+MBYTES=$(awk '/^battery_bytes/{print $2}' /tmp/cordon-battery.manifest)
+[ "$MBYTES" = "$(stat -c %s /tmp/cordon-battery.txt)" ] || { echo "FAIL - battery manifest size disagrees with the file"; exit 1; }
+ok "battery condense: manifest is truthful (format, source hash, battery size)"
+/tmp/cordon-battery condense --in datasets/prepared/curriculum.txt --target 20000 --out /tmp/cordon-battery-curr.txt --manifest /tmp/cordon-battery-curr.manifest > /dev/null || { echo "FAIL - battery condense curriculum"; exit 1; }
+CBYTES=$(awk '/^battery_bytes/{print $2}' /tmp/cordon-battery-curr.manifest)
+[ "$CBYTES" = "$(stat -c %s /tmp/cordon-battery-curr.txt)" ] || { echo "FAIL - curriculum battery manifest size"; exit 1; }
+awk "BEGIN { exit !($CBYTES >= 20000 && $CBYTES <= 22000) }" || { echo "FAIL - battery selection out of contract: $CBYTES for target 20000 (measured 21271)"; exit 1; }
+KEPT=$(awk '/^passages_kept/{print $2}' /tmp/cordon-battery-curr.manifest)
+TOTALP=$(awk '/^passages_kept/{print $4}' /tmp/cordon-battery-curr.manifest)
+[ "$KEPT" -lt "$TOTALP" ] || { echo "FAIL - battery kept every passage ($KEPT of $TOTALP)"; exit 1; }
+ok "battery condense: selection fills to the target within one passage ($CBYTES bytes, $KEPT of $TOTALP passages)"
+
+# probe: factual-line membership — kept and dropped pools must be
+# built correctly, and the exposure counter must agree with reality.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/probe.cor -o /tmp/cordon-probe > /dev/null || { echo "FAIL - probe build"; exit 1; }
+cat > /tmp/cordon-probe-lib.txt <<'EOF'
+The river at Milltown rose 4 feet during the spring flood of 1892.
+A quiet line of prose without any numbers in it at all, just words.
+The railway reached the valley in 1871 and changed the town forever.
+EOF
+printf 'The river at Milltown rose 4 feet during the spring flood of 1892.\n' > /tmp/cordon-probe-battery.txt
+/tmp/cordon-probe --lib /tmp/cordon-probe-lib.txt --battery /tmp/cordon-probe-battery.txt --n 10 --kept /tmp/cordon-probe-kept.txt --dropped /tmp/cordon-probe-dropped.txt > /tmp/cordon-probe.log 2>&1 || { echo "FAIL - probe build run"; cat /tmp/cordon-probe.log; exit 1; }
+grep -q "factual kept pool: 1 -> probe 1" /tmp/cordon-probe.log || { echo "FAIL - probe kept pool"; cat /tmp/cordon-probe.log; exit 1; }
+grep -q "factual dropped pool: 1 -> probe 1" /tmp/cordon-probe.log || { echo "FAIL - probe dropped pool"; cat /tmp/cordon-probe.log; exit 1; }
+grep -q "Milltown" /tmp/cordon-probe-kept.txt || { echo "FAIL - kept probe content"; exit 1; }
+grep -q "railway" /tmp/cordon-probe-dropped.txt || { echo "FAIL - dropped probe content"; exit 1; }
+/tmp/cordon-probe exposure --probe /tmp/cordon-probe-kept.txt --corpus /tmp/cordon-probe-lib.txt | grep -q "present=1 of 1" || { echo "FAIL - exposure kept"; exit 1; }
+/tmp/cordon-probe exposure --probe /tmp/cordon-probe-dropped.txt --corpus /tmp/cordon-probe-battery.txt | grep -q "present=0 of 1" || { echo "FAIL - exposure dropped"; exit 1; }
+ok "probe tool: kept/dropped factual pools built correctly, exposure counts agree"
+
+# genquality: the genqual-1 runner against the suite's own 120-step
+# checkpoint. The battery total is pinned to a RANGE, not a point:
+# the measured total for this checkpoint is 0/16, and the gate's job
+# is to catch a broken runner or scorer (a corrupted scorer reporting
+# 16/16, a format change, a crash) — not to freeze model quality.
+# Range [0,2] leaves room for a lucky token after legitimate numeric
+# changes while still tripping on systematic scorer failure.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/genquality.cor -o /tmp/cordon-genquality > /dev/null || { echo "FAIL - genquality build"; exit 1; }
+/tmp/cordon-genquality --ckpt /tmp/cordon-full.cmodel --vocab-data tests/corpus.txt > /tmp/cordon-genquality.log 2>&1 || { echo "FAIL - genquality run"; cat /tmp/cordon-genquality.log; exit 1; }
+grep -q "GENQUALITY (genqual-1)" /tmp/cordon-genquality.log || { echo "FAIL - genquality header"; exit 1; }
+grep -Eq "battery: reasoning [0-4]/4, comprehension [0-4]/4, arithmetic [0-4]/4, instruction [0-4]/4" /tmp/cordon-genquality.log || { echo "FAIL - genquality category line"; cat /tmp/cordon-genquality.log; exit 1; }
+GTOT=$(sed -n 's/^BATTERY TOTAL: \([0-9]*\)\/16$/\1/p' /tmp/cordon-genquality.log)
+[ -n "$GTOT" ] || { echo "FAIL - genquality total line"; cat /tmp/cordon-genquality.log; exit 1; }
+awk "BEGIN { exit !($GTOT >= 0 && $GTOT <= 2) }" || { echo "FAIL - genquality total out of pinned range [0,2]: $GTOT (measured 0 for this checkpoint)"; exit 1; }
+ok "genquality runner: genqual-1 battery executes, total $GTOT/16 within the pinned range [0,2]"
+
+# tokpack: the token pack must round-trip byte-identically and its
+# header must bind the corpus it was packed from.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/tokpack.cor -o /tmp/cordon-tokpack > /dev/null || { echo "FAIL - tokpack build"; exit 1; }
+/tmp/cordon-tokpack pack --ckpt /tmp/cordon-full.cmodel --in tests/corpus.txt --out /tmp/cordon-corpus.tokp > /tmp/cordon-tokpack.log 2>&1 || { echo "FAIL - tokpack pack"; cat /tmp/cordon-tokpack.log; exit 1; }
+grep -q "TOKP tokens" /tmp/cordon-tokpack.log || { echo "FAIL - tokpack pack output"; exit 1; }
+/tmp/cordon-tokpack info --in /tmp/cordon-corpus.tokp > /tmp/cordon-tokpack-info.log 2>&1 || { echo "FAIL - tokpack info"; exit 1; }
+grep -q "TOKP1" /tmp/cordon-tokpack-info.log || { echo "FAIL - tokpack info header"; exit 1; }
+/tmp/cordon-tokpack unpack --ckpt /tmp/cordon-full.cmodel --in /tmp/cordon-corpus.tokp --out /tmp/cordon-corpus-unpacked.txt > /tmp/cordon-tokpack-unpack.log 2>&1 || { echo "FAIL - tokpack unpack"; cat /tmp/cordon-tokpack-unpack.log; exit 1; }
+grep -q "ROUNDTRIP: MATCH" /tmp/cordon-tokpack-unpack.log || { echo "FAIL - tokpack roundtrip verdict"; cat /tmp/cordon-tokpack-unpack.log; exit 1; }
+cmp -s tests/corpus.txt /tmp/cordon-corpus-unpacked.txt || { echo "FAIL - tokpack roundtrip bytes differ"; exit 1; }
+ok "tokpack: pack/info/unpack round trip byte-identical, header verified"
+
+# tokproof: the fast encoder must reproduce the oracle encoder's token
+# stream exactly on the eval corpus, the curriculum and a short text.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/tokproof.cor -o /tmp/cordon-tokproof > /dev/null || { echo "FAIL - tokproof build"; exit 1; }
+/tmp/cordon-tokproof --ckpt /tmp/cordon-full.cmodel > /tmp/cordon-tokproof.log 2>&1 || { echo "FAIL - tokproof run"; cat /tmp/cordon-tokproof.log; exit 1; }
+grep -q "TOKPROOF: ALL EQUAL" /tmp/cordon-tokproof.log || { echo "FAIL - tokproof verdict"; cat /tmp/cordon-tokproof.log; exit 1; }
+ok "tokproof: fast encoder == oracle encoder on all three corpora"
+
+# learn_forever: the autonomous learner cannot be suite-tested live —
+# a real cycle needs the network (Gutenberg), sibling binaries, and on
+# success WRITES the production demo slot. So the suite runs one cycle
+# in a fully stubbed environment: fake curl (a synthetic book), fake
+# sibling tools (instant checkpoints, a fixed evaluator score), and
+# cp/mv shadowed by no-ops on PATH, so the real /srv slot can never be
+# written. The stub exercises the real state machine — feed, train,
+# integrity hash, evaluate — and because publication cannot verify
+# against the no-op stubs, the cycle must end in the safety state:
+# PUBLISH FAILED, served model untouched, state advanced by one cycle.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/learn_forever.cor -o /tmp/cordon-learn > /dev/null || { echo "FAIL - learn_forever build"; exit 1; }
+LDIR=$(mktemp -d)
+mkdir -p "$LDIR/bin"
+printf 'seed pool text for the stub cycle.\n' > "$LDIR/pool.txt"
+printf 'stub declaration\n' > "$LDIR/decl.cor"
+printf 'stub frozen eval text\n' > "$LDIR/eval.txt"
+cat > "$LDIR/bin/curl" <<'EOF'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then shift; out=$1; fi; shift; done
+{ printf 'The Project Gutenberg eBook of Stub\n'; head -c 21000 /dev/zero | tr '\0' 'x'; printf '\n'; } > "$out"
+exit 0
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$LDIR/bin/cp"
+printf '#!/bin/sh\nexit 0\n' > "$LDIR/bin/mv"
+cat > "$LDIR/dataset" <<'EOF'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do if [ "$1" = "--out" ]; then shift; out=$1; fi; shift; done
+printf 'prepared stub book text\n' > "$out"
+exit 0
+EOF
+cat > "$LDIR/cordon" <<'EOF'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do if [ "$1" = "--out" ]; then shift; out=$1; fi; shift; done
+printf 'stub checkpoint bytes\n' > "$out"
+exit 0
+EOF
+cat > "$LDIR/govern" <<'EOF'
+#!/bin/sh
+echo 'heldout 5.000000'
+exit 0
+EOF
+chmod +x "$LDIR/bin/curl" "$LDIR/bin/cp" "$LDIR/bin/mv" "$LDIR/dataset" "$LDIR/cordon" "$LDIR/govern" || { echo "FAIL - learn stub setup"; exit 1; }
+( cd "$LDIR" && PATH="$LDIR/bin:$PATH" /tmp/cordon-learn once > learn-run.log 2>&1 ) || { echo "FAIL - learn_forever stub cycle"; cat "$LDIR/learn-run.log"; exit 1; }
+grep -q "FEED: gutenberg 84 added" "$LDIR/autonomy.log" || { echo "FAIL - learn FEED stage"; cat "$LDIR/autonomy.log"; exit 1; }
+grep -q "INTEGRITY: next.cmodel sha256" "$LDIR/autonomy.log" || { echo "FAIL - learn INTEGRITY stage"; cat "$LDIR/autonomy.log"; exit 1; }
+grep -q "PUBLISH FAILED: served model left untouched" "$LDIR/autonomy.log" || { echo "FAIL - learn publish safety state"; cat "$LDIR/autonomy.log"; exit 1; }
+grep -q "^cycle 1$" "$LDIR/autonomy-state.txt" || { echo "FAIL - learn state did not advance"; cat "$LDIR/autonomy-state.txt"; exit 1; }
+grep -q "autonomy: exit after cycle 1" "$LDIR/autonomy.log" || { echo "FAIL - learn exit line"; cat "$LDIR/autonomy.log"; exit 1; }
+rm -rf "$LDIR"
+ok "learn_forever: one stubbed cycle runs feed->train->integrity->evaluate and fails safe on publish"
+
+# The two shell runners cannot be executed by the suite: halving-loop
+# first waits up to 3h for a checkpoint, then trains for most of a day;
+# run-arms cds to a hardcoded absolute tree and trains three 400-step
+# arms. A syntax check is the honest gate here — their constituent
+# operations (train, distil, gate, genquality) are each covered
+# individually above and elsewhere in this suite.
+sh -n tools/halving-loop.sh || { echo "FAIL - halving-loop.sh syntax"; exit 1; }
+bash -n tools/run-arms.sh || { echo "FAIL - run-arms.sh syntax"; exit 1; }
+ok "shell runners: halving-loop.sh and run-arms.sh parse cleanly (execution is a multi-hour training run, not a suite test)"
+
+# Artifact integrity (improvement-hunt A1/A2/A3): deliberately
+# corrupted checkpoints, CPAK artifacts and paged chunks must be
+# refused cleanly — named diagnostic, nonzero exit, no crash, no
+# silently wrong weights. Chunk metadata (scale, shape) is bound
+# into the chunk digest, and the page cache cross-checks chunk
+# headers against the manifest record.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor runtime/packed.cor core/memory.cor core/contracts.cor core/chunks.cor tools/ckptguard.cor -o /tmp/cordon-ckptguard > /dev/null || { echo "FAIL - ckptguard build"; exit 1; }
+/tmp/cordon-ckptguard --ckpt /tmp/cordon-gbase.cmodel --bin /tmp/cmp_bin.cmodel --pak /tmp/cordon-tiny8.cpak --chunks /tmp/cordon-tinychunks --pack /tmp/cordon-pack --pinfer /tmp/cordon-pinfer --eval datasets/eval/heldout.txt > /tmp/cordon-ckptguard.log 2>&1 || { echo "FAIL - ckptguard"; cat /tmp/cordon-ckptguard.log; exit 1; }
+grep -q "ALL CKPTGUARD PROOFS PASSED" /tmp/cordon-ckptguard.log || { echo "FAIL - ckptguard incomplete"; cat /tmp/cordon-ckptguard.log; exit 1; }
+ok "artifact integrity: corrupted checkpoints/CPAK/chunks refused cleanly, chunk metadata bound into digests (A1/A2/A3)"
+
+# CTP: TOKP1 packed-corpus direct training must be bit-identical to
+# text training (project brief acceptance gate). The frozen tokeniser
+# reference is built the way tools/run-arms.sh builds it (a train run
+# whose checkpoint freezes the merges; 5 steps instead of 0 so the
+# saved optimiser state is non-zero - a step-0 binary checkpoint's
+# zeroed Adam payload has multi-MB newline-free stretches and
+# lm_load_any's whole-file line split is quadratic in line length).
+# The reference tokeniser is trained on Alice: BPE on the 2.7 KB test
+# corpus saturates at 389 merges, short of the declaration's 512, and
+# --merges-from rightly refuses a short tokeniser; the tiny corpus is
+# packed with the Alice tokeniser instead, and the two 30-step f32
+# runs must produce byte-identical checkpoints.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/tokpack.cor -o /tmp/cordon-tokpack > /dev/null || { echo "FAIL - tokpack build"; exit 1; }
+"$CORDON" train examples/lm_arms.cor --data datasets/prepared/alice.txt --steps 5 --out /tmp/cordon-ctp-ref.cmodel --binary 1 --f32 1 > /dev/null 2>&1 || { echo "FAIL - CTP tokeniser reference"; exit 1; }
+/tmp/cordon-tokpack pack --ckpt /tmp/cordon-ctp-ref.cmodel --in tests/corpus.txt --out /tmp/cordon-ctp.tokp > /dev/null || { echo "FAIL - CTP pack"; exit 1; }
+"$CORDON" train examples/lm_arms.cor --data tests/corpus.txt --steps 30 --out /tmp/cordon-ctp-text.cmodel --binary 1 --f32 1 --merges-from /tmp/cordon-ctp-ref.cmodel > /dev/null 2>&1 || { echo "FAIL - CTP text run"; exit 1; }
+"$CORDON" train examples/lm_arms.cor --data /tmp/cordon-ctp.tokp --steps 30 --out /tmp/cordon-ctp-pack.cmodel --binary 1 --f32 1 --tokp 1 --merges-from /tmp/cordon-ctp-ref.cmodel > /tmp/cordon-ctp-pack.log 2>&1 || { echo "FAIL - CTP packed run"; cat /tmp/cordon-ctp-pack.log; exit 1; }
+CTP_T=$(sha256sum /tmp/cordon-ctp-text.cmodel | awk '{print $1}')
+CTP_P=$(sha256sum /tmp/cordon-ctp-pack.cmodel | awk '{print $1}')
+[ "$CTP_T" = "$CTP_P" ] || { echo "FAIL - CTP direct-training divergence: text $CTP_T vs pack $CTP_P"; exit 1; }
+ok "CTP: TOKP1 packed-corpus training is byte-identical to text training (sha $CTP_T)"
+# a packed run must refuse a tokeniser the pack was not made with
+# (same declaration, different corpus -> different merges, same count)
+"$CORDON" train examples/lm_arms.cor --data datasets/prepared/pride.txt --steps 5 --out /tmp/cordon-ctp-other.cmodel --binary 1 --f32 1 > /dev/null 2>&1 || { echo "FAIL - CTP other-tokeniser reference"; exit 1; }
+if "$CORDON" train examples/lm_arms.cor --data /tmp/cordon-ctp.tokp --steps 1 --out /tmp/cordon-ctp-bad.cmodel --binary 1 --f32 1 --tokp 1 --merges-from /tmp/cordon-ctp-other.cmodel > /tmp/cordon-ctp-bad.log 2>&1; then
+    echo "FAIL - CTP accepted a pack with a mismatched tokeniser"; exit 1
+fi
+grep -q "tokeniser mismatch" /tmp/cordon-ctp-bad.log || { echo "FAIL - CTP mismatch refusal gave the wrong diagnostic:"; cat /tmp/cordon-ctp-bad.log; exit 1; }
+ok "CTP: packed training refuses a mismatched tokeniser"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

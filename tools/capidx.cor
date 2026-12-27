@@ -1,0 +1,2518 @@
+// capidx.cor — CAP Index: a persistent companion index for CAP v2
+// packs (tools/cap2.cor). Design notes: docs/CAP-INDEX.md (and
+// REPORT in the cap-index scratch tree).
+//
+// The frozen CAP v2 pack answers a concept lookup by scanning its
+// whole sense section (82,651 entries) and loads the whole pack per
+// invocation. This tool builds a separate .cidx file that maps:
+//   headword  -> the pack offset of that concept's sense entry
+//                (sorted, front-coded names + anchor blocks, so a
+//                lookup binary-searches instead of scanning);
+//   atom id   -> resolved through the pack's own block directory
+//                (first_loc anchors) + one block meta decode;
+//   links     -> synonym edges indexed by source atom and by
+//                target atom, for the one-hop synonym expansion
+//                the retrieval path uses.
+// The .cap2 file is NEVER modified and the v2 reader is untouched;
+// the index carries the pack's sha256 + length and every lookup
+// refuses a mismatched pair rather than answering wrongly.
+//
+// The reader half of cap2.cor (frozen v2 semantics) is included
+// verbatim below the header, followed by the index code.
+//
+//   capidx build --pack atoms.cap2 --out atoms.cidx
+//   capidx get   --pack atoms.cap2 --idx atoms.cidx --concept T
+//   capidx id    --pack atoms.cap2 --idx atoms.cidx --id w1913:L:T
+//   capidx syn   --pack atoms.cap2 --idx atoms.cidx --concept T
+//   capidx check --pack atoms.cap2 --idx atoms.cidx --text atoms.txt [--n 1000] [--seed S]
+//   capidx bench --pack atoms.cap2 --idx atoms.cidx [--n 1000] [--seed S]
+
+
+fn c2_starts(s: string, prefix: string) -> i64 {
+    if len(s) < len(prefix) { return 0; }
+    if substring(s, 0, len(prefix)) == prefix { return 1; }
+    return 0;
+}
+
+fn c2_find(s: string, needle: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn c2_after(s: string, marker: string) -> string {
+    let i: i64 = c2_find(s, marker);
+    if i < 0 { return ""; }
+    return substring(s, i + len(marker), len(s) - i - len(marker));
+}
+
+fn c2_between(s: string, a: string, b: string) -> string {
+    let i: i64 = c2_find(s, a);
+    if i < 0 { return ""; }
+    let rest: string = substring(s, i + len(a), len(s) - i - len(a));
+    let j: i64 = c2_find(rest, b);
+    if j < 0 { return rest; }
+    return substring(rest, 0, j);
+}
+
+fn c2_field(line: string, name: string) -> string {
+    var parts: Array<string> = str_split(line, 124);
+    var i: i64 = 0;
+    while i < len(parts) {
+        if c2_starts(parts[i], name + "=") == 1 {
+            return substring(parts[i], len(name) + 1, len(parts[i]) - len(name) - 1);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn c2_isword(b: i64) -> i64 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { return 1; }
+    if b == 39 { return 1; }
+    return 0;
+}
+
+fn c2_tokens(m: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(m) {
+        let w: i64 = c2_isword(m[i]);
+        var j: i64 = i;
+        var run: i64 = 1;
+        while j < len(m) && run == 1 {
+            if c2_isword(m[j]) != w { run = 0; } else { j = j + 1; }
+        }
+        push(out, substring(m, i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+// ---------- growable byte buffer over string parts ----------------
+struct Buf {
+    parts: Array<string>,
+    cur: string,
+}
+
+fn buf_new() -> Buf {
+    var p: Array<string> = [];
+    return Buf { parts: p, cur: "" };
+}
+
+fn buf_put(var b: Buf, s: string) {
+    b.cur = b.cur + s;
+    if len(b.cur) >= 8192 {
+        push(b.parts, b.cur);
+        b.cur = "";
+    }
+}
+
+fn buf_byte(var b: Buf, v: i64) {
+    buf_put(b, chr(v));
+}
+
+fn buf_varint(var b: Buf, v: i64) {
+    var x: i64 = v;
+    var done: i64 = 0;
+    while done == 0 {
+        let by: i64 = x % 128;
+        x = x / 128;
+        if x > 0 { buf_byte(b, by + 128); } else { buf_byte(b, by); done = 1; }
+    }
+}
+
+fn buf_raw(var b: Buf, s: string) {
+    buf_varint(b, len(s));
+    buf_put(b, s);
+}
+
+fn buf_done(var b: Buf) -> string {
+    if len(b.cur) > 0 {
+        push(b.parts, b.cur);
+        b.cur = "";
+    }
+    return join(b.parts, "");
+}
+
+// ---------- reader over a byte string ------------------------------
+struct Rd {
+    data: string,
+    pos: i64,
+}
+
+fn rd_byte(var r: Rd) -> i64 {
+    let b: i64 = r.data[r.pos];
+    r.pos = r.pos + 1;
+    return b;
+}
+
+fn rd_varint(var r: Rd) -> i64 {
+    var v: i64 = 0;
+    var shift: i64 = 1;
+    var done: i64 = 0;
+    while done == 0 {
+        let b: i64 = rd_byte(r);
+        if b >= 128 {
+            v = v + (b - 128) * shift;
+            shift = shift * 128;
+        } else {
+            v = v + b * shift;
+            done = 1;
+        }
+    }
+    return v;
+}
+
+fn rd_raw(var r: Rd) -> string {
+    let n: i64 = rd_varint(r);
+    let s: string = substring(r.data, r.pos, n);
+    r.pos = r.pos + n;
+    return s;
+}
+
+// ---------- dictionary (counting set) ------------------------------
+fn c2_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        var b: i64 = h[i];
+        var d: i64 = 0;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        if b >= 97 && b <= 102 { d = b - 87; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+struct C2Dict {
+    keys: Array<string>,
+    counts: Array<i64>,
+    used: Array<i64>,
+    cap: i64,
+}
+
+fn c2_dict_new(cap: i64) -> C2Dict {
+    var keys: Array<string> = [];
+    var counts: Array<i64> = [];
+    var used: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap { push(keys, ""); push(counts, 0); push(used, 0); i = i + 1; }
+    return C2Dict { keys: keys, counts: counts, used: used, cap: cap };
+}
+
+fn c2_dict_add(var d: C2Dict, key: string) -> i64 {
+    var idx: i64 = c2_slot(key, d.cap);
+    while d.used[idx] == 1 {
+        if d.keys[idx] == key {
+            d.counts[idx] = d.counts[idx] + 1;
+            return d.counts[idx];
+        }
+        idx = (idx + 1) % d.cap;
+    }
+    d.used[idx] = 1;
+    d.keys[idx] = key;
+    d.counts[idx] = 1;
+    return 1;
+}
+
+fn c2_dict_id(d: C2Dict, ids: Array<i64>, key: string) -> i64 {
+    var idx: i64 = c2_slot(key, d.cap);
+    while d.used[idx] == 1 {
+        if d.keys[idx] == key { return ids[idx]; }
+        idx = (idx + 1) % d.cap;
+    }
+    return -1;
+}
+
+// string field into a buffer: tag 0 + dict id, or tag 1 + raw
+fn c2_put_str(var b: Buf, d: C2Dict, ids: Array<i64>, s: string) {
+    let id: i64 = c2_dict_id(d, ids, s);
+    if id >= 0 {
+        buf_byte(b, 0);
+        buf_varint(b, id);
+    } else {
+        buf_byte(b, 1);
+        buf_raw(b, s);
+    }
+}
+
+fn c2_get_str(var r: Rd, dict: Array<string>) -> string {
+    let tag: i64 = rd_byte(r);
+    if tag == 0 { return dict[rd_varint(r)]; }
+    return rd_raw(r);
+}
+
+// ---------- bit writer / reader ------------------------------------
+fn c2_pow2(n: i64) -> i64 {
+    var v: i64 = 1;
+    var i: i64 = 0;
+    while i < n { v = v * 2; i = i + 1; }
+    return v;
+}
+
+struct BitW {
+    buf: Buf,
+    acc: i64,
+    nbits: i64,
+}
+
+fn bw_put(var w: BitW, code: i64, ln: i64) {
+    w.acc = w.acc * c2_pow2(ln) + code;
+    w.nbits = w.nbits + ln;
+    while w.nbits >= 8 {
+        let sh: i64 = w.nbits - 8;
+        let by: i64 = (w.acc / c2_pow2(sh)) % 256;
+        buf_byte(w.buf, by);
+        w.acc = w.acc % c2_pow2(sh);
+        w.nbits = sh;
+    }
+}
+
+fn bw_done(var w: BitW) -> string {
+    if w.nbits > 0 {
+        let by: i64 = w.acc * c2_pow2(8 - w.nbits);
+        buf_byte(w.buf, by);
+        w.acc = 0;
+        w.nbits = 0;
+    }
+    return buf_done(w.buf);
+}
+
+struct BitR {
+    data: string,
+    pos: i64,
+    bit: i64,
+}
+
+fn br_bit(var r: BitR) -> i64 {
+    let by: i64 = r.data[r.pos];
+    let b: i64 = (by / c2_pow2(7 - r.bit)) % 2;
+    r.bit = r.bit + 1;
+    if r.bit == 8 { r.bit = 0; r.pos = r.pos + 1; }
+    return b;
+}
+
+// ---------- Huffman: lengths from frequencies ----------------------
+// merge sort of (sym, freq) ascending by freq, ties by symbol
+fn c2_msort(var s: Array<i64>, var f: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    c2_msort(s, f, lo, mid);
+    c2_msort(s, f, mid, hi);
+    var ts: Array<i64> = [];
+    var tf: Array<i64> = [];
+    var i: i64 = lo;
+    var j: i64 = mid;
+    while i < mid && j < hi {
+        if f[i] <= f[j] { push(ts, s[i]); push(tf, f[i]); i = i + 1; }
+        else { push(ts, s[j]); push(tf, f[j]); j = j + 1; }
+    }
+    while i < mid { push(ts, s[i]); push(tf, f[i]); i = i + 1; }
+    while j < hi { push(ts, s[j]); push(tf, f[j]); j = j + 1; }
+    var k: i64 = 0;
+    while k < len(ts) {
+        s[lo + k] = ts[k];
+        f[lo + k] = tf[k];
+        k = k + 1;
+    }
+}
+
+// returns code lengths per symbol (0 = unused); empty array on
+// failure (depth would exceed 24 bits)
+fn c2_huff_lengths(freq: Array<i64>, alpha: i64) -> Array<i64> {
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha { push(lens, 0); i = i + 1; }
+    var ssym: Array<i64> = [];
+    var sfrq: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 { push(ssym, i); push(sfrq, freq[i]); }
+        i = i + 1;
+    }
+    let n: i64 = len(ssym);
+    if n == 0 { return lens; }
+    if n == 1 { lens[ssym[0]] = 1; return lens; }
+    c2_msort(ssym, sfrq, 0, n);
+    // nodes: 0..n-1 leaves (sorted), n..2n-2 internal
+    var nf: Array<i64> = [];
+    var nl: Array<i64> = [];
+    var nr: Array<i64> = [];
+    i = 0;
+    while i < n { push(nf, sfrq[i]); push(nl, -1); push(nr, -1); i = i + 1; }
+    var li: i64 = 0;
+    var ii: i64 = n;
+    var created: i64 = n;
+    while created < 2 * n - 1 {
+        var a: i64 = -1;
+        var b: i64 = -1;
+        var pick: i64 = 0;
+        while pick < 2 {
+            var take_leaf: i64 = 0;
+            if li < n && ii >= created { take_leaf = 1; }
+            if li < n && ii < created && nf[li] <= nf[ii] { take_leaf = 1; }
+            if li >= n { take_leaf = 0; }
+            if take_leaf == 1 {
+                if pick == 0 { a = li; } else { b = li; }
+                li = li + 1;
+            } else {
+                if pick == 0 { a = ii; } else { b = ii; }
+                ii = ii + 1;
+            }
+            pick = pick + 1;
+        }
+        push(nf, nf[a] + nf[b]);
+        push(nl, a);
+        push(nr, b);
+        created = created + 1;
+    }
+    // depths by traversal from the root (2n-2)
+    var st_node: Array<i64> = [];
+    var st_dep: Array<i64> = [];
+    push(st_node, 2 * n - 2);
+    push(st_dep, 0);
+    var top: i64 = 1;
+    var maxd: i64 = 0;
+    while top > 0 {
+        top = top - 1;
+        let nd: i64 = st_node[top];
+        let dp: i64 = st_dep[top];
+        if nl[nd] < 0 {
+            lens[ssym[nd]] = dp;
+            if dp > maxd { maxd = dp; }
+        } else {
+            if top == len(st_node) { push(st_node, nl[nd]); push(st_dep, dp + 1); }
+            else { st_node[top] = nl[nd]; st_dep[top] = dp + 1; }
+            top = top + 1;
+            if top == len(st_node) { push(st_node, nr[nd]); push(st_dep, dp + 1); }
+            else { st_node[top] = nr[nd]; st_dep[top] = dp + 1; }
+            top = top + 1;
+        }
+    }
+    if maxd > 24 {
+        var empty: Array<i64> = [];
+        return empty;
+    }
+    return lens;
+}
+
+// canonical codes from lengths: returns codes per symbol
+fn c2_huff_codes(lens: Array<i64>, alpha: i64) -> Array<i64> {
+    var codes: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha { push(codes, 0); i = i + 1; }
+    // order symbols by (length, symbol): simple selection over used
+    var order: Array<i64> = [];
+    i = 0;
+    while i < alpha { if lens[i] > 0 { push(order, i); } i = i + 1; }
+    var a: i64 = 0;
+    while a < len(order) {
+        var b: i64 = a + 1;
+        while b < len(order) {
+            var swap: i64 = 0;
+            if lens[order[b]] < lens[order[a]] { swap = 1; }
+            if lens[order[b]] == lens[order[a]] && order[b] < order[a] { swap = 1; }
+            if swap == 1 {
+                let t: i64 = order[a];
+                order[a] = order[b];
+                order[b] = t;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var code: i64 = 0;
+    var prev_len: i64 = 0;
+    i = 0;
+    while i < len(order) {
+        let s: i64 = order[i];
+        code = code * c2_pow2(lens[s] - prev_len);
+        codes[s] = code;
+        code = code + 1;
+        prev_len = lens[s];
+        i = i + 1;
+    }
+    return codes;
+}
+
+struct HuffTab {
+    count: Array<i64>,
+    first: Array<i64>,
+    offset: Array<i64>,
+    sorted: Array<i64>,
+}
+
+fn c2_huff_tab(lens: Array<i64>, alpha: i64) -> HuffTab {
+    var count: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 25 { push(count, 0); i = i + 1; }
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 { count[lens[i]] = count[lens[i]] + 1; }
+        i = i + 1;
+    }
+    var first: Array<i64> = [];
+    var offset: Array<i64> = [];
+    i = 0;
+    while i < 25 { push(first, 0); push(offset, 0); i = i + 1; }
+    var code: i64 = 0;
+    var off: i64 = 0;
+    var ln: i64 = 1;
+    while ln < 25 {
+        first[ln] = code;
+        offset[ln] = off;
+        off = off + count[ln];
+        code = (code + count[ln]) * 2;
+        ln = ln + 1;
+    }
+    // symbols sorted by (length, symbol)
+    var sorted: Array<i64> = [];
+    ln = 1;
+    while ln < 25 {
+        i = 0;
+        while i < alpha {
+            if lens[i] == ln { push(sorted, i); }
+            i = i + 1;
+        }
+        ln = ln + 1;
+    }
+    return HuffTab { count: count, first: first, offset: offset, sorted: sorted };
+}
+
+fn c2_tab_decode(var r: BitR, t: HuffTab) -> i64 {
+    var code: i64 = 0;
+    var ln: i64 = 1;
+    while ln < 25 {
+        code = code * 2 + br_bit(r);
+        let idx: i64 = code - t.first[ln];
+        if idx >= 0 && idx < t.count[ln] {
+            return t.sorted[t.offset[ln] + idx];
+        }
+        ln = ln + 1;
+    }
+    return -1;
+}
+
+// ---------- the parsed v3 store ------------------------------------
+struct Store {
+    era: string,
+    source: string,
+    sha: string,
+    term: Array<string>,
+    pos: Array<string>,
+    syn: Array<string>,
+    meaning: Array<string>,
+    lfrom: Array<string>,
+    lto: Array<string>,
+    loc: Array<i64>,
+    trunc: Array<i64>,
+}
+
+fn c2_parse(text: string) -> Store {
+    var L: Array<string> = str_split(text, 10);
+    var era: string = "";
+    var source: string = "";
+    var sha: string = "";
+    var clist: Array<string> = [];
+    var pos: Array<string> = [];
+    var syn: Array<string> = [];
+    var meaning: Array<string> = [];
+    var lfrom: Array<string> = [];
+    var lto: Array<string> = [];
+    var loc: Array<i64> = [];
+    var trunc: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(L) {
+        let ln: string = L[i];
+        if c2_starts(ln, "ATOMS v3|") == 1 {
+            era = c2_field(ln, "era");
+            source = c2_field(ln, "source");
+            sha = c2_field(ln, "source_sha256");
+        }
+        if c2_starts(ln, "ATOM|") == 1 {
+            push(clist, c2_field(ln, "concept"));
+            push(pos, c2_field(ln, "pos"));
+            push(loc, to_i64(c2_field(ln, "loc")));
+            if c2_field(ln, "trunc") == "1" { push(trunc, 1); } else { push(trunc, 0); }
+            push(syn, c2_between(ln, "|syn=", "|meaning="));
+            push(meaning, c2_after(ln, "|meaning="));
+        }
+        if c2_starts(ln, "LINK|") == 1 {
+            push(lfrom, c2_field(ln, "from"));
+            push(lto, c2_field(ln, "to"));
+        }
+        i = i + 1;
+    }
+    return Store { era: era, source: source, sha: sha, term: clist,
+        pos: pos, syn: syn, meaning: meaning, lfrom: lfrom, lto: lto,
+        loc: loc, trunc: trunc };
+}
+
+fn c2_id_loc(id: string) -> i64 {
+    var parts: Array<string> = str_split(id, 58);
+    if len(parts) >= 2 { return to_i64(parts[1]); }
+    return -1;
+}
+
+fn c2_ord_of_loc(locs: Array<i64>, loc: i64) -> i64 {
+    var lo: i64 = 0;
+    var hi: i64 = len(locs) - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        if locs[mid] == loc { return mid; }
+        if locs[mid] < loc { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return -1;
+}
+
+fn c2_atom_line(term: string, pos: string, loc: i64, trunc: i64, syn: string, meaning: string) -> string {
+    var r: string = "ATOM|id=w1913:" + str_i64(loc) + ":" + term
+        + "|concept=" + term + "|pos=" + pos + "|loc=" + str_i64(loc);
+    if trunc == 1 { r = r + "|trunc=1"; }
+    if syn != "" { r = r + "|syn=" + syn; }
+    r = r + "|meaning=" + meaning;
+    return r;
+}
+
+// ---------- block encode -------------------------------------------
+struct BlockEnc {
+    meta: string,
+    sym: string,
+    side: string,
+    coding: i64,
+}
+
+fn c2_encode_block(st: Store, d: C2Dict, ids: Array<i64>, ndict: i64, start: i64, count: i64) -> BlockEnc {
+    let LIT: i64 = ndict;
+    let COPY: i64 = ndict + 1;
+    // tokenise all meanings in the block; assign match keys
+    var keys: Array<i64> = [];
+    var lit_strs: Array<string> = [];
+    var lmk: Array<string> = [];
+    var lmv: Array<i64> = [];
+    var lmu: Array<i64> = [];
+    var li: i64 = 0;
+    while li < 8192 { push(lmk, ""); push(lmv, -1); push(lmu, 0); li = li + 1; }
+    var tok_counts: Array<i64> = [];
+    var a: i64 = 0;
+    while a < count {
+        var toks: Array<string> = c2_tokens(st.meaning[start + a]);
+        push(tok_counts, len(toks));
+        var t: i64 = 0;
+        while t < len(toks) {
+            let tk: string = toks[t];
+            var key: i64 = -1;
+            if c2_isword(tk[0]) == 1 {
+                let did: i64 = c2_dict_id(d, ids, tk);
+                if did >= 0 { key = did; }
+            }
+            if key < 0 {
+                // literal: block-local identity
+                var idx: i64 = c2_slot(tk, 8192);
+                var found: i64 = -1;
+                var scanning: i64 = 1;
+                while scanning == 1 && lmu[idx] == 1 {
+                    if lmk[idx] == tk { found = lmv[idx]; scanning = 0; }
+                    else { idx = (idx + 1) % 8192; }
+                }
+                if found < 0 {
+                    found = len(lit_strs);
+                    push(lit_strs, tk);
+                    lmu[idx] = 1;
+                    lmk[idx] = tk;
+                    lmv[idx] = found;
+                }
+                key = ndict + 1 + found;
+            }
+            push(keys, key);
+            t = t + 1;
+        }
+        a = a + 1;
+    }
+    // LZ over the key stream (matches of >= 3 tokens, block-local)
+    var symbols: Array<i64> = [];
+    var side: Buf = buf_new();
+    var hmk: Array<i64> = [];
+    var hmu: Array<i64> = [];
+    li = 0;
+    while li < 65536 { push(hmk, -1); push(hmu, 0); li = li + 1; }
+    var p: i64 = 0;
+    while p < len(keys) {
+        var match_len: i64 = 0;
+        var match_dist: i64 = 0;
+        if p + 2 < len(keys) {
+            let h: i64 = (keys[p] * 1000003 + keys[p + 1] * 1009 + keys[p + 2]) % 65536;
+            if hmu[h] == 1 {
+                let q: i64 = hmk[h];
+                if q < p {
+                    var ml: i64 = 0;
+                    while p + ml < len(keys) && keys[q + ml] == keys[p + ml] {
+                        ml = ml + 1;
+                    }
+                    if ml >= 3 {
+                        match_len = ml;
+                        match_dist = p - q;
+                    }
+                }
+            }
+        }
+        if match_len >= 3 {
+            push(symbols, COPY);
+            buf_varint(side, match_dist);
+            buf_varint(side, match_len);
+            var adv: i64 = 0;
+            while adv < match_len {
+                if p + adv + 2 < len(keys) {
+                    let hh: i64 = (keys[p + adv] * 1000003 + keys[p + adv + 1] * 1009 + keys[p + adv + 2]) % 65536;
+                    hmu[hh] = 1;
+                    hmk[hh] = p + adv;
+                }
+                adv = adv + 1;
+            }
+            p = p + match_len;
+        } else {
+            let k: i64 = keys[p];
+            if k < ndict {
+                push(symbols, k);
+            } else {
+                push(symbols, LIT);
+                buf_raw(side, lit_strs[k - ndict - 1]);
+            }
+            if p + 2 < len(keys) {
+                let hh: i64 = (keys[p] * 1000003 + keys[p + 1] * 1009 + keys[p + 2]) % 65536;
+                hmu[hh] = 1;
+                hmk[hh] = p;
+            }
+            p = p + 1;
+        }
+    }
+    let side_str: string = buf_done(side);
+    // entropy-code the symbol stream (or fall back to varints)
+    let alpha: i64 = ndict + 2;
+    var freq: Array<i64> = [];
+    var fi: i64 = 0;
+    while fi < alpha { push(freq, 0); fi = fi + 1; }
+    var si: i64 = 0;
+    while si < len(symbols) {
+        freq[symbols[si]] = freq[symbols[si]] + 1;
+        si = si + 1;
+    }
+    var lens: Array<i64> = c2_huff_lengths(freq, alpha);
+    var coding: i64 = 0;
+    var sym_str: string = "";
+    if len(lens) == alpha && len(symbols) > 0 {
+        var bits: i64 = 0;
+        si = 0;
+        while si < len(symbols) {
+            bits = bits + lens[symbols[si]];
+            si = si + 1;
+        }
+        var nused: i64 = 0;
+        fi = 0;
+        while fi < alpha { if freq[fi] > 0 { nused = nused + 1; } fi = fi + 1; }
+        let huff_bytes: i64 = bits / 8 + 1 + nused * 3 + 8;
+        var plain: Buf = buf_new();
+        buf_varint(plain, len(symbols));
+        si = 0;
+        while si < len(symbols) { buf_varint(plain, symbols[si]); si = si + 1; }
+        let plain_str: string = buf_done(plain);
+        if huff_bytes < len(plain_str) {
+            coding = 1;
+            var codes: Array<i64> = c2_huff_codes(lens, alpha);
+            var hb: Buf = buf_new();
+            buf_varint(hb, nused);
+            fi = 0;
+            while fi < alpha {
+                if freq[fi] > 0 {
+                    buf_varint(hb, fi);
+                    buf_byte(hb, lens[fi]);
+                }
+                fi = fi + 1;
+            }
+            buf_varint(hb, len(symbols));
+            var bw: BitW = BitW { buf: hb, acc: 0, nbits: 0 };
+            si = 0;
+            while si < len(symbols) {
+                bw_put(bw, codes[symbols[si]], lens[symbols[si]]);
+                si = si + 1;
+            }
+            sym_str = bw_done(bw);
+        } else {
+            sym_str = plain_str;
+        }
+    } else {
+        var plain2: Buf = buf_new();
+        buf_varint(plain2, len(symbols));
+        si = 0;
+        while si < len(symbols) { buf_varint(plain2, symbols[si]); si = si + 1; }
+        sym_str = buf_done(plain2);
+    }
+    // meta stream
+    var meta: Buf = buf_new();
+    var prev_loc: i64 = 0;
+    a = 0;
+    while a < count {
+        let gi: i64 = start + a;
+        if a == 0 {
+            buf_varint(meta, st.loc[gi]);
+        } else {
+            buf_varint(meta, st.loc[gi] - prev_loc);
+        }
+        prev_loc = st.loc[gi];
+        c2_put_str(meta, d, ids, st.term[gi]);
+        c2_put_str(meta, d, ids, st.pos[gi]);
+        var flags: i64 = st.trunc[gi];
+        if st.syn[gi] != "" { flags = flags + 2; }
+        buf_byte(meta, flags);
+        if st.syn[gi] != "" { c2_put_str(meta, d, ids, st.syn[gi]); }
+        buf_varint(meta, tok_counts[a]);
+        a = a + 1;
+    }
+    return BlockEnc { meta: buf_done(meta), sym: sym_str, side: side_str, coding: coding };
+}
+
+// ---------- block decode -------------------------------------------
+struct BlockOut {
+    term: Array<string>,
+    pos: Array<string>,
+    syn: Array<string>,
+    meaning: Array<string>,
+    loc: Array<i64>,
+    trunc: Array<i64>,
+}
+
+fn c2_decode_block(meta_s: string, sym_s: string, side_s: string, coding: i64, dict: Array<string>, ndict: i64, natoms: i64) -> BlockOut {
+    let LIT: i64 = ndict;
+    let COPY: i64 = ndict + 1;
+    let alpha: i64 = ndict + 2;
+    // symbols
+    var symbols: Array<i64> = [];
+    if coding == 1 {
+        var sr: Rd = Rd { data: sym_s, pos: 0 };
+        let nused: i64 = rd_varint(sr);
+        var lens: Array<i64> = [];
+        var i: i64 = 0;
+        while i < alpha { push(lens, 0); i = i + 1; }
+        i = 0;
+        while i < nused {
+            let s: i64 = rd_varint(sr);
+            lens[s] = rd_byte(sr);
+            i = i + 1;
+        }
+        let total: i64 = rd_varint(sr);
+        var tab: HuffTab = c2_huff_tab(lens, alpha);
+        var br: BitR = BitR { data: sym_s, pos: sr.pos, bit: 0 };
+        i = 0;
+        while i < total {
+            push(symbols, c2_tab_decode(br, tab));
+            i = i + 1;
+        }
+    } else {
+        var sr2: Rd = Rd { data: sym_s, pos: 0 };
+        let total2: i64 = rd_varint(sr2);
+        var i: i64 = 0;
+        while i < total2 {
+            push(symbols, rd_varint(sr2));
+            i = i + 1;
+        }
+    }
+    // meta pass: read every atom's fields and token count first
+    var mr: Rd = Rd { data: meta_s, pos: 0 };
+    var tlist: Array<string> = [];
+    var pos: Array<string> = [];
+    var syn: Array<string> = [];
+    var loc: Array<i64> = [];
+    var trunc: Array<i64> = [];
+    var needs: Array<i64> = [];
+    var prev_loc: i64 = 0;
+    var total: i64 = 0;
+    var a: i64 = 0;
+    while a < natoms {
+        var lc: i64 = 0;
+        if a == 0 {
+            lc = rd_varint(mr);
+        } else {
+            lc = prev_loc + rd_varint(mr);
+        }
+        prev_loc = lc;
+        push(loc, lc);
+        push(tlist, c2_get_str(mr, dict));
+        push(pos, c2_get_str(mr, dict));
+        let flags: i64 = rd_byte(mr);
+        push(trunc, flags % 2);
+        if flags >= 2 { push(syn, c2_get_str(mr, dict)); } else { push(syn, ""); }
+        let need: i64 = rd_varint(mr);
+        push(needs, need);
+        total = total + need;
+        a = a + 1;
+    }
+    // expansion pass: decode the block's whole token stream, then
+    // slice it into atoms by their token counts. (An earlier version
+    // consumed symbols per atom; a COPY spanning an atom boundary
+    // overshot the atom's count and desynchronised every later atom.)
+    var sdr: Rd = Rd { data: side_s, pos: 0 };
+    var hsym: Array<i64> = [];
+    var hlit: Array<string> = [];
+    var texts: Array<string> = [];
+    var sp: i64 = 0;
+    while len(texts) < total && sp < len(symbols) {
+        let s: i64 = symbols[sp];
+        sp = sp + 1;
+        if s == COPY {
+            let dist: i64 = rd_varint(sdr);
+            let ln: i64 = rd_varint(sdr);
+            let base: i64 = len(hsym) - dist;
+            var k: i64 = 0;
+            var bad: i64 = 0;
+            while k < ln && bad == 0 {
+                let src: i64 = base + k;
+                if src < 0 || src >= len(hsym) {
+                    bad = 1;
+                } else {
+                    let ss: i64 = hsym[src];
+                    let sl: string = hlit[src];
+                    push(hsym, ss);
+                    push(hlit, sl);
+                    if ss == LIT { push(texts, sl); } else { push(texts, dict[ss]); }
+                }
+                k = k + 1;
+            }
+        } else {
+            if s == LIT {
+                let lit: string = rd_raw(sdr);
+                push(hsym, LIT);
+                push(hlit, lit);
+                push(texts, lit);
+            } else {
+                push(hsym, s);
+                push(hlit, "");
+                push(texts, dict[s]);
+            }
+        }
+    }
+    var meaning: Array<string> = [];
+    var off: i64 = 0;
+    a = 0;
+    while a < natoms {
+        var parts: Array<string> = [];
+        var k: i64 = 0;
+        while k < needs[a] && off + k < len(texts) {
+            push(parts, texts[off + k]);
+            k = k + 1;
+        }
+        push(meaning, join(parts, ""));
+        off = off + needs[a];
+        a = a + 1;
+    }
+    return BlockOut { term: tlist, pos: pos, syn: syn, meaning: meaning, loc: loc, trunc: trunc };
+}
+
+// ---------- fixed 8-byte offsets in the header ----------------------
+fn buf_fix8(var b: Buf, v: i64) {
+    var tmp: Array<i64> = [];
+    var x: i64 = v;
+    var i: i64 = 0;
+    while i < 8 {
+        push(tmp, x % 256);
+        x = x / 256;
+        i = i + 1;
+    }
+    i = 7;
+    while i >= 0 {
+        buf_byte(b, tmp[i]);
+        i = i - 1;
+    }
+}
+
+fn rd_fix8(var r: Rd) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        v = v * 256 + rd_byte(r);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn c2_map_put(var mk: Array<string>, var mv: Array<i64>, var mu: Array<i64>, cap: i64, key: string, val: i64) {
+    var idx: i64 = c2_slot(key, cap);
+    while mu[idx] == 1 {
+        if mk[idx] == key { return; }
+        idx = (idx + 1) % cap;
+    }
+    mu[idx] = 1;
+    mk[idx] = key;
+    mv[idx] = val;
+}
+
+fn c2_map_get(mk: Array<string>, mv: Array<i64>, mu: Array<i64>, cap: i64, key: string) -> i64 {
+    var idx: i64 = c2_slot(key, cap);
+    while mu[idx] == 1 {
+        if mk[idx] == key { return mv[idx]; }
+        idx = (idx + 1) % cap;
+    }
+    return -1;
+}
+
+struct DictPack {
+    dict: Array<string>,
+    d: C2Dict,
+    ids: Array<i64>,
+}
+
+fn c2_build_dict(st: Store) -> DictPack {
+    var d: C2Dict = c2_dict_new(1048576);
+    var i: i64 = 0;
+    while i < len(st.term) {
+        c2_dict_add(d, st.term[i]);
+        c2_dict_add(d, st.pos[i]);
+        if st.syn[i] != "" { c2_dict_add(d, st.syn[i]); }
+        var toks: Array<string> = c2_tokens(st.meaning[i]);
+        var t: i64 = 0;
+        while t < len(toks) {
+            if c2_isword(toks[t][0]) == 1 { c2_dict_add(d, toks[t]); }
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(st.lto) {
+        if c2_starts(st.lto[i], "term:") == 1 {
+            c2_dict_add(d, substring(st.lto[i], 5, len(st.lto[i]) - 5));
+        }
+        i = i + 1;
+    }
+    var dict: Array<string> = [];
+    var ids: Array<i64> = [];
+    i = 0;
+    while i < d.cap { push(ids, -1); i = i + 1; }
+    i = 0;
+    while i < d.cap {
+        if d.used[i] == 1 && d.counts[i] >= 2 {
+            ids[i] = len(dict);
+            push(dict, d.keys[i]);
+        }
+        i = i + 1;
+    }
+    return DictPack { dict: dict, d: d, ids: ids };
+}
+
+struct Head {
+    era: string,
+    source: string,
+    sha: string,
+    dict: Array<string>,
+    sense_off: i64,
+    sense_len: i64,
+    links_off: i64,
+    links_len: i64,
+    blocks_off: i64,
+    end: i64,
+}
+
+fn c2_head(pack: string) -> Head {
+    var r: Rd = Rd { data: pack, pos: 4 };
+    let era: string = rd_raw(r);
+    let source: string = rd_raw(r);
+    let sha: string = rd_raw(r);
+    let nd: i64 = rd_varint(r);
+    var dict: Array<string> = [];
+    var i: i64 = 0;
+    while i < nd { push(dict, rd_raw(r)); i = i + 1; }
+    let sense_off: i64 = rd_fix8(r);
+    let sense_len: i64 = rd_fix8(r);
+    let links_off: i64 = rd_fix8(r);
+    let links_len: i64 = rd_fix8(r);
+    let blocks_off: i64 = rd_fix8(r);
+    return Head { era: era, source: source, sha: sha, dict: dict,
+        sense_off: sense_off, sense_len: sense_len, links_off: links_off,
+        links_len: links_len, blocks_off: blocks_off, end: r.pos };
+}
+
+fn c2_pack(text: string) -> string {
+    let st: Store = c2_parse(text);
+    let dp: DictPack = c2_build_dict(st);
+    let ndict: i64 = len(dp.dict);
+    let na: i64 = len(st.term);
+    // blocks of 512 atoms
+    let BS: i64 = 512;
+    var nblocks: i64 = (na + BS - 1) / BS;
+    if na == 0 { nblocks = 0; }
+    var b_meta: Array<string> = [];
+    var b_sym: Array<string> = [];
+    var b_side: Array<string> = [];
+    var b_coding: Array<i64> = [];
+    var b_firstloc: Array<i64> = [];
+    var b_count: Array<i64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        let start: i64 = bi * BS;
+        var cnt: i64 = BS;
+        if start + cnt > na { cnt = na - start; }
+        let enc: BlockEnc = c2_encode_block(st, dp.d, dp.ids, ndict, start, cnt);
+        push(b_meta, enc.meta);
+        push(b_sym, enc.sym);
+        push(b_side, enc.side);
+        push(b_coding, enc.coding);
+        push(b_firstloc, st.loc[start]);
+        push(b_count, cnt);
+        bi = bi + 1;
+    }
+    // block directory
+    var dir: Buf = buf_new();
+    buf_varint(dir, nblocks);
+    var prev_ord: i64 = 0;
+    var prev_fl: i64 = 0;
+    bi = 0;
+    while bi < nblocks {
+        buf_varint(dir, bi * BS - prev_ord);
+        prev_ord = bi * BS;
+        buf_varint(dir, b_count[bi]);
+        buf_varint(dir, b_firstloc[bi] - prev_fl);
+        prev_fl = b_firstloc[bi];
+        buf_varint(dir, len(b_meta[bi]));
+        buf_varint(dir, len(b_sym[bi]));
+        buf_varint(dir, len(b_side[bi]));
+        buf_varint(dir, b_coding[bi]);
+        bi = bi + 1;
+    }
+    let dir_str: string = buf_done(dir);
+    var payload_len: i64 = 0;
+    bi = 0;
+    while bi < nblocks {
+        payload_len = payload_len + len(b_meta[bi]) + len(b_sym[bi]) + len(b_side[bi]);
+        bi = bi + 1;
+    }
+    // sense section
+    var sense: Buf = buf_new();
+    var corder: Array<string> = [];
+    var ccount: Array<i64> = [];
+    var mk: Array<string> = [];
+    var mv: Array<i64> = [];
+    var mu: Array<i64> = [];
+    var mi: i64 = 0;
+    while mi < 524288 { push(mk, ""); push(mv, -1); push(mu, 0); mi = mi + 1; }
+    var i: i64 = 0;
+    while i < na {
+        var ci: i64 = c2_map_get(mk, mv, mu, 524288, st.term[i]);
+        if ci < 0 {
+            ci = len(corder);
+            c2_map_put(mk, mv, mu, 524288, st.term[i], ci);
+            push(corder, st.term[i]);
+            push(ccount, 0);
+        }
+        ccount[ci] = ccount[ci] + 1;
+        i = i + 1;
+    }
+    var coff: Array<i64> = [];
+    var ccur: Array<i64> = [];
+    var run: i64 = 0;
+    var c: i64 = 0;
+    while c < len(corder) {
+        push(coff, run);
+        push(ccur, run);
+        run = run + ccount[c];
+        c = c + 1;
+    }
+    var flat: Array<i64> = [];
+    i = 0;
+    while i < na { push(flat, 0); i = i + 1; }
+    i = 0;
+    while i < na {
+        let ci2: i64 = c2_map_get(mk, mv, mu, 524288, st.term[i]);
+        flat[ccur[ci2]] = i;
+        ccur[ci2] = ccur[ci2] + 1;
+        i = i + 1;
+    }
+    buf_varint(sense, len(corder));
+    c = 0;
+    while c < len(corder) {
+        c2_put_str(sense, dp.d, dp.ids, corder[c]);
+        buf_varint(sense, ccount[c]);
+        var prev: i64 = 0;
+        var o: i64 = 0;
+        while o < ccount[c] {
+            let ord: i64 = flat[coff[c] + o];
+            buf_varint(sense, ord - prev);
+            prev = ord;
+            o = o + 1;
+        }
+        c = c + 1;
+    }
+    let sense_str: string = buf_done(sense);
+    // links section
+    var links: Buf = buf_new();
+    buf_varint(links, len(st.lfrom));
+    var prev_from: i64 = 0;
+    i = 0;
+    while i < len(st.lfrom) {
+        let ford: i64 = c2_ord_of_loc(st.loc, c2_id_loc(st.lfrom[i]));
+        buf_varint(links, ford - prev_from);
+        prev_from = ford;
+        if c2_starts(st.lto[i], "term:") == 1 {
+            buf_byte(links, 1);
+            c2_put_str(links, dp.d, dp.ids, substring(st.lto[i], 5, len(st.lto[i]) - 5));
+        } else {
+            buf_byte(links, 0);
+            buf_varint(links, c2_ord_of_loc(st.loc, c2_id_loc(st.lto[i])));
+        }
+        i = i + 1;
+    }
+    let links_str: string = buf_done(links);
+    // header (probe for length, then real)
+    var probe: Buf = buf_new();
+    buf_put(probe, "CAP2");
+    buf_raw(probe, st.era);
+    buf_raw(probe, st.source);
+    buf_raw(probe, st.sha);
+    buf_varint(probe, ndict);
+    i = 0;
+    while i < ndict { buf_raw(probe, dp.dict[i]); i = i + 1; }
+    var z: i64 = 0;
+    while z < 5 { buf_fix8(probe, 0); z = z + 1; }
+    let header_len: i64 = len(buf_done(probe));
+    let blocks_off: i64 = header_len;
+    let sense_off: i64 = blocks_off + len(dir_str) + payload_len;
+    let links_off: i64 = sense_off + len(sense_str);
+    var head: Buf = buf_new();
+    buf_put(head, "CAP2");
+    buf_raw(head, st.era);
+    buf_raw(head, st.source);
+    buf_raw(head, st.sha);
+    buf_varint(head, ndict);
+    i = 0;
+    while i < ndict { buf_raw(head, dp.dict[i]); i = i + 1; }
+    buf_fix8(head, sense_off);
+    buf_fix8(head, len(sense_str));
+    buf_fix8(head, links_off);
+    buf_fix8(head, len(links_str));
+    buf_fix8(head, blocks_off);
+    var out: Buf = buf_new();
+    buf_put(out, buf_done(head));
+    buf_put(out, dir_str);
+    bi = 0;
+    while bi < nblocks {
+        buf_put(out, b_meta[bi]);
+        buf_put(out, b_sym[bi]);
+        buf_put(out, b_side[bi]);
+        bi = bi + 1;
+    }
+    buf_put(out, sense_str);
+    buf_put(out, links_str);
+    return buf_done(out);
+}
+
+// read the block directory; returns payload offsets per block
+struct DirEnt {
+    start: i64,
+    count: i64,
+    first_loc: i64,
+    meta_len: i64,
+    sym_len: i64,
+    side_len: i64,
+    coding: i64,
+    payload_off: i64,
+}
+
+fn c2_directory(pack: string, blocks_off: i64) -> Array<DirEnt> {
+    var r: Rd = Rd { data: pack, pos: blocks_off };
+    let nb: i64 = rd_varint(r);
+    var starts: Array<i64> = [];
+    var counts: Array<i64> = [];
+    var fls: Array<i64> = [];
+    var mls: Array<i64> = [];
+    var sls: Array<i64> = [];
+    var sds: Array<i64> = [];
+    var cds: Array<i64> = [];
+    var prev_ord: i64 = 0;
+    var prev_fl: i64 = 0;
+    var i: i64 = 0;
+    while i < nb {
+        let st: i64 = prev_ord + rd_varint(r);
+        prev_ord = st;
+        push(starts, st);
+        push(counts, rd_varint(r));
+        let fl: i64 = prev_fl + rd_varint(r);
+        prev_fl = fl;
+        push(fls, fl);
+        push(mls, rd_varint(r));
+        push(sls, rd_varint(r));
+        push(sds, rd_varint(r));
+        push(cds, rd_varint(r));
+        i = i + 1;
+    }
+    var out: Array<DirEnt> = [];
+    var off: i64 = r.pos;
+    i = 0;
+    while i < nb {
+        push(out, DirEnt { start: starts[i], count: counts[i], first_loc: fls[i],
+            meta_len: mls[i], sym_len: sls[i], side_len: sds[i], coding: cds[i],
+            payload_off: off });
+        off = off + mls[i] + sls[i] + sds[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn c2_decode_at(pack: string, e: DirEnt, dict: Array<string>) -> BlockOut {
+    let meta: string = substring(pack, e.payload_off, e.meta_len);
+    let sym: string = substring(pack, e.payload_off + e.meta_len, e.sym_len);
+    let side: string = substring(pack, e.payload_off + e.meta_len + e.sym_len, e.side_len);
+    return c2_decode_block(meta, sym, side, e.coding, dict, len(dict), e.count);
+}
+
+fn c2_unpack(pack: string) -> string {
+    if substring(pack, 0, 4) != "CAP2" { return ""; }
+    let h: Head = c2_head(pack);
+    var dir: Array<DirEnt> = c2_directory(pack, h.blocks_off);
+    var tlist: Array<string> = [];
+    var pos: Array<string> = [];
+    var syn: Array<string> = [];
+    var meaning: Array<string> = [];
+    var loc: Array<i64> = [];
+    var trunc: Array<i64> = [];
+    var bi: i64 = 0;
+    while bi < len(dir) {
+        let bo: BlockOut = c2_decode_at(pack, dir[bi], h.dict);
+        var i: i64 = 0;
+        while i < len(bo.term) {
+            push(tlist, bo.term[i]);
+            push(pos, bo.pos[i]);
+            push(syn, bo.syn[i]);
+            push(meaning, bo.meaning[i]);
+            push(loc, bo.loc[i]);
+            push(trunc, bo.trunc[i]);
+            i = i + 1;
+        }
+        bi = bi + 1;
+    }
+    // sense index: parse and cross-check
+    var sr: Rd = Rd { data: pack, pos: h.sense_off };
+    let nc: i64 = rd_varint(sr);
+    var bad: i64 = 0;
+    var c: i64 = 0;
+    while c < nc {
+        let cn: string = c2_get_str(sr, h.dict);
+        let cnt: i64 = rd_varint(sr);
+        var prev: i64 = 0;
+        var o: i64 = 0;
+        while o < cnt {
+            let ord: i64 = prev + rd_varint(sr);
+            prev = ord;
+            if ord < 0 || ord >= len(tlist) { bad = 1; }
+            if ord >= 0 && ord < len(tlist) {
+                if tlist[ord] != cn { bad = 1; }
+            }
+            o = o + 1;
+        }
+        c = c + 1;
+    }
+    if bad == 1 { return ""; }
+    // links
+    var lr: Rd = Rd { data: pack, pos: h.links_off };
+    let nl: i64 = rd_varint(lr);
+    var lfrom: Array<string> = [];
+    var lto: Array<string> = [];
+    var prev_from: i64 = 0;
+    var i: i64 = 0;
+    while i < nl {
+        let ford: i64 = prev_from + rd_varint(lr);
+        prev_from = ford;
+        push(lfrom, "w1913:" + str_i64(loc[ford]) + ":" + tlist[ford]);
+        let tag: i64 = rd_byte(lr);
+        if tag == 1 {
+            push(lto, "term:" + c2_get_str(lr, h.dict));
+        } else {
+            let tord: i64 = rd_varint(lr);
+            push(lto, "w1913:" + str_i64(loc[tord]) + ":" + tlist[tord]);
+        }
+        i = i + 1;
+    }
+    var recs: Array<string> = [];
+    i = 0;
+    while i < len(tlist) {
+        push(recs, c2_atom_line(tlist[i], pos[i], loc[i], trunc[i], syn[i], meaning[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < nl {
+        push(recs, "LINK|from=" + lfrom[i] + "|rel=synonym|note=overlap-not-identity|to=" + lto[i]);
+        i = i + 1;
+    }
+    return "ATOMS v3|era=" + h.era + "|source=" + h.source
+        + "|source_sha256=" + h.sha + "\n" + join(recs, "\n") + "\n";
+}
+
+fn c2_vmhwm() -> i64 {
+    if file_exists("/proc/self/status") == 0 { return -1; }
+    let t: string = read_file("/proc/self/status");
+    let i: i64 = c2_find(t, "VmHWM:");
+    if i < 0 { return -1; }
+    var v: i64 = 0;
+    var j: i64 = i + 6;
+    while j < len(t) {
+        let b: i64 = t[j];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); }
+        if b == 10 { j = len(t); }
+        j = j + 1;
+    }
+    return v;
+}
+
+fn c2_atoi(s: string) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); }
+        i = i + 1;
+    }
+    return v;
+}
+
+// acceptance bench: n random concept lookups through the real get
+// path (directory + sense index + one block decode + identity
+// reconstruction), reporting latency percentiles and true peak RSS
+fn c2_arg(a: Array<string>, flag: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+
+// ================= capidx: the index proper ========================
+// Everything above this line is the frozen CAP v2 reader, verbatim.
+// Everything below is new: the companion index (.cidx).
+
+// bytewise string compare: <0, 0, >0
+fn ci_cmp(a: string, b: string) -> i64 {
+    var n: i64 = len(a);
+    if len(b) < n { n = len(b); }
+    var i: i64 = 0;
+    while i < n {
+        if a[i] != b[i] { return a[i] - b[i]; }
+        i = i + 1;
+    }
+    return len(a) - len(b);
+}
+
+fn ci_prefix(a: string, b: string) -> i64 {
+    var n: i64 = len(a);
+    if len(b) < n { n = len(b); }
+    var i: i64 = 0;
+    while i < n && a[i] == b[i] { i = i + 1; }
+    return i;
+}
+
+// merge sort of idx[] ordered by names[idx]
+fn ci_msort(var idx: Array<i64>, names: Array<string>, lo: i64, hi: i64) {
+    if hi - lo <= 1 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    ci_msort(idx, names, lo, mid);
+    ci_msort(idx, names, mid, hi);
+    var t: Array<i64> = [];
+    var i: i64 = lo;
+    var j: i64 = mid;
+    while i < mid && j < hi {
+        if ci_cmp(names[idx[i]], names[idx[j]]) <= 0 { push(t, idx[i]); i = i + 1; }
+        else { push(t, idx[j]); j = j + 1; }
+    }
+    while i < mid { push(t, idx[i]); i = i + 1; }
+    while j < hi { push(t, idx[j]); j = j + 1; }
+    var k: i64 = 0;
+    while k < len(t) { idx[lo + k] = t[k]; k = k + 1; }
+}
+
+// merge sort of edge ids by (to_ord, from_ord)
+fn ci_esort(var idx: Array<i64>, tos: Array<i64>, froms: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    ci_esort(idx, tos, froms, lo, mid);
+    ci_esort(idx, tos, froms, mid, hi);
+    var t: Array<i64> = [];
+    var i: i64 = lo;
+    var j: i64 = mid;
+    while i < mid && j < hi {
+        var take_i: i64 = 0;
+        if tos[idx[i]] < tos[idx[j]] { take_i = 1; }
+        if tos[idx[i]] == tos[idx[j]] && froms[idx[i]] <= froms[idx[j]] { take_i = 1; }
+        if take_i == 1 { push(t, idx[i]); i = i + 1; }
+        else { push(t, idx[j]); j = j + 1; }
+    }
+    while i < mid { push(t, idx[i]); i = i + 1; }
+    while j < hi { push(t, idx[j]); j = j + 1; }
+    var k: i64 = 0;
+    while k < len(t) { idx[lo + k] = t[k]; k = k + 1; }
+}
+
+// the term part of an atom id "w1913:<loc>:<term>"
+fn ci_id_term(id: string) -> string {
+    if c2_starts(id, "w1913:") == 0 { return ""; }
+    let rest: string = substring(id, 6, len(id) - 6);
+    let i: i64 = c2_find(rest, ":");
+    if i < 0 { return ""; }
+    return substring(rest, i + 1, len(rest) - i - 1);
+}
+
+struct CiHead {
+    pack_sha: string,
+    source_sha: string,
+    pack_len: i64,
+    natoms: i64,
+    nconcepts: i64,
+    nlinks: i64,
+    anchors_off: i64,
+    names_off: i64,
+    ef_off: i64,
+    er_off: i64,
+    total_len: i64,
+}
+
+fn ci_head(idx: string) -> CiHead {
+    var r: Rd = Rd { data: idx, pos: 4 };
+    let ps: string = rd_raw(r);
+    let ss: string = rd_raw(r);
+    let pl: i64 = rd_fix8(r);
+    let na: i64 = rd_varint(r);
+    let nc: i64 = rd_varint(r);
+    let nl: i64 = rd_varint(r);
+    let ao: i64 = rd_fix8(r);
+    let no: i64 = rd_fix8(r);
+    let efo: i64 = rd_fix8(r);
+    let ero: i64 = rd_fix8(r);
+    return CiHead { pack_sha: ps, source_sha: ss, pack_len: pl,
+        natoms: na, nconcepts: nc, nlinks: nl, anchors_off: ao,
+        names_off: no, ef_off: efo, er_off: ero, total_len: len(idx) };
+}
+
+// 1 = the index belongs to this exact pack; 0 = refuse
+fn ci_verify(pack: string, idx: string, hh: CiHead) -> i64 {
+    if substring(idx, 0, 4) != "CIDX" { return 0; }
+    // structural sanity: section offsets monotonic and in bounds,
+    // so a truncated or garbled index is refused, never misread
+    if hh.anchors_off < 0 || hh.names_off < hh.anchors_off { return 0; }
+    if hh.ef_off < hh.names_off || hh.er_off < hh.ef_off { return 0; }
+    if hh.er_off > hh.total_len { return 0; }
+    if hh.natoms <= 0 || hh.nconcepts <= 0 || hh.nlinks < 0 { return 0; }
+    if len(pack) != hh.pack_len { return 0; }
+    if sha256(pack) != hh.pack_sha { return 0; }
+    let h: Head = c2_head(pack);
+    if h.sha != hh.source_sha { return 0; }
+    return 1;
+}
+
+// ---------- build ---------------------------------------------------
+struct CiBuilt {
+    idx: string,
+    anchors_bytes: i64,
+    names_bytes: i64,
+    ef_bytes: i64,
+    er_bytes: i64,
+    header_bytes: i64,
+}
+
+// Edge sections (EF and ER) share a framing: varint nedges, varint
+// nanchors, anchors (fix8 data offset, fix8 key value), then the
+// data stream. In the data stream each edge stores its key as a
+// delta from the previous edge; an edge that starts a 256-edge
+// anchor chunk instead stores its key ABSOLUTELY (the reader
+// resyncs from the anchor's key). See ci_build_ef / ci_build_er.
+fn ci_build(pack: string) -> CiBuilt {
+    let t0: i64 = now_ms();
+    let h: Head = c2_head(pack);
+    var dir: Array<DirEnt> = c2_directory(pack, h.blocks_off);
+    var natoms: i64 = 0;
+    var bi: i64 = 0;
+    while bi < len(dir) { natoms = natoms + dir[bi].count; bi = bi + 1; }
+    // --- sense section: names, counts, entry offsets ----------------
+    var sr: Rd = Rd { data: pack, pos: h.sense_off };
+    let nc: i64 = rd_varint(sr);
+    var snames: Array<string> = [];
+    var scounts: Array<i64> = [];
+    var soff: Array<i64> = [];
+    var c: i64 = 0;
+    while c < nc {
+        push(soff, sr.pos);
+        push(snames, c2_get_str(sr, h.dict));
+        let cnt: i64 = rd_varint(sr);
+        push(scounts, cnt);
+        var prev: i64 = 0;
+        var o: i64 = 0;
+        while o < cnt { prev = prev + rd_varint(sr); o = o + 1; }
+        c = c + 1;
+    }
+    // --- sort concepts by name --------------------------------------
+    var order: Array<i64> = [];
+    c = 0;
+    while c < nc { push(order, c); c = c + 1; }
+    ci_msort(order, snames, 0, nc);
+    // --- names + anchors sections (anchor block = 128 entries) ------
+    let ABLK: i64 = 128;
+    var nblocks: i64 = (nc + ABLK - 1) / ABLK;
+    if nc == 0 { nblocks = 0; }
+    var names_b: Buf = buf_new();
+    var anch_b: Buf = buf_new();
+    buf_varint(anch_b, nblocks);
+    var g: i64 = 0;
+    var b: i64 = 0;
+    while b < nblocks {
+        let first: i64 = order[g];
+        buf_raw(anch_b, snames[first]);
+        buf_fix8(anch_b, len(names_b.cur) + ci_buf_len(names_b));
+        buf_fix8(anch_b, soff[first]);
+        var prev_name: string = "";
+        var prev_sense: i64 = soff[first];
+        var j: i64 = 0;
+        while j < ABLK && g < nc {
+            let e: i64 = order[g];
+            let nm: string = snames[e];
+            var pfx: i64 = 0;
+            if j > 0 { pfx = ci_prefix(prev_name, nm); }
+            buf_varint(names_b, pfx);
+            buf_raw(names_b, substring(nm, pfx, len(nm) - pfx));
+            // sense offsets are NOT monotonic in name order: the
+            // delta is signed, so it is zigzag-coded
+            let sd: i64 = soff[e] - prev_sense;
+            if sd >= 0 { buf_varint(names_b, sd * 2); }
+            else { buf_varint(names_b, (0 - sd) * 2 - 1); }
+            buf_varint(names_b, scounts[e]);
+            prev_sense = soff[e];
+            prev_name = nm;
+            j = j + 1;
+            g = g + 1;
+        }
+        b = b + 1;
+    }
+    let names_s: string = buf_done(names_b);
+    let anch_s: string = buf_done(anch_b);
+    // --- links section -> edge arrays -------------------------------
+    var lr: Rd = Rd { data: pack, pos: h.links_off };
+    let nl: i64 = rd_varint(lr);
+    var lf: Array<i64> = [];
+    var lkind: Array<i64> = [];
+    var lto: Array<i64> = [];
+    var lterm: Array<string> = [];
+    var prev_from: i64 = 0;
+    var i: i64 = 0;
+    while i < nl {
+        let ford: i64 = prev_from + rd_varint(lr);
+        prev_from = ford;
+        push(lf, ford);
+        let tag: i64 = rd_byte(lr);
+        if tag == 1 {
+            push(lkind, 1);
+            push(lto, -1);
+            push(lterm, c2_get_str(lr, h.dict));
+        } else {
+            push(lkind, 0);
+            push(lto, rd_varint(lr));
+            push(lterm, "");
+        }
+        i = i + 1;
+    }
+    // --- EF: edges in pack order (from-ascending by construction) ---
+    let ef_s: string = ci_build_ef(lf, lkind, lto, lterm);
+    // --- ER: kind-0 edges sorted by (to, from) -----------------------
+    var ridx: Array<i64> = [];
+    i = 0;
+    while i < nl {
+        if lkind[i] == 0 { push(ridx, i); }
+        i = i + 1;
+    }
+    ci_esort(ridx, lto, lf, 0, len(ridx));
+    let er_s: string = ci_build_er(ridx, lf, lto);
+    // --- header (probe, then real) -----------------------------------
+    var probe: Buf = buf_new();
+    buf_put(probe, "CIDX");
+    buf_raw(probe, sha256(pack));
+    buf_raw(probe, h.sha);
+    buf_fix8(probe, len(pack));
+    buf_varint(probe, natoms);
+    buf_varint(probe, nc);
+    buf_varint(probe, nl);
+    var z: i64 = 0;
+    while z < 4 { buf_fix8(probe, 0); z = z + 1; }
+    let header_len: i64 = len(buf_done(probe));
+    let anchors_off: i64 = header_len;
+    let names_off: i64 = anchors_off + len(anch_s);
+    let ef_off: i64 = names_off + len(names_s);
+    let er_off: i64 = ef_off + len(ef_s);
+    var head_b: Buf = buf_new();
+    buf_put(head_b, "CIDX");
+    buf_raw(head_b, sha256(pack));
+    buf_raw(head_b, h.sha);
+    buf_fix8(head_b, len(pack));
+    buf_varint(head_b, natoms);
+    buf_varint(head_b, nc);
+    buf_varint(head_b, nl);
+    buf_fix8(head_b, anchors_off);
+    buf_fix8(head_b, names_off);
+    buf_fix8(head_b, ef_off);
+    buf_fix8(head_b, er_off);
+    var out: Buf = buf_new();
+    buf_put(out, buf_done(head_b));
+    buf_put(out, anch_s);
+    buf_put(out, names_s);
+    buf_put(out, ef_s);
+    buf_put(out, er_s);
+    let idx: string = buf_done(out);
+    print("CAPIDX BUILD: pack " + str_i64(len(pack)) + " bytes, "
+        + str_i64(natoms) + " atoms, " + str_i64(nc) + " concepts, "
+        + str_i64(nl) + " links, built in " + str_i64(now_ms() - t0) + " ms");
+    return CiBuilt { idx: idx, anchors_bytes: len(anch_s),
+        names_bytes: len(names_s), ef_bytes: len(ef_s),
+        er_bytes: len(er_s), header_bytes: header_len };
+}
+
+fn ci_buf_len(b: Buf) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(b.parts) { n = n + len(b.parts[i]); i = i + 1; }
+    return n;
+}
+
+// EF section: varint nedges, varint nanchors, anchors (fix8 data
+// offset, fix8 from), data: per edge from-delta (absolute at anchor
+// starts), kind byte, payload (kind0: varint to; kind1: raw term).
+fn ci_build_ef(lf: Array<i64>, lkind: Array<i64>, lto: Array<i64>, lterm: Array<string>) -> string {
+    let ne: i64 = len(lf);
+    let EVERY: i64 = 256;
+    var nanch: i64 = (ne + EVERY - 1) / EVERY;
+    if ne == 0 { nanch = 0; }
+    var data: Buf = buf_new();
+    var aoff: Array<i64> = [];
+    var afrom: Array<i64> = [];
+    var prev: i64 = 0;
+    var i: i64 = 0;
+    while i < ne {
+        if i % EVERY == 0 {
+            push(aoff, ci_buf_len(data) + len(data.cur));
+            push(afrom, lf[i]);
+            buf_varint(data, lf[i]);
+        } else {
+            buf_varint(data, lf[i] - prev);
+        }
+        prev = lf[i];
+        buf_byte(data, lkind[i]);
+        if lkind[i] == 0 { buf_varint(data, lto[i]); }
+        else { buf_raw(data, lterm[i]); }
+        i = i + 1;
+    }
+    let data_s: string = buf_done(data);
+    var out: Buf = buf_new();
+    buf_varint(out, ne);
+    buf_varint(out, nanch);
+    i = 0;
+    while i < nanch {
+        buf_fix8(out, aoff[i]);
+        buf_fix8(out, afrom[i]);
+        i = i + 1;
+    }
+    buf_put(out, data_s);
+    return buf_done(out);
+}
+
+// ER section: same framing; data per edge: to-delta (absolute at
+// anchor starts), varint from (absolute).
+fn ci_build_er(ridx: Array<i64>, lf: Array<i64>, lto: Array<i64>) -> string {
+    let ne: i64 = len(ridx);
+    let EVERY: i64 = 256;
+    var nanch: i64 = (ne + EVERY - 1) / EVERY;
+    if ne == 0 { nanch = 0; }
+    var data: Buf = buf_new();
+    var aoff: Array<i64> = [];
+    var ato: Array<i64> = [];
+    var prev: i64 = 0;
+    var i: i64 = 0;
+    while i < ne {
+        let e: i64 = ridx[i];
+        if i % EVERY == 0 {
+            push(aoff, ci_buf_len(data) + len(data.cur));
+            push(ato, lto[e]);
+            buf_varint(data, lto[e]);
+        } else {
+            buf_varint(data, lto[e] - prev);
+        }
+        prev = lto[e];
+        buf_varint(data, lf[e]);
+        i = i + 1;
+    }
+    let data_s: string = buf_done(data);
+    var out: Buf = buf_new();
+    buf_varint(out, ne);
+    buf_varint(out, nanch);
+    i = 0;
+    while i < nanch {
+        buf_fix8(out, aoff[i]);
+        buf_fix8(out, ato[i]);
+        i = i + 1;
+    }
+    buf_put(out, data_s);
+    return buf_done(out);
+}
+
+// ---------- lookup paths --------------------------------------------
+struct CiAnchors {
+    name: Array<string>,
+    noff: Array<i64>,
+    soff: Array<i64>,
+}
+
+fn ci_anchors(idx: string, hh: CiHead) -> CiAnchors {
+    var r: Rd = Rd { data: idx, pos: hh.anchors_off };
+    let nb: i64 = rd_varint(r);
+    var name: Array<string> = [];
+    var noff: Array<i64> = [];
+    var soff: Array<i64> = [];
+    var i: i64 = 0;
+    while i < nb {
+        push(name, rd_raw(r));
+        push(noff, rd_fix8(r));
+        push(soff, rd_fix8(r));
+        i = i + 1;
+    }
+    return CiAnchors { name: name, noff: noff, soff: soff };
+}
+
+struct CiFind {
+    found: i64,
+    ords: Array<i64>,
+}
+
+// parse one sense entry at a pack offset; -1 via found=0 on any
+// inconsistency (name/count mismatch means index/pack divergence)
+fn ci_sense_ords(pack: string, h: Head, sense_off: i64, want: string, want_cnt: i64) -> CiFind {
+    var r: Rd = Rd { data: pack, pos: sense_off };
+    let nm: string = c2_get_str(r, h.dict);
+    var empty: Array<i64> = [];
+    if nm != want { return CiFind { found: 0, ords: empty }; }
+    let cnt: i64 = rd_varint(r);
+    if cnt != want_cnt { return CiFind { found: 0, ords: empty }; }
+    var ords: Array<i64> = [];
+    var acc: i64 = 0;
+    var o: i64 = 0;
+    while o < cnt {
+        acc = acc + rd_varint(r);
+        push(ords, acc);
+        o = o + 1;
+    }
+    return CiFind { found: 1, ords: ords };
+}
+
+fn ci_find_concept(pack: string, idx: string, hh: CiHead, h: Head, term: string) -> CiFind {
+    var empty: Array<i64> = [];
+    let an: CiAnchors = ci_anchors(idx, hh);
+    let nb: i64 = len(an.name);
+    if nb == 0 { return CiFind { found: 0, ords: empty }; }
+    // last anchor block whose first name <= term
+    var lo: i64 = 0;
+    var hi: i64 = nb - 1;
+    var best: i64 = -1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        if ci_cmp(an.name[mid], term) <= 0 { best = mid; lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    if best < 0 { return CiFind { found: 0, ords: empty }; }
+    var blk_end: i64 = hh.ef_off - hh.names_off;
+    if best + 1 < nb { blk_end = an.noff[best + 1]; }
+    var r: Rd = Rd { data: idx, pos: hh.names_off + an.noff[best] };
+    let blk_stop: i64 = hh.names_off + blk_end;
+    var prev_name: string = "";
+    var sense_acc: i64 = an.soff[best];
+    var j: i64 = 0;
+    while r.pos < blk_stop {
+        let pfx: i64 = rd_varint(r);
+        let suf: string = rd_raw(r);
+        let name: string = substring(prev_name, 0, pfx) + suf;
+        let zz: i64 = rd_varint(r);
+        var delta: i64 = 0;
+        if zz % 2 == 0 { delta = zz / 2; }
+        else { delta = 0 - (zz + 1) / 2; }
+        let cnt: i64 = rd_varint(r);
+        if j > 0 { sense_acc = sense_acc + delta; }
+        if name == term {
+            return ci_sense_ords(pack, h, sense_acc, term, cnt);
+        }
+        if ci_cmp(name, term) > 0 { return CiFind { found: 0, ords: empty }; }
+        prev_name = name;
+        j = j + 1;
+    }
+    return CiFind { found: 0, ords: empty };
+}
+
+// atom lines for ascending ordinals, decoding each needed block once
+fn ci_lines(pack: string, h: Head, dir: Array<DirEnt>, ords: Array<i64>) -> string {
+    var lines: Array<string> = [];
+    var et: Array<string> = [];
+    var ep: Array<string> = [];
+    var es: Array<string> = [];
+    var em: Array<string> = [];
+    var el: Array<i64> = [];
+    var etr: Array<i64> = [];
+    var bo: BlockOut = BlockOut { term: et, pos: ep, syn: es, meaning: em, loc: el, trunc: etr };
+    var cur: i64 = -1;
+    var i: i64 = 0;
+    while i < len(ords) {
+        let ord: i64 = ords[i];
+        var b: i64 = 0;
+        var found: i64 = 0;
+        // blocks are contiguous; walk forward from the current block
+        if cur >= 0 { b = cur; }
+        while b < len(dir) && found == 0 {
+            if ord >= dir[b].start && ord < dir[b].start + dir[b].count { found = 1; }
+            else { b = b + 1; }
+        }
+        if found == 1 {
+            if b != cur {
+                bo = c2_decode_at(pack, dir[b], h.dict);
+                cur = b;
+            }
+            let local: i64 = ord - dir[b].start;
+            push(lines, c2_atom_line(bo.term[local], bo.pos[local], bo.loc[local],
+                bo.trunc[local], bo.syn[local], bo.meaning[local]));
+        }
+        i = i + 1;
+    }
+    return join(lines, "\n");
+}
+
+fn ci_concept_get(pack: string, idx: string, hh: CiHead, h: Head, dir: Array<DirEnt>, term: string) -> string {
+    let f: CiFind = ci_find_concept(pack, idx, hh, h, term);
+    if f.found == 0 { return ""; }
+    return ci_lines(pack, h, dir, f.ords);
+}
+
+// meta-only decode of one block: terms + locs, no meanings
+struct CiMeta {
+    term: Array<string>,
+    loc: Array<i64>,
+}
+
+fn ci_decode_meta(pack: string, e: DirEnt, dict: Array<string>) -> CiMeta {
+    let meta_s: string = substring(pack, e.payload_off, e.meta_len);
+    var r: Rd = Rd { data: meta_s, pos: 0 };
+    var terms: Array<string> = [];
+    var locs: Array<i64> = [];
+    var prev_loc: i64 = 0;
+    var a: i64 = 0;
+    while a < e.count {
+        var lc: i64 = 0;
+        if a == 0 { lc = rd_varint(r); }
+        else { lc = prev_loc + rd_varint(r); }
+        prev_loc = lc;
+        push(locs, lc);
+        push(terms, c2_get_str(r, dict));
+        c2_get_str(r, dict);
+        let flags: i64 = rd_byte(r);
+        if flags >= 2 { c2_get_str(r, dict); }
+        rd_varint(r);
+        a = a + 1;
+    }
+    return CiMeta { term: terms, loc: locs };
+}
+
+fn ci_id_get(pack: string, h: Head, dir: Array<DirEnt>, id: string) -> string {
+    let loc: i64 = c2_id_loc(id);
+    let term: string = ci_id_term(id);
+    if loc < 0 || term == "" { return ""; }
+    if len(dir) == 0 { return ""; }
+    if loc < dir[0].first_loc { return ""; }
+    // last block whose first_loc <= loc
+    var lo: i64 = 0;
+    var hi: i64 = len(dir) - 1;
+    var b: i64 = 0;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        if dir[mid].first_loc <= loc { b = mid; lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    var cand: Array<i64> = [];
+    // an equal-loc run can straddle the boundary into block b-1
+    if b > 0 && dir[b].first_loc == loc { push(cand, b - 1); }
+    push(cand, b);
+    var ords: Array<i64> = [];
+    var ci: i64 = 0;
+    while ci < len(cand) {
+        let cb: i64 = cand[ci];
+        let m: CiMeta = ci_decode_meta(pack, dir[cb], h.dict);
+        var a: i64 = 0;
+        while a < len(m.loc) {
+            if m.loc[a] == loc && m.term[a] == term {
+                push(ords, dir[cb].start + a);
+            }
+            a = a + 1;
+        }
+        ci = ci + 1;
+    }
+    if len(ords) == 0 { return ""; }
+    return ci_lines(pack, h, dir, ords);
+}
+
+// one edge section scan: collect payloads for key == target.
+// EF payload: (kind, to_ord, term). ER payload: (from_ord).
+struct CiEdges {
+    kind: Array<i64>,
+    to: Array<i64>,
+    term: Array<string>,
+    src: Array<i64>,
+}
+
+fn ci_edges_at(idx: string, sec_off: i64, sec_end: i64, target: i64, is_ef: i64) -> CiEdges {
+    var r: Rd = Rd { data: idx, pos: sec_off };
+    let ne: i64 = rd_varint(r);
+    let na: i64 = rd_varint(r);
+    var aoff: Array<i64> = [];
+    var akey: Array<i64> = [];
+    var i: i64 = 0;
+    while i < na {
+        push(aoff, rd_fix8(r));
+        push(akey, rd_fix8(r));
+        i = i + 1;
+    }
+    let data_start: i64 = r.pos;
+    var kinds: Array<i64> = [];
+    var tos: Array<i64> = [];
+    var terms: Array<string> = [];
+    var froms: Array<i64> = [];
+    if na == 0 { return CiEdges { kind: kinds, to: tos, term: terms, src: froms }; }
+    if target < akey[0] { return CiEdges { kind: kinds, to: tos, term: terms, src: froms }; }
+    var lo: i64 = 0;
+    var hi: i64 = na - 1;
+    var best: i64 = 0;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        if akey[mid] <= target { best = mid; lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    var dr: Rd = Rd { data: idx, pos: data_start + aoff[best] };
+    var cur: i64 = akey[best];
+    var read: i64 = best * 256;
+    var done: i64 = 0;
+    while done == 0 && read < ne && dr.pos < sec_end {
+        let v: i64 = rd_varint(dr);
+        // anchor-chunk starts store the key absolutely: resync there
+        if read == best * 256 { cur = akey[best]; }
+        else {
+            if read % 256 == 0 { cur = v; }
+            else { cur = cur + v; }
+        }
+        if cur > target { done = 1; }
+        if done == 0 {
+            if is_ef == 1 {
+                let kind: i64 = rd_byte(dr);
+                if kind == 0 {
+                    let to: i64 = rd_varint(dr);
+                    if cur == target { push(kinds, 0); push(tos, to); push(terms, ""); push(froms, cur); }
+                } else {
+                    let tm: string = rd_raw(dr);
+                    if cur == target { push(kinds, 1); push(tos, -1); push(terms, tm); push(froms, cur); }
+                }
+            } else {
+                let fr: i64 = rd_varint(dr);
+                if cur == target { push(kinds, 0); push(tos, cur); push(terms, ""); push(froms, fr); }
+            }
+            read = read + 1;
+        }
+    }
+    return CiEdges { kind: kinds, to: tos, term: terms, src: froms };
+}
+
+// one-hop synonym expansion over LINK edges (both directions),
+// result = atoms in ordinal order, same definition as the scan
+// reference in ci_scan_syn.
+fn ci_syn_get(pack: string, idx: string, hh: CiHead, h: Head, dir: Array<DirEnt>, term: string) -> string {
+    let f: CiFind = ci_find_concept(pack, idx, hh, h, term);
+    if f.found == 0 { return ""; }
+    var mark: Array<i64> = [];
+    var i: i64 = 0;
+    while i < hh.natoms { push(mark, 0); i = i + 1; }
+    i = 0;
+    while i < len(f.ords) { mark[f.ords[i]] = 1; i = i + 1; }
+    // forward edges from the concept's atoms
+    i = 0;
+    while i < len(f.ords) {
+        let e: CiEdges = ci_edges_at(idx, hh.ef_off, hh.er_off, f.ords[i], 1);
+        var k: i64 = 0;
+        while k < len(e.kind) {
+            if e.kind[k] == 0 {
+                if e.to[k] >= 0 && e.to[k] < hh.natoms { mark[e.to[k]] = 1; }
+            } else {
+                let tf: CiFind = ci_find_concept(pack, idx, hh, h, e.term[k]);
+                if tf.found == 1 {
+                    var q: i64 = 0;
+                    while q < len(tf.ords) { mark[tf.ords[q]] = 1; q = q + 1; }
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    // reverse edges into the concept's atoms
+    i = 0;
+    while i < len(f.ords) {
+        let e: CiEdges = ci_edges_at(idx, hh.er_off, hh.total_len, f.ords[i], 0);
+        var k: i64 = 0;
+        while k < len(e.src) {
+            if e.src[k] >= 0 && e.src[k] < hh.natoms { mark[e.src[k]] = 1; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var ords: Array<i64> = [];
+    i = 0;
+    while i < hh.natoms {
+        if mark[i] == 1 { push(ords, i); }
+        i = i + 1;
+    }
+    return ci_lines(pack, h, dir, ords);
+}
+
+// ---------- the old path (cap2 get's algorithm, in-process) ---------
+fn ci_old_get(pack: string, h: Head, dir: Array<DirEnt>, term: string) -> string {
+    var sr: Rd = Rd { data: pack, pos: h.sense_off };
+    let nc: i64 = rd_varint(sr);
+    var ords: Array<i64> = [];
+    var c: i64 = 0;
+    while c < nc {
+        let cn: string = c2_get_str(sr, h.dict);
+        let cnt: i64 = rd_varint(sr);
+        var prev: i64 = 0;
+        var o: i64 = 0;
+        while o < cnt {
+            let ord: i64 = prev + rd_varint(sr);
+            prev = ord;
+            if cn == term { push(ords, ord); }
+            o = o + 1;
+        }
+        c = c + 1;
+    }
+    if len(ords) == 0 { return ""; }
+    return ci_lines(pack, h, dir, ords);
+}
+
+// ---------- linear-scan references over the text store --------------
+fn ci_scan_concept(st: Store, term: string) -> string {
+    var lines: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(st.term) {
+        if st.term[i] == term {
+            push(lines, c2_atom_line(st.term[i], st.pos[i], st.loc[i], st.trunc[i], st.syn[i], st.meaning[i]));
+        }
+        i = i + 1;
+    }
+    return join(lines, "\n");
+}
+
+fn ci_scan_id(st: Store, ids: Array<string>, id: string) -> string {
+    var lines: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(ids) {
+        if ids[i] == id {
+            push(lines, c2_atom_line(st.term[i], st.pos[i], st.loc[i], st.trunc[i], st.syn[i], st.meaning[i]));
+        }
+        i = i + 1;
+    }
+    return join(lines, "\n");
+}
+
+// link endpoints, resolved once per check run (data preparation;
+// the per-query reference below still brute-force scans all atoms
+// and all links for every query)
+struct CiLinks {
+    fo: Array<i64>,
+    is_term: Array<i64>,
+    tord: Array<i64>,
+    x: Array<string>,
+}
+
+fn ci_prep_links(st: Store) -> CiLinks {
+    var fo: Array<i64> = [];
+    var is_term: Array<i64> = [];
+    var tord: Array<i64> = [];
+    var x: Array<string> = [];
+    var j: i64 = 0;
+    while j < len(st.lfrom) {
+        push(fo, c2_ord_of_loc(st.loc, c2_id_loc(st.lfrom[j])));
+        if c2_starts(st.lto[j], "term:") == 1 {
+            push(is_term, 1);
+            push(tord, -1);
+            push(x, substring(st.lto[j], 5, len(st.lto[j]) - 5));
+        } else {
+            push(is_term, 0);
+            push(tord, c2_ord_of_loc(st.loc, c2_id_loc(st.lto[j])));
+            push(x, "");
+        }
+        j = j + 1;
+    }
+    return CiLinks { fo: fo, is_term: is_term, tord: tord, x: x };
+}
+
+fn ci_scan_syn(st: Store, lk: CiLinks, term: string) -> string {
+    let n: i64 = len(st.term);
+    var ina: Array<i64> = [];
+    var mark: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n { push(ina, 0); push(mark, 0); i = i + 1; }
+    i = 0;
+    while i < n {
+        if st.term[i] == term { ina[i] = 1; mark[i] = 1; }
+        i = i + 1;
+    }
+    var any: i64 = 0;
+    i = 0;
+    while i < n { if ina[i] == 1 { any = 1; } i = i + 1; }
+    if any == 0 { return ""; }
+    var j: i64 = 0;
+    while j < len(lk.fo) {
+        let fo: i64 = lk.fo[j];
+        let tord: i64 = lk.tord[j];
+        if fo >= 0 && ina[fo] == 1 {
+            if lk.is_term[j] == 1 {
+                var q: i64 = 0;
+                while q < n {
+                    if st.term[q] == lk.x[j] { mark[q] = 1; }
+                    q = q + 1;
+                }
+            } else {
+                if tord >= 0 { mark[tord] = 1; }
+            }
+        }
+        if tord >= 0 && ina[tord] == 1 {
+            if fo >= 0 { mark[fo] = 1; }
+        }
+        j = j + 1;
+    }
+    var lines: Array<string> = [];
+    i = 0;
+    while i < n {
+        if mark[i] == 1 {
+            push(lines, c2_atom_line(st.term[i], st.pos[i], st.loc[i], st.trunc[i], st.syn[i], st.meaning[i]));
+        }
+        i = i + 1;
+    }
+    return join(lines, "\n");
+}
+
+// ---------- check + bench --------------------------------------------
+fn ci_rnd(var state: i64) -> i64 {
+    state = (state * 1103515245 + 12345) % 2147483648;
+    if state < 0 { state = 0 - state; }
+    return state;
+}
+
+fn ci_first_line(s: string) -> string {
+    let i: i64 = c2_find(s, "\n");
+    if i < 0 { return s; }
+    return substring(s, 0, i);
+}
+
+fn ci_check(pack: string, idx: string, hh: CiHead, text: string, n: i64, seed: i64) {
+    let h: Head = c2_head(pack);
+    var dir: Array<DirEnt> = c2_directory(pack, h.blocks_off);
+    let st: Store = c2_parse(text);
+    let lk: CiLinks = ci_prep_links(st);
+    var ids: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(st.term) {
+        push(ids, "w1913:" + str_i64(st.loc[i]) + ":" + st.term[i]);
+        i = i + 1;
+    }
+    // unique concepts in first-appearance order
+    var mk: Array<string> = [];
+    var mv: Array<i64> = [];
+    var mu: Array<i64> = [];
+    i = 0;
+    while i < 524288 { push(mk, ""); push(mv, -1); push(mu, 0); i = i + 1; }
+    var uniq: Array<string> = [];
+    i = 0;
+    while i < len(st.term) {
+        if c2_map_get(mk, mv, mu, 524288, st.term[i]) < 0 {
+            c2_map_put(mk, mv, mu, 524288, st.term[i], len(uniq));
+            push(uniq, st.term[i]);
+        }
+        i = i + 1;
+    }
+    var state: i64 = seed;
+    var bad: i64 = 0;
+    var shown: i64 = 0;
+    var cat_name: Array<string> = [];
+    var cat_n: Array<i64> = [];
+    var cat_bad: Array<i64> = [];
+    push(cat_name, "concept-hit"); push(cat_n, 0); push(cat_bad, 0);
+    push(cat_name, "concept-miss"); push(cat_n, 0); push(cat_bad, 0);
+    push(cat_name, "id-hit"); push(cat_n, 0); push(cat_bad, 0);
+    push(cat_name, "id-miss"); push(cat_n, 0); push(cat_bad, 0);
+    push(cat_name, "synonym"); push(cat_n, 0); push(cat_bad, 0);
+    var total: i64 = 0;
+    var k: i64 = 0;
+    while k < n {
+        state = ci_rnd(state);
+        let pick: i64 = state % 100;
+        var cat: i64 = 0;
+        var a: string = "";
+        var b: string = "";
+        var q: string = "";
+        if pick < 35 {
+            cat = 0;
+            state = ci_rnd(state);
+            q = uniq[state % len(uniq)];
+            a = ci_concept_get(pack, idx, hh, h, dir, q);
+            b = ci_scan_concept(st, q);
+        } else {
+            if pick < 50 {
+                cat = 1;
+                state = ci_rnd(state);
+                let base: string = uniq[state % len(uniq)];
+                state = ci_rnd(state);
+                if state % 2 == 0 { q = base + "zzq"; }
+                else { q = "qx" + base; }
+                a = ci_concept_get(pack, idx, hh, h, dir, q);
+                b = ci_scan_concept(st, q);
+            } else {
+                if pick < 70 {
+                    cat = 2;
+                    state = ci_rnd(state);
+                    let ai: i64 = state % len(ids);
+                    q = ids[ai];
+                    a = ci_id_get(pack, h, dir, q);
+                    b = ci_scan_id(st, ids, q);
+                } else {
+                    if pick < 75 {
+                        cat = 3;
+                        state = ci_rnd(state);
+                        let ai2: i64 = state % len(ids);
+                        q = "w1913:" + str_i64(st.loc[ai2] + 500000) + ":" + st.term[ai2];
+                        a = ci_id_get(pack, h, dir, q);
+                        b = ci_scan_id(st, ids, q);
+                    } else {
+                        cat = 4;
+                        state = ci_rnd(state);
+                        q = uniq[state % len(uniq)];
+                        a = ci_syn_get(pack, idx, hh, h, dir, q);
+                        b = ci_scan_syn(st, lk, q);
+                    }
+                }
+            }
+        }
+        cat_n[cat] = cat_n[cat] + 1;
+        total = total + 1;
+        if a != b {
+            bad = bad + 1;
+            cat_bad[cat] = cat_bad[cat] + 1;
+            if shown < 3 {
+                shown = shown + 1;
+                print("MISMATCH [" + cat_name[cat] + "] query: " + q);
+                print("  indexed: " + ci_first_line(a));
+                print("  scan   : " + ci_first_line(b));
+            }
+        }
+        k = k + 1;
+    }
+    print("CAPIDX CHECK: " + str_i64(total) + " randomised lookups vs linear scan");
+    var ci2: i64 = 0;
+    while ci2 < len(cat_name) {
+        print("  " + cat_name[ci2] + ": " + str_i64(cat_n[ci2])
+            + " run, " + str_i64(cat_bad[ci2]) + " mismatch(es)");
+        ci2 = ci2 + 1;
+    }
+    if bad == 0 {
+        print("  RESULT: PASS — indexed and scan outputs byte-identical on every lookup");
+    } else {
+        print("  RESULT: FAIL — " + str_i64(bad) + " mismatch(es)");
+        exit(1);
+    }
+}
+
+fn ci_pct(lats: Array<i64>, p: i64) -> i64 {
+    return lats[(len(lats) * p) / 100];
+}
+
+fn ci_bench(pack: string, idx: string, hh: CiHead, n: i64, seed: i64, side: string) {
+    let rss0: i64 = c2_vmhwm();
+    let tv: i64 = now_ms();
+    let ok: i64 = ci_verify(pack, idx, hh);
+    let verify_ms: i64 = now_ms() - tv;
+    if ok == 0 { print("CAPIDX BENCH: index does not verify against pack"); exit(1); }
+    let h: Head = c2_head(pack);
+    var dir: Array<DirEnt> = c2_directory(pack, h.blocks_off);
+    // sample pool: all concept names, decoded from the index itself
+    var names: Array<string> = [];
+    let an: CiAnchors = ci_anchors(idx, hh);
+    var blk: i64 = 0;
+    while blk < len(an.name) {
+        var blk_end: i64 = hh.ef_off - hh.names_off;
+        if blk + 1 < len(an.name) { blk_end = an.noff[blk + 1]; }
+        var r: Rd = Rd { data: idx, pos: hh.names_off + an.noff[blk] };
+        let stop: i64 = hh.names_off + blk_end;
+        var prev_name: string = "";
+        while r.pos < stop {
+            let pfx: i64 = rd_varint(r);
+            let suf: string = rd_raw(r);
+            let nm: string = substring(prev_name, 0, pfx) + suf;
+            rd_varint(r);
+            rd_varint(r);
+            push(names, nm);
+            prev_name = nm;
+        }
+        blk = blk + 1;
+    }
+    let rss1: i64 = c2_vmhwm();
+    // precompute decode-only ordinals for the sampled queries
+    var state: i64 = seed;
+    var queries: Array<string> = [];
+    var k: i64 = 0;
+    while k < n {
+        state = ci_rnd(state);
+        push(queries, names[state % len(names)]);
+        k = k + 1;
+    }
+    // (a) indexed path
+    var na: i64 = n;
+    if side == "old" { na = 0; }
+    var lats: Array<i64> = [];
+    var t_start: i64 = now_ms();
+    k = 0;
+    while k < na {
+        let t0: i64 = now_ms();
+        let out: string = ci_concept_get(pack, idx, hh, h, dir, queries[k]);
+        if len(out) == 0 { print("BENCH ERROR: indexed miss on a stored concept"); exit(1); }
+        push(lats, now_ms() - t0);
+        k = k + 1;
+    }
+    let wall_a: i64 = now_ms() - t_start;
+    // (b) old path: full sense scan per lookup (cap2 get's algorithm)
+    var nb2: i64 = n;
+    if side == "idx" { nb2 = 0; }
+    var lats_b: Array<i64> = [];
+    t_start = now_ms();
+    k = 0;
+    while k < nb2 {
+        let t0: i64 = now_ms();
+        let out: string = ci_old_get(pack, h, dir, queries[k]);
+        if len(out) == 0 { print("BENCH ERROR: old-path miss"); exit(1); }
+        push(lats_b, now_ms() - t0);
+        k = k + 1;
+    }
+    let wall_b: i64 = now_ms() - t_start;
+    // sort each latency array separately (selection sort, as cap2 bench)
+    var i: i64 = 0;
+    while i < len(lats) {
+        var j: i64 = i + 1;
+        while j < len(lats) {
+            if lats[j] < lats[i] { let t: i64 = lats[i]; lats[i] = lats[j]; lats[j] = t; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(lats_b) {
+        var j2: i64 = i + 1;
+        while j2 < len(lats_b) {
+            if lats_b[j2] < lats_b[i] { let t2: i64 = lats_b[i]; lats_b[i] = lats_b[j2]; lats_b[j2] = t2; }
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    let rss2: i64 = c2_vmhwm();
+    print("CAPIDX BENCH: " + str_i64(n) + " random concept lookups (seed " + str_i64(seed) + ", side " + side + ")");
+    print("  integrity verify (sha256 of pack, once per process): " + str_i64(verify_ms) + " ms");
+    if len(lats) > 0 {
+        print("  indexed : p50 " + str_i64(lats[len(lats) / 2]) + " ms  p95 " + str_i64(ci_pct(lats, 95))
+            + " ms  max " + str_i64(lats[len(lats) - 1]) + " ms  batch mean "
+            + str_i64(wall_a * 1000 / n) + " us/lookup");
+    }
+    if len(lats_b) > 0 {
+        print("  old scan: p50 " + str_i64(lats_b[len(lats_b) / 2]) + " ms  p95 " + str_i64(ci_pct(lats_b, 95))
+            + " ms  max " + str_i64(lats_b[len(lats_b) - 1]) + " ms  batch mean "
+            + str_i64(wall_b * 1000 / n) + " us/lookup");
+    }
+    print("  peak RSS (VmHWM): " + str_i64(rss2) + " kB (process start "
+        + str_i64(rss0) + " kB, after load " + str_i64(rss1) + " kB)");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("usage: capidx build --pack F --out F | capidx get|syn --pack F --idx F --concept T | capidx id --pack F --idx F --id ID | capidx check --pack F --idx F --text F [--n N] [--seed S] | capidx bench --pack F --idx F [--n N] [--seed S]");
+        return;
+    }
+    if a[0] == "build" {
+        let pack: string = read_file(c2_arg(a, "--pack"));
+        let built: CiBuilt = ci_build(pack);
+        write_file(c2_arg(a, "--out"), built.idx);
+        print("CAPIDX: index bytes " + str_i64(len(built.idx))
+            + " (header " + str_i64(built.header_bytes)
+            + ", anchors " + str_i64(built.anchors_bytes)
+            + ", names " + str_i64(built.names_bytes)
+            + ", edges-by-from " + str_i64(built.ef_bytes)
+            + ", edges-by-to " + str_i64(built.er_bytes) + ")");
+        print("CAPIDX: index is " + str_i64(len(built.idx) * 1000 / len(pack))
+            + " permille of pack bytes");
+        return;
+    }
+    let pack2: string = read_file(c2_arg(a, "--pack"));
+    let idx: string = read_file(c2_arg(a, "--idx"));
+    // a CIDX header is 177 bytes at minimum; anything shorter (or
+    // without the magic) is refused before any header field is read
+    if len(idx) < 177 || substring(idx, 0, 4) != "CIDX" {
+        print("CAPIDX REFUSED: index missing, truncated or not a CIDX file");
+        exit(1);
+    }
+    let hh: CiHead = ci_head(idx);
+    if ci_verify(pack2, idx, hh) == 0 {
+        print("CAPIDX REFUSED: index does not match this pack (sha256/length/source)");
+        exit(1);
+    }
+    let h: Head = c2_head(pack2);
+    var dir: Array<DirEnt> = c2_directory(pack2, h.blocks_off);
+    if a[0] == "get" {
+        let out: string = ci_concept_get(pack2, idx, hh, h, dir, c2_arg(a, "--concept"));
+        if len(out) == 0 { print("CAPIDX GET: no atoms"); }
+        else { print(out); }
+        return;
+    }
+    if a[0] == "syn" {
+        let out: string = ci_syn_get(pack2, idx, hh, h, dir, c2_arg(a, "--concept"));
+        if len(out) == 0 { print("CAPIDX SYN: no atoms"); }
+        else { print(out); }
+        return;
+    }
+    if a[0] == "id" {
+        let out: string = ci_id_get(pack2, h, dir, c2_arg(a, "--id"));
+        if len(out) == 0 { print("CAPIDX ID: no such atom"); }
+        else { print(out); }
+        return;
+    }
+    if a[0] == "check" {
+        let text: string = read_file(c2_arg(a, "--text"));
+        var n: i64 = c2_atoi(c2_arg(a, "--n"));
+        if n <= 0 { n = 1000; }
+        var seed: i64 = c2_atoi(c2_arg(a, "--seed"));
+        if seed <= 0 { seed = 20261227; }
+        ci_check(pack2, idx, hh, text, n, seed);
+        return;
+    }
+    if a[0] == "bench" {
+        var n2: i64 = c2_atoi(c2_arg(a, "--n"));
+        if n2 <= 0 { n2 = 1000; }
+        var seed2: i64 = c2_atoi(c2_arg(a, "--seed"));
+        if seed2 <= 0 { seed2 = 987654321; }
+        var side: string = c2_arg(a, "--side");
+        if len(side) == 0 { side = "both"; }
+        ci_bench(pack2, idx, hh, n2, seed2, side);
+        return;
+    }
+    print("unknown mode: " + a[0]);
+}

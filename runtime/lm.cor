@@ -107,7 +107,12 @@ fn tok_apply(ids: Array<i64>, a: i64, b: i64, newid: i64) -> Array<i64> {
     return out;
 }
 
-fn tok_train(text: string, merges_wanted: i64) -> Tok {
+// tok_train_scan — the original rescan-based BPE trainer, kept as
+// the correctness oracle for tok_train (same relationship as
+// tok_encode / tok_encode_fast). Every round it recounts all pairs
+// over the whole sequence and rebuilds the sequence with tok_apply:
+// O(tokens) work per merge.
+fn tok_train_scan(text: string, merges_wanted: i64) -> Tok {
     var ids: Array<i64> = tok_bytes(text);
     var tok: Tok = Tok { ma: [], mb: [] };
     // Pair counting uses a direct-indexed table over token ids
@@ -161,6 +166,221 @@ fn tok_train(text: string, merges_wanted: i64) -> Tok {
     return tok;
 }
 
+// tok_train — incremental BPE training. Produces EXACTLY the merge
+// sequence tok_train_scan produces: the winner each round is the
+// pair with the highest count, ties broken by the pair's first
+// occurrence in the current sequence (the scan oracle's touched
+// list is in first-appearance order), and the winning pair is
+// applied left-to-right, non-overlapping, exactly like tok_apply.
+// The sequence is a linked list over the original byte positions
+// (a merged token lives at its left element's node; a consumed
+// right element is marked dead with val = -1). Per-pair occurrence
+// lists (threaded through oprev/onext, head/tail per pair) and
+// incremental counts mean a merge round only touches the winning
+// pair's occurrence sites and their immediate neighbours — plus a
+// scan of the distinct live pairs to pick the next winner —
+// instead of two full passes over the corpus.
+fn tok_train(text: string, merges_wanted: i64) -> Tok {
+    var tok: Tok = Tok { ma: [], mb: [] };
+    if merges_wanted <= 0 {
+        return tok;
+    }
+    var val: Array<i64> = tok_bytes(text);
+    let n: i64 = len(val);
+    if n < 2 {
+        return tok;
+    }
+    let v: i64 = 256 + merges_wanted + 1;
+    let npairs: i64 = v * v;
+    var counts: Array<i64> = [];
+    var head: Array<i64> = [];
+    var tail: Array<i64> = [];
+    var z: i64 = 0;
+    while z < npairs {
+        push(counts, 0);
+        push(head, 0 - 1);
+        push(tail, 0 - 1);
+        z = z + 1;
+    }
+    var prev: Array<i64> = [];
+    var next: Array<i64> = [];
+    var oprev: Array<i64> = [];
+    var onext: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(prev, i - 1);
+        if i + 1 < n {
+            push(next, i + 1);
+        } else {
+            push(next, 0 - 1);
+        }
+        push(oprev, 0 - 1);
+        push(onext, 0 - 1);
+        i = i + 1;
+    }
+    // Initial counts and occurrence lists in one left-to-right pass;
+    // occurrences are appended in node order, as they are all along:
+    // new occurrences of a pair are only ever created (in increasing
+    // node order) during the birth round of the pair's newer element.
+    var active: Array<i64> = [];
+    i = 0;
+    while i + 1 < n {
+        let key: i64 = val[i] * v + val[i + 1];
+        if counts[key] == 0 {
+            push(active, key);
+        }
+        counts[key] = counts[key] + 1;
+        oprev[i] = tail[key];
+        if tail[key] >= 0 {
+            onext[tail[key]] = i;
+        } else {
+            head[key] = i;
+        }
+        tail[key] = i;
+        i = i + 1;
+    }
+    var m: i64 = 0;
+    while m < merges_wanted {
+        // Winner: highest count (>= 2, as the oracle's bestc starts
+        // at 1), ties broken by smallest first-occurrence node. The
+        // scan also compacts `active` down to pairs still alive.
+        var best_key: i64 = 0 - 1;
+        var bestc: i64 = 1;
+        var best_first: i64 = 0;
+        var aw: i64 = 0;
+        var ai: i64 = 0;
+        while ai < len(active) {
+            let k2: i64 = active[ai];
+            if counts[k2] > 0 {
+                active[aw] = k2;
+                aw = aw + 1;
+                if counts[k2] > bestc || (counts[k2] == bestc && best_key >= 0 && head[k2] < best_first) {
+                    bestc = counts[k2];
+                    best_key = k2;
+                    best_first = head[k2];
+                }
+            }
+            ai = ai + 1;
+        }
+        truncate(active, aw);
+        if best_key < 0 {
+            m = merges_wanted;
+        } else {
+            let ba: i64 = best_key / v;
+            let bb: i64 = best_key - ba * v;
+            let newid: i64 = 256 + m;
+            push(tok.ma, ba);
+            push(tok.mb, bb);
+            // Collect the winning pair's sites before merging: the
+            // merge pass rewrites the occurrence lists it walks.
+            var sites: Array<i64> = [];
+            var node: i64 = head[best_key];
+            while node >= 0 {
+                push(sites, node);
+                node = onext[node];
+            }
+            var si: i64 = 0;
+            while si < len(sites) {
+                let s: i64 = sites[si];
+                si = si + 1;
+                // A site is still applicable unless an earlier merge
+                // in this pass consumed s or its right neighbour
+                // (the overlapping a == b case); such a site's
+                // occurrence was already destroyed by that merge.
+                if val[s] == ba {
+                    let j: i64 = next[s];
+                    if j >= 0 && val[j] == bb {
+                        let pi: i64 = prev[s];
+                        let nj: i64 = next[j];
+                        // Destroy the pair starting at pi.
+                        if pi >= 0 {
+                            let kpi: i64 = val[pi] * v + ba;
+                            counts[kpi] = counts[kpi] - 1;
+                            if oprev[pi] >= 0 {
+                                onext[oprev[pi]] = onext[pi];
+                            } else {
+                                head[kpi] = onext[pi];
+                            }
+                            if onext[pi] >= 0 {
+                                oprev[onext[pi]] = oprev[pi];
+                            } else {
+                                tail[kpi] = oprev[pi];
+                            }
+                        }
+                        // Destroy the pair starting at j.
+                        if nj >= 0 {
+                            let kj: i64 = bb * v + val[nj];
+                            counts[kj] = counts[kj] - 1;
+                            if oprev[j] >= 0 {
+                                onext[oprev[j]] = onext[j];
+                            } else {
+                                head[kj] = onext[j];
+                            }
+                            if onext[j] >= 0 {
+                                oprev[onext[j]] = oprev[j];
+                            } else {
+                                tail[kj] = oprev[j];
+                            }
+                        }
+                        // Destroy the winning pair's occurrence at s.
+                        counts[best_key] = counts[best_key] - 1;
+                        if oprev[s] >= 0 {
+                            onext[oprev[s]] = onext[s];
+                        } else {
+                            head[best_key] = onext[s];
+                        }
+                        if onext[s] >= 0 {
+                            oprev[onext[s]] = oprev[s];
+                        } else {
+                            tail[best_key] = oprev[s];
+                        }
+                        // Splice j out; s now holds the merged token.
+                        val[s] = newid;
+                        val[j] = 0 - 1;
+                        next[s] = nj;
+                        if nj >= 0 {
+                            prev[nj] = s;
+                        }
+                        // Create the pair starting at pi: (val[pi], newid).
+                        if pi >= 0 {
+                            let nk: i64 = val[pi] * v + newid;
+                            if counts[nk] == 0 {
+                                push(active, nk);
+                            }
+                            counts[nk] = counts[nk] + 1;
+                            oprev[pi] = tail[nk];
+                            onext[pi] = 0 - 1;
+                            if tail[nk] >= 0 {
+                                onext[tail[nk]] = pi;
+                            } else {
+                                head[nk] = pi;
+                            }
+                            tail[nk] = pi;
+                        }
+                        // Create the pair starting at s: (newid, val[nj]).
+                        if nj >= 0 {
+                            let nk2: i64 = newid * v + val[nj];
+                            if counts[nk2] == 0 {
+                                push(active, nk2);
+                            }
+                            counts[nk2] = counts[nk2] + 1;
+                            oprev[s] = tail[nk2];
+                            onext[s] = 0 - 1;
+                            if tail[nk2] >= 0 {
+                                onext[tail[nk2]] = s;
+                            } else {
+                                head[nk2] = s;
+                            }
+                            tail[nk2] = s;
+                        }
+                    }
+                }
+            }
+            m = m + 1;
+        }
+    }
+    return tok;
+}
 fn tok_encode(tok: Tok, text: string) -> Array<i64> {
     var ids: Array<i64> = tok_bytes(text);
     var i: i64 = 0;
@@ -365,13 +585,26 @@ fn tok_decode(tok: Tok, ids: Array<i64>) -> string {
         tok_expand(tok, ids[i], bytes);
         i = i + 1;
     }
-    var s: string = "";
+    // Build the string in bounded chunks and join them: appending
+    // one char at a time to a single string is O(n^2) in copied
+    // bytes (a 400 KB decode cost ~11 s; a corpus-scale roundtrip
+    // effectively never finished). Chunks cap the quadratic term at
+    // the chunk size; join appends linearly. Output is identical.
+    var parts: Array<string> = [];
+    var chunk: string = "";
     var j: i64 = 0;
     while j < len(bytes) {
-        s = s + chr(bytes[j]);
+        chunk = chunk + chr(bytes[j]);
+        if len(chunk) >= 512 {
+            push(parts, chunk);
+            chunk = "";
+        }
         j = j + 1;
     }
-    return s;
+    if len(chunk) > 0 {
+        push(parts, chunk);
+    }
+    return join(parts, "");
 }
 
 // ---------------- Transformer ----------------
@@ -400,6 +633,12 @@ global LM_USAGE: Array<i64> = [];
 // lm_run_infer from --topk; every other caller leaves it 0, which
 // keeps lm_sample_topk an exact pass-through to lm_sample.
 global LM_TOPK: i64 = 0;
+
+// KV-cache storage mode for cached generation: 0 = f64 cache (the
+// default; the legacy path, bit-identical), 8 = int8-quantised cache,
+// 4 = int4-quantised cache. Set by lm_run_infer from --kv; every
+// other caller leaves it 0.
+global LM_KV_MODE: i64 = 0;
 
 fn lm_add_param(var lm: LM, name: string, shape: Array<i64>, scale: f64, kind: i64) -> i64 {
     var h: i64 = 0;
@@ -829,6 +1068,60 @@ fn cfg_val(line: string, key: string) -> i64 {
     return 0;
 }
 
+// ---------- checkpoint integrity (A1 hardening) ----------
+// Checkpoint files are untrusted input. Every loader validates
+// arity before indexing, checks that each param's value count
+// equals its declared shape product, bounds payload reads
+// against the actual file length, and enforces the config
+// geometry rules (notably width % heads) that the checker
+// enforces on declared models. Any defect is a clean refusal:
+// a named diagnostic and exit 1, never UB or silently wrong math.
+
+fn lm_bad_ckpt(path: string, why: string) {
+    eprint("lm: corrupt checkpoint in " + path + ": " + why);
+    exit(1);
+}
+
+fn lm_validate_config(path: string, vocab: i64, layers: i64, width: i64, heads: i64, seq: i64) {
+    if vocab <= 0 {
+        lm_bad_ckpt(path, "vocab must be positive");
+    }
+    if width <= 0 {
+        lm_bad_ckpt(path, "width must be positive");
+    }
+    if heads <= 0 {
+        lm_bad_ckpt(path, "heads must be positive");
+    }
+    if seq <= 0 {
+        lm_bad_ckpt(path, "seq must be positive");
+    }
+    if layers < 0 {
+        lm_bad_ckpt(path, "layers must not be negative");
+    }
+    if width % heads != 0 {
+        lm_bad_ckpt(path, "width " + str_i64(width) + " is not divisible by heads " + str_i64(heads));
+    }
+}
+
+// Product of a declared shape, refusing non-positive dimensions
+// and implausible totals (a corrupt shape must not be able to
+// demand an unbounded allocation or wrap the count).
+fn lm_shape_product(path: string, name: string, dims: Array<i64>) -> i64 {
+    var n: i64 = 1;
+    var i: i64 = 0;
+    while i < len(dims) {
+        if dims[i] <= 0 {
+            lm_bad_ckpt(path, "param " + name + " has a non-positive shape dimension");
+        }
+        n = n * dims[i];
+        if n > 1000000000000 {
+            lm_bad_ckpt(path, "param " + name + " shape is implausibly large");
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
 fn lm_load(path: string) -> LMLoad {
     let content: string = read_file(path);
     let lines: Array<string> = str_split(content, 10);
@@ -846,11 +1139,15 @@ fn lm_load(path: string) -> LMLoad {
     var lm: LM = LM { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, experts: 0, topk: 0, rope: 0, params: [], names: [], tok: tok };
     var mm: Array<Array<f64>> = [];
     var vv: Array<Array<f64>> = [];
+    var saw_end: bool = false;
     var li: i64 = 1;
     while li < len(lines) {
         let line: string = lines[li];
         let words: Array<string> = str_words(line);
         if len(words) > 0 {
+            if words[0] == "end" {
+                saw_end = true;
+            }
             if words[0] == "config" {
                 vocab = cfg_val(line, "vocab");
                 layers = cfg_val(line, "layers");
@@ -863,24 +1160,49 @@ fn lm_load(path: string) -> LMLoad {
                 lm.rope = cfg_val(line, "rope");
             }
             if words[0] == "step" {
+                if len(words) < 2 {
+                    lm_bad_ckpt(path, "truncated step line");
+                }
                 step = to_i64(words[1]);
             }
             if words[0] == "rng" {
+                if len(words) < 2 {
+                    lm_bad_ckpt(path, "truncated rng line");
+                }
                 trng_set(to_i64(words[1]));
             }
             if words[0] == "merge" {
+                if len(words) < 3 {
+                    lm_bad_ckpt(path, "truncated merge line");
+                }
+                if to_i64(words[1]) < 0 || to_i64(words[2]) < 0 {
+                    lm_bad_ckpt(path, "negative merge id");
+                }
                 push(tok.ma, to_i64(words[1]));
                 push(tok.mb, to_i64(words[2]));
             }
             if words[0] == "param" {
+                if len(words) < 3 {
+                    lm_bad_ckpt(path, "truncated param line");
+                }
                 let rank: i64 = to_i64(words[2]);
+                if rank < 1 || rank > 8 {
+                    lm_bad_ckpt(path, "param " + words[1] + " has implausible rank " + str_i64(rank));
+                }
+                if len(words) < 3 + rank {
+                    lm_bad_ckpt(path, "param " + words[1] + " shape is truncated");
+                }
                 var pshape: Array<i64> = [];
-                var dvals: Array<f64> = [];
                 var w: i64 = 0;
                 while w < rank {
                     push(pshape, to_i64(words[3 + w]));
                     w = w + 1;
                 }
+                let nvals: i64 = lm_shape_product(path, words[1], pshape);
+                if len(words) - 3 - rank != nvals {
+                    lm_bad_ckpt(path, "param " + words[1] + " declares shape product " + str_i64(nvals) + " but carries " + str_i64(len(words) - 3 - rank) + " values");
+                }
+                var dvals: Array<f64> = [];
                 var di: i64 = 3 + rank;
                 while di < len(words) {
                     push(dvals, to_f64(words[di]));
@@ -891,28 +1213,65 @@ fn lm_load(path: string) -> LMLoad {
                 push(lm.names, words[1]);
             }
             if words[0] == "adam_m" || words[0] == "adam_v" {
+                if len(words) < 2 {
+                    lm_bad_ckpt(path, "truncated " + words[0] + " line");
+                }
+                let aidx: i64 = to_i64(words[1]);
+                if aidx < 0 || aidx >= len(lm.params) {
+                    lm_bad_ckpt(path, words[0] + " index " + str_i64(aidx) + " is out of range");
+                }
                 var vals: Array<f64> = [];
                 var w2: i64 = 2;
                 while w2 < len(words) {
                     push(vals, to_f64(words[w2]));
                     w2 = w2 + 1;
                 }
+                if len(vals) != len(TAPE[lm.params[aidx]].data) {
+                    lm_bad_ckpt(path, words[0] + " value count does not match its param");
+                }
                 if words[0] == "adam_m" {
-                    while len(mm) <= to_i64(words[1]) {
+                    while len(mm) <= aidx {
                         var empty: Array<f64> = [];
                         push(mm, empty);
                     }
-                    mm[to_i64(words[1])] = vals;
+                    mm[aidx] = vals;
                 } else {
-                    while len(vv) <= to_i64(words[1]) {
+                    while len(vv) <= aidx {
                         var empty2: Array<f64> = [];
                         push(vv, empty2);
                     }
-                    vv[to_i64(words[1])] = vals;
+                    vv[aidx] = vals;
                 }
             }
         }
         li = li + 1;
+    }
+    if !saw_end {
+        lm_bad_ckpt(path, "missing end line (truncated checkpoint?)");
+    }
+    lm_validate_config(path, vocab, layers, width, heads, seq);
+    var mgi: i64 = 0;
+    while mgi < len(tok.ma) {
+        if tok.ma[mgi] >= vocab || tok.mb[mgi] >= vocab {
+            lm_bad_ckpt(path, "merge id out of range for the declared vocab");
+        }
+        mgi = mgi + 1;
+    }
+    // Optimizer state, when present, must be complete and shaped
+    // like the params it belongs to — a truncated adam section
+    // must not resume with silently mismatched state.
+    if len(mm) != len(vv) {
+        lm_bad_ckpt(path, "optimizer state carries mismatched adam_m/adam_v");
+    }
+    if len(mm) > 0 && len(mm) != len(lm.params) {
+        lm_bad_ckpt(path, "optimizer state is incomplete");
+    }
+    var ai2: i64 = 0;
+    while ai2 < len(mm) {
+        if len(mm[ai2]) != len(TAPE[lm.params[ai2]].data) || len(vv[ai2]) != len(TAPE[lm.params[ai2]].data) {
+            lm_bad_ckpt(path, "optimizer state does not match param shapes");
+        }
+        ai2 = ai2 + 1;
     }
     lm.vocab = vocab;
     lm.layers = layers;
@@ -1099,7 +1458,7 @@ fn lm_eval_ckpt(ckpt_path: string, data_path: string) -> f64 {
 fn lm_eval_ckpt_w(ckpt_path: string, data_path: string, windows: i64) -> f64 {
     let loaded: LMLoad = lm_load_any(ckpt_path);
     let corpus: string = read_file(data_path);
-    let ids: Array<i64> = tok_encode(loaded.lm.tok, corpus);
+    let ids: Array<i64> = tok_encode_fast(loaded.lm.tok, corpus);
     return lm_eval_windows(loaded.lm, ids, windows);
 }
 fn flag_val(a: Array<string>, name: string) -> string {
@@ -1284,6 +1643,10 @@ fn lm_save2(lm: LM, path: string, step: i64, opt: AdamW, mode: i64) {
 
 fn lm_load_bin(path: string) -> LMLoad {
     let content: string = read_file(path);
+    if !lm_starts_with(content, "CORDON-CMODEL-BIN 2\n") {
+        eprint("lm: " + path + " is not a Cordon .cmodel v2 binary checkpoint");
+        exit(1);
+    }
     // locate the "data" line; payload starts right after its newline
     var payload_start: i64 = 0 - 1;
     var pos: i64 = 0;
@@ -1328,24 +1691,50 @@ fn lm_load_bin(path: string) -> LMLoad {
                 lm.rope = cfg_val(line, "rope");
             }
             if words[0] == "step" {
+                if len(words) < 2 {
+                    lm_bad_ckpt(path, "truncated step line");
+                }
                 step = to_i64(words[1]);
             }
             if words[0] == "rng" {
+                if len(words) < 2 {
+                    lm_bad_ckpt(path, "truncated rng line");
+                }
                 trng_set(to_i64(words[1]));
             }
             if words[0] == "merge" {
+                if len(words) < 3 {
+                    lm_bad_ckpt(path, "truncated merge line");
+                }
+                if to_i64(words[1]) < 0 || to_i64(words[2]) < 0 {
+                    lm_bad_ckpt(path, "negative merge id");
+                }
                 push(tok.ma, to_i64(words[1]));
                 push(tok.mb, to_i64(words[2]));
             }
             if words[0] == "param" {
+                if len(words) < 3 {
+                    lm_bad_ckpt(path, "truncated param line");
+                }
                 let rank: i64 = to_i64(words[2]);
+                if rank < 1 || rank > 8 {
+                    lm_bad_ckpt(path, "param " + words[1] + " has implausible rank " + str_i64(rank));
+                }
+                if len(words) < 5 + rank {
+                    lm_bad_ckpt(path, "param " + words[1] + " header is truncated");
+                }
                 var pshape: Array<i64> = [];
                 var w: i64 = 0;
                 while w < rank {
                     push(pshape, to_i64(words[3 + w]));
                     w = w + 1;
                 }
-                push(p_modes, words[3 + rank]);
+                let pmode: string = words[3 + rank];
+                if pmode != "f64" && pmode != "i8" && pmode != "i4" {
+                    lm_bad_ckpt(path, "param " + words[1] + " has unknown payload mode " + pmode);
+                }
+                let pcount: i64 = lm_shape_product(path, words[1], pshape);
+                push(p_modes, pmode);
                 push(p_scales, to_f64(words[4 + rank]));
                 // values are read from the payload in order, below;
                 // park the shape in a placeholder param for now
@@ -1361,6 +1750,9 @@ fn lm_load_bin(path: string) -> LMLoad {
                 push(lm.params, mh);
             }
             if words[0] == "adam_m" || words[0] == "adam_v" {
+                if len(words) < 2 {
+                    lm_bad_ckpt(path, "truncated " + words[0] + " line");
+                }
                 push(adam_idx, to_i64(words[1]));
                 push(adam_kind, words[0]);
             }
@@ -1382,6 +1774,19 @@ fn lm_load_bin(path: string) -> LMLoad {
             push(pshape, dim);
             n = n * dim;
             dw2 = dw2 + 1;
+        }
+        // Bounds: the payload must actually contain the bytes
+        // this param's shape and mode require — a truncated file
+        // refuses here instead of reading past the end.
+        var need: i64 = 8 * n;
+        if p_modes[pi] == "i8" {
+            need = n;
+        }
+        if p_modes[pi] == "i4" {
+            need = (n + 1) / 2;
+        }
+        if cur + need > len(content) {
+            lm_bad_ckpt(path, "payload truncated at param " + lm.names[pi]);
         }
         var vals: Array<f64> = [];
         var k: i64 = 0;
@@ -1426,7 +1831,13 @@ fn lm_load_bin(path: string) -> LMLoad {
     var ai: i64 = 0;
     while ai < len(adam_idx) {
         let pidx: i64 = adam_idx[ai];
+        if pidx < 0 || pidx >= len(lm.params) {
+            lm_bad_ckpt(path, "adam index " + str_i64(pidx) + " is out of range");
+        }
         let n2: i64 = len(TAPE[lm.params[pidx]].data);
+        if cur + 8 * n2 > len(content) {
+            lm_bad_ckpt(path, "payload truncated in optimizer state");
+        }
         var vals2: Array<f64> = [];
         var k2: i64 = 0;
         while k2 < n2 {
@@ -1449,6 +1860,27 @@ fn lm_load_bin(path: string) -> LMLoad {
             vv[pidx] = vals2;
         }
         ai = ai + 1;
+    }
+    lm_validate_config(path, lm.vocab, lm.layers, lm.width, lm.heads, lm.seq);
+    var mgi2: i64 = 0;
+    while mgi2 < len(tok.ma) {
+        if tok.ma[mgi2] >= lm.vocab || tok.mb[mgi2] >= lm.vocab {
+            lm_bad_ckpt(path, "merge id out of range for the declared vocab");
+        }
+        mgi2 = mgi2 + 1;
+    }
+    if len(mm) != len(vv) {
+        lm_bad_ckpt(path, "optimizer state carries mismatched adam_m/adam_v");
+    }
+    if len(mm) > 0 && len(mm) != len(lm.params) {
+        lm_bad_ckpt(path, "optimizer state is incomplete");
+    }
+    var ai3: i64 = 0;
+    while ai3 < len(mm) {
+        if len(mm[ai3]) != len(TAPE[lm.params[ai3]].data) || len(vv[ai3]) != len(TAPE[lm.params[ai3]].data) {
+            lm_bad_ckpt(path, "optimizer state does not match param shapes");
+        }
+        ai3 = ai3 + 1;
     }
     let out: LMLoad = LMLoad { lm: lm, step: step, m: mm, v: vv };
     return out;
@@ -1610,7 +2042,271 @@ fn lm_generate_cached(lm: LM, prompt: Array<i64>, n: i64, temp: f64) -> Array<i6
     return out;
 }
 
-// cordon infer --ckpt <c.cmodel> --prompt "..." --gen N [--temp T] [--topk K] [--no-cache]
+// ---------------- Quantised KV-cache generation ----------------
+// The f64 cache costs layers*seq*width*2*8 bytes and grows linearly
+// with context. The quantised cache stores each token's key and
+// value rows as packed integers with ONE PER-TOKEN SCALE per row
+// (maxabs/127 for int8, maxabs/7 for int4 — the tquant_int8
+// convention), and dequantises the cache on the fly at every step
+// before attention. Storage per token per layer (K and V together):
+// int8: 2*width bytes + 2 scales; int4: width bytes + 2 scales.
+// The f64 path above is untouched; this path runs only when
+// LM_KV_MODE is 8 or 4.
+
+fn kvq_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+// Append one token row (d f64 values) to a layer's packed store and
+// push its per-token scale. Mode 8: one slot per value holding
+// q+128. Mode 4: two values per slot, nibbles hold q+7, low first.
+fn kvq_push_row(var store: Array<i64>, var scales: Array<f64>, row: Array<f64>, d: i64, mode: i64) {
+    var maxabs: f64 = 0.0;
+    var j: i64 = 0;
+    while j < d {
+        if abs(row[j]) > maxabs {
+            maxabs = abs(row[j]);
+        }
+        j = j + 1;
+    }
+    var levels: f64 = 127.0;
+    if mode == 4 {
+        levels = 7.0;
+    }
+    var scale: f64 = maxabs / levels;
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+    push(scales, scale);
+    if mode == 8 {
+        j = 0;
+        while j < d {
+            var q: i64 = kvq_round(row[j] / scale);
+            if q > 127 {
+                q = 127;
+            }
+            if q < 0 - 127 {
+                q = 0 - 127;
+            }
+            push(store, q + 128);
+            j = j + 1;
+        }
+    } else {
+        j = 0;
+        while j + 1 < d {
+            var q1: i64 = kvq_round(row[j] / scale);
+            if q1 > 7 {
+                q1 = 7;
+            }
+            if q1 < 0 - 7 {
+                q1 = 0 - 7;
+            }
+            var q2: i64 = kvq_round(row[j + 1] / scale);
+            if q2 > 7 {
+                q2 = 7;
+            }
+            if q2 < 0 - 7 {
+                q2 = 0 - 7;
+            }
+            push(store, (q1 + 7) + (q2 + 7) * 16);
+            j = j + 2;
+        }
+        if j < d {
+            var q3: i64 = kvq_round(row[j] / scale);
+            if q3 > 7 {
+                q3 = 7;
+            }
+            if q3 < 0 - 7 {
+                q3 = 0 - 7;
+            }
+            push(store, q3 + 7);
+        }
+    }
+}
+
+// Rebuild the flat f64 cache (tcount rows of d) from a packed store.
+fn kvq_unpack(store: Array<i64>, scales: Array<f64>, tcount: i64, d: i64, mode: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    var t: i64 = 0;
+    while t < tcount {
+        let scale: f64 = scales[t];
+        if mode == 8 {
+            var j: i64 = 0;
+            while j < d {
+                push(out, (store[t * d + j] - 128) * 1.0 * scale);
+                j = j + 1;
+            }
+        } else {
+            let half: i64 = (d + 1) / 2;
+            var j2: i64 = 0;
+            while j2 < d {
+                let byte: i64 = store[t * half + j2 / 2];
+                var nib: i64 = 0;
+                if j2 % 2 == 0 {
+                    nib = byte % 16;
+                } else {
+                    nib = byte / 16;
+                }
+                push(out, (nib - 7) * 1.0 * scale);
+                j2 = j2 + 1;
+            }
+        }
+        t = t + 1;
+    }
+    return out;
+}
+
+// One cached step against the quantised cache: identical math to
+// lm_step_cached except the K/V rows are quantised on store and the
+// cache tensors are rebuilt by dequantising the packed stores.
+fn lm_step_cached_q(lm: LM, var kq: Array<Array<i64>>, var vq: Array<Array<i64>>, var ksc: Array<Array<f64>>, var vsc: Array<Array<f64>>, token: i64, pos: i64, mode: i64) -> Array<f64> {
+    let d: i64 = lm.width;
+    let mark: i64 = tape_mark();
+    var xrow: Array<f64> = [];
+    let emb: Array<f64> = tdata_flat(lm_get(lm, "emb"));
+    let posd: Array<f64> = tdata_flat(lm_get(lm, "pos"));
+    var j: i64 = 0;
+    while j < d {
+        push(xrow, emb[token * d + j] + posd[pos * d + j]);
+        j = j + 1;
+    }
+    var x: i64 = t_from(xrow, shape2d(1, d), false);
+    let hd: i64 = d / lm.heads;
+    let scale: f64 = 1.0 / sqrt(hd * 1.0);
+    var li: i64 = 0;
+    while li < lm.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let h: i64 = lm_ln(lm, x, p + "ln1g", p + "ln1b");
+        let q: i64 = matmul(h, lm_get(lm, p + "wq"));
+        let k: i64 = matmul(h, lm_get(lm, p + "wk"));
+        let v: i64 = matmul(h, lm_get(lm, p + "wv"));
+        let kd: Array<f64> = tdata_flat(k);
+        let vd: Array<f64> = tdata_flat(v);
+        kvq_push_row(kq[li], ksc[li], kd, d, mode);
+        kvq_push_row(vq[li], vsc[li], vd, d, mode);
+        let tcount: i64 = pos + 1;
+        let kt: i64 = t_from(kvq_unpack(kq[li], ksc[li], tcount, d, mode), shape2d(tcount, d), false);
+        let vt: i64 = t_from(kvq_unpack(vq[li], vsc[li], tcount, d, mode), shape2d(tcount, d), false);
+        var attn: i64 = 0;
+        var head: i64 = 0;
+        while head < lm.heads {
+            let qs: i64 = tslice_cols(q, head * hd, hd);
+            let ks: i64 = tslice_cols(kt, head * hd, hd);
+            let vs: i64 = tslice_cols(vt, head * hd, hd);
+            var scores: i64 = tmul(matmul(qs, ttranspose(ks)), tconst(scale));
+            let probs: i64 = lm_softmax_rows(scores);
+            let ah: i64 = matmul(probs, vs);
+            if head == 0 {
+                attn = ah;
+            } else {
+                attn = tconcat_cols(attn, ah);
+            }
+            head = head + 1;
+        }
+        x = tadd(x, matmul(attn, lm_get(lm, p + "wo")));
+        let h2: i64 = lm_ln(lm, x, p + "ln2g", p + "ln2b");
+        var y: i64 = tadd(matmul(h2, lm_get(lm, p + "w1")), lm_get(lm, p + "b1"));
+        y = relu(y);
+        y = tadd(matmul(y, lm_get(lm, p + "w2")), lm_get(lm, p + "b2"));
+        x = tadd(x, y);
+        li = li + 1;
+    }
+    let xf: i64 = lm_ln(lm, x, "lnfg", "lnfb");
+    var logits: i64 = 0;
+    if lm.tied == 1 {
+        logits = matmul(xf, ttranspose(lm_get(lm, "emb")));
+    } else {
+        logits = tadd(matmul(xf, lm_get(lm, "wout")), lm_get(lm, "bout"));
+    }
+    let row: Array<f64> = tdata_flat(logits);
+    tape_rewind(mark);
+    return row;
+}
+
+// lm_generate_cached with the quantised cache: same windowing and
+// slide-rebuild behaviour as the f64 generator.
+fn lm_generate_cached_q(lm: LM, prompt: Array<i64>, n: i64, temp: f64, mode: i64) -> Array<i64> {
+    var kq: Array<Array<i64>> = [];
+    var vq: Array<Array<i64>> = [];
+    var ksc: Array<Array<f64>> = [];
+    var vsc: Array<Array<f64>> = [];
+    var li: i64 = 0;
+    while li < lm.layers {
+        var e1: Array<i64> = [];
+        var e2: Array<i64> = [];
+        var e3: Array<f64> = [];
+        var e4: Array<f64> = [];
+        push(kq, e1);
+        push(vq, e2);
+        push(ksc, e3);
+        push(vsc, e4);
+        li = li + 1;
+    }
+    var all: Array<i64> = [];
+    var start: i64 = 0;
+    if len(prompt) > lm.seq {
+        start = len(prompt) - lm.seq;
+    }
+    var i: i64 = start;
+    while i < len(prompt) {
+        push(all, prompt[i]);
+        i = i + 1;
+    }
+    if len(all) == 0 {
+        push(all, 0);
+    }
+    var row: Array<f64> = [];
+    var pos: i64 = 0;
+    while pos < len(all) {
+        row = lm_step_cached_q(lm, kq, vq, ksc, vsc, all[pos], pos, mode);
+        pos = pos + 1;
+    }
+    var out: Array<i64> = [];
+    var step: i64 = 0;
+    while step < n {
+        let next: i64 = lm_sample_topk(row, temp, LM_TOPK);
+        push(out, next);
+        push(all, next);
+        step = step + 1;
+        if step < n {
+            if len(all) > lm.seq {
+                var nall: Array<i64> = [];
+                var s2: i64 = len(all) - lm.seq;
+                var a4: i64 = s2;
+                while a4 < len(all) {
+                    push(nall, all[a4]);
+                    a4 = a4 + 1;
+                }
+                all = nall;
+                var li2: i64 = 0;
+                while li2 < lm.layers {
+                    var f1: Array<i64> = [];
+                    var f2: Array<i64> = [];
+                    var f3: Array<f64> = [];
+                    var f4: Array<f64> = [];
+                    kq[li2] = f1;
+                    vq[li2] = f2;
+                    ksc[li2] = f3;
+                    vsc[li2] = f4;
+                    li2 = li2 + 1;
+                }
+                pos = 0;
+                while pos < len(all) {
+                    row = lm_step_cached_q(lm, kq, vq, ksc, vsc, all[pos], pos, mode);
+                    pos = pos + 1;
+                }
+            } else {
+                row = lm_step_cached_q(lm, kq, vq, ksc, vsc, next, len(all) - 1, mode);
+            }
+        }
+    }
+    return out;
+}
+
+// cordon infer --ckpt <c.cmodel> --prompt "..." --gen N [--temp T] [--topk K] [--no-cache] [--kv 8|4]
 // Loads any .cmodel (text v1, binary v2 f64, binary v2 int8 — int8
 // weights are dequantised at load, so inference runs on the compressed
 // model's weights) and generates, reporting wall time per token.
@@ -1638,6 +2334,10 @@ fn lm_run_infer(a: Array<string>) {
     if topk_flag != "" {
         LM_TOPK = to_i64(topk_flag);
     }
+    let kv_flag: string = flag_val(a, "--kv");
+    if kv_flag != "" {
+        LM_KV_MODE = to_i64(kv_flag);
+    }
     let loaded: LMLoad = lm_load_any(ckpt);
     let lm: LM = loaded.lm;
     let pids: Array<i64> = tok_encode(lm.tok, prompt);
@@ -1650,8 +2350,13 @@ fn lm_run_infer(a: Array<string>) {
         out = lm_generate(lm, pids, gen_n, temp);
         print("mode: uncached (full window forward per token)");
     } else {
-        out = lm_generate_cached(lm, pids, gen_n, temp);
-        print("mode: kv-cache");
+        if LM_KV_MODE == 8 || LM_KV_MODE == 4 {
+            out = lm_generate_cached_q(lm, pids, gen_n, temp, LM_KV_MODE);
+            print("mode: kv-cache (int" + str_i64(LM_KV_MODE) + "-quantised)");
+        } else {
+            out = lm_generate_cached(lm, pids, gen_n, temp);
+            print("mode: kv-cache");
+        }
     }
     let dt: i64 = now_ms() - t0;
     if LM_TOPK > 0 {
