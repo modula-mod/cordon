@@ -1,0 +1,295 @@
+// foundation/train.cor — AdamW, warmup+cosine LR, grad clip, checkpoints.
+
+struct FdAdam {
+    step: i64;
+    m: Array<FdTensor>;
+    v: Array<FdTensor>;
+}
+
+fn fd_adam_init(mdl: FdModel) -> FdAdam {
+    return FdAdam { step: 0, m: fd_zero_like(mdl), v: fd_zero_like(mdl) };
+}
+
+fn fd_lr_at(step: i64, total: i64, warmup: i64, lr_max: f32, lr_min: f32) -> f32 {
+    if warmup > 0 && step < warmup {
+        return lr_max * ((step + 1) * 1.0) / (warmup * 1.0);
+    }
+    var den: i64 = total - warmup;
+    if den < 1 {
+        den = 1;
+    }
+    var t: f32 = ((step - warmup) * 1.0) / (den * 1.0);
+    if t < 0.0 {
+        t = 0.0;
+    }
+    if t > 1.0 {
+        t = 1.0;
+    }
+    let c: f32 = 0.5 * (1.0 + cos(3.141592653589793 * t));
+    return lr_min + (lr_max - lr_min) * c;
+}
+
+fn fd_clip_grads(var grads: Array<FdTensor>, maxn: f32) {
+    var ss: f32 = 0.0;
+    for i in 0..len(grads) {
+        for j in 0..len(grads[i].data) {
+            ss = ss + grads[i].data[j] * grads[i].data[j];
+        }
+    }
+    let n: f32 = sqrt(ss);
+    if n > maxn && n > 0.0 {
+        let s: f32 = maxn / n;
+        for i in 0..len(grads) {
+            for j in 0..len(grads[i].data) {
+                grads[i].data[j] = grads[i].data[j] * s;
+            }
+        }
+    }
+}
+
+fn fd_adamw_step(var mdl: FdModel, grads: Array<FdTensor>, var opt: FdAdam, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32) {
+    opt.step = opt.step + 1;
+    let t: f32 = opt.step * 1.0;
+    let c1: f32 = 1.0 - pow(b1, t);
+    let c2: f32 = 1.0 - pow(b2, t);
+    for i in 0..len(mdl.tensors) {
+        for j in 0..len(mdl.tensors[i].data) {
+            let g: f32 = grads[i].data[j];
+            opt.m[i].data[j] = b1 * opt.m[i].data[j] + (1.0 - b1) * g;
+            opt.v[i].data[j] = b2 * opt.v[i].data[j] + (1.0 - b2) * g * g;
+            let mh: f32 = opt.m[i].data[j] / c1;
+            let vh: f32 = opt.v[i].data[j] / c2;
+            var w: f32 = mdl.tensors[i].data[j];
+            w = w - lr * (mh / (sqrt(vh) + eps) + wd * w);
+            mdl.tensors[i].data[j] = w;
+        }
+    }
+}
+
+fn fd_save_ckpt(path: string, mdl: FdModel, opt: FdAdam, kind: string) -> bool {
+    var b: Array<u8> = [];
+    ck_put_u8(b, 67);
+    ck_put_u8(b, 70);
+    ck_put_u8(b, 78);
+    ck_put_u8(b, 68);
+    ck_put_u32(b, 1);
+    ck_put_str(b, kind);
+    ck_put_u32(b, mdl.vocab);
+    ck_put_u32(b, mdl.width);
+    ck_put_u32(b, mdl.layers);
+    ck_put_u32(b, mdl.heads);
+    ck_put_u32(b, mdl.seq);
+    ck_put_u32(b, mdl.hidden);
+    ck_put_u32(b, mdl.tied);
+    ck_put_u32(b, mdl.nmod);
+    ck_put_u32(b, mdl.nskill);
+    ck_put_u32(b, mdl.img_dim);
+    ck_put_u32(b, mdl.aud_dim);
+    ck_put_u32(b, opt.step);
+    ck_put_u32(b, FD_RNG);
+    ck_put_u32(b, len(mdl.tensors));
+    for i in 0..len(mdl.tensors) {
+        ck_put_str(b, mdl.tensors[i].name);
+        ck_put_u32(b, mdl.tensors[i].rows);
+        ck_put_u32(b, mdl.tensors[i].cols);
+        for j in 0..len(mdl.tensors[i].data) {
+            ck_put_f32_bits(b, mdl.tensors[i].data[j]);
+        }
+        for j in 0..len(opt.m[i].data) {
+            ck_put_f32_bits(b, opt.m[i].data[j]);
+        }
+        for j in 0..len(opt.v[i].data) {
+            ck_put_f32_bits(b, opt.v[i].data[j]);
+        }
+    }
+    return write_bytes(path, b);
+}
+
+struct FdLoad {
+    mdl: FdModel;
+    opt: FdAdam;
+    kind: string;
+    ok: i64;
+}
+
+fn fd_load_ckpt(path: string) -> FdLoad {
+    var badm: FdModel = FdModel { vocab: 0, width: 0, layers: 0, heads: 0, seq: 0, hidden: 0, tied: 0, nmod: 0, nskill: 0, img_dim: 0, aud_dim: 0, tensors: [] };
+    var bado: FdAdam = FdAdam { step: 0, m: [], v: [] };
+    if !file_exists(path) {
+        return FdLoad { mdl: badm, opt: bado, kind: "", ok: 0 };
+    }
+    let b: Array<u8> = read_bytes(path);
+    if len(b) < 16 || b[0] != 67 || b[1] != 70 || b[2] != 78 || b[3] != 68 {
+        return FdLoad { mdl: badm, opt: bado, kind: "", ok: 0 };
+    }
+    var pos: i64 = 8;
+    let klen: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    var kind: string = "";
+    for i in 0..klen {
+        kind = kind + chr(ck_u8_at(b, pos));
+        pos = pos + 1;
+    }
+    let vocab: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let width: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let layers: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let heads: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let seq: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let hidden: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let tied: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let nmod: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let nskill: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let img_dim: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let aud_dim: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let step: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let rng: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    let nt: i64 = ck_u32_at(b, pos);
+    pos = pos + 4;
+    var mdl: FdModel = FdModel { vocab: vocab, width: width, layers: layers, heads: heads, seq: seq, hidden: hidden, tied: tied, nmod: nmod, nskill: nskill, img_dim: img_dim, aud_dim: aud_dim, tensors: [] };
+    var opt: FdAdam = FdAdam { step: step, m: [], v: [] };
+    for ti in 0..nt {
+        let nlen: i64 = ck_u32_at(b, pos);
+        pos = pos + 4;
+        var name: string = "";
+        for i in 0..nlen {
+            name = name + chr(ck_u8_at(b, pos));
+            pos = pos + 1;
+        }
+        let rows: i64 = ck_u32_at(b, pos);
+        pos = pos + 4;
+        let cols: i64 = ck_u32_at(b, pos);
+        pos = pos + 4;
+        let n: i64 = rows * cols;
+        var data: Array<f32> = zeros_f32(n);
+        var md: Array<f32> = zeros_f32(n);
+        var vd: Array<f32> = zeros_f32(n);
+        for j in 0..n {
+            data[j] = ck_f32_at(b, pos);
+            pos = pos + 4;
+        }
+        for j in 0..n {
+            md[j] = ck_f32_at(b, pos);
+            pos = pos + 4;
+        }
+        for j in 0..n {
+            vd[j] = ck_f32_at(b, pos);
+            pos = pos + 4;
+        }
+        push(mdl.tensors, FdTensor { name: name, rows: rows, cols: cols, data: data });
+        push(opt.m, FdTensor { name: name, rows: rows, cols: cols, data: md });
+        push(opt.v, FdTensor { name: name, rows: rows, cols: cols, data: vd });
+    }
+    FD_RNG = rng;
+    return FdLoad { mdl: mdl, opt: opt, kind: kind, ok: 1 };
+}
+
+fn fd_bytes_of(text: string) -> Array<i64> {
+    var t: Array<i64> = [];
+    for i in 0..len(text) {
+        push(t, ord_at(text, i));
+    }
+    return t;
+}
+
+fn fd_text_of(tokens: Array<i64>) -> string {
+    var s: string = "";
+    for i in 0..len(tokens) {
+        var v: i64 = tokens[i] & 255;
+        s = s + chr(v);
+    }
+    return s;
+}
+
+fn fd_window(tokens: Array<i64>, start: i64, T: i64) -> Array<i64> {
+    var w: Array<i64> = [];
+    for i in 0..T {
+        var idx: i64 = start + i;
+        if idx >= len(tokens) {
+            idx = len(tokens) - 1;
+        }
+        if idx < 0 {
+            idx = 0;
+        }
+        push(w, tokens[idx]);
+    }
+    return w;
+}
+
+fn fd_train_windows(var mdl: FdModel, var opt: FdAdam, tokens: Array<i64>, steps: i64, T: i64, lr_max: f32, mask_prompt: i64, prompt_cut: i64) -> f32 {
+    var last: f32 = 0.0;
+    if len(tokens) < T + 1 {
+        fd_fail("training corpus shorter than sequence");
+    }
+    let span: i64 = len(tokens) - T - 1;
+    for s in 0..steps {
+        var start: i64 = 0;
+        if span > 0 {
+            start = fd_rand() % span;
+        }
+        var inp: Array<i64> = [];
+        var tgt: Array<i64> = [];
+        var mods: Array<i64> = [];
+        var mask: Array<i64> = [];
+        for t in 0..T {
+            push(inp, tokens[start + t]);
+            push(tgt, tokens[start + t + 1]);
+            push(mods, 0);
+            var mk: i64 = 1;
+            if mask_prompt != 0 && t < prompt_cut {
+                mk = 0;
+            }
+            push(mask, mk);
+        }
+        var grads: Array<FdTensor> = fd_zero_like(mdl);
+        last = fd_backward_text(mdl, inp, mods, tgt, mask, grads);
+        fd_clip_grads(grads, 1.0);
+        let lr: f32 = fd_lr_at(opt.step, steps, 4, lr_max, lr_max * 0.1);
+        fd_adamw_step(mdl, grads, opt, lr, 0.9, 0.95, 0.00000001, 0.01);
+        if s == 0 || (s + 1) % 10 == 0 || s + 1 == steps {
+            print("foundation step " + str_i64(s + 1) + " loss=" + str_f64(last) + " lr=" + str_f64(lr));
+        }
+    }
+    return last;
+}
+
+fn fd_eval_loss(mdl: FdModel, tokens: Array<i64>, T: i64) -> f32 {
+    if len(tokens) < T + 1 {
+        return 99.0;
+    }
+    var total: f32 = 0.0;
+    var n: i64 = 0;
+    var start: i64 = 0;
+    while start + T + 1 <= len(tokens) && n < 8 {
+        var inp: Array<i64> = [];
+        var tgt: Array<i64> = [];
+        var mods: Array<i64> = [];
+        var mask: Array<i64> = [];
+        for t in 0..T {
+            push(inp, tokens[start + t]);
+            push(tgt, tokens[start + t + 1]);
+            push(mods, 0);
+            push(mask, 1);
+        }
+        let logits: Array<f32> = fd_forward_text(mdl, inp, mods);
+        total = total + fd_ce_loss(logits, T, mdl.vocab, tgt, mask);
+        n = n + 1;
+        start = start + T;
+    }
+    if n == 0 {
+        return 99.0;
+    }
+    return total / (n * 1.0);
+}
