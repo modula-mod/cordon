@@ -1,0 +1,114 @@
+// CEL-01 post-hoc diagnostic rescorer (NOT part of the frozen eval).
+// fnd_generate returns prompt + continuation, but cel_cmd_eval scores the
+// first token of the whole string (the prompt's "[CEL:domain]" tag), so the
+// official exact/valid_trace numbers are 0 by construction. This tool strips
+// the prompt prefix and rescoring the continuation with the same AKI parser.
+// usage: cel_rescore <cfnd> <label>
+
+fn rs_strip(gen: string, prefix: string) -> string {
+    if len(gen) >= len(prefix) && substring(gen, 0, len(prefix)) == prefix {
+        return substring(gen, len(prefix), len(gen) - len(prefix));
+    }
+    return gen;
+}
+
+fn rs_answer_after_marker(line: string) -> string {
+    let ap: i64 = cel_find_substr(line, "Answer:", 0);
+    if ap < 0 { return ""; }
+    let after: string = substring(line, ap + 7, len(line) - (ap + 7));
+    return cel_first_token(after);
+}
+
+fn rs_has_answer_marker(line: string) -> bool {
+    return cel_find_substr(line, "Answer:", 0) >= 0;
+}
+
+fn rs_dump_mode(var mdl: FndModel, var buf: FndBuf, label: string, split: string, per_stage: i64, seed: i64, mode: i64, only_s12: bool, dump: bool) {
+    var exps: Array<CelExp> = cel_gen_dataset(split, per_stage, seed);
+    var tot: i64 = 0;
+    var ex_first: i64 = 0;
+    var ex_marker: i64 = 0;
+    var tr_ok: i64 = 0;
+    var dom_tot: Array<i64> = zeros_i64(6);
+    var dom_first: Array<i64> = zeros_i64(6);
+    var dom_marker: Array<i64> = zeros_i64(6);
+    var dom_trace: Array<i64> = zeros_i64(6);
+    var st_tot: Array<i64> = zeros_i64(6);
+    var st_marker: Array<i64> = zeros_i64(6);
+    var g_tot: Array<i64> = zeros_i64(3);
+    var g_ok: Array<i64> = zeros_i64(3);
+    var mode_s: string = "qa";
+    if mode == 1 { mode_s = "cel"; }
+    for j in 0..len(exps) {
+        let e: CelExp = exps[j];
+        if only_s12 && e.stage > 2 { continue; }
+        var pr: string = e.qa_mask_prefix;
+        var max_new: i64 = 18;
+        if mode == 1 { pr = e.cel_mask_prefix; max_new = 48; }
+        let gen: string = fnd_generate(mdl, pr, max_new, 0.0, 1, 1.0, 7, "\n", buf);
+        let cont: string = rs_strip(gen, pr);
+        let line: string = cel_first_line(cont);
+        let first: string = cel_first_token(line);
+        var marker_ans: string = first;
+        if mode == 1 {
+            let sc: CelGenScore = cel_aki_score_generation(e, cont, 1);
+            marker_ans = sc.parsed_answer;
+            if sc.trace_ok {
+                tr_ok = tr_ok + 1;
+                dom_trace[cel_domain_idx(e.domain)] = dom_trace[cel_domain_idx(e.domain)] + 1;
+            }
+        } else {
+            if rs_has_answer_marker(line) { marker_ans = rs_answer_after_marker(line); }
+        }
+        let ok_first: bool = (first == e.verified_outcome);
+        let ok_marker: bool = (marker_ans == e.verified_outcome);
+        let di: i64 = cel_domain_idx(e.domain);
+        tot = tot + 1;
+        dom_tot[di] = dom_tot[di] + 1;
+        st_tot[e.stage] = st_tot[e.stage] + 1;
+        if ok_first { ex_first = ex_first + 1; dom_first[di] = dom_first[di] + 1; }
+        if ok_marker { ex_marker = ex_marker + 1; dom_marker[di] = dom_marker[di] + 1; st_marker[e.stage] = st_marker[e.stage] + 1; }
+        if e.domain == "ground" {
+            var gi: i64 = 0;
+            if e.verified_outcome == "CONTRADICTION" { gi = 1; }
+            if e.verified_outcome == "UNKNOWN" { gi = 2; }
+            g_tot[gi] = g_tot[gi] + 1;
+            if ok_marker { g_ok[gi] = g_ok[gi] + 1; }
+        }
+        if dump {
+            var trs: string = "0";
+            if mode == 1 { let sc2: CelGenScore = cel_aki_score_generation(e, cont, 1); if sc2.trace_ok { trs = "1"; } }
+            var oks: string = "0";
+            if ok_marker { oks = "1"; }
+            print("ITEM\t" + label + "\t" + split + "\t" + mode_s + "\t" + str_i64(e.id) + "\t" + e.domain + "\tS" + str_i64(e.stage) + "\t" + e.template_id + "\texpected=" + e.verified_outcome + "\tfirst=" + first + "\tmarker=" + marker_ans + "\tok=" + oks + "\ttrace_ok=" + trs + "\texpected_trace=" + e.intermediate_states + "\tcont=" + cel_trim(line));
+        }
+    }
+    var scope: string = split;
+    if only_s12 { scope = split + "_S1S2"; }
+    print("RESCORE " + label + " scope=" + scope + " mode=" + mode_s + " n=" + str_i64(tot) + " exact_first_token=" + str_i64(ex_first) + " exact_answer_field=" + str_i64(ex_marker) + " valid_trace=" + str_i64(tr_ok));
+    for d in 0..6 {
+        if dom_tot[d] > 0 {
+            print("  RESCORE_DOMAIN " + label + " " + scope + " " + mode_s + " " + cel_domain_name(d) + " n=" + str_i64(dom_tot[d]) + " exact_first=" + str_i64(dom_first[d]) + " exact_answer_field=" + str_i64(dom_marker[d]) + " valid_trace=" + str_i64(dom_trace[d]));
+        }
+    }
+    for s in 1..6 {
+        if st_tot[s] > 0 {
+            print("  RESCORE_STAGE " + label + " " + scope + " " + mode_s + " S" + str_i64(s) + " n=" + str_i64(st_tot[s]) + " exact_answer_field=" + str_i64(st_marker[s]));
+        }
+    }
+    if g_tot[0] + g_tot[1] + g_tot[2] > 0 {
+        print("  RESCORE_GROUND " + label + " " + scope + " " + mode_s + " CONSISTENT=" + str_i64(g_ok[0]) + "/" + str_i64(g_tot[0]) + " CONTRADICTION=" + str_i64(g_ok[1]) + "/" + str_i64(g_tot[1]) + " UNKNOWN=" + str_i64(g_ok[2]) + "/" + str_i64(g_tot[2]));
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 2 { eprint("usage: cel_rescore <cfnd> <label>"); exit(1); }
+    var mdl: FndModel = fnd_load_cfnd(a[0]);
+    let label: string = a[1];
+    var buf: FndBuf = fnd_alloc_buf(mdl.cfg, mdl.cfg.S_max);
+    rs_dump_mode(mdl, buf, label, "sealed", 20, 20261227, 0, false, true);
+    rs_dump_mode(mdl, buf, label, "sealed", 20, 20261227, 1, false, true);
+    rs_dump_mode(mdl, buf, label, "val", 20, 10043, 0, true, false);
+    rs_dump_mode(mdl, buf, label, "val", 20, 10043, 1, true, false);
+}

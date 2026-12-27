@@ -1,0 +1,343 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Independent AKI Verifier
+// 100% native .cor — re-executes every task from its canonical spec and
+// rejects any incorrect, incomplete, or malformed trace or outcome.
+// Also parses live model generations and constructs corrective lessons.
+// =========================================================================
+
+struct CelAkiResult {
+    ok: bool;
+    code: i64;
+    reason: string;
+    expected_trace: string;
+    expected_outcome: string;
+}
+
+struct CelGenScore {
+    exact_ok: bool;
+    trace_ok: bool;
+    parsed_answer: string;
+    parsed_trace: string;
+}
+
+fn cel_split_pipe(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    let n: i64 = len(s);
+    for i in 0..n {
+        if ord_at(s, i) == 124 {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    push(out, substring(s, start, n - start));
+    return out;
+}
+
+fn cel_trim(s: string) -> string {
+    let n: i64 = len(s);
+    var lo: i64 = 0;
+    while lo < n {
+        let ch: i64 = ord_at(s, lo);
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            lo = lo + 1;
+        } else {
+            break;
+        }
+    }
+    var hi: i64 = n;
+    while hi > lo {
+        let ch: i64 = ord_at(s, hi - 1);
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            hi = hi - 1;
+        } else {
+            break;
+        }
+    }
+    return substring(s, lo, hi - lo);
+}
+
+fn cel_find_substr(s: string, sub: string, from_pos: i64) -> i64 {
+    let n: i64 = len(s);
+    let m: i64 = len(sub);
+    if m == 0 { return from_pos; }
+    if m > n { return -1; }
+    var i: i64 = from_pos;
+    if i < 0 { i = 0; }
+    let lim: i64 = n - m;
+    while i <= lim {
+        if substring(s, i, m) == sub {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn cel_first_line(s: string) -> string {
+    let p: i64 = cel_find_substr(s, "\n", 0);
+    if p >= 0 {
+        return substring(s, 0, p);
+    }
+    return s;
+}
+
+fn cel_first_token(s: string) -> string {
+    let t: string = cel_trim(cel_first_line(s));
+    let n: i64 = len(t);
+    var i: i64 = 0;
+    while i < n {
+        let ch: i64 = ord_at(t, i);
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 124 || ch == 46 || ch == 44 || ch == 59 {
+            break;
+        }
+        i = i + 1;
+    }
+    return substring(t, 0, i);
+}
+
+// Independent execution engine for AKI: given canonical spec, compute exact
+// (expected_trace, expected_outcome) without reading exp.intermediate_states
+// or exp.verified_outcome.
+fn cel_aki_verify_exp(e: CelExp) -> CelAkiResult {
+    // 1. Structural checks
+    if len(e.initial_state) == 0 || len(e.action) == 0 || len(e.intermediate_states) == 0 || len(e.verified_outcome) == 0 || len(e.explanation) == 0 {
+        return CelAkiResult { ok: false, code: 1, reason: "empty_required_field", expected_trace: "", expected_outcome: "" };
+    }
+    if cel_find_substr(e.intermediate_states, "S1:", 0) < 0 && cel_find_substr(e.intermediate_states, "S0:", 0) < 0 {
+        return CelAkiResult { ok: false, code: 2, reason: "malformed_trace_missing_step_marker", expected_trace: "", expected_outcome: "" };
+    }
+    let parts: Array<string> = cel_split_pipe(e.spec);
+    if len(parts) < 2 {
+        return CelAkiResult { ok: false, code: 3, reason: "malformed_spec", expected_trace: "", expected_outcome: "" };
+    }
+    let op: string = parts[0];
+    var exp_tr: string = "";
+    var exp_out: string = "";
+    var recognized: bool = false;
+
+    if op == "W1_GIVE" && len(parts) == 4 {
+        exp_tr = "S1: owner(" + parts[3] + ")=" + parts[2];
+        exp_out = parts[2];
+        recognized = true;
+    }
+    if op == "W1_PUT" && len(parts) == 3 {
+        exp_tr = "S1: in(" + parts[1] + ")=" + parts[2];
+        exp_out = parts[2];
+        recognized = true;
+    }
+    if op == "W1_PAINT" && len(parts) == 4 {
+        exp_tr = "S1: color(" + parts[1] + ")=" + parts[3];
+        exp_out = parts[3];
+        recognized = true;
+    }
+    if op == "A1_ADD" && len(parts) == 3 {
+        let x: i64 = to_i64(parts[1]);
+        let y: i64 = to_i64(parts[2]);
+        let r: i64 = x + y;
+        exp_tr = "S1: " + str_i64(x) + "+" + str_i64(y) + "=" + str_i64(r);
+        exp_out = str_i64(r);
+        recognized = true;
+    }
+    if op == "A1_SUB" && len(parts) == 3 {
+        let x: i64 = to_i64(parts[1]);
+        let y: i64 = to_i64(parts[2]);
+        let r: i64 = x - y;
+        exp_tr = "S1: " + str_i64(x) + "-" + str_i64(y) + "=" + str_i64(r);
+        exp_out = str_i64(r);
+        recognized = true;
+    }
+    if op == "A1_MAX" && len(parts) == 3 {
+        let x: i64 = to_i64(parts[1]);
+        let y: i64 = to_i64(parts[2]);
+        var mx: i64 = x;
+        if y > mx { mx = y; }
+        exp_tr = "S1: max(" + str_i64(x) + "," + str_i64(y) + ")=" + str_i64(mx);
+        exp_out = str_i64(mx);
+        recognized = true;
+    }
+    if op == "C1_LAMP" && len(parts) == 3 {
+        exp_tr = "S1: switch=on,lamp=bright";
+        exp_out = "bright";
+        recognized = true;
+    }
+    if op == "C1_DOOR" && len(parts) == 3 {
+        exp_tr = "S1: door=open";
+        exp_out = "open";
+        recognized = true;
+    }
+    if op == "W2_CHAIN" && len(parts) == 5 {
+        exp_tr = "S1: owner=" + parts[2] + " ; S2: owner=" + parts[3];
+        exp_out = parts[3];
+        recognized = true;
+    }
+    if op == "W2_MOVE" && len(parts) == 5 {
+        exp_tr = "S1: at(" + parts[1] + ")=" + parts[4] + ",at(" + parts[2] + ")=" + parts[4] + " ; S2: loc(" + parts[2] + ")=" + parts[4];
+        exp_out = parts[4];
+        recognized = true;
+    }
+    if op == "A2_ADDSUB" && len(parts) == 4 {
+        let x: i64 = to_i64(parts[1]);
+        let y: i64 = to_i64(parts[2]);
+        let z: i64 = to_i64(parts[3]);
+        let s1: i64 = x + y;
+        let r: i64 = s1 - z;
+        exp_tr = "S1: " + str_i64(x) + "+" + str_i64(y) + "=" + str_i64(s1) + " ; S2: " + str_i64(s1) + "-" + str_i64(z) + "=" + str_i64(r);
+        exp_out = str_i64(r);
+        recognized = true;
+    }
+    if op == "A2_SEQ" && len(parts) == 3 {
+        let x0: i64 = to_i64(parts[1]);
+        let step: i64 = to_i64(parts[2]);
+        let x2: i64 = x0 + step * 2;
+        let x3: i64 = x2 + step;
+        exp_tr = "S1: diff=" + str_i64(step) + " ; S2: " + str_i64(x2) + "+" + str_i64(step) + "=" + str_i64(x3);
+        exp_out = str_i64(x3);
+        recognized = true;
+    }
+    if op == "A2_SYM" && len(parts) == 2 {
+        let rev: string = cel_str_rev2(parts[1]);
+        exp_out = rev + rev;
+        exp_tr = "S1: rev=" + rev + " ; S2: dup=" + exp_out;
+        recognized = true;
+    }
+    if op == "C2_TEMP" && len(parts) == 3 {
+        let m: i64 = to_i64(parts[2]);
+        if m == 0 {
+            exp_tr = "S1: lamp=bright ; S2: power=off,lamp=dark";
+            exp_out = "dark";
+        } else {
+            exp_tr = "S1: power=on,lamp=dark ; S2: lamp=bright";
+            exp_out = "bright";
+        }
+        recognized = true;
+    }
+    if op == "M3_LATCH" && len(parts) == 6 {
+        let w1: i64 = to_i64(parts[3]);
+        let w2: i64 = to_i64(parts[4]);
+        let thr: i64 = to_i64(parts[5]);
+        let tot: i64 = w1 + w2;
+        var latch: string = "closed";
+        if tot > thr { latch = "open"; }
+        exp_tr = "S1: total=" + str_i64(tot) + " ; S2: " + str_i64(tot) + ">" + str_i64(thr) + "->" + latch;
+        exp_out = latch;
+        recognized = true;
+    }
+    if op == "P3_COR" && len(parts) == 7 {
+        let pk: i64 = to_i64(parts[1]);
+        let a: i64 = to_i64(parts[2]);
+        let b: i64 = to_i64(parts[3]);
+        let c: i64 = to_i64(parts[4]);
+        let d: i64 = to_i64(parts[5]);
+        let lk: i64 = to_i64(parts[6]);
+        let mr: MiniProgResult = cel_exec_cor_mini(pk, a, b, c, d, lk);
+        exp_tr = mr.trace;
+        exp_out = mr.output;
+        recognized = true;
+    }
+    if op == "CF4_LAMP" && len(parts) == 3 {
+        exp_tr = "S1: t1->lamp=bright ; S2: no_t2->lamp=bright";
+        exp_out = "bright";
+        recognized = true;
+    }
+    if op == "CF4_OWN" && len(parts) == 4 {
+        exp_tr = "S1: owner(" + parts[3] + ")=" + parts[1] + " ; S2: no_give->owner=" + parts[1];
+        exp_out = parts[1];
+        recognized = true;
+    }
+    if op == "G4_UNK" && len(parts) == 4 {
+        exp_tr = "S1: check_facts(color)->missing ; S2: abstain=UNKNOWN";
+        exp_out = "UNKNOWN";
+        recognized = true;
+    }
+    if op == "G4_CONTRA" && len(parts) == 4 {
+        exp_tr = "S1: fact=" + parts[2] + ",claim=" + parts[3] + " ; S2: mismatch->CONTRADICTION";
+        exp_out = "CONTRADICTION";
+        recognized = true;
+    }
+    if op == "G4_CONS" && len(parts) == 3 {
+        exp_tr = "S1: fact=" + parts[2] + ",claim=" + parts[2] + " ; S2: match->CONSISTENT";
+        exp_out = "CONSISTENT";
+        recognized = true;
+    }
+    if op == "M5_COMBO" && len(parts) == 7 {
+        let tot: i64 = to_i64(parts[5]) + to_i64(parts[6]);
+        exp_tr = "S1: color=" + parts[4] + " ; S2: owner=" + parts[2] + " ; S3: sum=" + str_i64(tot);
+        exp_out = parts[2] + ":" + parts[4] + ":" + str_i64(tot);
+        recognized = true;
+    }
+    if op == "P5_COR" && len(parts) == 6 {
+        let a: i64 = to_i64(parts[1]);
+        let b: i64 = to_i64(parts[2]);
+        let c: i64 = to_i64(parts[3]);
+        let d: i64 = to_i64(parts[4]);
+        let lk: i64 = to_i64(parts[5]);
+        let mr: MiniProgResult = cel_exec_cor_mini(2, a, b, c, d, lk);
+        exp_tr = mr.trace;
+        exp_out = mr.output;
+        recognized = true;
+    }
+
+    if !recognized {
+        return CelAkiResult { ok: false, code: 4, reason: "unknown_spec_op:" + op, expected_trace: "", expected_outcome: "" };
+    }
+    if e.intermediate_states != exp_tr {
+        return CelAkiResult { ok: false, code: 5, reason: "intermediate_state_mismatch", expected_trace: exp_tr, expected_outcome: exp_out };
+    }
+    if e.verified_outcome != exp_out {
+        return CelAkiResult { ok: false, code: 6, reason: "outcome_mismatch", expected_trace: exp_tr, expected_outcome: exp_out };
+    }
+    return CelAkiResult { ok: true, code: 0, reason: "verified", expected_trace: exp_tr, expected_outcome: exp_out };
+}
+
+// Score live model output against AKI-verified ground truth.
+// mode=0: QA mode (prompt ended with "Answer:")
+// mode=1: CEL mode (prompt ended with "Trace:")
+fn cel_aki_score_generation(e: CelExp, raw_gen: string, mode: i64) -> CelGenScore {
+    let line: string = cel_first_line(raw_gen);
+    if mode == 0 {
+        let ans: string = cel_first_token(line);
+        let ok: bool = (ans == e.verified_outcome);
+        return CelGenScore { exact_ok: ok, trace_ok: false, parsed_answer: ans, parsed_trace: "" };
+    }
+    // CEL mode: expect "<trace> | Answer: <ans> ..."
+    let ap: i64 = cel_find_substr(line, "Answer:", 0);
+    var tr_part: string = "";
+    var ans_part: string = "";
+    if ap >= 0 {
+        tr_part = cel_trim(substring(line, 0, ap));
+        // strip trailing '|' if present
+        if len(tr_part) > 0 && ord_at(tr_part, len(tr_part) - 1) == 124 {
+            tr_part = cel_trim(substring(tr_part, 0, len(tr_part) - 1));
+        }
+        let after: string = substring(line, ap + 7, len(line) - (ap + 7));
+        ans_part = cel_first_token(after);
+    } else {
+        tr_part = cel_trim(line);
+        ans_part = cel_first_token(line);
+    }
+    let exact_ok: bool = (ans_part == e.verified_outcome);
+    let trace_ok: bool = (tr_part == e.intermediate_states);
+    return CelGenScore { exact_ok: exact_ok, trace_ok: trace_ok, parsed_answer: ans_part, parsed_trace: tr_part };
+}
+
+// Construct an AKI-verified corrective lesson from a failed training example.
+fn cel_build_corrective_lesson(e: CelExp, wrong_ans: string) -> CelExp {
+    var w: string = wrong_ans;
+    if len(w) == 0 { w = "<empty>"; }
+    let corr_prompt: string = e.prompt + " [AKI_FIX prev=" + w + "]";
+    return cel_make_exp(
+        e.id,
+        e.domain,
+        e.stage,
+        e.split,
+        e.template_id + "_FIX",
+        e.initial_state,
+        e.action,
+        e.intermediate_states,
+        e.verified_outcome,
+        e.explanation,
+        e.spec,
+        corr_prompt
+    );
+}
