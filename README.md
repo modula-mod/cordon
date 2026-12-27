@@ -27,13 +27,13 @@ pretrained checkpoints — ever (see `docs/adr/ADR-002-native-only-boundary.md`)
 
 ```sh
 sh bootstrap/build.sh     # seed -> stage1 -> stage2 -> stage3, fixpoint verified
-./build/cordon version    # cordon 1.9.0 (self-hosted - written in Cordon)
+./build/cordon version    # cordon 1.9.1 (self-hosted - written in Cordon)
 ./build/cordon check examples/tiny_lm.cor
 ./build/cordon run examples/hello.cor
 ./build/cordon run examples/numeric_kernel.cor
 ./build/cordon run runtime/tensor.cor examples/tensor_kernel.cor
 ./build/cordon run runtime/tensor.cor tests/tensor_proofs.cor
-sh tests/run_tests.sh     # the full conformance suite (64 tests)
+sh tests/run_tests.sh     # the full conformance suite (101 tests)
 ```
 
 Requires only a C++20 compiler (g++ or clang++).
@@ -63,8 +63,8 @@ Requires only a C++20 compiler (g++ or clang++).
   promotion blocked without a named human approver, regressions
   blocked even with one, rollback built in. The engine cannot approve
   its own release.
-- **Toolchain 1.9.0** — all six phases carry acceptance evidence;
-  conformance suite 64/64 from a clean build. The f32 language model
+- **Toolchain 1.9.1** — all six phases carry acceptance evidence;
+  conformance suite 101/101 from a clean build. The f32 language model
   (~1.8x faster training at medium scale, half the memory; the
   lifecycle trains in f32 by default) and distillation with essence
   proofs (`cordon distil` — a smaller student must prove, on the
@@ -92,12 +92,14 @@ Full detail: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 ## Layout
 
 ```text
-compiler/   cordon.cor — the compiler (incl. the train command), in Cordon
-runtime/    tensor.cor (Phase C) · lm.cor (Phase D tokenizer/transformer)
-tools/      govern.cor — the Phase F governance tool, in Cordon
+compiler/   cordon.cor — the compiler (incl. train / distil / gate / lifecycle), in Cordon
+runtime/    tensor.cor · tensor32.cor · lm.cor · lm32.cor · packed.cor · packedvq.cor · media.cor
+core/       Constitution institutions (GAIA, AKI, Governor, Nodus, MAR, Ledger, …)
+tools/      govern.cor and the rest of the first-party toolchain, in Cordon
 bootstrap/  seed.cpp (frozen bootstrap transpiler) + build.sh
-examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor · lm_train.cor
+examples/   hello.cor · numeric_kernel.cor · tensor_kernel.cor · tiny_lm.cor · lm_train.cor · …
 tests/      conformance suite (shell + the Cordon compiler itself)
+datasets/   prepared corpora and the frozen evalproto-1 eval sets
 docs/       charter, roadmap, bootstrap, language spec, spec map, ADRs, source specs
 ```
 

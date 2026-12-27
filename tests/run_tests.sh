@@ -47,6 +47,8 @@ check_bad "width % heads" 'model Bad { width: 500; heads: 8; }' "not divisible b
 check_bad "train of undeclared model" 'train Ghost { steps: 10; }' "undeclared model"
 check_bad "return type mismatch" 'fn f() -> i64 { return "text"; }' "return type"
 check_bad "wrong arg count" 'fn g(a: i64) -> i64 { return a; } fn main() { let x: i64 = g(1, 2); }' "expects 1 argument"
+check_bad "mutating a let array" 'fn main() { let a: Array<i64> = [1, 2]; a[0] = 3; }' "immutable let array"
+check_bad "push onto a let array" 'fn main() { let a: Array<i64> = [1]; push(a, 2); }' "immutable let array"
 
 # Phase C: tensor kernel on the Cordon-written runtime (exact output)
 OUT=$("$CORDON" run runtime/tensor.cor examples/tensor_kernel.cor)
@@ -782,6 +784,79 @@ if "$CORDON" train examples/lm_arms.cor --data /tmp/cordon-ctp.tokp --steps 1 --
 fi
 grep -q "tokeniser mismatch" /tmp/cordon-ctp-bad.log || { echo "FAIL - CTP mismatch refusal gave the wrong diagnostic:"; cat /tmp/cordon-ctp-bad.log; exit 1; }
 ok "CTP: packed training refuses a mismatched tokeniser"
+
+# --- v1.9.0 audit regressions ---------------------------------------
+# Nodus authority: forged, expired, revoked and cross-proposal
+# decisions must be refused by nod_promote and nod_resolve.
+"$CORDON" build core/contracts.cor core/ledger.cor core/nodus.cor core/aki.cor core/gaia.cor core/governor.cor tests/nodus_authority.cor -o /tmp/cordon-nodus-auth > /dev/null || { echo "FAIL - nodus authority build"; exit 1; }
+/tmp/cordon-nodus-auth > /tmp/cordon-nodus-auth.log 2>&1 || { echo "FAIL - nodus authority proofs"; cat /tmp/cordon-nodus-auth.log; exit 1; }
+grep -q "ALL NODUS AUTHORITY PROOFS PASSED" /tmp/cordon-nodus-auth.log || { echo "FAIL - nodus authority incomplete"; cat /tmp/cordon-nodus-auth.log; exit 1; }
+ok "nodus authority: forged, expired, revoked and cross-proposal decisions refused by nod_promote and nod_resolve"
+
+# TOKP genqual isolation: a prompt blocked as plain text must also
+# be refused after packing. Reuse the CTP tokenizer reference.
+printf 'ordinary village prose about work and weather. John has three apples. He gives one apple to Mary. John now has two apples in his basket. more ordinary words follow here.\n' > /tmp/cordon-tokp-gq.txt
+/tmp/cordon-tokpack pack --ckpt /tmp/cordon-ctp-ref.cmodel --in /tmp/cordon-tokp-gq.txt --out /tmp/cordon-tokp-gq.tokp > /dev/null || { echo "FAIL - tokp genqual pack"; exit 1; }
+if "$CORDON" train examples/lm_arms.cor --data /tmp/cordon-tokp-gq.tokp --steps 1 --out /tmp/cordon-tokp-gq.cmodel --binary 1 --f32 1 --tokp 1 --merges-from /tmp/cordon-ctp-ref.cmodel > /tmp/cordon-tokp-gq.log 2>&1; then
+    echo "FAIL - contaminated TOKP pack was allowed to train"; cat /tmp/cordon-tokp-gq.log; exit 1
+fi
+grep -q "GENQUAL ISOLATION VIOLATION" /tmp/cordon-tokp-gq.log || { echo "FAIL - tokp genqual refusal missing"; cat /tmp/cordon-tokp-gq.log; exit 1; }
+ok "genqual isolation: contaminated TOKP pack refused on decode"
+
+# CWD-independent eval isolation: embedding the frozen heldout
+# corpus must still be refused when train is invoked from /tmp.
+ROOT=$(pwd)
+{
+    printf 'prefix text that is not itself the eval corpus.\n'
+    cat datasets/eval/heldout.txt
+    printf '\nsuffix text after the embedded heldout corpus.\n'
+} > /tmp/cordon-cwd-embed.txt
+if (cd /tmp && "$ROOT/build/cordon" train "$ROOT/examples/lm_train.cor" --data /tmp/cordon-cwd-embed.txt --steps 1 --out /tmp/cordon-cwd.cmodel) > /tmp/cordon-cwd.err 2>&1; then
+    echo "FAIL - cwd=/tmp trained on embedded heldout text"; cat /tmp/cordon-cwd.err; exit 1
+fi
+grep -q "DATASET ISOLATION VIOLATION" /tmp/cordon-cwd.err || { echo "FAIL - cwd isolation message missing"; cat /tmp/cordon-cwd.err; exit 1; }
+ok "isolation: embedded heldout refused even when train runs from /tmp"
+
+# distil --eval is pinned to evalproto-1 unless --research is explicit.
+if "$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 1 --out /tmp/cordon-distil-unpinned.cmodel --eval tests/corpus.txt > /tmp/cordon-distil-unpinned.log 2>&1; then
+    echo "FAIL - distil --eval accepted unpinned data"; cat /tmp/cordon-distil-unpinned.log; exit 1
+fi
+grep -q "DISTIL REFUSED" /tmp/cordon-distil-unpinned.log || { echo "FAIL - distil pin refusal missing"; cat /tmp/cordon-distil-unpinned.log; exit 1; }
+ok "distil --eval: unpinned corpus refused by default"
+"$CORDON" distil examples/lm_train.cor --teacher /tmp/cmp_bin.cmodel --data tests/corpus.txt --steps 5 --width 16 --out /tmp/cordon-distil-research.cmodel --eval tests/corpus.txt --epsilon 100 --research > /tmp/cordon-distil-research.log 2>&1 || { echo "FAIL - distil --research run"; cat /tmp/cordon-distil-research.log; exit 1; }
+grep -q "DISTIL RESEARCH" /tmp/cordon-distil-research.log || { echo "FAIL - distil research label missing"; cat /tmp/cordon-distil-research.log; exit 1; }
+grep -q "ESSENCE PROOF (research)" /tmp/cordon-distil-research.log || { echo "FAIL - research score labelled as protocol"; cat /tmp/cordon-distil-research.log; exit 1; }
+if grep -q "ESSENCE PROOF (evalproto-1)" /tmp/cordon-distil-research.log; then
+    echo "FAIL - research distil claimed evalproto-1"; cat /tmp/cordon-distil-research.log; exit 1
+fi
+ok "distil --eval --research: unpinned scoring labelled research, never evalproto-1"
+
+# genqual-2 scores only the sealed set and prints the true denominator.
+/tmp/cordon-genquality --ckpt /tmp/cordon-full.cmodel --vocab-data tests/corpus.txt --battery 2 > /tmp/cordon-genquality2.log 2>&1 || { echo "FAIL - genquality battery 2"; cat /tmp/cordon-genquality2.log; exit 1; }
+grep -q "SEALED BATTERY genqual-2" /tmp/cordon-genquality2.log || { echo "FAIL - genqual-2 header missing"; cat /tmp/cordon-genquality2.log; exit 1; }
+[ "$(grep -c 'battery [0-9]' /tmp/cordon-genquality2.log)" = "16" ] || { echo "FAIL - genqual-2 did not execute exactly 16 items"; cat /tmp/cordon-genquality2.log; exit 1; }
+grep -Eq "BATTERY TOTAL: [0-9]+/16$" /tmp/cordon-genquality2.log || { echo "FAIL - genqual-2 denominator"; cat /tmp/cordon-genquality2.log; exit 1; }
+ok "genquality --battery 2: scores only genqual-2, 16 items, denominator /16"
+
+# Reserve Cell: --reserve and --refs protect a budget share.
+printf 'quokka xylophone fjord unique rareterm\n' > /tmp/cordon-reserve-refs.txt
+/tmp/cordon-battery condense --in datasets/prepared/curriculum.txt --target 20000 --reserve 100 --refs /tmp/cordon-reserve-refs.txt --out /tmp/cordon-battery-reserve.txt --manifest /tmp/cordon-battery-reserve.manifest > /tmp/cordon-battery-reserve.log 2>&1 || { echo "FAIL - battery reserve condense"; cat /tmp/cordon-battery-reserve.log; exit 1; }
+RT=$(awk '/^reserve_target_bytes/{print $2}' /tmp/cordon-battery-reserve.manifest)
+[ "$RT" = "2000" ] || { echo "FAIL - reserve target bytes: $RT (want 2000 = 10% of 20000)"; cat /tmp/cordon-battery-reserve.manifest; exit 1; }
+grep -q "reserve bytes:" /tmp/cordon-battery-reserve.log || { echo "FAIL - reserve accounting missing from condense output"; cat /tmp/cordon-battery-reserve.log; exit 1; }
+ok "battery Reserve Cell: --reserve 100 --refs protects 2000 of 20000 bytes"
+
+# Script hygiene: portable repo root, no dummy protocol reference,
+# ratchet refuses to mint a promotion key by default.
+grep -q '/home/hatch/workspace/cordon' tools/run-arms.sh && { echo "FAIL - run-arms.sh still hardcodes a host path"; exit 1; }
+grep -q 'dirname' tools/run-arms.sh || { echo "FAIL - run-arms.sh does not resolve the repo root from the script"; exit 1; }
+grep -q -- '--reference 99' tools/run-arms.sh && { echo "FAIL - run-arms.sh still masks gate failures with --reference 99"; exit 1; }
+ok "run-arms.sh: repo-relative root, protocol scoring separated from research probes"
+if sh tools/ratchet-loop.sh > /tmp/cordon-ratchet-nokey.log 2>&1; then
+    echo "FAIL - ratchet-loop minted a promotion key by default"; cat /tmp/cordon-ratchet-nokey.log; exit 1
+fi
+grep -q "RATCHET REFUSED" /tmp/cordon-ratchet-nokey.log || { echo "FAIL - ratchet key refusal missing"; cat /tmp/cordon-ratchet-nokey.log; exit 1; }
+ok "ratchet-loop.sh: refuses to promote without an external key or explicit ephemeral opt-in"
 
 echo ""
 echo "ALL $PASS TESTS PASSED"

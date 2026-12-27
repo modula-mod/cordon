@@ -9,7 +9,8 @@
 # C = 5.91 MB battery (+ Reserve Cell). Identical declaration, seed,
 # steps, batch — only the data differs.
 set -u
-cd /home/hatch/workspace/cordon
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 mkdir -p /tmp/arms
 RES=/tmp/arms/results.txt
 : > "$RES"
@@ -28,16 +29,37 @@ if [ ! -f /tmp/arms/tokref.cmodel ]; then
         > /tmp/arms/tokref.log 2>&1
 fi
 echo "tokref ready $(date -u +%H:%M:%S)" >> "$RES"
-gate_score() {
-    # v1.8.1+: the gate is pinned to evalproto-1 by default; probe
-    # files are research scoring and must be labelled as such.
-    local research=""
-    if [ "$2" != "datasets/eval/heldout.txt" ]; then
-        research="--research"
+# Protocol measurement: frozen evalproto-1 corpus. A real gate
+# verdict is recorded only when FROZEN_REFERENCE is set; otherwise
+# the score is measured and labelled, never auto-passed with a
+# dummy reference of 99.
+protocol_score() {
+    local ckpt="$1" tag="$3"
+    if [ -n "${FROZEN_REFERENCE:-}" ]; then
+        if ! ./build/cordon gate --ckpt "$ckpt" --data datasets/eval/heldout.txt \
+            --reference "$FROZEN_REFERENCE" --epsilon 0.10 > /tmp/arms/gate-protocol.log 2>&1; then
+            echo "$tag GATE FAIL" >> "$RES"
+            cat /tmp/arms/gate-protocol.log >> "$RES"
+            return 1
+        fi
+        grep 'GATE score' /tmp/arms/gate-protocol.log | sed "s/^/$tag /" >> "$RES"
+        grep 'GATE VERDICT' /tmp/arms/gate-protocol.log | sed "s/^/$tag /" >> "$RES"
+    else
+        local score
+        score=$(./build/cordon gate --ckpt "$ckpt" --data datasets/eval/heldout.txt \
+            --reference 0 --epsilon 100 | awk '/GATE score/{print $3}')
+        if [ -z "$score" ]; then
+            echo "$tag PROTOCOL SCORE FAILED" >> "$RES"
+            return 1
+        fi
+        echo "$tag protocol evalproto-1 score $score (no FROZEN_REFERENCE; score recorded, not a pass/fail gate)" >> "$RES"
     fi
+}
+# Research probes are never protocol measurements.
+research_score() {
     ./build/cordon gate --ckpt "$1" --data "$2" \
-        --reference 99 --epsilon 0.1 $research 2>/dev/null \
-        | grep 'GATE score' | sed "s/^/$3 /" >> "$RES"
+        --reference 0 --epsilon 100 --research 2>/dev/null \
+        | grep 'GATE score' | sed "s/^/$3 research /" >> "$RES"
 }
 run_arm() {
     local arm="$1" data="$2"
@@ -54,13 +76,13 @@ run_arm() {
         tail -3 /tmp/arms/$arm-train.log >> "$RES"
         return
     fi
-    gate_score /tmp/arms/$arm.cmodel datasets/eval/heldout.txt frozen
-    gate_score /tmp/arms/$arm.cmodel /tmp/probe-kept.txt probe_kept
-    gate_score /tmp/arms/$arm.cmodel /tmp/probe-dropped.txt probe_dropped
-    gate_score /tmp/arms/$arm.cmodel /tmp/para-kept-true.txt para_kept_true
-    gate_score /tmp/arms/$arm.cmodel /tmp/para-kept-false.txt para_kept_false
-    gate_score /tmp/arms/$arm.cmodel /tmp/para-dropped-true.txt para_dropped_true
-    gate_score /tmp/arms/$arm.cmodel /tmp/para-dropped-false.txt para_dropped_false
+    protocol_score /tmp/arms/$arm.cmodel datasets/eval/heldout.txt frozen
+    research_score /tmp/arms/$arm.cmodel /tmp/probe-kept.txt probe_kept
+    research_score /tmp/arms/$arm.cmodel /tmp/probe-dropped.txt probe_dropped
+    research_score /tmp/arms/$arm.cmodel /tmp/para-kept-true.txt para_kept_true
+    research_score /tmp/arms/$arm.cmodel /tmp/para-kept-false.txt para_kept_false
+    research_score /tmp/arms/$arm.cmodel /tmp/para-dropped-true.txt para_dropped_true
+    research_score /tmp/arms/$arm.cmodel /tmp/para-dropped-false.txt para_dropped_false
     /tmp/genquality --ckpt /tmp/arms/$arm.cmodel \
         --vocab-data datasets/prepared/real-library.txt \
         > /tmp/arms/$arm-genqual.log 2>&1
