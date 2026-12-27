@@ -1,0 +1,773 @@
+// foundation/fnd_cli.cor — 100% pure Cordon Foundation & Essence CLI.
+// Subcommands: gradcheck | train | eval | distil
+
+fn cli_escape(s: string) -> string {
+    var parts: Array<string> = [];
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 10 {
+            push(parts, "\\n");
+        } else {
+            if c == 13 {
+                push(parts, "\\r");
+            } else {
+                if c == 9 {
+                    push(parts, "\\t");
+                } else {
+                    if c >= 32 && c < 127 {
+                        push(parts, chr(c));
+                    } else {
+                        push(parts, "?");
+                    }
+                }
+            }
+        }
+    }
+    return join(parts, "");
+}
+
+fn cli_load_synth_examples(var tok: FndTok, path: string, var flat_out: Array<i64>, var ex_starts: Array<i64>, var ex_lens: Array<i64>) -> i64 {
+    let raw: string = read_file(path);
+    let n: i64 = len(raw);
+    var pos: i64 = 0;
+    var count: i64 = 0;
+    while pos < n {
+        // Find double newline
+        var nxt: i64 = -1;
+        var i: i64 = pos;
+        while i + 1 < n {
+            if ord_at(raw, i) == 10 && ord_at(raw, i + 1) == 10 {
+                nxt = i;
+                break;
+            }
+            i = i + 1;
+        }
+        var chunk: string = "";
+        if nxt == -1 {
+            chunk = substring(raw, pos, n - pos);
+        } else {
+            chunk = substring(raw, pos, nxt - pos);
+        }
+        if len(chunk) > 0 {
+            chunk = chunk + "\n\n";
+            let ids: Array<i64> = fnd_tok_encode(tok, chunk);
+            if len(ids) >= 8 {
+                push(ex_starts, len(flat_out));
+                push(ex_lens, len(ids));
+                for k in 0..len(ids) {
+                    push(flat_out, ids[k]);
+                }
+                count = count + 1;
+            }
+        }
+        if nxt == -1 {
+            break;
+        }
+        pos = nxt + 2;
+    }
+    return count;
+}
+
+fn cli_check_one(name: string, var m: FndModel, var seq: Array<i64>, T: i64, var buf: FndBuf, var w: Array<f32>, var gw: Array<f32>, idx: i64) {
+    let eps: f32 = 0.001;
+    let orig: f32 = w[idx];
+    w[idx] = orig + eps;
+    let lp: f64 = fnd_forward(m, seq, 0, 1, 1, T, buf, 0.0, 0);
+    w[idx] = orig - eps;
+    let lm: f64 = fnd_forward(m, seq, 0, 1, 1, T, buf, 0.0, 0);
+    w[idx] = orig;
+    let num: f64 = (lp - lm) / (2.0 * (eps * 1.0));
+    let ana: f64 = gw[idx] * 1.0;
+    var denom: f64 = abs(num) + abs(ana);
+    if denom < 0.00001 {
+        denom = 0.00001;
+    }
+    let rel: f64 = abs(num - ana) / denom;
+    print("  " + name + "[" + str_i64(idx) + "]: ana=" + str_f64(ana) + " num=" + str_f64(num) + " rel=" + str_f64(rel));
+    if rel >= 0.03 && abs(num - ana) >= 0.00002 {
+        eprint("GRAD CHECK FAILED on " + name);
+        exit(1);
+    }
+}
+
+fn cmd_gradcheck() {
+    let c: FndConfig = FndConfig { V: 32, L: 2, D: 32, H: 4, MLP: 64, S_max: 16 };
+    let empty_tok: FndTok = FndTok { ma: [], mb: [] };
+    var m: FndModel = fnd_init_random(c, empty_tok, 123);
+    var seq: Array<i64> = [1, 5, 12, 3, 29, 7, 14, 2, 19, 8, 4];
+    let T: i64 = len(seq) - 1;
+    var buf: FndBuf = fnd_alloc_buf(c, T);
+    var g: FndGrads = fnd_alloc_grads(c);
+    let base_loss: f64 = fnd_forward(m, seq, 0, 1, 1, T, buf, 0.0, 0);
+    let lscale: f32 = 1.0 / (T * 1.0);
+    fnd_backward_ce(m, seq, 0, 1, T, buf, g, lscale, 0.0);
+    print("Grad check (base_loss=" + str_f64(base_loss) + "):");
+    cli_check_one("wte", m, seq, T, buf, m.wte, g.wte, 5 * c.D + 3);
+    cli_check_one("rms_final", m, seq, T, buf, m.rms_final, g.rms_final, 7);
+    cli_check_one("L0.rms_att", m, seq, T, buf, m.layers[0].rms_att, g.layers[0].rms_att, 4);
+    cli_check_one("L0.wq", m, seq, T, buf, m.layers[0].wq, g.layers[0].wq, 13);
+    cli_check_one("L0.wk", m, seq, T, buf, m.layers[0].wk, g.layers[0].wk, 27);
+    cli_check_one("L0.wv", m, seq, T, buf, m.layers[0].wv, g.layers[0].wv, 9);
+    cli_check_one("L0.wo", m, seq, T, buf, m.layers[0].wo, g.layers[0].wo, 41);
+    cli_check_one("L0.w1", m, seq, T, buf, m.layers[0].w1, g.layers[0].w1, 17);
+    cli_check_one("L0.w3", m, seq, T, buf, m.layers[0].w3, g.layers[0].w3, 29);
+    cli_check_one("L0.w2", m, seq, T, buf, m.layers[0].w2, g.layers[0].w2, 33);
+    cli_check_one("L1.wq", m, seq, T, buf, m.layers[1].wq, g.layers[1].wq, 11);
+
+    // Also test CFND save/load round-trip exactness
+    let ok_s: bool = fnd_save_cfnd(m, "/tmp/cordon-fnd-gradcheck.cfnd");
+    if !ok_s {
+        eprint("CFND save failed");
+        exit(1);
+    }
+    var m2: FndModel = fnd_load_cfnd("/tmp/cordon-fnd-gradcheck.cfnd");
+    var buf2: FndBuf = fnd_alloc_buf(c, T);
+    let loss2: f64 = fnd_forward(m2, seq, 0, 1, 1, T, buf2, 0.0, 0);
+    let diff: f64 = abs(base_loss - loss2);
+    print("CFND round-trip loss diff=" + str_f64(diff));
+    if diff > 0.000001 {
+        eprint("CFND round-trip mismatch!");
+        exit(1);
+    }
+    print("GRAD_CHECK_PASSED");
+}
+
+fn cmd_train(a: Array<string>) {
+    var tok_path: string = "/workspace/cordon/exp100/baseline_dense.cmodel";
+    var books_path: string = "/workspace/cordon/datasets/prepared/english-books.txt";
+    var eval_path: string = "/workspace/cordon/datasets/eval/heldout.txt";
+    var synth_path: string = "";
+    var init_ckpt: string = "";
+    var out_path: string = "/tmp/foundation.cfnd";
+    var L: i64 = 6;
+    var D: i64 = 256;
+    var H: i64 = 8;
+    var MLP: i64 = 640;
+    var S_max: i64 = 128;
+    var seq_len: i64 = 64;
+    var batch_size: i64 = 16;
+    var steps: i64 = 2400;
+    var warmup: i64 = 120;
+    var eval_every: i64 = 200;
+    var lr: f32 = 0.0015;
+    var min_lr: f32 = 0.00015;
+    var wd: f32 = 0.1;
+    var dropout: f32 = 0.1;
+    var synth_ratio: f32 = 0.0;
+    var seed: i64 = 42;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--tok" && i + 1 < len(a) { tok_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { if k == "--synth" && i + 1 < len(a) { synth_path = a[i + 1]; i = i + 2; }
+        else { if k == "--init" && i + 1 < len(a) { init_ckpt = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--L" && i + 1 < len(a) { L = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--D" && i + 1 < len(a) { D = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--H" && i + 1 < len(a) { H = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--MLP" && i + 1 < len(a) { MLP = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--S" && i + 1 < len(a) { seq_len = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--batch" && i + 1 < len(a) { batch_size = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { steps = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--warmup" && i + 1 < len(a) { warmup = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--eval-every" && i + 1 < len(a) { eval_every = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--min-lr" && i + 1 < len(a) { min_lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--wd" && i + 1 < len(a) { wd = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--dropout" && i + 1 < len(a) { dropout = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--synth-ratio" && i + 1 < len(a) { synth_ratio = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } } } } } } } } } } } } } }
+    }
+
+    var mdl: FndModel = FndModel {
+        cfg: FndConfig { V: 768, L: L, D: D, H: H, MLP: MLP, S_max: S_max },
+        tok: FndTok { ma: [], mb: [] },
+        wte: zeros_f32(1),
+        layers: [],
+        rms_final: zeros_f32(1),
+        rope_cos: zeros_f32(1),
+        rope_sin: zeros_f32(1)
+    };
+    if len(init_ckpt) > 0 {
+        mdl = fnd_load_cfnd(init_ckpt);
+        print("Loaded init checkpoint: " + init_ckpt + " (params=" + str_i64(fnd_param_count(mdl.cfg)) + ")");
+    } else {
+        let tok: FndTok = fnd_load_merges_cmodel(tok_path);
+        let c: FndConfig = FndConfig { V: 256 + len(tok.ma), L: L, D: D, H: H, MLP: MLP, S_max: S_max };
+        mdl = fnd_init_random(c, tok, seed);
+        print("Initialized FndModel V=" + str_i64(c.V) + " L=" + str_i64(c.L) + " D=" + str_i64(c.D) + " H=" + str_i64(c.H) + " MLP=" + str_i64(c.MLP) + " S_max=" + str_i64(c.S_max) + " params=" + str_i64(fnd_param_count(c)));
+    }
+
+    var books_ids: Array<i64> = fnd_tok_encode(mdl.tok, read_file(books_path));
+    var eval_ids: Array<i64> = fnd_tok_encode(mdl.tok, read_file(eval_path));
+    print("books_tokens=" + str_i64(len(books_ids)) + " heldout_tokens=" + str_i64(len(eval_ids)));
+
+    var synth_flat: Array<i64> = [];
+    var ex_starts: Array<i64> = [];
+    var ex_lens: Array<i64> = [];
+    var n_synth_ex: i64 = 0;
+    if len(synth_path) > 0 {
+        n_synth_ex = cli_load_synth_examples(mdl.tok, synth_path, synth_flat, ex_starts, ex_lens);
+        print("synth_examples=" + str_i64(n_synth_ex) + " synth_tokens=" + str_i64(len(synth_flat)));
+    }
+
+    var opt: FndAdamW = fnd_adamw_init(mdl.cfg);
+    var n_workers: i64 = hw_threads();
+    if n_workers < 1 { n_workers = 1; }
+    if n_workers > batch_size { n_workers = batch_size; }
+    var bufs: Array<FndBuf> = [];
+    var bgrads: Array<FndGrads> = [];
+    for w in 0..n_workers {
+        push(bufs, fnd_alloc_buf(mdl.cfg, seq_len));
+        push(bgrads, fnd_alloc_grads(mdl.cfg));
+    }
+    var total_grad: FndGrads = fnd_alloc_grads(mdl.cfg);
+    var batch_seqs: Array<i64> = zeros_i64(batch_size * (seq_len + 1));
+    var batch_losses: Array<f32> = zeros_f32(batch_size);
+
+    var rng: FndRng = rng_make(seed + 999);
+    let book_span: i64 = len(books_ids) - seq_len - 1;
+    var synth_flat_span: i64 = len(synth_flat) - seq_len - 1;
+    if synth_flat_span < 1 {
+        synth_flat_span = 1;
+    }
+
+    var best_eval32: f64 = 1000000000.0;
+    let t0: i64 = now_ms();
+    print("PURE_CORDON_TRAIN hw_threads=" + str_i64(hw_threads()) + " batch=" + str_i64(batch_size) + " seq_len=" + str_i64(seq_len) + " steps=" + str_i64(steps) + " lr=" + str_f64(lr) + " wd=" + str_f64(wd) + " dropout=" + str_f64(dropout) + " synth_ratio=" + str_f64(synth_ratio));
+
+    for st_idx in 0..steps {
+        let step: i64 = st_idx + 1;
+        var cur_lr: f32 = lr;
+        if step <= warmup {
+            var w_den: i64 = warmup;
+            if w_den < 1 { w_den = 1; }
+            cur_lr = lr * ((step * 1.0) / (w_den * 1.0));
+        } else {
+            var den: i64 = steps - warmup;
+            if den < 1 { den = 1; }
+            let prog: f64 = ((step - warmup) * 1.0) / (den * 1.0);
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        var n_synth: i64 = 0;
+        if n_synth_ex > 0 {
+            n_synth = ftrunc((batch_size * 1.0) * (synth_ratio * 1.0) + 0.5);
+        }
+        let stride: i64 = seq_len + 1;
+        for b in 0..batch_size {
+            let boff: i64 = b * stride;
+            if b < n_synth {
+                if (b % 2 == 0) || len(synth_flat) <= seq_len + 2 {
+                    var filled: i64 = 0;
+                    while filled < stride {
+                        let ei: i64 = rng_int(rng, n_synth_ex);
+                        let es: i64 = ex_starts[ei];
+                        let el: i64 = ex_lens[ei];
+                        for k in 0..el {
+                            if filled < stride {
+                                batch_seqs[boff + filled] = synth_flat[es + k];
+                                filled = filled + 1;
+                            }
+                        }
+                    }
+                } else {
+                    let s0: i64 = rng_int(rng, synth_flat_span);
+                    for k in 0..stride {
+                        batch_seqs[boff + k] = synth_flat[s0 + k];
+                    }
+                }
+            } else {
+                let s0: i64 = rng_int(rng, book_span);
+                for k in 0..stride {
+                    batch_seqs[boff + k] = books_ids[s0 + k];
+                }
+            }
+        }
+
+        let total_tokens: i64 = batch_size * seq_len;
+        let loss_scale: f32 = 1.0 / (total_tokens * 1.0);
+
+        parallel for w in 0..n_workers {
+            fnd_zero_grads(bgrads[w]);
+            var b: i64 = w;
+            while b < batch_size {
+                let boff: i64 = b * stride;
+                let dseed: i64 = step * 1000003 + b * 7919 + seed;
+                let l: f64 = fnd_forward(mdl, batch_seqs, boff, boff + 1, 1, seq_len, bufs[w], dropout, dseed);
+                fnd_backward_ce(mdl, batch_seqs, boff, boff + 1, seq_len, bufs[w], bgrads[w], loss_scale, dropout);
+                let lf: f32 = l;
+                batch_losses[b] = lf;
+                b = b + n_workers;
+            }
+        }
+
+        var step_loss: f64 = 0.0;
+        for b in 0..batch_size {
+            step_loss = step_loss + (batch_losses[b] * 1.0);
+        }
+        fnd_zero_grads(total_grad);
+        for w in 0..n_workers {
+            fnd_add_grads(total_grad, bgrads[w]);
+        }
+        step_loss = step_loss / (batch_size * 1.0);
+
+        let gnorm: f32 = fnd_adamw_step(opt, mdl, total_grad, cur_lr, wd, 1.0);
+
+        if step == 1 || step % 50 == 0 || step == steps {
+            let elapsed_ms: i64 = now_ms() - t0;
+            let ms_per: f64 = (elapsed_ms * 1.0) / (step * 1.0);
+            print("step=" + str_i64(step) + "/" + str_i64(steps) + " train_loss=" + str_f64(step_loss) + " lr=" + str_f64(cur_lr) + " gnorm=" + str_f64(gnorm) + " elapsed_s=" + str_f64((elapsed_ms * 1.0) / 1000.0) + " ms_per_step=" + str_f64(ms_per));
+        }
+
+        if step % eval_every == 0 || step == steps {
+            let e8: f64 = fnd_eval_windows(mdl, eval_ids, 8, 64);
+            let e32: f64 = fnd_eval_windows(mdl, eval_ids, 32, 64);
+            var tag: string = "";
+            if e32 < 4.0888 {
+                tag = " [BEATS_TRIGRAM!]";
+            }
+            print("  [EVAL step=" + str_i64(step) + "] heldout_8w=" + str_f64(e8) + " heldout_32w=" + str_f64(e32) + tag);
+            if len(synth_path) == 0 {
+                if e32 < best_eval32 {
+                    best_eval32 = e32;
+                    let _ok: bool = fnd_save_cfnd(mdl, out_path);
+                    print("  -> Saved new best checkpoint to " + out_path + " (eval32=" + str_f64(best_eval32) + ")");
+                }
+            } else {
+                let _ok: bool = fnd_save_cfnd(mdl, out_path);
+            }
+        }
+    }
+
+    let vmhwm: f64 = fnd_read_vmhwm_mb();
+    print("TRAIN_DONE vmhwm_mb=" + str_f64(vmhwm));
+}
+
+fn cmd_distil(a: Array<string>) {
+    var teacher_path: string = "";
+    var books_path: string = "/workspace/cordon/datasets/prepared/english-books.txt";
+    var eval_path: string = "/workspace/cordon/datasets/eval/heldout.txt";
+    var synth_path: string = "/workspace/cordon/exp_foundation/synth_train.txt";
+    var out_path: string = "/tmp/essence_student.cfnd";
+    var L: i64 = 4;
+    var D: i64 = 160;
+    var H: i64 = 4;
+    var MLP: i64 = 400;
+    var S_max: i64 = 128;
+    var seq_len: i64 = 96;
+    var batch_size: i64 = 16;
+    var steps: i64 = 1800;
+    var warmup: i64 = 100;
+    var eval_every: i64 = 300;
+    var lr: f32 = 0.002;
+    var min_lr: f32 = 0.0002;
+    var wd: f32 = 0.03;
+    var dropout: f32 = 0.02;
+    var synth_ratio: f32 = 0.55;
+    var temp: f32 = 2.0;
+    var alpha: f32 = 0.5;
+    var seed: i64 = 101;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--teacher" && i + 1 < len(a) { teacher_path = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { if k == "--synth" && i + 1 < len(a) { synth_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--L" && i + 1 < len(a) { L = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--D" && i + 1 < len(a) { D = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--H" && i + 1 < len(a) { H = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--MLP" && i + 1 < len(a) { MLP = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--S" && i + 1 < len(a) { seq_len = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--batch" && i + 1 < len(a) { batch_size = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { steps = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--warmup" && i + 1 < len(a) { warmup = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--eval-every" && i + 1 < len(a) { eval_every = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--min-lr" && i + 1 < len(a) { min_lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--wd" && i + 1 < len(a) { wd = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--dropout" && i + 1 < len(a) { dropout = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--synth-ratio" && i + 1 < len(a) { synth_ratio = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--temp" && i + 1 < len(a) { temp = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--alpha" && i + 1 < len(a) { alpha = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } } } } } } } } } } } } } } }
+    }
+
+    var teacher: FndModel = fnd_load_cfnd(teacher_path);
+    let sc: FndConfig = FndConfig { V: teacher.cfg.V, L: L, D: D, H: H, MLP: MLP, S_max: S_max };
+    var student: FndModel = fnd_init_random(sc, teacher.tok, seed);
+    print("ESSENCE_DISTIL teacher_params=" + str_i64(fnd_param_count(teacher.cfg)) + " student_params=" + str_i64(fnd_param_count(sc)) + " ratio=" + str_f64((fnd_param_count(teacher.cfg) * 1.0) / (fnd_param_count(sc) * 1.0)) + "x");
+
+    var books_ids: Array<i64> = fnd_tok_encode(teacher.tok, read_file(books_path));
+    var eval_ids: Array<i64> = fnd_tok_encode(teacher.tok, read_file(eval_path));
+    var synth_flat: Array<i64> = [];
+    var ex_starts: Array<i64> = [];
+    var ex_lens: Array<i64> = [];
+    let n_synth_ex: i64 = cli_load_synth_examples(teacher.tok, synth_path, synth_flat, ex_starts, ex_lens);
+    print("books_tokens=" + str_i64(len(books_ids)) + " heldout_tokens=" + str_i64(len(eval_ids)) + " synth_examples=" + str_i64(n_synth_ex));
+
+    var opt: FndAdamW = fnd_adamw_init(sc);
+    var n_workers: i64 = hw_threads();
+    if n_workers < 1 { n_workers = 1; }
+    if n_workers > batch_size { n_workers = batch_size; }
+    var t_bufs: Array<FndBuf> = [];
+    var s_bufs: Array<FndBuf> = [];
+    var s_grads: Array<FndGrads> = [];
+    for w in 0..n_workers {
+        push(t_bufs, fnd_alloc_buf(teacher.cfg, seq_len));
+        push(s_bufs, fnd_alloc_buf(sc, seq_len));
+        push(s_grads, fnd_alloc_grads(sc));
+    }
+    var total_grad: FndGrads = fnd_alloc_grads(sc);
+    var batch_seqs: Array<i64> = zeros_i64(batch_size * (seq_len + 1));
+    var batch_losses: Array<f32> = zeros_f32(batch_size);
+
+    var rng: FndRng = rng_make(seed + 999);
+    let book_span: i64 = len(books_ids) - seq_len - 1;
+    let synth_flat_span: i64 = len(synth_flat) - seq_len - 1;
+    let t0: i64 = now_ms();
+
+    for st_idx in 0..steps {
+        let step: i64 = st_idx + 1;
+        var cur_lr: f32 = lr;
+        if step <= warmup {
+            cur_lr = lr * ((step * 1.0) / (warmup * 1.0));
+        } else {
+            let prog: f64 = ((step - warmup) * 1.0) / ((steps - warmup) * 1.0);
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+        let n_synth: i64 = ftrunc((batch_size * 1.0) * (synth_ratio * 1.0) + 0.5);
+        let stride: i64 = seq_len + 1;
+        for b in 0..batch_size {
+            let boff: i64 = b * stride;
+            if b < n_synth {
+                if b % 2 == 0 {
+                    var filled: i64 = 0;
+                    while filled < stride {
+                        let ei: i64 = rng_int(rng, n_synth_ex);
+                        let es: i64 = ex_starts[ei];
+                        let el: i64 = ex_lens[ei];
+                        for k in 0..el {
+                            if filled < stride {
+                                batch_seqs[boff + filled] = synth_flat[es + k];
+                                filled = filled + 1;
+                            }
+                        }
+                    }
+                } else {
+                    let s0: i64 = rng_int(rng, synth_flat_span);
+                    for k in 0..stride {
+                        batch_seqs[boff + k] = synth_flat[s0 + k];
+                    }
+                }
+            } else {
+                let s0: i64 = rng_int(rng, book_span);
+                for k in 0..stride {
+                    batch_seqs[boff + k] = books_ids[s0 + k];
+                }
+            }
+        }
+
+        let loss_scale: f32 = 1.0 / ((batch_size * seq_len) * 1.0);
+        parallel for w in 0..n_workers {
+            fnd_zero_grads(s_grads[w]);
+            var b: i64 = w;
+            while b < batch_size {
+                let boff: i64 = b * stride;
+                let dseed: i64 = step * 1000003 + b * 7919 + seed;
+                let _tl: f64 = fnd_forward(teacher, batch_seqs, boff, boff + 1, 0, seq_len, t_bufs[w], 0.0, 0);
+                let _sl: f64 = fnd_forward(student, batch_seqs, boff, boff + 1, 0, seq_len, s_bufs[w], dropout, dseed);
+                let dl: f64 = fnd_backward_distil(student, t_bufs[w].logits, batch_seqs, boff, boff + 1, seq_len, s_bufs[w], s_grads[w], loss_scale, temp, alpha, dropout);
+                let dlf: f32 = dl;
+                batch_losses[b] = dlf;
+                b = b + n_workers;
+            }
+        }
+
+        var step_loss: f64 = 0.0;
+        for b in 0..batch_size {
+            step_loss = step_loss + (batch_losses[b] * 1.0);
+        }
+        fnd_zero_grads(total_grad);
+        for w in 0..n_workers {
+            fnd_add_grads(total_grad, s_grads[w]);
+        }
+        step_loss = step_loss / (batch_size * 1.0);
+        let gnorm: f32 = fnd_adamw_step(opt, student, total_grad, cur_lr, wd, 1.0);
+
+        if step == 1 || step % 100 == 0 || step == steps {
+            let elapsed_ms: i64 = now_ms() - t0;
+            print("distil_step=" + str_i64(step) + "/" + str_i64(steps) + " loss=" + str_f64(step_loss) + " lr=" + str_f64(cur_lr) + " gnorm=" + str_f64(gnorm) + " elapsed_s=" + str_f64((elapsed_ms * 1.0) / 1000.0));
+        }
+        if step % eval_every == 0 || step == steps {
+            let e8: f64 = fnd_eval_windows(student, eval_ids, 8, 64);
+            let e32: f64 = fnd_eval_windows(student, eval_ids, 32, 64);
+            var tag: string = "";
+            if e32 < 4.0888 { tag = " [BEATS_TRIGRAM!]"; }
+            print("  [DISTIL_EVAL step=" + str_i64(step) + "] heldout_8w=" + str_f64(e8) + " heldout_32w=" + str_f64(e32) + tag);
+            let _ok: bool = fnd_save_cfnd(student, out_path);
+        }
+    }
+    print("DISTIL_DONE vmhwm_mb=" + str_f64(fnd_read_vmhwm_mb()));
+}
+
+fn cli_starts_with(s: string, pref: string) -> bool {
+    if len(s) < len(pref) {
+        return false;
+    }
+    return substring(s, 0, len(pref)) == pref;
+}
+
+fn cmd_eval(a: Array<string>) {
+    if len(a) < 3 {
+        eprint("usage: fnd_cli eval <mdl.cfnd> <heldout.txt> [--relations <tsv>]");
+        exit(1);
+    }
+    let model_path: string = a[1];
+    let eval_path: string = a[2];
+    var rel_path: string = "/workspace/cordon/exp_foundation/synth_test_relations.tsv";
+    var i: i64 = 3;
+    while i < len(a) {
+        if a[i] == "--relations" && i + 1 < len(a) {
+            rel_path = a[i + 1];
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+
+    var m: FndModel = fnd_load_cfnd(model_path);
+    let raw_bytes: Array<u8> = read_bytes(model_path);
+    let eval_ids: Array<i64> = fnd_tok_encode(m.tok, read_file(eval_path));
+    print("FILE " + model_path);
+    print("ARCH V=" + str_i64(m.cfg.V) + " L=" + str_i64(m.cfg.L) + " D=" + str_i64(m.cfg.D) + " H=" + str_i64(m.cfg.H) + " MLP=" + str_i64(m.cfg.MLP) + " S_max=" + str_i64(m.cfg.S_max));
+    print("PARAMS " + str_i64(fnd_param_count(m.cfg)));
+    print("STAT_BYTES " + str_i64(len(raw_bytes)));
+
+    var e8: f64 = fnd_eval_windows(m, eval_ids, 8, 64);
+    var e32: f64 = fnd_eval_windows(m, eval_ids, 32, 64);
+    var efull: f64 = fnd_eval_full(m, eval_ids, 64);
+    print("EVAL8_S64 " + str_f64(e8));
+    print("EVAL32_S64 " + str_f64(e32) + " (vs Trigram 4.088800, delta=" + str_f64(e32 - 4.0888) + ")");
+    print("EVAL_FULL_S64 " + str_f64(efull));
+
+    // Tokens/sec benchmark (64 greedy tokens)
+    var gbuf: FndBuf = fnd_alloc_buf(m.cfg, m.cfg.S_max);
+    let gt0: i64 = now_ms();
+    let _bench: string = fnd_generate(m, "It was ", 64, 0.0, 1, 1.0, 42, "", gbuf);
+    let gt_ms: i64 = now_ms() - gt0;
+    var tok_s: f64 = 0.0;
+    if gt_ms > 0 {
+        tok_s = 64000.0 / (gt_ms * 1.0);
+    }
+    print("GEN_TOK_PER_SEC " + str_f64(tok_s));
+
+    // Original 12 unseen reasoning probes
+    let p_cats: Array<string> = ["copy", "copy", "copy", "pattern", "pattern", "pattern", "seq", "seq", "seq", "logic", "logic", "logic"];
+    let p_prompts: Array<string> = [
+        "Name: Zorbak. Repeat Name: ",
+        "Code: Q7-X9. Copy Code: ",
+        "Word: bramble. Again: bramble. Word: quixot. Again: ",
+        "A B A B A B ",
+        "red blue red blue red ",
+        "cat dog bird cat dog ",
+        "1 2 3 4 5 ",
+        "10 20 30 40 ",
+        "a b c d e ",
+        "If it rains, the ground gets wet. It is raining, so the ground gets ",
+        "Tom is taller than Sam. Sam is taller than Ben. The tallest person is ",
+        "The box is blue. What color is the box? The box is "
+    ];
+    let p_targets: Array<string> = ["Zorbak", "Q7-X9", "quixot", "A", "blue", "bird", "6", "50", "f", "wet", "Tom", "blue"];
+
+    print("--- ORIGINAL 12 UNSEEN REASONING PROBES ---");
+    var exact_hits: i64 = 0;
+    var top1_hits: i64 = 0;
+    var top5_hits: i64 = 0;
+    var tot_nll: f64 = 0.0;
+    var tot_tgt_toks: i64 = 0;
+    for pi in 0..12 {
+        let p_ids: Array<i64> = fnd_tok_encode(m.tok, p_prompts[pi]);
+        let full_ids: Array<i64> = fnd_tok_encode(m.tok, p_prompts[pi] + p_targets[pi]);
+        var t_ids: Array<i64> = [];
+        if len(full_ids) > len(p_ids) {
+            for k in len(p_ids)..len(full_ids) {
+                push(t_ids, full_ids[k]);
+            }
+        } else {
+            t_ids = fnd_tok_encode(m.tok, p_targets[pi]);
+        }
+        var cur: Array<i64> = [];
+        for k in 0..len(p_ids) { push(cur, p_ids[k]); }
+        var probe_nll: f64 = 0.0;
+        var first_rank: i64 = m.cfg.V;
+        for k in 0..len(t_ids) {
+            let lg: Array<f32> = fnd_next_logits(m, cur, gbuf);
+            var mx: f64 = lg[0] * 1.0;
+            for v in 1..m.cfg.V {
+                if (lg[v] * 1.0) > mx { mx = lg[v] * 1.0; }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..m.cfg.V { sm = sm + exp((lg[v] * 1.0) - mx); }
+            let tgt: i64 = t_ids[k];
+            let prob: f64 = exp((lg[tgt] * 1.0) - mx) / sm;
+            probe_nll = probe_nll - ln(prob + 0.000000001);
+            if k == 0 {
+                var rnk: i64 = 1;
+                for v in 0..m.cfg.V {
+                    if lg[v] > lg[tgt] { rnk = rnk + 1; }
+                }
+                first_rank = rnk;
+                if rnk == 1 { top1_hits = top1_hits + 1; }
+                if rnk <= 5 { top5_hits = top5_hits + 1; }
+            }
+            push(cur, tgt);
+        }
+        tot_nll = tot_nll + probe_nll;
+        tot_tgt_toks = tot_tgt_toks + len(t_ids);
+
+        var gen_toks: i64 = len(t_ids) + 2;
+        if gen_toks < 6 { gen_toks = 6; }
+        let full_gen: string = fnd_generate(m, p_prompts[pi], gen_toks, 0.0, 1, 1.0, 42, "", gbuf);
+        let comp: string = substring(full_gen, len(p_prompts[pi]), len(full_gen) - len(p_prompts[pi]));
+        var is_ex: i64 = 0;
+        if cli_starts_with(comp, p_targets[pi]) {
+            is_ex = 1;
+            exact_hits = exact_hits + 1;
+        }
+        var comp_short: string = comp;
+        if len(comp_short) > 32 { comp_short = substring(comp_short, 0, 32); }
+        print("PROBE[" + str_i64(pi) + "," + p_cats[pi] + "] target=\"" + p_targets[pi] + "\" exact=" + str_i64(is_ex) + " rank1st=" + str_i64(first_rank) + " avg_nll=" + str_f64(probe_nll / (len(t_ids) * 1.0)) + " greedy=\"" + cli_escape(comp_short) + "\"");
+    }
+    print("REASONING_12_SUMMARY exact=" + str_i64(exact_hits) + "/12 top1=" + str_i64(top1_hits) + "/12 top5=" + str_i64(top5_hits) + "/12 mean_tgt_nll=" + str_f64(tot_nll / (tot_tgt_toks * 1.0)));
+
+    // 240 unseen relational-linkage probes
+    if len(rel_path) > 0 && file_exists(rel_path) {
+        print("--- UNSEEN RELATIONAL-LINKAGE TEST SUITE ---");
+        let rraw: string = read_file(rel_path);
+        let rn: i64 = len(rraw);
+        var ri: i64 = 0;
+        var total: i64 = 0;
+        var rex: i64 = 0;
+        var add_tot: i64 = 0;
+        var add_hits: i64 = 0;
+        var mul_tot: i64 = 0;
+        var mul_hits: i64 = 0;
+        var andrei_tot: i64 = 0;
+        var andrei_hits: i64 = 0;
+        while ri < rn {
+            var rj: i64 = ri;
+            while rj < rn && ord_at(rraw, rj) != 10 { rj = rj + 1; }
+            var rend: i64 = rj;
+            if rend > ri && ord_at(rraw, rend - 1) == 13 { rend = rend - 1; }
+            if rend > ri {
+                let line: string = substring(rraw, ri, rend - ri);
+                var t1: i64 = -1;
+                var t2: i64 = -1;
+                for k in 0..len(line) {
+                    if ord_at(line, k) == 9 {
+                        if t1 == -1 { t1 = k; } else { if t2 == -1 { t2 = k; } }
+                    }
+                }
+                if t1 > 0 && t2 > t1 {
+                    let cat: string = substring(line, 0, t1);
+                    let pr: string = substring(line, t1 + 1, t2 - t1 - 1);
+                    let tgt: string = substring(line, t2 + 1, len(line) - t2 - 1);
+                    let fg: string = fnd_generate(m, pr, 10, 0.0, 1, 1.0, 42, "\n", gbuf);
+                    let comp: string = substring(fg, len(pr), len(fg) - len(pr));
+                    var end_ans: i64 = 0;
+                    while end_ans < len(comp) {
+                        let ch: i64 = ord_at(comp, end_ans);
+                        if ch == 10 || ch == 32 || ch == 46 || ch == 44 { break; }
+                        end_ans = end_ans + 1;
+                    }
+                    let ans: string = substring(comp, 0, end_ans);
+                    var ok_r: i64 = 0;
+                    if ans == tgt { ok_r = 1; }
+                    total = total + 1;
+                    if ok_r == 1 { rex = rex + 1; }
+                    if cli_starts_with(cat, "mul") {
+                        mul_tot = mul_tot + 1;
+                        if ok_r == 1 { mul_hits = mul_hits + 1; }
+                    } else {
+                        add_tot = add_tot + 1;
+                        if ok_r == 1 { add_hits = add_hits + 1; }
+                    }
+                    if cli_starts_with(cat, "andrei_") {
+                        andrei_tot = andrei_tot + 1;
+                        if ok_r == 1 { andrei_hits = andrei_hits + 1; }
+                        print("ANDREI_UNSEEN[" + cat + "] prompt=\"" + pr + "\" target=\"" + tgt + "\" got=\"" + ans + "\" exact=" + str_i64(ok_r));
+                    }
+                }
+            }
+            ri = rj + 1;
+        }
+        print("RELATIONS_SUMMARY total=" + str_i64(rex) + "/" + str_i64(total) + " (" + str_f64((100.0 * rex) / (total * 1.0)) + "%) add=" + str_i64(add_hits) + "/" + str_i64(add_tot) + " (" + str_f64((100.0 * add_hits) / (add_tot * 1.0)) + "%) mul=" + str_i64(mul_hits) + "/" + str_i64(mul_tot) + " (" + str_f64((100.0 * mul_hits) / (mul_tot * 1.0)) + "%) andrei_50_150_200=" + str_i64(andrei_hits) + "/" + str_i64(andrei_tot));
+    }
+
+    // Live unedited keyed functional skills
+    print("--- KEYED FUNCTIONAL SKILLS (LIVE UNEDITED) ---");
+    let sk_names: Array<string> = [
+        "relations_unseen", "relations_unseen_sym", "relations_unseen_inv2",
+        "cpp_prime", "cpp_factorial", "recipes_eggs", "recipes_pasta",
+        "chat_text", "chat_relations", "cpp_unseen_min", "recipes_unseen_omelet", "chat_unseen_hi"
+    ];
+    let sk_prompts: Array<string> = [
+        "[SKILL:relations] Given 50 + 150 = 200, what is 200 - 50? Answer: ",
+        "[SKILL:relations] Given 50 + 150 = 200, what is 150 + 50? Answer: ",
+        "[SKILL:relations] Given 50 + 150 = 200, what is 200 - 150? Answer: ",
+        "[SKILL:cpp] Write a C++ function to check if a number is prime.\n",
+        "[SKILL:cpp] Write a C++ function to compute the factorial of n.\n",
+        "[SKILL:recipes] How do I make scrambled eggs?\n",
+        "[SKILL:recipes] How do I make pasta aglio e olio?\n",
+        "[SKILL:chat] User: Hello! Can I text you?\nAssistant: ",
+        "[SKILL:chat] User: Explain what relational linkage means.\nAssistant: ",
+        "[SKILL:cpp] Write a C++ function to return the minimum of two integers.\n",
+        "[SKILL:recipes] How do I make a simple buttered egg omelet?\n",
+        "[SKILL:chat] User: Hi! Can you help me write C++ code?\nAssistant: "
+    ];
+    for si in 0..12 {
+        let out: string = fnd_generate(m, sk_prompts[si], 96, 0.0, 1, 1.0, 42 + si, "\n\n", gbuf);
+        print("SKILL[" + sk_names[si] + "] RAW_GREEDY:");
+        print(out);
+        print("---");
+    }
+
+    print("EVAL_VMHWM_MB " + str_f64(fnd_read_vmhwm_mb()));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: fnd_cli <gradcheck|train|eval|distil> ...");
+        exit(2);
+    }
+    let cmd: string = a[0];
+    if cmd == "gradcheck" {
+        cmd_gradcheck();
+        return;
+    }
+    if cmd == "train" {
+        cmd_train(a);
+        return;
+    }
+    if cmd == "eval" {
+        cmd_eval(a);
+        return;
+    }
+    if cmd == "distil" {
+        cmd_distil(a);
+        return;
+    }
+    eprint("unknown command: " + cmd);
+    exit(2);
+}
