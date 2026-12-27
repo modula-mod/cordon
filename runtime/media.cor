@@ -1,0 +1,315 @@
+// media.cor — Cordon-native media foundations (multimodality proofs).
+//
+// Image <-> PPM (P6), audio <-> WAV (16-bit PCM), mu-law audio tokens,
+// and frame sequences (PPM set + manifest). Pure Cordon: every byte is
+// produced and parsed here. Pixel/sample values are f64 in [0,1] for
+// images and [-1,1] for audio, stored flat row-major.
+//
+// Link into a program by compiling files together:
+//   cordon build runtime/tensor.cor runtime/media.cor your_program.cor
+
+struct Img {
+    w: i64;
+    h: i64;
+    px: Array<f64>;   // RGB interleaved, len = w*h*3, values 0..1
+}
+
+struct Wav {
+    rate: i64;
+    samples: Array<f64>;  // mono, values -1..1
+}
+
+// ---- chunked byte buffer (same pattern as tools/cap2.cor) ----
+
+struct MBuf {
+    parts: Array<string>;
+    cur: string;
+}
+
+fn mbuf_new() -> MBuf {
+    var p: Array<string> = [];
+    return MBuf { parts: p, cur: "" };
+}
+
+fn mbuf_put(var b: MBuf, s: string) {
+    b.cur = b.cur + s;
+    if len(b.cur) >= 8192 {
+        push(b.parts, b.cur);
+        b.cur = "";
+    }
+}
+
+fn mbuf_byte(var b: MBuf, v: i64) {
+    var x: i64 = v % 256;
+    if x < 0 {
+        x = x + 256;
+    }
+    mbuf_put(b, chr(x));
+}
+
+fn mbuf_u16le(var b: MBuf, v: i64) {
+    mbuf_byte(b, v % 256);
+    mbuf_byte(b, (v / 256) % 256);
+}
+
+fn mbuf_u32le(var b: MBuf, v: i64) {
+    mbuf_byte(b, v % 256);
+    mbuf_byte(b, (v / 256) % 256);
+    mbuf_byte(b, (v / 65536) % 256);
+    mbuf_byte(b, (v / 16777216) % 256);
+}
+
+fn mbuf_str(var b: MBuf) -> string {
+    var s: string = "";
+    var i: i64 = 0;
+    while i < len(b.parts) {
+        s = s + b.parts[i];
+        i = i + 1;
+    }
+    return s + b.cur;
+}
+
+// ---- small numeric helpers ----
+
+fn med_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fn med_byte_of(x01: f64) -> i64 {
+    let v: i64 = ftrunc(med_clamp(x01, 0.0, 1.0) * 255.0 + 0.5);
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+fn med_pad3(n: i64) -> string {
+    var s: string = str_i64(n);
+    while len(s) < 3 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+// ---- images: PPM (P6) ----
+
+fn img_new(w: i64, h: i64) -> Img {
+    var px: Array<f64> = [];
+    var i: i64 = 0;
+    while i < w * h * 3 {
+        push(px, 0.0);
+        i = i + 1;
+    }
+    return Img { w: w, h: h, px: px };
+}
+
+fn img_set(var im: Img, x: i64, y: i64, r: f64, g: f64, b: f64) {
+    let o: i64 = (y * im.w + x) * 3;
+    im.px[o] = r;
+    im.px[o + 1] = g;
+    im.px[o + 2] = b;
+}
+
+fn img_write_ppm(im: Img, path: string) -> bool {
+    var b: MBuf = mbuf_new();
+    mbuf_put(b, "P6\n" + str_i64(im.w) + " " + str_i64(im.h) + "\n255\n");
+    var i: i64 = 0;
+    while i < len(im.px) {
+        mbuf_byte(b, med_byte_of(im.px[i]));
+        i = i + 1;
+    }
+    return write_file(path, mbuf_str(b));
+}
+
+fn med_is_ws(c: i64) -> bool {
+    return c == 32 || c == 10 || c == 13 || c == 9;
+}
+
+// Parse one unsigned integer starting at or after pos; returns the
+// value and leaves pos just past the digits. -1 on failure.
+fn med_scan_int(s: string, var pos: i64) -> i64 {
+    while pos < len(s) && med_is_ws(ord_at(s, pos)) {
+        pos = pos + 1;
+    }
+    if pos >= len(s) {
+        return 0 - 1;
+    }
+    var v: i64 = 0;
+    var any: bool = false;
+    while pos < len(s) {
+        let c: i64 = ord_at(s, pos);
+        if c < 48 || c > 57 {
+            break;
+        }
+        v = v * 10 + (c - 48);
+        any = true;
+        pos = pos + 1;
+    }
+    if !any {
+        return 0 - 1;
+    }
+    return v;
+}
+
+fn img_read_ppm(path: string) -> Img {
+    let s: string = read_file(path);
+    var bad: Img = Img { w: 0, h: 0, px: [] };
+    if len(s) < 2 || ord_at(s, 0) != 80 || ord_at(s, 1) != 54 {
+        return bad;
+    }
+    var pos: i64 = 2;
+    let w: i64 = med_scan_int(s, pos);
+    // med_scan_int advances pos by reference semantics of var param:
+    // recompute offsets deterministically below instead.
+    // (Cordon var params mutate the caller's variable only for the
+    //  parameter itself; here pos is local so mutation is visible.)
+    let h: i64 = med_scan_int(s, pos);
+    let maxv: i64 = med_scan_int(s, pos);
+    if w <= 0 || h <= 0 || maxv != 255 {
+        return bad;
+    }
+    // exactly one whitespace byte separates header from raster
+    pos = pos + 1;
+    var px: Array<f64> = [];
+    var i: i64 = 0;
+    let need: i64 = w * h * 3;
+    while i < need {
+        if pos + i >= len(s) {
+            return bad;
+        }
+        push(px, ord_at(s, pos + i) / 255.0);
+        i = i + 1;
+    }
+    return Img { w: w, h: h, px: px };
+}
+
+// ---- audio: WAV (16-bit PCM, mono) ----
+
+fn wav_write(path: string, samples: Array<f64>, rate: i64) -> bool {
+    let n: i64 = len(samples);
+    var b: MBuf = mbuf_new();
+    mbuf_put(b, "RIFF");
+    mbuf_u32le(b, 36 + 2 * n);
+    mbuf_put(b, "WAVE");
+    mbuf_put(b, "fmt ");
+    mbuf_u32le(b, 16);
+    mbuf_u16le(b, 1);        // PCM
+    mbuf_u16le(b, 1);        // mono
+    mbuf_u32le(b, rate);
+    mbuf_u32le(b, rate * 2); // byte rate
+    mbuf_u16le(b, 2);        // block align
+    mbuf_u16le(b, 16);       // bits per sample
+    mbuf_put(b, "data");
+    mbuf_u32le(b, 2 * n);
+    var i: i64 = 0;
+    while i < n {
+        var v: i64 = ftrunc(med_clamp(samples[i], -1.0, 1.0) * 32767.0);
+        if v < 0 {
+            v = v + 65536;
+        }
+        mbuf_u16le(b, v);
+        i = i + 1;
+    }
+    return write_file(path, mbuf_str(b));
+}
+
+fn med_u32le_at(s: string, pos: i64) -> i64 {
+    return ord_at(s, pos) + ord_at(s, pos + 1) * 256 + ord_at(s, pos + 2) * 65536 + ord_at(s, pos + 3) * 16777216;
+}
+
+fn wav_read(path: string) -> Wav {
+    let s: string = read_file(path);
+    var bad: Wav = Wav { rate: 0, samples: [] };
+    if len(s) < 44 {
+        return bad;
+    }
+    if ord_at(s, 0) != 82 || ord_at(s, 8) != 87 {
+        return bad;  // not RIFF/WAVE
+    }
+    let rate: i64 = med_u32le_at(s, 24);
+    let dbytes: i64 = med_u32le_at(s, 40);
+    var samples: Array<f64> = [];
+    var i: i64 = 0;
+    while i < dbytes / 2 {
+        var v: i64 = ord_at(s, 44 + 2 * i) + ord_at(s, 45 + 2 * i) * 256;
+        if v >= 32768 {
+            v = v - 65536;
+        }
+        push(samples, v / 32767.0);
+        i = i + 1;
+    }
+    return Wav { rate: rate, samples: samples };
+}
+
+// ---- mu-law companding: audio sample <-> token 0..255 ----
+// The WaveNet representation: a continuous waveform becomes a token
+// stream an ordinary next-token LM can be trained on unchanged.
+
+fn mulaw_encode(x: f64) -> i64 {
+    let mu: f64 = 255.0;
+    let a: f64 = med_clamp(x, -1.0, 1.0);
+    var sgn: f64 = 1.0;
+    var mag: f64 = a;
+    if a < 0.0 {
+        sgn = 0.0 - 1.0;
+        mag = 0.0 - a;
+    }
+    let y: f64 = sgn * ln(1.0 + mu * mag) / ln(1.0 + mu);
+    var code: i64 = ftrunc((y + 1.0) * 0.5 * 255.0 + 0.5);
+    if code < 0 {
+        code = 0;
+    }
+    if code > 255 {
+        code = 255;
+    }
+    return code;
+}
+
+fn mulaw_decode(code: i64) -> f64 {
+    let mu: f64 = 255.0;
+    let y: f64 = (code * 1.0) / 255.0 * 2.0 - 1.0;
+    var sgn: f64 = 1.0;
+    var mag: f64 = y;
+    if y < 0.0 {
+        sgn = 0.0 - 1.0;
+        mag = 0.0 - y;
+    }
+    let a: f64 = (pow(1.0 + mu, mag) - 1.0) / mu;
+    return sgn * a;
+}
+
+// ---- frame sequences: PPM files + manifest ----
+// A video unit is an ordered set of PPM frames plus a text manifest
+// (one line per frame: index, filename). Written next to the frames.
+
+fn frames_write_seq(frames: Array<Img>, prefix: string, fps: i64) -> bool {
+    var man: string = "CORDON-FRAMES 1\n";
+    man = man + "count " + str_i64(len(frames)) + "\n";
+    if len(frames) > 0 {
+        man = man + "size " + str_i64(frames[0].w) + " " + str_i64(frames[0].h) + "\n";
+    }
+    man = man + "fps " + str_i64(fps) + "\n";
+    var i: i64 = 0;
+    var ok: bool = true;
+    while i < len(frames) {
+        let name: string = "frame_" + med_pad3(i) + ".ppm";
+        if !img_write_ppm(frames[i], prefix + name) {
+            ok = false;
+        }
+        man = man + str_i64(i) + " " + name + "\n";
+        i = i + 1;
+    }
+    if !write_file(prefix + "manifest.txt", man) {
+        ok = false;
+    }
+    return ok;
+}

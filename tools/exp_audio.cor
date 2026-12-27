@@ -1,0 +1,262 @@
+// exp_audio.cor — Experiment B: voice/audio as a token stream.
+//
+// The WaveNet insight, Cordon-native: quantise a waveform to 256
+// mu-law levels and it becomes a token stream the EXISTING LM
+// machinery (runtime/lm.cor) trains on unchanged — vocab 256, an
+// empty-merge Tok. Data is synthesised in Cordon: random-walk
+// melodies on an 8-note scale, sine + first harmonic, 4 kHz.
+//
+//   cordon build runtime/tensor.cor runtime/lm.cor runtime/media.cor tools/exp_audio.cor -o build/exp_audio
+
+fn au_freq(idx: i64) -> f64 {
+    // C major scale, C4..E5
+    if idx == 0 { return 261.63; }
+    if idx == 1 { return 293.66; }
+    if idx == 2 { return 329.63; }
+    if idx == 3 { return 392.00; }
+    if idx == 4 { return 440.00; }
+    if idx == 5 { return 523.25; }
+    if idx == 6 { return 587.33; }
+    return 659.25;
+}
+
+// One melody: 8 notes (random walk on the scale), 320 samples each
+// plus a 60-sample gap. Returns raw samples.
+fn au_melody() -> Array<f64> {
+    let rate: f64 = 4000.0;
+    let note_len: i64 = 320;
+    let gap: i64 = 60;
+    var out: Array<f64> = [];
+    var idx: i64 = ftrunc(rand_uniform() * 8.0);
+    var note: i64 = 0;
+    while note < 8 {
+        let f: f64 = au_freq(idx);
+        var t: i64 = 0;
+        while t < note_len {
+            let ph: f64 = 6.283185307179586 * f * (t * 1.0) / rate;
+            var env: f64 = 1.0 - 0.55 * (t * 1.0) / (note_len * 1.0);
+            if t < 20 {
+                env = env * (t * 1.0) / 20.0;
+            }
+            let v: f64 = (sin(ph) + 0.25 * sin(2.0 * ph)) * 0.62 * env;
+            push(out, v);
+            t = t + 1;
+        }
+        t = 0;
+        while t < gap {
+            push(out, 0.0);
+            t = t + 1;
+        }
+        // random walk: -2..+2 steps, clamped to the scale
+        idx = idx + ftrunc(rand_uniform() * 5.0) - 2;
+        if idx < 0 { idx = 0; }
+        if idx > 7 { idx = 7; }
+        note = note + 1;
+    }
+    return out;
+}
+
+fn au_tokens(samples: Array<f64>) -> Array<i64> {
+    var toks: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(samples) {
+        push(toks, mulaw_encode(samples[i]));
+        i = i + 1;
+    }
+    return toks;
+}
+
+fn au_untoken(toks: Array<i64>) -> Array<f64> {
+    var s: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(toks) {
+        push(s, mulaw_decode(toks[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn au_zcr(samples: Array<f64>, off: i64, n: i64) -> f64 {
+    var cross: i64 = 0;
+    var i: i64 = 1;
+    while i < n {
+        let a: f64 = samples[off + i - 1];
+        let b: f64 = samples[off + i];
+        if (a >= 0.0 && b < 0.0) || (a < 0.0 && b >= 0.0) {
+            cross = cross + 1;
+        }
+        i = i + 1;
+    }
+    return (cross * 1.0) / (n * 1.0);
+}
+
+// dominant frequency by DFT power scan, 100..900 Hz in 5 Hz steps
+fn au_domfreq(samples: Array<f64>, off: i64, n: i64, rate: f64) -> f64 {
+    var best_f: f64 = 0.0;
+    var best_p: f64 = 0.0 - 1.0;
+    var f: f64 = 100.0;
+    while f <= 900.0 {
+        var re: f64 = 0.0;
+        var im: f64 = 0.0;
+        var i: i64 = 0;
+        while i < n {
+            let ph: f64 = 6.283185307179586 * f * (i * 1.0) / rate;
+            re = re + samples[off + i] * cos(ph);
+            im = im - samples[off + i] * sin(ph);
+            i = i + 1;
+        }
+        let p: f64 = re * re + im * im;
+        if p > best_p {
+            best_p = p;
+            best_f = f;
+        }
+        f = f + 5.0;
+    }
+    return best_f;
+}
+
+fn au_nearest_note(f: f64) -> f64 {
+    var best: f64 = au_freq(0);
+    var bd: f64 = f - best;
+    if bd < 0.0 { bd = 0.0 - bd; }
+    var i: i64 = 1;
+    while i < 8 {
+        var d: f64 = f - au_freq(i);
+        if d < 0.0 { d = 0.0 - d; }
+        if d < bd {
+            bd = d;
+            best = au_freq(i);
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn main() {
+    tseed(777);
+    let t0: i64 = now_ms();
+    let rate: i64 = 4000;
+
+    // ---- corpus: 20 training melodies + separators ----
+    var train_samples: Array<f64> = [];
+    var first_melody: Array<f64> = [];
+    var mi: i64 = 0;
+    while mi < 20 {
+        let mel: Array<f64> = au_melody();
+        if mi == 0 {
+            first_melody = mel;
+        }
+        var j: i64 = 0;
+        while j < len(mel) {
+            push(train_samples, mel[j]);
+            j = j + 1;
+        }
+        j = 0;
+        while j < 200 {
+            push(train_samples, 0.0);
+            j = j + 1;
+        }
+        mi = mi + 1;
+    }
+    let train_ids: Array<i64> = au_tokens(train_samples);
+    print("corpus: 20 synthesised melodies, " + str_i64(len(train_samples)) + " samples at 4000 Hz = " + str_i64(len(train_ids)) + " mu-law tokens, vocab 256");
+
+    // fresh held-out melody (same generator, later RNG state)
+    let held_melody: Array<f64> = au_melody();
+    let held_ids: Array<i64> = au_tokens(held_melody);
+
+    // ---- the stock LM, unchanged ----
+    var tok: Tok = Tok { ma: [], mb: [] };
+    var lm: LM = lm_init(256, 2, 64, 4, 64, tok, 0, 0, 0, 0);
+    var nparams: i64 = 0;
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        nparams = nparams + len(TAPE[lm.params[pi]].data);
+        pi = pi + 1;
+    }
+    print("model: stock Cordon LM, layers 2 width 64 heads 4 seq 64, params " + str_i64(nparams));
+
+    print("loss before training: train-windows " + str_f64(lm_eval_windows(lm, train_ids, 16)) + ", held-out melody " + str_f64(lm_eval_windows(lm, held_ids, 4)));
+
+    // ---- training loop (same idiom as the toolchain's own driver) ----
+    var opt: AdamW = adamw_new(lm.params, 0.003, 0.0);
+    let batch: i64 = 4;
+    let steps: i64 = 300;
+    let span: i64 = len(train_ids) - lm.seq - 1;
+    var step: i64 = 0;
+    var run_loss: f64 = 0.0;
+    while step < steps {
+        let mark: i64 = tape_mark();
+        var total: i64 = tconst(0.0);
+        var b: i64 = 0;
+        while b < batch {
+            var start: i64 = ftrunc(rand_uniform() * (span * 1.0));
+            if start % 9 == 0 {
+                start = start + 1;
+            }
+            var window: Array<i64> = [];
+            var w: i64 = 0;
+            while w < lm.seq + 1 {
+                push(window, train_ids[start + w]);
+                w = w + 1;
+            }
+            total = tadd(total, lm_loss(lm, window));
+            b = b + 1;
+        }
+        let loss: i64 = tmul(total, tconst(1.0 / (batch * 1.0)));
+        run_loss = run_loss + titem(loss);
+        tbackward(loss);
+        adamw_step(opt);
+        pi = 0;
+        while pi < len(lm.params) {
+            TAPE[lm.params[pi]].grad = zeros_arr(len(TAPE[lm.params[pi]].data));
+            pi = pi + 1;
+        }
+        tape_rewind(mark);
+        step = step + 1;
+        if step % 50 == 0 {
+            print("step " + str_i64(step) + " train loss (avg of last 50) " + str_f64(run_loss / 50.0));
+            run_loss = 0.0;
+        }
+    }
+    print("loss after training: train-windows " + str_f64(lm_eval_windows(lm, train_ids, 16)) + ", held-out melody " + str_f64(lm_eval_windows(lm, held_ids, 4)));
+
+    // ---- generation: prompt with a fresh melody's first 240 tokens ----
+    var prompt: Array<i64> = [];
+    var pj: i64 = 0;
+    while pj < 240 {
+        push(prompt, held_ids[pj]);
+        pj = pj + 1;
+    }
+    let gen: Array<i64> = lm_generate(lm, prompt, 1600, 0.75);
+    var full: Array<i64> = [];
+    pj = 0;
+    while pj < len(prompt) { push(full, prompt[pj]); pj = pj + 1; }
+    pj = 0;
+    while pj < len(gen) { push(full, gen[pj]); pj = pj + 1; }
+    let gen_samples: Array<f64> = au_untoken(full);
+    if !wav_write("outputs/gen_melody.wav", gen_samples, rate) {
+        eprint("cannot write gen_melody.wav");
+        exit(1);
+    }
+    if !wav_write("outputs/prompt_melody.wav", held_melody, rate) {
+        eprint("cannot write prompt_melody.wav");
+        exit(1);
+    }
+    if !wav_write("outputs/train_melody.wav", first_melody, rate) {
+        eprint("cannot write train_melody.wav");
+        exit(1);
+    }
+    print("wrote outputs/gen_melody.wav (prompt 240 tokens + 1600 generated = " + str_i64(len(gen_samples)) + " samples, " + str_f64((len(gen_samples) * 1.0) / 4000.0) + " s)");
+
+    // ---- honesty checks: does the output have tone structure? ----
+    // ZCR over a 2000-sample stretch of generated audio vs training audio
+    let gzcr: f64 = au_zcr(gen_samples, 800, 2000);
+    let tzcr: f64 = au_zcr(train_samples, 800, 2000);
+    print("zero-crossing rate: generated " + str_f64(gzcr) + " vs training " + str_f64(tzcr) + " (white noise would be ~0.5)");
+    // dominant frequency in a 1000-sample generated window vs training window
+    let gdf: f64 = au_domfreq(gen_samples, 900, 1000, 4000.0);
+    let tdf: f64 = au_domfreq(train_samples, 900, 1000, 4000.0);
+    print("dominant freq: generated " + str_f64(gdf) + " Hz (nearest scale note " + str_f64(au_nearest_note(gdf)) + "), training window " + str_f64(tdf) + " Hz (nearest note " + str_f64(au_nearest_note(tdf)) + ")");
+    print("elapsed " + str_i64(now_ms() - t0) + " ms");
+}

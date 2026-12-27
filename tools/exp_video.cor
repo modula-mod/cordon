@@ -1,0 +1,267 @@
+// exp_video.cor — Experiment C: video as frame-to-frame prediction.
+//
+// Procedural clips of a bouncing circle (16x16 greyscale, 8 frames)
+// are generated in Cordon; an MLP learns frame_t -> frame_{t+1};
+// generation rolls the model autoregressively from one true seed
+// frame and the per-frame prediction error is reported honestly
+// (it grows — that growth is the measurement).
+//
+//   cordon build runtime/tensor.cor runtime/media.cor tools/exp_video.cor -o build/exp_video
+
+fn sh2(r: i64, c: i64) -> Array<i64> {
+    var s: Array<i64> = [];
+    push(s, r);
+    push(s, c);
+    return s;
+}
+
+// render one frame: circle of radius 3 at (cx, cy), soft edge
+fn vd_frame(cx: f64, cy: f64) -> Array<f64> {
+    var px: Array<f64> = [];
+    var y: i64 = 0;
+    while y < 16 {
+        var x: i64 = 0;
+        while x < 16 {
+            let dx: f64 = (x * 1.0) - cx;
+            let dy: f64 = (y * 1.0) - cy;
+            let d: f64 = sqrt(dx * dx + dy * dy);
+            var v: f64 = med_clamp(3.5 - d, 0.0, 1.0) * 0.92 + 0.03;
+            v = v + (rand_uniform() - 0.5) * 0.02;
+            push(px, med_clamp(v, 0.0, 1.0));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return px;
+}
+
+// one clip: 9 frames (frame 0 + 8 steps), bouncing inside the frame
+fn vd_clip() -> Array<f64> {
+    var cx: f64 = 3.0 + rand_uniform() * 9.0;
+    var cy: f64 = 3.0 + rand_uniform() * 9.0;
+    let dirs: Array<i64> = [1, 0, 0 - 1, 0, 1, 1, 1, 0 - 1, 0 - 1, 1, 0 - 1, 0 - 1];
+    let pick: i64 = ftrunc(rand_uniform() * 6.0);
+    var vx: f64 = (dirs[pick * 2]) * 1.0;
+    var vy: f64 = (dirs[pick * 2 + 1]) * 1.0;
+    var frames: Array<f64> = [];
+    var f: i64 = 0;
+    while f < 9 {
+        let fr: Array<f64> = vd_frame(cx, cy);
+        var i: i64 = 0;
+        while i < 256 {
+            push(frames, fr[i]);
+            i = i + 1;
+        }
+        cx = cx + vx;
+        cy = cy + vy;
+        if cx < 3.0 { cx = 3.0; vx = 0.0 - vx; }
+        if cx > 12.0 { cx = 12.0; vx = 0.0 - vx; }
+        if cy < 3.0 { cy = 3.0; vy = 0.0 - vy; }
+        if cy > 12.0 { cy = 12.0; vy = 0.0 - vy; }
+        f = f + 1;
+    }
+    return frames;
+}
+
+struct Pred {
+    params: Array<i64>;
+    w1: i64;
+    b1: i64;
+    w2: i64;
+    b2: i64;
+}
+
+fn pred_new() -> Pred {
+    var p: Array<i64> = [];
+    let w1: i64 = trandn(sh2(256, 256), 0.07, true);
+    let b1: i64 = t_zeros(sh2(1, 256), true);
+    let w2: i64 = trandn(sh2(256, 256), 0.07, true);
+    let b2: i64 = t_zeros(sh2(1, 256), true);
+    push(p, w1); push(p, b1); push(p, w2); push(p, b2);
+    return Pred { params: p, w1: w1, b1: b1, w2: w2, b2: b2 };
+}
+
+fn pred_forward(m: Pred, x: i64) -> i64 {
+    let h: i64 = relu(tadd(matmul(x, m.w1), m.b1));
+    return tsigmoid(tadd(matmul(h, m.w2), m.b2));
+}
+
+fn pred_count(m: Pred) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(m.params) {
+        n = n + len(TAPE[m.params[i]].data);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pred_step(m: Pred, frame: Array<f64>) -> Array<f64> {
+    let mark: i64 = tape_mark();
+    let x: i64 = t_from(frame, sh2(1, 256), false);
+    let y: i64 = pred_forward(m, x);
+    let out: Array<f64> = tdata_flat(y);
+    tape_rewind(mark);
+    return out;
+}
+
+fn vd_to_img(grey: Array<f64>) -> Img {
+    var px: Array<f64> = [];
+    var i: i64 = 0;
+    while i < 256 {
+        push(px, grey[i]);
+        push(px, grey[i]);
+        push(px, grey[i]);
+        i = i + 1;
+    }
+    return Img { w: 16, h: 16, px: px };
+}
+
+fn main() {
+    let md: i64 = system("mkdir -p outputs/vid_pred outputs/vid_true");
+    if md != 0 {
+        eprint("cannot create output directories");
+        exit(1);
+    }
+    tseed(4242);
+    let t0: i64 = now_ms();
+    let n_clips: i64 = 240;
+
+    // ---- dataset: (frame_t -> frame_{t+1}) pairs from 240 clips ----
+    var inputs: Array<f64> = [];
+    var targets: Array<f64> = [];
+    var n_pairs: i64 = 0;
+    var ci: i64 = 0;
+    while ci < n_clips {
+        let clip: Array<f64> = vd_clip();
+        var f: i64 = 0;
+        while f < 8 {
+            var i: i64 = 0;
+            while i < 256 {
+                push(inputs, clip[f * 256 + i]);
+                push(targets, clip[(f + 1) * 256 + i]);
+                i = i + 1;
+            }
+            n_pairs = n_pairs + 1;
+            f = f + 1;
+        }
+        ci = ci + 1;
+    }
+    print("dataset: " + str_i64(n_clips) + " procedural clips (bouncing circle, 16x16 grey, 9 frames) -> " + str_i64(n_pairs) + " frame pairs");
+
+    var m: Pred = pred_new();
+    print("model: frame predictor MLP 256 -> 256 (relu) -> 256 (sigmoid), params " + str_i64(pred_count(m)));
+    var opt: AdamW = adamw_new(m.params, 0.003, 0.0);
+
+    let batch: i64 = 32;
+    let steps: i64 = 900;
+    var step: i64 = 0;
+    var run_loss: f64 = 0.0;
+    while step < steps {
+        let start: i64 = ftrunc(rand_uniform() * ((n_pairs - batch) * 1.0));
+        var xb: Array<f64> = [];
+        var tb: Array<f64> = [];
+        var b: i64 = 0;
+        while b < batch {
+            var j: i64 = 0;
+            while j < 256 {
+                push(xb, inputs[(start + b) * 256 + j]);
+                push(tb, targets[(start + b) * 256 + j]);
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        let mark: i64 = tape_mark();
+        let x: i64 = t_from(xb, sh2(batch, 256), false);
+        let tgt: i64 = t_from(tb, sh2(batch, 256), false);
+        let y: i64 = pred_forward(m, x);
+        let diff: i64 = tsub(y, tgt);
+        let loss: i64 = tmean(tmul(diff, diff));
+        run_loss = run_loss + titem(loss);
+        tbackward(loss);
+        adamw_step(opt);
+        var pi: i64 = 0;
+        while pi < len(m.params) {
+            TAPE[m.params[pi]].grad = zeros_arr(len(TAPE[m.params[pi]].data));
+            pi = pi + 1;
+        }
+        tape_rewind(mark);
+        step = step + 1;
+        if step % 300 == 0 {
+            print("step " + str_i64(step) + " train MSE (avg of last 300) " + str_f64(run_loss / 300.0));
+            run_loss = 0.0;
+        }
+    }
+
+    // ---- one-step error on fresh pairs ----
+    var ose: f64 = 0.0;
+    var on: i64 = 0;
+    ci = 0;
+    while ci < 20 {
+        let clip: Array<f64> = vd_clip();
+        var f2: i64 = 0;
+        while f2 < 8 {
+            var fr: Array<f64> = [];
+            var i2: i64 = 0;
+            while i2 < 256 {
+                push(fr, clip[f2 * 256 + i2]);
+                i2 = i2 + 1;
+            }
+            let got: Array<f64> = pred_step(m, fr);
+            i2 = 0;
+            while i2 < 256 {
+                let d: f64 = got[i2] - clip[(f2 + 1) * 256 + i2];
+                ose = ose + d * d;
+                i2 = i2 + 1;
+            }
+            on = on + 1;
+            f2 = f2 + 1;
+        }
+        ci = ci + 1;
+    }
+    print("one-step MSE on 160 fresh pairs: " + str_f64(ose / (on * 256.0)));
+
+    // ---- autoregressive rollout from one true seed frame ----
+    let clip: Array<f64> = vd_clip();
+    var cur: Array<f64> = [];
+    var i3: i64 = 0;
+    while i3 < 256 {
+        push(cur, clip[i3]);
+        i3 = i3 + 1;
+    }
+    var pred_frames: Array<Img> = [];
+    var true_frames: Array<Img> = [];
+    push(pred_frames, vd_to_img(cur));
+    push(true_frames, vd_to_img(cur));
+    var k: i64 = 1;
+    while k <= 8 {
+        cur = pred_step(m, cur);
+        var se: f64 = 0.0;
+        i3 = 0;
+        while i3 < 256 {
+            let d: f64 = cur[i3] - clip[k * 256 + i3];
+            se = se + d * d;
+            i3 = i3 + 1;
+        }
+        print("rollout frame " + str_i64(k) + " MSE vs true frame: " + str_f64(se / 256.0));
+        push(pred_frames, vd_to_img(cur));
+        var tf: Array<f64> = [];
+        i3 = 0;
+        while i3 < 256 {
+            push(tf, clip[k * 256 + i3]);
+            i3 = i3 + 1;
+        }
+        push(true_frames, vd_to_img(tf));
+        k = k + 1;
+    }
+    if !frames_write_seq(pred_frames, "outputs/vid_pred/", 4) {
+        eprint("cannot write predicted frames");
+        exit(1);
+    }
+    if !frames_write_seq(true_frames, "outputs/vid_true/", 4) {
+        eprint("cannot write true frames");
+        exit(1);
+    }
+    print("wrote outputs/vid_pred/ and outputs/vid_true/ (9 frames each: seed + 8 predicted/true)");
+    print("elapsed " + str_i64(now_ms() - t0) + " ms");
+}

@@ -1,0 +1,394 @@
+// exp_image.cor — Experiment A: conditional image generation in Cordon.
+//
+// A procedural dataset (4 shape classes x continuous geometric latent)
+// is generated in Cordon; a conditional decoder MLP (class one-hot +
+// latent -> pixels) is trained with the tensor/autograd runtime; the
+// trained model then generates one image per class, written as real
+// PPM files via runtime/media.cor. Recognition is checked numerically
+// (mask centroid/area, row profile, gradient correlation), not eyeballed.
+//
+//   cordon build runtime/tensor.cor runtime/media.cor tools/exp_image.cor -o build/exp_image
+
+fn sh2(r: i64, c: i64) -> Array<i64> {
+    var s: Array<i64> = [];
+    push(s, r);
+    push(s, c);
+    return s;
+}
+
+fn ig_render(cls: i64, cx: f64, cy: f64, size: f64, bright: f64, noisy: bool) -> Array<f64> {
+    let w: i64 = 16;
+    let h: i64 = 16;
+    var px: Array<f64> = [];
+    let cxp: f64 = cx * 15.0;
+    let cyp: f64 = cy * 15.0;
+    var y: i64 = 0;
+    while y < h {
+        var x: i64 = 0;
+        while x < w {
+            var r: f64 = 0.04;
+            var g: f64 = 0.04;
+            var b: f64 = 0.04;
+            let xf: f64 = x * 1.0;
+            let yf: f64 = y * 1.0;
+            if cls == 0 {
+                // filled circle, warm red
+                let rad: f64 = 2.0 + size * 4.0;
+                let d2: f64 = (xf - cxp) * (xf - cxp) + (yf - cyp) * (yf - cyp);
+                if d2 <= rad * rad {
+                    r = 1.0 * bright;
+                    g = 0.35 * bright;
+                    b = 0.20 * bright;
+                }
+            }
+            if cls == 1 {
+                // filled square, green
+                let half: f64 = 1.5 + size * 3.5;
+                var dx: f64 = xf - cxp;
+                if dx < 0.0 { dx = 0.0 - dx; }
+                var dy: f64 = yf - cyp;
+                if dy < 0.0 { dy = 0.0 - dy; }
+                if dx <= half && dy <= half {
+                    r = 0.30 * bright;
+                    g = 1.0 * bright;
+                    b = 0.40 * bright;
+                }
+            }
+            if cls == 2 {
+                // horizontal bar, blue
+                let th: f64 = 1.0 + size * 2.5;
+                var dy2: f64 = yf - cyp;
+                if dy2 < 0.0 { dy2 = 0.0 - dy2; }
+                if dy2 <= th {
+                    r = 0.30 * bright;
+                    g = 0.50 * bright;
+                    b = 1.0 * bright;
+                }
+            }
+            if cls == 3 {
+                // diagonal gradient, grey
+                let v: f64 = bright * (xf + yf) / 30.0;
+                r = v;
+                g = v;
+                b = v;
+            }
+            if noisy {
+                let nz: f64 = (rand_uniform() - 0.5) * 0.05;
+                r = r + nz;
+                g = g + nz;
+                b = b + nz;
+            }
+            push(px, med_clamp(r, 0.0, 1.0));
+            push(px, med_clamp(g, 0.0, 1.0));
+            push(px, med_clamp(b, 0.0, 1.0));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return px;
+}
+
+fn ig_input(cls: i64, cx: f64, cy: f64, size: f64, bright: f64) -> Array<f64> {
+    var v: Array<f64> = [];
+    var c: i64 = 0;
+    while c < 4 {
+        if c == cls {
+            push(v, 1.0);
+        } else {
+            push(v, 0.0);
+        }
+        c = c + 1;
+    }
+    push(v, cx);
+    push(v, cy);
+    push(v, size);
+    push(v, bright);
+    return v;
+}
+
+struct Dec {
+    params: Array<i64>;
+    w1: i64;
+    b1: i64;
+    w2: i64;
+    b2: i64;
+    w3: i64;
+    b3: i64;
+}
+
+fn dec_new() -> Dec {
+    var p: Array<i64> = [];
+    let w1: i64 = trandn(sh2(8, 128), 0.35, true);
+    let b1: i64 = t_zeros(sh2(1, 128), true);
+    let w2: i64 = trandn(sh2(128, 256), 0.09, true);
+    let b2: i64 = t_zeros(sh2(1, 256), true);
+    let w3: i64 = trandn(sh2(256, 768), 0.06, true);
+    let b3: i64 = t_zeros(sh2(1, 768), true);
+    push(p, w1); push(p, b1); push(p, w2); push(p, b2); push(p, w3); push(p, b3);
+    return Dec { params: p, w1: w1, b1: b1, w2: w2, b2: b2, w3: w3, b3: b3 };
+}
+
+fn dec_forward(m: Dec, x: i64) -> i64 {
+    let h1: i64 = relu(tadd(matmul(x, m.w1), m.b1));
+    let h2: i64 = relu(tadd(matmul(h1, m.w2), m.b2));
+    return tsigmoid(tadd(matmul(h2, m.w3), m.b3));
+}
+
+fn dec_count(m: Dec) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(m.params) {
+        n = n + len(TAPE[m.params[i]].data);
+        i = i + 1;
+    }
+    return n;
+}
+
+// plain (non-tape) forward for generation/verification
+fn dec_gen(m: Dec, inp: Array<f64>) -> Array<f64> {
+    let mark: i64 = tape_mark();
+    var xa: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(inp) {
+        push(xa, inp[i]);
+        i = i + 1;
+    }
+    let x: i64 = t_from(xa, sh2(1, 8), false);
+    let y: i64 = dec_forward(m, x);
+    let out: Array<f64> = tdata_flat(y);
+    tape_rewind(mark);
+    return out;
+}
+
+fn ig_save(px: Array<f64>, path: string) {
+    let im: Img = Img { w: 16, h: 16, px: px };
+    if !img_write_ppm(im, path) {
+        eprint("cannot write " + path);
+        exit(1);
+    }
+}
+
+fn main() {
+    tseed(20261226);
+    let t0: i64 = now_ms();
+    let n_ex: i64 = 768;
+    let steps: i64 = 1500;
+    let batch: i64 = 32;
+
+    // ---- dataset (generated in Cordon) ----
+    var inputs: Array<f64> = [];
+    var targets: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n_ex {
+        let cls: i64 = ftrunc(rand_uniform() * 4.0);
+        let cx: f64 = 0.25 + rand_uniform() * 0.5;
+        let cy: f64 = 0.25 + rand_uniform() * 0.5;
+        let size: f64 = 0.15 + rand_uniform() * 0.7;
+        let bright: f64 = 0.7 + rand_uniform() * 0.3;
+        let inp: Array<f64> = ig_input(cls, cx, cy, size, bright);
+        let img: Array<f64> = ig_render(cls, cx, cy, size, bright, true);
+        var j: i64 = 0;
+        while j < 8 { push(inputs, inp[j]); j = j + 1; }
+        j = 0;
+        while j < 768 { push(targets, img[j]); j = j + 1; }
+        i = i + 1;
+    }
+    print("dataset: " + str_i64(n_ex) + " procedural 16x16 RGB images, 4 classes (circle/square/bar/gradient)");
+
+    var m: Dec = dec_new();
+    print("model: conditional decoder MLP 8 -> 128 -> 256 -> 768 (sigmoid), params " + str_i64(dec_count(m)));
+    var opt: AdamW = adamw_new(m.params, 0.003, 0.0);
+
+    // ---- training ----
+    var step: i64 = 0;
+    var run_loss: f64 = 0.0;
+    while step < steps {
+        let start: i64 = ftrunc(rand_uniform() * ((n_ex - batch) * 1.0));
+        var xb: Array<f64> = [];
+        var tb: Array<f64> = [];
+        var b: i64 = 0;
+        while b < batch {
+            var j2: i64 = 0;
+            while j2 < 8 { push(xb, inputs[(start + b) * 8 + j2]); j2 = j2 + 1; }
+            j2 = 0;
+            while j2 < 768 { push(tb, targets[(start + b) * 768 + j2]); j2 = j2 + 1; }
+            b = b + 1;
+        }
+        let mark: i64 = tape_mark();
+        let x: i64 = t_from(xb, sh2(batch, 8), false);
+        let tgt: i64 = t_from(tb, sh2(batch, 768), false);
+        let y: i64 = dec_forward(m, x);
+        let diff: i64 = tsub(y, tgt);
+        let loss: i64 = tmean(tmul(diff, diff));
+        let lv: f64 = titem(loss);
+        run_loss = run_loss + lv;
+        tbackward(loss);
+        adamw_step(opt);
+        var pi: i64 = 0;
+        while pi < len(m.params) {
+            TAPE[m.params[pi]].grad = zeros_arr(len(TAPE[m.params[pi]].data));
+            pi = pi + 1;
+        }
+        tape_rewind(mark);
+        step = step + 1;
+        if step % 300 == 0 {
+            print("step " + str_i64(step) + " train MSE (avg of last 300) " + str_f64(run_loss / 300.0));
+            run_loss = 0.0;
+        }
+    }
+
+    // ---- held-out MSE on fresh procedural examples ----
+    var hse: f64 = 0.0;
+    var hn: i64 = 0;
+    i = 0;
+    while i < 128 {
+        let cls: i64 = ftrunc(rand_uniform() * 4.0);
+        let cx: f64 = 0.25 + rand_uniform() * 0.5;
+        let cy: f64 = 0.25 + rand_uniform() * 0.5;
+        let size: f64 = 0.15 + rand_uniform() * 0.7;
+        let bright: f64 = 0.7 + rand_uniform() * 0.3;
+        let got: Array<f64> = dec_gen(m, ig_input(cls, cx, cy, size, bright));
+        let want: Array<f64> = ig_render(cls, cx, cy, size, bright, false);
+        var j3: i64 = 0;
+        while j3 < 768 {
+            let d: f64 = got[j3] - want[j3];
+            hse = hse + d * d;
+            j3 = j3 + 1;
+        }
+        hn = hn + 1;
+        i = i + 1;
+    }
+    print("held-out MSE on 128 fresh examples: " + str_f64(hse / (hn * 768.0)));
+
+    // ---- generation: one canonical image per class ----
+    var names: Array<string> = [];
+    push(names, "circle"); push(names, "square"); push(names, "bar"); push(names, "gradient");
+    var c: i64 = 0;
+    while c < 4 {
+        let gen: Array<f64> = dec_gen(m, ig_input(c, 0.5, 0.5, 0.5, 0.95));
+        ig_save(gen, "outputs/gen_" + names[c] + ".ppm");
+        // a noise-free training-distribution example at the same latent, for comparison
+        ig_save(ig_render(c, 0.5, 0.5, 0.5, 0.95, false), "outputs/ref_" + names[c] + ".ppm");
+
+        if c == 0 || c == 1 {
+            // mask = pixels whose dominant channel exceeds 0.4
+            var cnt: i64 = 0;
+            var sx: f64 = 0.0;
+            var sy: f64 = 0.0;
+            var yy: i64 = 0;
+            while yy < 16 {
+                var xx: i64 = 0;
+                while xx < 16 {
+                    let o: i64 = (yy * 16 + xx) * 3;
+                    var mx: f64 = gen[o];
+                    if gen[o + 1] > mx { mx = gen[o + 1]; }
+                    if gen[o + 2] > mx { mx = gen[o + 2]; }
+                    if mx > 0.4 {
+                        cnt = cnt + 1;
+                        sx = sx + xx * 1.0;
+                        sy = sy + yy * 1.0;
+                    }
+                    xx = xx + 1;
+                }
+                yy = yy + 1;
+            }
+            if cnt > 0 {
+                print("gen " + names[c] + ": mask pixels " + str_i64(cnt) + ", centroid (" + str_f64(sx / (cnt * 1.0)) + ", " + str_f64(sy / (cnt * 1.0)) + ") — requested centre (7.5, 7.5)");
+            } else {
+                print("gen " + names[c] + ": NO mask pixels above 0.4 — shape not formed");
+            }
+        }
+        if c == 2 {
+            // row profile: brightest row should be the centre row band
+            var best_row: i64 = 0;
+            var best_v: f64 = 0.0 - 1.0;
+            var rowsum: Array<f64> = [];
+            var yy2: i64 = 0;
+            while yy2 < 16 {
+                var s: f64 = 0.0;
+                var xx2: i64 = 0;
+                while xx2 < 16 {
+                    s = s + gen[(yy2 * 16 + xx2) * 3 + 2];
+                    xx2 = xx2 + 1;
+                }
+                push(rowsum, s);
+                if s > best_v { best_v = s; best_row = yy2; }
+                yy2 = yy2 + 1;
+            }
+            print("gen bar: brightest row " + str_i64(best_row) + " (requested centre row 7-8), row0 blue sum " + str_f64(rowsum[0]) + ", centre row blue sum " + str_f64(rowsum[7]));
+        }
+        if c == 3 {
+            // correlation of grey value with (x+y)
+            var n: f64 = 0.0;
+            var sv: f64 = 0.0;
+            var st: f64 = 0.0;
+            var svv: f64 = 0.0;
+            var stt: f64 = 0.0;
+            var svt: f64 = 0.0;
+            var yy3: i64 = 0;
+            while yy3 < 16 {
+                var xx3: i64 = 0;
+                while xx3 < 16 {
+                    let v: f64 = gen[(yy3 * 16 + xx3) * 3];
+                    let t: f64 = (xx3 + yy3) * 1.0;
+                    n = n + 1.0;
+                    sv = sv + v;
+                    st = st + t;
+                    svv = svv + v * v;
+                    stt = stt + t * t;
+                    svt = svt + v * t;
+                    xx3 = xx3 + 1;
+                }
+                yy3 = yy3 + 1;
+            }
+            let cov: f64 = svt - sv * st / n;
+            let corr: f64 = cov / sqrt((svv - sv * sv / n) * (stt - st * st / n));
+            print("gen gradient: corr(value, x+y) = " + str_f64(corr) + ", corner(0,0)=" + str_f64(gen[0]) + ", corner(15,15)=" + str_f64(gen[(15 * 16 + 15) * 3]));
+        }
+        c = c + 1;
+    }
+
+    // latent-control montage: circle at 4 latent positions, 32x32
+    var mont: Array<f64> = [];
+    var my: i64 = 0;
+    while my < 32 {
+        var mx2: i64 = 0;
+        while mx2 < 32 {
+            push(mont, 0.0); push(mont, 0.0); push(mont, 0.0);
+            mx2 = mx2 + 1;
+        }
+        my = my + 1;
+    }
+    var quads: Array<f64> = [];
+    push(quads, 0.30); push(quads, 0.30);
+    push(quads, 0.70); push(quads, 0.30);
+    push(quads, 0.30); push(quads, 0.70);
+    push(quads, 0.70); push(quads, 0.70);
+    var q: i64 = 0;
+    while q < 4 {
+        let g2: Array<f64> = dec_gen(m, ig_input(0, quads[q * 2], quads[q * 2 + 1], 0.45, 0.95));
+        let ox: i64 = (q % 2) * 16;
+        let oy: i64 = (q / 2) * 16;
+        var yy4: i64 = 0;
+        while yy4 < 16 {
+            var xx4: i64 = 0;
+            while xx4 < 16 {
+                var ch: i64 = 0;
+                while ch < 3 {
+                    mont[((oy + yy4) * 32 + (ox + xx4)) * 3 + ch] = g2[(yy4 * 16 + xx4) * 3 + ch];
+                    ch = ch + 1;
+                }
+                xx4 = xx4 + 1;
+            }
+            yy4 = yy4 + 1;
+        }
+        q = q + 1;
+    }
+    let mim: Img = Img { w: 32, h: 32, px: mont };
+    if !img_write_ppm(mim, "outputs/gen_circle_positions.ppm") {
+        eprint("cannot write montage");
+        exit(1);
+    }
+    print("wrote outputs/gen_{circle,square,bar,gradient}.ppm, ref_*.ppm, gen_circle_positions.ppm");
+    print("elapsed " + str_i64(now_ms() - t0) + " ms");
+}
