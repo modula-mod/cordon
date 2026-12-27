@@ -1,0 +1,1523 @@
+// foundation/fnd_core.cor — 100% pure Cordon Foundation & Essence engine.
+// Architecture: RMSNorm + RoPE + SwiGLU + causal MHA + tied embeddings (f32).
+// Exact BPE-768 tokenizer, parallel OpenMP batching, binary CFND checkpoints,
+// and true soft-target KL + CE Essence distillation.
+
+struct FndConfig {
+    V: i64;
+    L: i64;
+    D: i64;
+    H: i64;
+    MLP: i64;
+    S_max: i64;
+}
+
+struct FndTok {
+    ma: Array<i64>;
+    mb: Array<i64>;
+}
+
+struct FndLayer {
+    rms_att: Array<f32>;
+    wq: Array<f32>;
+    wk: Array<f32>;
+    wv: Array<f32>;
+    wo: Array<f32>;
+    rms_ffn: Array<f32>;
+    w1: Array<f32>;
+    w3: Array<f32>;
+    w2: Array<f32>;
+}
+
+struct FndModel {
+    cfg: FndConfig;
+    tok: FndTok;
+    wte: Array<f32>;
+    layers: Array<FndLayer>;
+    rms_final: Array<f32>;
+    rope_cos: Array<f32>;
+    rope_sin: Array<f32>;
+}
+
+struct FndLayerAct {
+    x_in: Array<f32>;
+    inv_rms1: Array<f32>;
+    xn1: Array<f32>;
+    q: Array<f32>;
+    k: Array<f32>;
+    v: Array<f32>;
+    att_probs: Array<f32>;
+    att_out: Array<f32>;
+    x_mid: Array<f32>;
+    inv_rms2: Array<f32>;
+    xn2: Array<f32>;
+    h_gate: Array<f32>;
+    h_up: Array<f32>;
+    h_act: Array<f32>;
+    drop1: Array<u8>;
+    drop2: Array<u8>;
+}
+
+struct FndBuf {
+    T_cap: i64;
+    layers: Array<FndLayerAct>;
+    x_final: Array<f32>;
+    inv_rms_f: Array<f32>;
+    x_norm_f: Array<f32>;
+    logits: Array<f32>;
+    dx: Array<f32>;
+    dx_next: Array<f32>;
+    dxn: Array<f32>;
+    dq: Array<f32>;
+    dk: Array<f32>;
+    dv: Array<f32>;
+    datt: Array<f32>;
+    dh_act: Array<f32>;
+    dh_gate: Array<f32>;
+    dh_up: Array<f32>;
+    dlogits: Array<f32>;
+    dp_row: Array<f32>;
+}
+
+struct FndGrads {
+    wte: Array<f32>;
+    layers: Array<FndLayer>;
+    rms_final: Array<f32>;
+}
+
+struct FndAdamW {
+    step: i64;
+    m: FndGrads;
+    v: FndGrads;
+}
+
+struct FndRng {
+    state: i64;
+}
+
+fn rng_make(seed: i64) -> FndRng {
+    var s: i64 = seed;
+    if s < 0 {
+        s = 0 - s;
+    }
+    s = s % 2147483646;
+    if s == 0 {
+        s = 123456789;
+    }
+    for i in 0..4 {
+        s = (s * 48271) % 2147483647;
+    }
+    return FndRng { state: s };
+}
+
+fn rng_next_u64(var r: FndRng) -> i64 {
+    r.state = (r.state * 48271) % 2147483647;
+    return r.state;
+}
+
+fn rng_uniform(var r: FndRng) -> f64 {
+    let v: i64 = rng_next_u64(r);
+    return (v * 1.0) / 2147483647.0;
+}
+
+fn rng_int(var r: FndRng, hi: i64) -> i64 {
+    if hi <= 1 {
+        return 0;
+    }
+    return rng_next_u64(r) % hi;
+}
+
+fn rng_normal(var r: FndRng, stdv: f32) -> f32 {
+    var u1: f64 = rng_uniform(r);
+    if u1 < 0.000000000001 {
+        u1 = 0.000000000001;
+    }
+    let u2: f64 = rng_uniform(r);
+    let z: f64 = sqrt(-2.0 * ln(u1)) * cos(6.283185307179586 * u2);
+    let out: f32 = z * stdv;
+    return out;
+}
+
+fn fnd_fill_norm(var a: Array<f32>, stdv: f32, var r: FndRng) {
+    let n: i64 = len(a);
+    for i in 0..n {
+        a[i] = rng_normal(r, stdv);
+    }
+}
+
+fn fnd_fill_val(var a: Array<f32>, val: f32) {
+    let n: i64 = len(a);
+    for i in 0..n {
+        a[i] = val;
+    }
+}
+
+fn fnd_param_count(c: FndConfig) -> i64 {
+    let per_layer: i64 = c.D + 4 * c.D * c.D + c.D + 3 * c.D * c.MLP;
+    return c.V * c.D + c.L * per_layer + c.D;
+}
+
+// =========================================================================
+// Exact BPE-768 Tokenizer (loads merges from baseline_dense.cmodel)
+// =========================================================================
+
+fn fnd_is_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57;
+}
+
+fn fnd_parse_int_at(s: string, pos: i64, var next_pos: Array<i64>) -> i64 {
+    let n: i64 = len(s);
+    var p: i64 = pos;
+    while p < n && ord_at(s, p) == 32 {
+        p = p + 1;
+    }
+    var neg: i64 = 0;
+    if p < n && ord_at(s, p) == 45 {
+        neg = 1;
+        p = p + 1;
+    }
+    var val: i64 = 0;
+    while p < n && fnd_is_digit(ord_at(s, p)) {
+        val = val * 10 + (ord_at(s, p) - 48);
+        p = p + 1;
+    }
+    next_pos[0] = p;
+    if neg == 1 {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn fnd_load_merges_cmodel(path: string) -> FndTok {
+    let raw: string = read_file(path);
+    var ma: Array<i64> = [];
+    var mb: Array<i64> = [];
+    let n: i64 = len(raw);
+    var i: i64 = 0;
+    var np: Array<i64> = zeros_i64(1);
+    while i < n {
+        var j: i64 = i;
+        while j < n && ord_at(raw, j) != 10 {
+            j = j + 1;
+        }
+        var line_end: i64 = j;
+        if line_end > i && ord_at(raw, line_end - 1) == 13 {
+            line_end = line_end - 1;
+        }
+        let line: string = substring(raw, i, line_end - i);
+        if line == "data" || line == "end" {
+            break;
+        }
+        if len(line) > 6 && substring(line, 0, 6) == "merge " {
+            let a: i64 = fnd_parse_int_at(line, 6, np);
+            let b: i64 = fnd_parse_int_at(line, np[0], np);
+            push(ma, a);
+            push(mb, b);
+        }
+        i = j + 1;
+    }
+    return FndTok { ma: ma, mb: mb };
+}
+
+fn fnd_tok_encode(var tok: FndTok, text: string) -> Array<i64> {
+    let n: i64 = len(text);
+    if n == 0 {
+        var empty: Array<i64> = [];
+        return empty;
+    }
+    let nm: i64 = len(tok.ma);
+    if nm == 0 {
+        var out0: Array<i64> = zeros_i64(n);
+        for i in 0..n {
+            out0[i] = ord_at(text, i) & 255;
+        }
+        return out0;
+    }
+    var val: Array<i64> = zeros_i64(n);
+    var prev: Array<i64> = zeros_i64(n);
+    var next: Array<i64> = zeros_i64(n);
+    var alive: Array<u8> = zeros_u8(n);
+    for i in 0..n {
+        val[i] = ord_at(text, i) & 255;
+        prev[i] = i - 1;
+        if i + 1 < n {
+            next[i] = i + 1;
+        } else {
+            next[i] = -1;
+        }
+        alive[i] = 1;
+    }
+    for m in 0..nm {
+        let a: i64 = tok.ma[m];
+        let b: i64 = tok.mb[m];
+        let nw: i64 = 256 + m;
+        var cur: i64 = 0;
+        while cur != -1 && alive[cur] == 0 {
+            cur = next[cur];
+        }
+        while cur != -1 {
+            let nx: i64 = next[cur];
+            if nx != -1 && val[cur] == a && val[nx] == b {
+                val[cur] = nw;
+                alive[nx] = 0;
+                let nx2: i64 = next[nx];
+                next[cur] = nx2;
+                if nx2 != -1 {
+                    prev[nx2] = cur;
+                }
+            } else {
+                cur = nx;
+            }
+        }
+    }
+    var out: Array<i64> = [];
+    for i in 0..n {
+        if alive[i] != 0 {
+            push(out, val[i]);
+        }
+    }
+    return out;
+}
+
+fn fnd_tok_decode_piece(var tok: FndTok, id: i64, var bytes: Array<u8>) {
+    // Iterative stack expansion
+    var st: Array<i64> = [];
+    push(st, id);
+    while len(st) > 0 {
+        let top: i64 = st[len(st) - 1];
+        truncate(st, len(st) - 1);
+        if top < 256 {
+            push(bytes, top & 255);
+        } else {
+            let m: i64 = top - 256;
+            if m >= 0 && m < len(tok.ma) {
+                push(st, tok.mb[m]);
+                push(st, tok.ma[m]);
+            }
+        }
+    }
+}
+
+fn fnd_tok_decode(var tok: FndTok, ids: Array<i64>) -> string {
+    var bytes: Array<u8> = [];
+    for i in 0..len(ids) {
+        fnd_tok_decode_piece(tok, ids[i], bytes);
+    }
+    var parts: Array<string> = [];
+    for i in 0..len(bytes) {
+        let b: i64 = bytes[i];
+        push(parts, chr(b));
+    }
+    return join(parts, "");
+}
+
+// =========================================================================
+// Fast stride-1 f32 matmul kernels (zero-copy via var params)
+// =========================================================================
+
+// C[M, N] = A[M, K] @ B[K, N] (if add == 0, zeroes C first)
+fn mm_nn(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, M: i64, K: i64, N: i64, add: i64) {
+    if add == 0 {
+        for i in 0..M * N {
+            C[i] = 0.0;
+        }
+    }
+    for i in 0..M {
+        let a_off: i64 = i * K;
+        let c_off: i64 = i * N;
+        for k in 0..K {
+            let a: f32 = A[a_off + k];
+            let b_off: i64 = k * N;
+            for j in 0..N {
+                C[c_off + j] = C[c_off + j] + a * B[b_off + j];
+            }
+        }
+    }
+}
+
+// dX[M, K] += dY[M, N] @ W[K, N]^T
+fn mm_nt_add(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, M: i64, K: i64, N: i64) {
+    for i in 0..M {
+        let dy_off: i64 = i * N;
+        let dx_off: i64 = i * K;
+        for k in 0..K {
+            let w_off: i64 = k * N;
+            var s: f32 = 0.0;
+            for j in 0..N {
+                s = s + dY[dy_off + j] * W[w_off + j];
+            }
+            dX[dx_off + k] = dX[dx_off + k] + s;
+        }
+    }
+}
+
+// dW[K, N] += X[M, K]^T @ dY[M, N]
+fn mm_tn_add(var X: Array<f32>, var dY: Array<f32>, var dW: Array<f32>, M: i64, K: i64, N: i64) {
+    for i in 0..M {
+        let x_off: i64 = i * K;
+        let dy_off: i64 = i * N;
+        for k in 0..K {
+            let xv: f32 = X[x_off + k];
+            let dw_off: i64 = k * N;
+            for j in 0..N {
+                dW[dw_off + j] = dW[dw_off + j] + xv * dY[dy_off + j];
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Model allocation, init, RoPE, RMSNorm
+// =========================================================================
+
+fn fnd_alloc_layer(D: i64, MLP: i64, rms_ones: i64) -> FndLayer {
+    var ra: Array<f32> = zeros_f32(D);
+    var rf: Array<f32> = zeros_f32(D);
+    if rms_ones == 1 {
+        fnd_fill_val(ra, 1.0);
+        fnd_fill_val(rf, 1.0);
+    }
+    return FndLayer {
+        rms_att: ra,
+        wq: zeros_f32(D * D),
+        wk: zeros_f32(D * D),
+        wv: zeros_f32(D * D),
+        wo: zeros_f32(D * D),
+        rms_ffn: rf,
+        w1: zeros_f32(D * MLP),
+        w3: zeros_f32(D * MLP),
+        w2: zeros_f32(MLP * D)
+    };
+}
+
+fn fnd_zero_layer(var l: FndLayer) {
+    fnd_fill_val(l.rms_att, 0.0);
+    fnd_fill_val(l.wq, 0.0);
+    fnd_fill_val(l.wk, 0.0);
+    fnd_fill_val(l.wv, 0.0);
+    fnd_fill_val(l.wo, 0.0);
+    fnd_fill_val(l.rms_ffn, 0.0);
+    fnd_fill_val(l.w1, 0.0);
+    fnd_fill_val(l.w3, 0.0);
+    fnd_fill_val(l.w2, 0.0);
+}
+
+fn fnd_alloc_grads(c: FndConfig) -> FndGrads {
+    var ls: Array<FndLayer> = [];
+    for l in 0..c.L {
+        push(ls, fnd_alloc_layer(c.D, c.MLP, 0));
+    }
+    return FndGrads {
+        wte: zeros_f32(c.V * c.D),
+        layers: ls,
+        rms_final: zeros_f32(c.D)
+    };
+}
+
+fn fnd_zero_grads(var g: FndGrads) {
+    fnd_fill_val(g.wte, 0.0);
+    for l in 0..len(g.layers) {
+        fnd_zero_layer(g.layers[l]);
+    }
+    fnd_fill_val(g.rms_final, 0.0);
+}
+
+fn fnd_add_arr(var dst: Array<f32>, var src: Array<f32>) {
+    let n: i64 = len(dst);
+    for i in 0..n {
+        dst[i] = dst[i] + src[i];
+    }
+}
+
+fn fnd_add_grads(var dst: FndGrads, var src: FndGrads) {
+    fnd_add_arr(dst.wte, src.wte);
+    for l in 0..len(dst.layers) {
+        fnd_add_arr(dst.layers[l].rms_att, src.layers[l].rms_att);
+        fnd_add_arr(dst.layers[l].wq, src.layers[l].wq);
+        fnd_add_arr(dst.layers[l].wk, src.layers[l].wk);
+        fnd_add_arr(dst.layers[l].wv, src.layers[l].wv);
+        fnd_add_arr(dst.layers[l].wo, src.layers[l].wo);
+        fnd_add_arr(dst.layers[l].rms_ffn, src.layers[l].rms_ffn);
+        fnd_add_arr(dst.layers[l].w1, src.layers[l].w1);
+        fnd_add_arr(dst.layers[l].w3, src.layers[l].w3);
+        fnd_add_arr(dst.layers[l].w2, src.layers[l].w2);
+    }
+    fnd_add_arr(dst.rms_final, src.rms_final);
+}
+
+fn fnd_alloc_buf(c: FndConfig, T_cap: i64) -> FndBuf {
+    let TD: i64 = T_cap * c.D;
+    let TM: i64 = T_cap * c.MLP;
+    let HTT: i64 = c.H * T_cap * T_cap;
+    var ls: Array<FndLayerAct> = [];
+    for l in 0..c.L {
+        push(ls, FndLayerAct {
+            x_in: zeros_f32(TD),
+            inv_rms1: zeros_f32(T_cap),
+            xn1: zeros_f32(TD),
+            q: zeros_f32(TD),
+            k: zeros_f32(TD),
+            v: zeros_f32(TD),
+            att_probs: zeros_f32(HTT),
+            att_out: zeros_f32(TD),
+            x_mid: zeros_f32(TD),
+            inv_rms2: zeros_f32(T_cap),
+            xn2: zeros_f32(TD),
+            h_gate: zeros_f32(TM),
+            h_up: zeros_f32(TM),
+            h_act: zeros_f32(TM),
+            drop1: zeros_u8(TD),
+            drop2: zeros_u8(TD)
+        });
+    }
+    return FndBuf {
+        T_cap: T_cap,
+        layers: ls,
+        x_final: zeros_f32(TD),
+        inv_rms_f: zeros_f32(T_cap),
+        x_norm_f: zeros_f32(TD),
+        logits: zeros_f32(T_cap * c.V),
+        dx: zeros_f32(TD),
+        dx_next: zeros_f32(TD),
+        dxn: zeros_f32(TD),
+        dq: zeros_f32(TD),
+        dk: zeros_f32(TD),
+        dv: zeros_f32(TD),
+        datt: zeros_f32(TD),
+        dh_act: zeros_f32(TM),
+        dh_gate: zeros_f32(TM),
+        dh_up: zeros_f32(TM),
+        dlogits: zeros_f32(T_cap * c.V),
+        dp_row: zeros_f32(T_cap)
+    };
+}
+
+fn fnd_build_rope(var m: FndModel) {
+    let HD: i64 = m.cfg.D / m.cfg.H;
+    let half: i64 = HD / 2;
+    let S: i64 = m.cfg.S_max;
+    m.rope_cos = zeros_f32(S * half);
+    m.rope_sin = zeros_f32(S * half);
+    for pos in 0..S {
+        for i in 0..half {
+            let ex: f64 = (2.0 * (i * 1.0)) / (HD * 1.0);
+            let freq: f64 = 1.0 / pow(10000.0, ex);
+            let ang: f64 = (pos * 1.0) * freq;
+            let cs: f32 = cos(ang);
+            let sn: f32 = sin(ang);
+            m.rope_cos[pos * half + i] = cs;
+            m.rope_sin[pos * half + i] = sn;
+        }
+    }
+}
+
+fn fnd_init_random(c: FndConfig, tok: FndTok, seed: i64) -> FndModel {
+    var r: FndRng = rng_make(seed);
+    var wte: Array<f32> = zeros_f32(c.V * c.D);
+    fnd_fill_norm(wte, 0.02, r);
+    let res_scale: f32 = 0.02 / sqrt(2.0 * (c.L * 1.0));
+    var ls: Array<FndLayer> = [];
+    for l in 0..c.L {
+        var lw: FndLayer = fnd_alloc_layer(c.D, c.MLP, 1);
+        fnd_fill_norm(lw.wq, 0.02, r);
+        fnd_fill_norm(lw.wk, 0.02, r);
+        fnd_fill_norm(lw.wv, 0.02, r);
+        fnd_fill_norm(lw.wo, res_scale, r);
+        fnd_fill_norm(lw.w1, 0.02, r);
+        fnd_fill_norm(lw.w3, 0.02, r);
+        fnd_fill_norm(lw.w2, res_scale, r);
+        push(ls, lw);
+    }
+    var rf: Array<f32> = zeros_f32(c.D);
+    fnd_fill_val(rf, 1.0);
+    var m: FndModel = FndModel {
+        cfg: c,
+        tok: tok,
+        wte: wte,
+        layers: ls,
+        rms_final: rf,
+        rope_cos: zeros_f32(1),
+        rope_sin: zeros_f32(1)
+    };
+    fnd_build_rope(m);
+    return m;
+}
+
+fn fnd_rmsnorm_fwd(var x: Array<f32>, var g: Array<f32>, var y: Array<f32>, var inv_rms: Array<f32>, T: i64, D: i64) {
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    for t in 0..T {
+        let off: i64 = t * D;
+        var ss: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = x[off + d];
+            ss = ss + v * v;
+        }
+        let inv: f32 = 1.0 / sqrt(ss * invD + eps);
+        inv_rms[t] = inv;
+        for d in 0..D {
+            y[off + d] = x[off + d] * inv * g[d];
+        }
+    }
+}
+
+fn fnd_rmsnorm_bwd(var x: Array<f32>, var g: Array<f32>, var inv_rms: Array<f32>, var dy: Array<f32>, var dx: Array<f32>, var dg: Array<f32>, T: i64, D: i64) {
+    let invD: f32 = 1.0 / (D * 1.0);
+    for t in 0..T {
+        let off: i64 = t * D;
+        let inv: f32 = inv_rms[t];
+        var dot: f32 = 0.0;
+        for d in 0..D {
+            let s: f32 = dy[off + d] * g[d];
+            dot = dot + s * x[off + d];
+            dg[d] = dg[d] + dy[off + d] * (x[off + d] * inv);
+        }
+        let coeff: f32 = dot * inv * inv * invD;
+        for d in 0..D {
+            dx[off + d] = dx[off + d] + (dy[off + d] * g[d] - x[off + d] * coeff) * inv;
+        }
+    }
+}
+
+fn fnd_rope_fwd(var qk: Array<f32>, var rcos: Array<f32>, var rsin: Array<f32>, T: i64, H: i64, HD: i64, D: i64) {
+    let half: i64 = HD / 2;
+    for t in 0..T {
+        let roff: i64 = t * half;
+        for h in 0..H {
+            let voff: i64 = t * D + h * HD;
+            for i in 0..half {
+                let x0: f32 = qk[voff + i];
+                let x1: f32 = qk[voff + i + half];
+                let cs: f32 = rcos[roff + i];
+                let sn: f32 = rsin[roff + i];
+                qk[voff + i] = x0 * cs - x1 * sn;
+                qk[voff + i + half] = x0 * sn + x1 * cs;
+            }
+        }
+    }
+}
+
+fn fnd_rope_bwd(var dqk: Array<f32>, var rcos: Array<f32>, var rsin: Array<f32>, T: i64, H: i64, HD: i64, D: i64) {
+    let half: i64 = HD / 2;
+    for t in 0..T {
+        let roff: i64 = t * half;
+        for h in 0..H {
+            let voff: i64 = t * D + h * HD;
+            for i in 0..half {
+                let g0: f32 = dqk[voff + i];
+                let g1: f32 = dqk[voff + i + half];
+                let cs: f32 = rcos[roff + i];
+                let sn: f32 = rsin[roff + i];
+                dqk[voff + i] = g0 * cs + g1 * sn;
+                dqk[voff + i + half] = (0.0 - g0) * sn + g1 * cs;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Forward pass (returns mean CE loss if has_targets == 1, else 0.0)
+// tokens[tok_off .. tok_off + T - 1], targets[tgt_off .. tgt_off + T - 1]
+// =========================================================================
+
+fn fnd_forward(var m: FndModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, has_targets: i64, T: i64, var buf: FndBuf, dropout_p: f32, drop_seed: i64) -> f64 {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = m.cfg.MLP;
+    let V: i64 = m.cfg.V;
+    let L: i64 = m.cfg.L;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    var drng: FndRng = rng_make(drop_seed);
+    var drop_scale: f32 = 1.0;
+    if dropout_p > 0.0 {
+        drop_scale = 1.0 / (1.0 - dropout_p);
+    }
+
+    // Embedding lookup -> layer 0 x_in
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        let woff: i64 = tid * D;
+        let xoff: i64 = t * D;
+        for d in 0..D {
+            buf.layers[0].x_in[xoff + d] = m.wte[woff + d];
+        }
+    }
+
+    for l in 0..L {
+        // Pre-attention RMSNorm
+        fnd_rmsnorm_fwd(buf.layers[l].x_in, m.layers[l].rms_att, buf.layers[l].xn1, buf.layers[l].inv_rms1, T, D);
+        // Q, K, V
+        mm_nn(buf.layers[l].xn1, m.layers[l].wq, buf.layers[l].q, T, D, D, 0);
+        mm_nn(buf.layers[l].xn1, m.layers[l].wk, buf.layers[l].k, T, D, D, 0);
+        mm_nn(buf.layers[l].xn1, m.layers[l].wv, buf.layers[l].v, T, D, D, 0);
+        fnd_rope_fwd(buf.layers[l].q, m.rope_cos, m.rope_sin, T, H, HD, D);
+        fnd_rope_fwd(buf.layers[l].k, m.rope_cos, m.rope_sin, T, H, HD, D);
+
+        // Causal MHA
+        for i in 0..T * D {
+            buf.layers[l].att_out[i] = 0.0;
+        }
+        for h in 0..H {
+            let h_off: i64 = h * T * T;
+            for t in 0..T {
+                let qoff: i64 = t * D + h * HD;
+                let proff: i64 = h_off + t * T;
+                var mx: f32 = -1000000000.0;
+                for s in 0..t + 1 {
+                    let koff: i64 = s * D + h * HD;
+                    var dot: f32 = 0.0;
+                    for d in 0..HD {
+                        dot = dot + buf.layers[l].q[qoff + d] * buf.layers[l].k[koff + d];
+                    }
+                    let sc: f32 = dot * inv_sqrt_hd;
+                    buf.layers[l].att_probs[proff + s] = sc;
+                    if sc > mx {
+                        mx = sc;
+                    }
+                }
+                var sm: f32 = 0.0;
+                for s in 0..t + 1 {
+                    let ev: f32 = exp(buf.layers[l].att_probs[proff + s] - mx);
+                    buf.layers[l].att_probs[proff + s] = ev;
+                    sm = sm + ev;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for s in 0..t + 1 {
+                    let p: f32 = buf.layers[l].att_probs[proff + s] * inv_sm;
+                    buf.layers[l].att_probs[proff + s] = p;
+                    let voff: i64 = s * D + h * HD;
+                    for d in 0..HD {
+                        buf.layers[l].att_out[qoff + d] = buf.layers[l].att_out[qoff + d] + p * buf.layers[l].v[voff + d];
+                    }
+                }
+            }
+        }
+
+        // Output proj -> x_mid (with optional residual dropout)
+        mm_nn(buf.layers[l].att_out, m.layers[l].wo, buf.layers[l].x_mid, T, D, D, 0);
+        if dropout_p > 0.0 {
+            for i in 0..T * D {
+                let u: f64 = rng_uniform(drng);
+                if u >= dropout_p {
+                    buf.layers[l].drop1[i] = 1;
+                    buf.layers[l].x_mid[i] = buf.layers[l].x_in[i] + buf.layers[l].x_mid[i] * drop_scale;
+                } else {
+                    buf.layers[l].drop1[i] = 0;
+                    buf.layers[l].x_mid[i] = buf.layers[l].x_in[i];
+                }
+            }
+        } else {
+            for i in 0..T * D {
+                buf.layers[l].x_mid[i] = buf.layers[l].x_in[i] + buf.layers[l].x_mid[i];
+            }
+        }
+
+        // Pre-FFN RMSNorm + SwiGLU
+        fnd_rmsnorm_fwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].xn2, buf.layers[l].inv_rms2, T, D);
+        mm_nn(buf.layers[l].xn2, m.layers[l].w1, buf.layers[l].h_gate, T, D, MLP, 0);
+        mm_nn(buf.layers[l].xn2, m.layers[l].w3, buf.layers[l].h_up, T, D, MLP, 0);
+        for i in 0..T * MLP {
+            let g: f32 = buf.layers[l].h_gate[i];
+            let sig: f32 = 1.0 / (1.0 + exp(0.0 - g));
+            buf.layers[l].h_act[i] = (g * sig) * buf.layers[l].h_up[i];
+        }
+
+        // Down proj -> next layer x_in or x_final
+        if l + 1 < L {
+            mm_nn(buf.layers[l].h_act, m.layers[l].w2, buf.layers[l + 1].x_in, T, MLP, D, 0);
+            if dropout_p > 0.0 {
+                for i in 0..T * D {
+                    let u: f64 = rng_uniform(drng);
+                    if u >= dropout_p {
+                        buf.layers[l].drop2[i] = 1;
+                        buf.layers[l + 1].x_in[i] = buf.layers[l].x_mid[i] + buf.layers[l + 1].x_in[i] * drop_scale;
+                    } else {
+                        buf.layers[l].drop2[i] = 0;
+                        buf.layers[l + 1].x_in[i] = buf.layers[l].x_mid[i];
+                    }
+                }
+            } else {
+                for i in 0..T * D {
+                    buf.layers[l + 1].x_in[i] = buf.layers[l].x_mid[i] + buf.layers[l + 1].x_in[i];
+                }
+            }
+        } else {
+            mm_nn(buf.layers[l].h_act, m.layers[l].w2, buf.x_final, T, MLP, D, 0);
+            if dropout_p > 0.0 {
+                for i in 0..T * D {
+                    let u: f64 = rng_uniform(drng);
+                    if u >= dropout_p {
+                        buf.layers[l].drop2[i] = 1;
+                        buf.x_final[i] = buf.layers[l].x_mid[i] + buf.x_final[i] * drop_scale;
+                    } else {
+                        buf.layers[l].drop2[i] = 0;
+                        buf.x_final[i] = buf.layers[l].x_mid[i];
+                    }
+                }
+            } else {
+                for i in 0..T * D {
+                    buf.x_final[i] = buf.layers[l].x_mid[i] + buf.x_final[i];
+                }
+            }
+        }
+    }
+
+    // Final RMSNorm
+    fnd_rmsnorm_fwd(buf.x_final, m.rms_final, buf.x_norm_f, buf.inv_rms_f, T, D);
+
+    // Tied LM head: logits[T, V] = x_norm_f[T, D] @ wte[V, D]^T
+    for t in 0..T {
+        let xoff: i64 = t * D;
+        let loff: i64 = t * V;
+        for v in 0..V {
+            let woff: i64 = v * D;
+            var s: f32 = 0.0;
+            for d in 0..D {
+                s = s + buf.x_norm_f[xoff + d] * m.wte[woff + d];
+            }
+            buf.logits[loff + v] = s;
+        }
+    }
+
+    if has_targets == 0 {
+        return 0.0;
+    }
+
+    var total_loss: f64 = 0.0;
+    for t in 0..T {
+        let loff: i64 = t * V;
+        var mx: f32 = buf.logits[loff];
+        for v in 1..V {
+            if buf.logits[loff + v] > mx {
+                mx = buf.logits[loff + v];
+            }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((buf.logits[loff + v] - mx) * 1.0);
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        let lse: f64 = (mx * 1.0) + ln(sm);
+        total_loss = total_loss + (lse - (buf.logits[loff + tgt] * 1.0));
+    }
+    return total_loss / (T * 1.0);
+}
+
+// =========================================================================
+// Backward pass from buf.dlogits[0..T*V-1] (shared by CE and KL+CE!)
+// =========================================================================
+
+fn fnd_backward_from_dlogits(var m: FndModel, var seq: Array<i64>, tok_off: i64, T: i64, var buf: FndBuf, var g: FndGrads, dropout_p: f32) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = m.cfg.MLP;
+    let V: i64 = m.cfg.V;
+    let L: i64 = m.cfg.L;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    var drop_scale: f32 = 1.0;
+    if dropout_p > 0.0 {
+        drop_scale = 1.0 / (1.0 - dropout_p);
+    }
+
+    // LM head backward: dxn[T, D] = dlogits[T, V] @ wte[V, D], g.wte[V, D] += dlogits^T @ x_norm_f
+    for i in 0..T * D {
+        buf.dxn[i] = 0.0;
+    }
+    for t in 0..T {
+        let loff: i64 = t * V;
+        let xoff: i64 = t * D;
+        for v in 0..V {
+            let dl: f32 = buf.dlogits[loff + v];
+            let woff: i64 = v * D;
+            for d in 0..D {
+                buf.dxn[xoff + d] = buf.dxn[xoff + d] + dl * m.wte[woff + d];
+                g.wte[woff + d] = g.wte[woff + d] + dl * buf.x_norm_f[xoff + d];
+            }
+        }
+    }
+
+    // Final RMSNorm backward -> buf.dx
+    for i in 0..T * D {
+        buf.dx[i] = 0.0;
+    }
+    fnd_rmsnorm_bwd(buf.x_final, m.rms_final, buf.inv_rms_f, buf.dxn, buf.dx, g.rms_final, T, D);
+
+    // Layers in reverse
+    var l: i64 = L - 1;
+    while l >= 0 {
+        // FFN residual branch grad -> buf.dx_next
+        if dropout_p > 0.0 {
+            for i in 0..T * D {
+                if buf.layers[l].drop2[i] != 0 {
+                    buf.dx_next[i] = buf.dx[i] * drop_scale;
+                } else {
+                    buf.dx_next[i] = 0.0;
+                }
+            }
+        } else {
+            for i in 0..T * D {
+                buf.dx_next[i] = buf.dx[i];
+            }
+        }
+
+        // w2 backward
+        for i in 0..T * MLP {
+            buf.dh_act[i] = 0.0;
+        }
+        mm_nt_add(buf.dx_next, m.layers[l].w2, buf.dh_act, T, MLP, D);
+        mm_tn_add(buf.layers[l].h_act, buf.dx_next, g.layers[l].w2, T, MLP, D);
+
+        // SwiGLU backward
+        for i in 0..T * MLP {
+            let gv: f32 = buf.layers[l].h_gate[i];
+            let uv: f32 = buf.layers[l].h_up[i];
+            let sig: f32 = 1.0 / (1.0 + exp(0.0 - gv));
+            let silu_g: f32 = gv * sig;
+            let dsilu: f32 = sig * (1.0 + gv * (1.0 - sig));
+            let da: f32 = buf.dh_act[i];
+            buf.dh_up[i] = da * silu_g;
+            buf.dh_gate[i] = da * uv * dsilu;
+        }
+
+        // w1, w3 backward -> buf.dxn
+        for i in 0..T * D {
+            buf.dxn[i] = 0.0;
+        }
+        mm_nt_add(buf.dh_gate, m.layers[l].w1, buf.dxn, T, D, MLP);
+        mm_tn_add(buf.layers[l].xn2, buf.dh_gate, g.layers[l].w1, T, D, MLP);
+        mm_nt_add(buf.dh_up, m.layers[l].w3, buf.dxn, T, D, MLP);
+        mm_tn_add(buf.layers[l].xn2, buf.dh_up, g.layers[l].w3, T, D, MLP);
+
+        // Pre-FFN RMSNorm backward -> accumulates into buf.dx (grad wrt x_mid)
+        fnd_rmsnorm_bwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].inv_rms2, buf.dxn, buf.dx, g.layers[l].rms_ffn, T, D);
+
+        // Attention residual branch grad -> buf.dx_next
+        if dropout_p > 0.0 {
+            for i in 0..T * D {
+                if buf.layers[l].drop1[i] != 0 {
+                    buf.dx_next[i] = buf.dx[i] * drop_scale;
+                } else {
+                    buf.dx_next[i] = 0.0;
+                }
+            }
+        } else {
+            for i in 0..T * D {
+                buf.dx_next[i] = buf.dx[i];
+            }
+        }
+
+        // wo backward
+        for i in 0..T * D {
+            buf.datt[i] = 0.0;
+        }
+        mm_nt_add(buf.dx_next, m.layers[l].wo, buf.datt, T, D, D);
+        mm_tn_add(buf.layers[l].att_out, buf.dx_next, g.layers[l].wo, T, D, D);
+
+        // Attention backward
+        for i in 0..T * D {
+            buf.dq[i] = 0.0;
+            buf.dk[i] = 0.0;
+            buf.dv[i] = 0.0;
+        }
+        for h in 0..H {
+            let h_off: i64 = h * T * T;
+            for t in 0..T {
+                let proff: i64 = h_off + t * T;
+                let dout_off: i64 = t * D + h * HD;
+                var dot_pdp: f32 = 0.0;
+                for s in 0..t + 1 {
+                    let voff: i64 = s * D + h * HD;
+                    var dp: f32 = 0.0;
+                    for d in 0..HD {
+                        dp = dp + buf.datt[dout_off + d] * buf.layers[l].v[voff + d];
+                    }
+                    buf.dp_row[s] = dp;
+                    let p: f32 = buf.layers[l].att_probs[proff + s];
+                    dot_pdp = dot_pdp + p * dp;
+                    for d in 0..HD {
+                        buf.dv[voff + d] = buf.dv[voff + d] + p * buf.datt[dout_off + d];
+                    }
+                }
+                for s in 0..t + 1 {
+                    let p: f32 = buf.layers[l].att_probs[proff + s];
+                    let ds: f32 = p * (buf.dp_row[s] - dot_pdp) * inv_sqrt_hd;
+                    let koff: i64 = s * D + h * HD;
+                    for d in 0..HD {
+                        buf.dq[dout_off + d] = buf.dq[dout_off + d] + ds * buf.layers[l].k[koff + d];
+                        buf.dk[koff + d] = buf.dk[koff + d] + ds * buf.layers[l].q[dout_off + d];
+                    }
+                }
+            }
+        }
+
+        // RoPE backward
+        fnd_rope_bwd(buf.dq, m.rope_cos, m.rope_sin, T, H, HD, D);
+        fnd_rope_bwd(buf.dk, m.rope_cos, m.rope_sin, T, H, HD, D);
+
+        // wq, wk, wv backward -> buf.dxn
+        for i in 0..T * D {
+            buf.dxn[i] = 0.0;
+        }
+        mm_nt_add(buf.dq, m.layers[l].wq, buf.dxn, T, D, D);
+        mm_tn_add(buf.layers[l].xn1, buf.dq, g.layers[l].wq, T, D, D);
+        mm_nt_add(buf.dk, m.layers[l].wk, buf.dxn, T, D, D);
+        mm_tn_add(buf.layers[l].xn1, buf.dk, g.layers[l].wk, T, D, D);
+        mm_nt_add(buf.dv, m.layers[l].wv, buf.dxn, T, D, D);
+        mm_tn_add(buf.layers[l].xn1, buf.dv, g.layers[l].wv, T, D, D);
+
+        // Pre-attention RMSNorm backward -> accumulates into buf.dx (grad wrt x_in)
+        fnd_rmsnorm_bwd(buf.layers[l].x_in, m.layers[l].rms_att, buf.layers[l].inv_rms1, buf.dxn, buf.dx, g.layers[l].rms_att, T, D);
+
+        l = l - 1;
+    }
+
+    // Embedding backward
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        let woff: i64 = tid * D;
+        let xoff: i64 = t * D;
+        for d in 0..D {
+            g.wte[woff + d] = g.wte[woff + d] + buf.dx[xoff + d];
+        }
+    }
+}
+
+fn fnd_backward_ce(var m: FndModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, var buf: FndBuf, var g: FndGrads, loss_scale: f32, dropout_p: f32) {
+    let V: i64 = m.cfg.V;
+    for t in 0..T {
+        let loff: i64 = t * V;
+        var mx: f32 = buf.logits[loff];
+        for v in 1..V {
+            if buf.logits[loff + v] > mx {
+                mx = buf.logits[loff + v];
+            }
+        }
+        var sm: f32 = 0.0;
+        for v in 0..V {
+            let e: f32 = exp(buf.logits[loff + v] - mx);
+            buf.dlogits[loff + v] = e;
+            sm = sm + e;
+        }
+        let inv_sm: f32 = 1.0 / sm;
+        for v in 0..V {
+            buf.dlogits[loff + v] = buf.dlogits[loff + v] * inv_sm * loss_scale;
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        buf.dlogits[loff + tgt] = buf.dlogits[loff + tgt] - loss_scale;
+    }
+    fnd_backward_from_dlogits(m, seq, tok_off, T, buf, g, dropout_p);
+}
+
+// True Hinton KL + CE distillation backward:
+// dL/ds = loss_scale * [ (1 - alpha) * (softmax(s) - y) + alpha * temp * (softmax(s/temp) - softmax(t/temp)) ]
+// Returns blended loss (1 - alpha) * CE + alpha * temp^2 * KL
+fn fnd_backward_distil(var student: FndModel, var t_logits: Array<f32>, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, var s_buf: FndBuf, var s_grad: FndGrads, loss_scale: f32, temp: f32, alpha: f32, dropout_p: f32) -> f64 {
+    let V: i64 = student.cfg.V;
+    let inv_temp: f32 = 1.0 / temp;
+    var tot_loss: f64 = 0.0;
+    for t in 0..T {
+        let loff: i64 = t * V;
+        // Hard CE softmax(s)
+        var ms: f32 = s_buf.logits[loff];
+        var mt: f32 = t_logits[loff];
+        for v in 1..V {
+            if s_buf.logits[loff + v] > ms {
+                ms = s_buf.logits[loff + v];
+            }
+            if t_logits[loff + v] > mt {
+                mt = t_logits[loff + v];
+            }
+        }
+        var sum_s1: f64 = 0.0;
+        var sum_sT: f64 = 0.0;
+        var sum_tT: f64 = 0.0;
+        for v in 0..V {
+            sum_s1 = sum_s1 + exp((s_buf.logits[loff + v] - ms) * 1.0);
+            sum_sT = sum_sT + exp(((s_buf.logits[loff + v] - ms) * inv_temp) * 1.0);
+            sum_tT = sum_tT + exp(((t_logits[loff + v] - mt) * inv_temp) * 1.0);
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        let ce: f64 = (ms * 1.0) + ln(sum_s1) - (s_buf.logits[loff + tgt] * 1.0);
+        var kl: f64 = 0.0;
+        let ln_sT: f64 = ln(sum_sT);
+        let ln_tT: f64 = ln(sum_tT);
+        for v in 0..V {
+            let ps1: f32 = exp((s_buf.logits[loff + v] - ms) * 1.0) / sum_s1;
+            let lsT: f64 = ((s_buf.logits[loff + v] - ms) * inv_temp) * 1.0 - ln_sT;
+            let ltT: f64 = ((t_logits[loff + v] - mt) * inv_temp) * 1.0 - ln_tT;
+            let psT: f32 = exp(lsT);
+            let ptT: f32 = exp(ltT);
+            kl = kl + (ptT * 1.0) * (ltT - lsT);
+            var g_ce: f32 = ps1;
+            if v == tgt {
+                g_ce = g_ce - 1.0;
+            }
+            let g_kl: f32 = temp * (psT - ptT);
+            s_buf.dlogits[loff + v] = loss_scale * ((1.0 - alpha) * g_ce + alpha * g_kl);
+        }
+        tot_loss = tot_loss + (1.0 - alpha) * ce + (alpha * 1.0) * (temp * temp * 1.0) * kl;
+    }
+    fnd_backward_from_dlogits(student, seq, tok_off, T, s_buf, s_grad, dropout_p);
+    return tot_loss / (T * 1.0);
+}
+
+// =========================================================================
+// AdamW Optimizer (beta1=0.9, beta2=0.95, eps=1e-8, global grad clip)
+// =========================================================================
+
+fn fnd_adamw_init(c: FndConfig) -> FndAdamW {
+    return FndAdamW {
+        step: 0,
+        m: fnd_alloc_grads(c),
+        v: fnd_alloc_grads(c)
+    };
+}
+
+fn fnd_sq_norm(var a: Array<f32>) -> f64 {
+    var s: f64 = 0.0;
+    let n: i64 = len(a);
+    for i in 0..n {
+        let f: f64 = a[i] * 1.0;
+        s = s + f * f;
+    }
+    return s;
+}
+
+fn fnd_adamw_arr(var w: Array<f32>, var g: Array<f32>, var m: Array<f32>, var v: Array<f32>, scale: f32, lr: f32, step_lr: f32, inv_sqrt_bc2: f32, wd: f32) {
+    let n: i64 = len(w);
+    let b1: f32 = 0.9;
+    let b2: f32 = 0.95;
+    let eps: f32 = 0.00000001;
+    let one_m_b1: f32 = 0.1;
+    let one_m_b2: f32 = 0.05;
+    let wd_mul: f32 = 1.0 - lr * wd;
+    for i in 0..n {
+        let gi: f32 = g[i] * scale;
+        let mi: f32 = b1 * m[i] + one_m_b1 * gi;
+        let vi: f32 = b2 * v[i] + one_m_b2 * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        var wi: f32 = w[i];
+        if wd > 0.0 {
+            wi = wi * wd_mul;
+        }
+        w[i] = wi - step_lr * mi / (sqrt(vi) * inv_sqrt_bc2 + eps);
+    }
+}
+
+fn fnd_adamw_step(var opt: FndAdamW, var mdl: FndModel, var g: FndGrads, lr: f32, wd: f32, clip_norm: f32) -> f32 {
+    opt.step = opt.step + 1;
+    var tot_sq: f64 = fnd_sq_norm(g.wte) + fnd_sq_norm(g.rms_final);
+    for l in 0..mdl.cfg.L {
+        tot_sq = tot_sq + fnd_sq_norm(g.layers[l].rms_att)
+            + fnd_sq_norm(g.layers[l].wq) + fnd_sq_norm(g.layers[l].wk)
+            + fnd_sq_norm(g.layers[l].wv) + fnd_sq_norm(g.layers[l].wo)
+            + fnd_sq_norm(g.layers[l].rms_ffn)
+            + fnd_sq_norm(g.layers[l].w1) + fnd_sq_norm(g.layers[l].w3)
+            + fnd_sq_norm(g.layers[l].w2);
+    }
+    let gnorm: f32 = sqrt(tot_sq);
+    var scale: f32 = 1.0;
+    if clip_norm > 0.0 && gnorm > clip_norm {
+        scale = clip_norm / (gnorm + 0.00000001);
+    }
+    let stf: f64 = opt.step * 1.0;
+    let bc1: f32 = 1.0 - pow(0.9, stf);
+    let bc2: f32 = 1.0 - pow(0.95, stf);
+    let step_lr: f32 = lr / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+
+    fnd_adamw_arr(mdl.wte, g.wte, opt.m.wte, opt.v.wte, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    fnd_adamw_arr(mdl.rms_final, g.rms_final, opt.m.rms_final, opt.v.rms_final, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+    for l in 0..mdl.cfg.L {
+        fnd_adamw_arr(mdl.layers[l].rms_att, g.layers[l].rms_att, opt.m.layers[l].rms_att, opt.v.layers[l].rms_att, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        fnd_adamw_arr(mdl.layers[l].wq, g.layers[l].wq, opt.m.layers[l].wq, opt.v.layers[l].wq, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        fnd_adamw_arr(mdl.layers[l].wk, g.layers[l].wk, opt.m.layers[l].wk, opt.v.layers[l].wk, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        fnd_adamw_arr(mdl.layers[l].wv, g.layers[l].wv, opt.m.layers[l].wv, opt.v.layers[l].wv, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        fnd_adamw_arr(mdl.layers[l].wo, g.layers[l].wo, opt.m.layers[l].wo, opt.v.layers[l].wo, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        fnd_adamw_arr(mdl.layers[l].rms_ffn, g.layers[l].rms_ffn, opt.m.layers[l].rms_ffn, opt.v.layers[l].rms_ffn, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        fnd_adamw_arr(mdl.layers[l].w1, g.layers[l].w1, opt.m.layers[l].w1, opt.v.layers[l].w1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        fnd_adamw_arr(mdl.layers[l].w3, g.layers[l].w3, opt.m.layers[l].w3, opt.v.layers[l].w3, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        fnd_adamw_arr(mdl.layers[l].w2, g.layers[l].w2, opt.m.layers[l].w2, opt.v.layers[l].w2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    }
+    return gnorm;
+}
+
+// =========================================================================
+// Fast bit-exact CFND binary checkpoint I/O (IEEE-754 f32 via f64_bits)
+// =========================================================================
+
+fn io_put_u32(var b: Array<u8>, pos: i64, v: i64) {
+    b[pos] = v & 255;
+    b[pos + 1] = (v >> 8) & 255;
+    b[pos + 2] = (v >> 16) & 255;
+    b[pos + 3] = (v >> 24) & 255;
+}
+
+fn io_get_u32(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    let b2: i64 = b[pos + 2];
+    let b3: i64 = b[pos + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn io_f32_to_u32(x: f32) -> i64 {
+    if x == 0.0 {
+        return 0;
+    }
+    let d: f64 = x * 1.0;
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let exp64: i64 = (bits >> 52) & 2047;
+    let mant64: i64 = bits & 4503599627370495;
+    if exp64 == 0 {
+        return sign << 31;
+    }
+    var exp32: i64 = exp64 - 1023 + 127;
+    if exp32 <= 0 {
+        return sign << 31;
+    }
+    if exp32 >= 255 {
+        return (sign << 31) | (255 << 23);
+    }
+    let mant32: i64 = (mant64 >> 29) & 8388607;
+    return (sign << 31) | (exp32 << 23) | mant32;
+}
+
+fn io_u32_to_f32(u: i64) -> f32 {
+    let sign: i64 = (u >> 31) & 1;
+    let exp32: i64 = (u >> 23) & 255;
+    let mant32: i64 = u & 8388607;
+    if exp32 == 0 {
+        return 0.0;
+    }
+    let exp64: i64 = exp32 - 127 + 1023;
+    let bits: i64 = (sign << 63) | (exp64 << 52) | (mant32 << 29);
+    let d: f64 = bits_f64(bits);
+    let out: f32 = d;
+    return out;
+}
+
+fn io_put_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        io_put_u32(b, p, io_f32_to_u32(a[i]));
+        p = p + 4;
+    }
+    return p;
+}
+
+fn io_get_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        a[i] = io_u32_to_f32(io_get_u32(b, p));
+        p = p + 4;
+    }
+    return p;
+}
+
+fn fnd_save_cfnd(var m: FndModel, path: string) -> bool {
+    let nm: i64 = len(m.tok.ma);
+    let nparams: i64 = fnd_param_count(m.cfg);
+    // Header: 4 (magic CFND) + 4 (ver=1) + 6*4 (cfg) + 4 (nm) + nm*8 (merges) + nparams*4
+    let total_bytes: i64 = 8 + 24 + 4 + nm * 8 + nparams * 4;
+    var b: Array<u8> = zeros_u8(total_bytes);
+    b[0] = 67;
+    b[1] = 70;
+    b[2] = 78;
+    b[3] = 68;
+    io_put_u32(b, 4, 1);
+    io_put_u32(b, 8, m.cfg.V);
+    io_put_u32(b, 12, m.cfg.L);
+    io_put_u32(b, 16, m.cfg.D);
+    io_put_u32(b, 20, m.cfg.H);
+    io_put_u32(b, 24, m.cfg.MLP);
+    io_put_u32(b, 28, m.cfg.S_max);
+    io_put_u32(b, 32, nm);
+    var p: i64 = 36;
+    for i in 0..nm {
+        io_put_u32(b, p, m.tok.ma[i]);
+        io_put_u32(b, p + 4, m.tok.mb[i]);
+        p = p + 8;
+    }
+    p = io_put_arr(b, p, m.wte);
+    for l in 0..m.cfg.L {
+        p = io_put_arr(b, p, m.layers[l].rms_att);
+        p = io_put_arr(b, p, m.layers[l].wq);
+        p = io_put_arr(b, p, m.layers[l].wk);
+        p = io_put_arr(b, p, m.layers[l].wv);
+        p = io_put_arr(b, p, m.layers[l].wo);
+        p = io_put_arr(b, p, m.layers[l].rms_ffn);
+        p = io_put_arr(b, p, m.layers[l].w1);
+        p = io_put_arr(b, p, m.layers[l].w3);
+        p = io_put_arr(b, p, m.layers[l].w2);
+    }
+    p = io_put_arr(b, p, m.rms_final);
+    return write_bytes(path, b);
+}
+
+fn fnd_load_cfnd(path: string) -> FndModel {
+    var b: Array<u8> = read_bytes(path);
+    if len(b) < 36 || b[0] != 67 || b[1] != 70 || b[2] != 78 || b[3] != 68 {
+        eprint("ERROR: invalid CFND checkpoint: " + path);
+        exit(1);
+    }
+    let c: FndConfig = FndConfig {
+        V: io_get_u32(b, 8),
+        L: io_get_u32(b, 12),
+        D: io_get_u32(b, 16),
+        H: io_get_u32(b, 20),
+        MLP: io_get_u32(b, 24),
+        S_max: io_get_u32(b, 28)
+    };
+    let nm: i64 = io_get_u32(b, 32);
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 36;
+    for i in 0..nm {
+        ma[i] = io_get_u32(b, p);
+        mb[i] = io_get_u32(b, p + 4);
+        p = p + 8;
+    }
+    var wte: Array<f32> = zeros_f32(c.V * c.D);
+    p = io_get_arr(b, p, wte);
+    var ls: Array<FndLayer> = [];
+    for l in 0..c.L {
+        var lw: FndLayer = fnd_alloc_layer(c.D, c.MLP, 0);
+        p = io_get_arr(b, p, lw.rms_att);
+        p = io_get_arr(b, p, lw.wq);
+        p = io_get_arr(b, p, lw.wk);
+        p = io_get_arr(b, p, lw.wv);
+        p = io_get_arr(b, p, lw.wo);
+        p = io_get_arr(b, p, lw.rms_ffn);
+        p = io_get_arr(b, p, lw.w1);
+        p = io_get_arr(b, p, lw.w3);
+        p = io_get_arr(b, p, lw.w2);
+        push(ls, lw);
+    }
+    var rf: Array<f32> = zeros_f32(c.D);
+    p = io_get_arr(b, p, rf);
+    var m: FndModel = FndModel {
+        cfg: c,
+        tok: FndTok { ma: ma, mb: mb },
+        wte: wte,
+        layers: ls,
+        rms_final: rf,
+        rope_cos: zeros_f32(1),
+        rope_sin: zeros_f32(1)
+    };
+    fnd_build_rope(m);
+    return m;
+}
+
+// =========================================================================
+// Evaluation & Generation helpers
+// =========================================================================
+
+fn fnd_eval_windows(var m: FndModel, var ids: Array<i64>, nw: i64, S: i64) -> f64 {
+    let span: i64 = len(ids) - S - 1;
+    var losses: Array<f32> = zeros_f32(nw);
+    var bufs: Array<FndBuf> = [];
+    for w in 0..nw {
+        push(bufs, fnd_alloc_buf(m.cfg, S));
+    }
+    parallel for w in 0..nw {
+        var st: i64 = (w * 113) % span;
+        st = st - (st % 9);
+        let l: f64 = fnd_forward(m, ids, st, st + 1, 1, S, bufs[w], 0.0, 0);
+        let lf: f32 = l;
+        losses[w] = lf;
+    }
+    var tot: f64 = 0.0;
+    for w in 0..nw {
+        tot = tot + (losses[w] * 1.0);
+    }
+    return tot / (nw * 1.0);
+}
+
+fn fnd_eval_full(var m: FndModel, var ids: Array<i64>, S: i64) -> f64 {
+    let nw: i64 = (len(ids) - 1) / S;
+    if nw <= 0 {
+        return 0.0;
+    }
+    var losses: Array<f32> = zeros_f32(nw);
+    var bufs: Array<FndBuf> = [];
+    // Process in chunks of 16 to keep memory tiny
+    var c_size: i64 = 16;
+    if nw < c_size {
+        c_size = nw;
+    }
+    for i in 0..c_size {
+        push(bufs, fnd_alloc_buf(m.cfg, S));
+    }
+    var base: i64 = 0;
+    while base < nw {
+        var cnt: i64 = nw - base;
+        if cnt > c_size {
+            cnt = c_size;
+        }
+        parallel for j in 0..cnt {
+            let w: i64 = base + j;
+            let st: i64 = w * S;
+            let l: f64 = fnd_forward(m, ids, st, st + 1, 1, S, bufs[j], 0.0, 0);
+            let lf: f32 = l;
+            losses[w] = lf;
+        }
+        base = base + cnt;
+    }
+    var tot: f64 = 0.0;
+    for w in 0..nw {
+        tot = tot + (losses[w] * 1.0);
+    }
+    return tot / (nw * 1.0);
+}
+
+fn fnd_next_logits(var m: FndModel, var ids: Array<i64>, var buf: FndBuf) -> Array<f32> {
+    var st: i64 = 0;
+    var T: i64 = len(ids);
+    if T > m.cfg.S_max {
+        st = T - m.cfg.S_max;
+        T = m.cfg.S_max;
+    }
+    let _l: f64 = fnd_forward(m, ids, st, st, 0, T, buf, 0.0, 0);
+    let V: i64 = m.cfg.V;
+    var out: Array<f32> = zeros_f32(V);
+    let loff: i64 = (T - 1) * V;
+    for v in 0..V {
+        out[v] = buf.logits[loff + v];
+    }
+    return out;
+}
+
+fn fnd_has_substr(s: string, sub: string) -> bool {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 {
+        return false;
+    }
+    if ns < nb {
+        return false;
+    }
+    for i in 0..ns - nb + 1 {
+        if substring(s, i, nb) == sub {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn fnd_generate(var m: FndModel, prompt: string, max_new: i64, temp: f32, top_k: i64, rep_pen: f32, seed: i64, stop_str: string, var buf: FndBuf) -> string {
+    var ids: Array<i64> = fnd_tok_encode(m.tok, prompt);
+    var r: FndRng = rng_make(seed);
+    let V: i64 = m.cfg.V;
+    var gen_ids: Array<i64> = [];
+    for step in 0..max_new {
+        var lg: Array<f32> = fnd_next_logits(m, ids, buf);
+        if rep_pen > 1.0 {
+            var start_r: i64 = len(ids) - 64;
+            if start_r < 0 {
+                start_r = 0;
+            }
+            for i in start_r..len(ids) {
+                let id: i64 = ids[i];
+                if lg[id] > 0.0 {
+                    lg[id] = lg[id] / rep_pen;
+                } else {
+                    lg[id] = lg[id] * rep_pen;
+                }
+            }
+        }
+        var nxt: i64 = 0;
+        if temp <= 0.0001 || top_k == 1 {
+            var best: f32 = lg[0];
+            for v in 1..V {
+                if lg[v] > best {
+                    best = lg[v];
+                    nxt = v;
+                }
+            }
+        } else {
+            // Simple top-k selection via threshold
+            var k: i64 = top_k;
+            if k <= 0 || k > V {
+                k = V;
+            }
+            var top_idx: Array<i64> = zeros_i64(k);
+            var top_val: Array<f32> = zeros_f32(k);
+            for i in 0..k {
+                top_idx[i] = -1;
+                top_val[i] = -1000000000.0;
+            }
+            for v in 0..V {
+                let val: f32 = lg[v];
+                if val > top_val[k - 1] {
+                    var pos: i64 = k - 1;
+                    while pos > 0 && val > top_val[pos - 1] {
+                        top_val[pos] = top_val[pos - 1];
+                        top_idx[pos] = top_idx[pos - 1];
+                        pos = pos - 1;
+                    }
+                    top_val[pos] = val;
+                    top_idx[pos] = v;
+                }
+            }
+            let mx: f32 = top_val[0];
+            var probs: Array<f32> = zeros_f32(k);
+            var sm: f64 = 0.0;
+            for i in 0..k {
+                let ev: f64 = exp(((top_val[i] - mx) / temp) * 1.0);
+                probs[i] = ev;
+                sm = sm + ev;
+            }
+            let u: f64 = rng_uniform(r) * sm;
+            var acc: f64 = 0.0;
+            nxt = top_idx[k - 1];
+            for i in 0..k {
+                acc = acc + (probs[i] * 1.0);
+                if acc >= u {
+                    nxt = top_idx[i];
+                    break;
+                }
+            }
+        }
+        push(ids, nxt);
+        push(gen_ids, nxt);
+        if len(stop_str) > 0 {
+            let gen_s: string = fnd_tok_decode(m.tok, gen_ids);
+            if fnd_has_substr(gen_s, stop_str) {
+                break;
+            }
+        }
+    }
+    return prompt + fnd_tok_decode(m.tok, gen_ids);
+}
+
+fn fnd_read_vmhwm_mb() -> f64 {
+    let st: string = read_file("/proc/self/status");
+    let n: i64 = len(st);
+    var i: i64 = 0;
+    var np: Array<i64> = zeros_i64(1);
+    while i < n {
+        var j: i64 = i;
+        while j < n && ord_at(st, j) != 10 {
+            j = j + 1;
+        }
+        let line: string = substring(st, i, j - i);
+        if len(line) > 6 && substring(line, 0, 6) == "VmHWM:" {
+            var p: i64 = 6;
+            while p < len(line) && (ord_at(line, p) == 32 || ord_at(line, p) == 9) {
+                p = p + 1;
+            }
+            let kb: i64 = fnd_parse_int_at(line, p, np);
+            return (kb * 1.0) / 1024.0;
+        }
+        i = j + 1;
+    }
+    return 0.0;
+}
