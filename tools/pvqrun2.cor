@@ -1,0 +1,83 @@
+// pvqrun2.cor — PVQ2 instrumented inference CLI (Pandora Scale).
+// Like pvqrun, but reports the lazy-decode evidence: load wall
+// time, index bytes decoded AT LOAD (must be 0 — PVQ2 decodes
+// nothing at startup), and after the run the decode counters
+// (events, distinct blocks, total plain-equivalent bytes
+// materialised, peak resident decoded bytes under the bounded
+// cache). Works on PVQ1 artifacts too (ibsize == 0: the counters
+// stay 0 because PVQ1 extracts indices per access and never
+// materialises a decoded block — the contrast is the point).
+//   pvqrun2 --pvq m.pvq2 --info
+//   pvqrun2 --pvq m.pvq2 --eval data.txt
+//   pvqrun2 --pvq m.pvq2 --prompt "Alice was" --gen 32 --temp 0
+
+fn pvq2_stats_line() {
+    print("pvq2 decode: events " + str_i64(pvq2_stat_events())
+        + " distinct_blocks " + str_i64(pvq2_stat_distinct())
+        + " decoded_bytes_total " + str_i64(pvq2_stat_bytes())
+        + " peak_resident_decoded_bytes " + str_i64(pvq2_stat_peak_res())
+        + " resident_now_bytes " + str_i64(pvq2_stat_resident()));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let pvq_path: string = flag_val(a, "--pvq");
+    if pvq_path == "" {
+        eprint("usage: pvqrun2 --pvq <m.pvq|m.pvq2> (--info | --eval <data> | --prompt <s> --gen <n> --temp <t>)");
+        exit(2);
+    }
+    let lt0: i64 = now_ms();
+    let vm: VQModel = pvq_load(pvq_path);
+    let load_ms: i64 = now_ms() - lt0;
+    print("load " + str_i64(load_ms) + " ms; index bytes decoded at load: " + str_i64(pvq2_stat_bytes())
+        + " (blocks decoded at load: " + str_i64(pvq2_stat_events()) + ")"
+        + "; index payload bytes: " + str_i64(len(vm.index))
+        + "; iblocks: " + str_i64(len(vm.iboff)) + "; ibsize: " + str_i64(vm.ibsize));
+
+    var info: i64 = 0;
+    var ai: i64 = 0;
+    while ai < len(a) {
+        if a[ai] == "--info" {
+            info = 1;
+        }
+        ai = ai + 1;
+    }
+    if info == 1 {
+        print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+        return;
+    }
+
+    let eval_path: string = flag_val(a, "--eval");
+    if eval_path != "" {
+        let t0: i64 = now_ms();
+        let ids: Array<i64> = tok_encode(vm.tok, read_file(eval_path));
+        let score: f64 = pvq_eval_windows(vm, ids, 8);
+        let ms: i64 = now_ms() - t0;
+        print("packedvq heldout " + str_f64(score) + " (8 windows, " + str_i64(ms) + " ms)");
+        pvq2_stats_line();
+        print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+        return;
+    }
+
+    let prompt: string = flag_val(a, "--prompt");
+    var gen: i64 = 32;
+    if flag_val(a, "--gen") != "" {
+        gen = to_i64(flag_val(a, "--gen"));
+    }
+    var temp: f64 = 0.0;
+    if flag_val(a, "--temp") != "" {
+        temp = to_f64(flag_val(a, "--temp"));
+    }
+    let pids: Array<i64> = tok_encode(vm.tok, prompt);
+    let t0: i64 = now_ms();
+    let out: Array<i64> = pvq_generate(vm, pids, gen, temp);
+    let ms: i64 = now_ms() - t0;
+    print("GENERATED: " + tok_decode(vm.tok, out));
+    var tps: f64 = 0.0;
+    if ms > 0 {
+        tps = (gen * 1000.0) / (ms * 1.0);
+    }
+    print("tokens " + str_i64(gen) + " in " + str_i64(ms) + " ms (" + str_f64(tps) + " tok/s)");
+    pvq2_stats_line();
+    print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+}

@@ -1,0 +1,107 @@
+// pvqrun.cor — packed dictionary inference CLI (Pandora Scale).
+// Loads a PVQ1 artifact and evaluates or generates by executing
+// directly from the shared codebook (runtime/packedvq.cor): the
+// dense weights are never reconstructed. Mirrors pinfer.cor's
+// interface and reporting so the three runtimes (PVQ, dense
+// reconstruction, CPAK) are measured under identical conditions.
+//   pvqrun --pvq m.pvq --eval data.txt
+//   pvqrun --pvq m.pvq --prompt "Alice was" --gen 32 --temp 0
+//   pvqrun --pvq m.pvq --ckpt m.cmodel --agree data.txt
+fn main() {
+    let a: Array<string> = args();
+    let pvq_path: string = flag_val(a, "--pvq");
+    if pvq_path == "" {
+        eprint("usage: pvqrun --pvq <m.pvq> (--eval <data> | --prompt <s> --gen <n> --temp <t> | --ckpt <m.cmodel> --agree <data>)");
+        exit(2);
+    }
+    let vm: VQModel = pvq_load(pvq_path);
+
+    let eval_path: string = flag_val(a, "--eval");
+    if eval_path != "" {
+        let t0: i64 = now_ms();
+        let ids: Array<i64> = tok_encode(vm.tok, read_file(eval_path));
+        let score: f64 = pvq_eval_windows(vm, ids, 8);
+        let ms: i64 = now_ms() - t0;
+        print("packedvq heldout " + str_f64(score) + " (8 windows, " + str_i64(ms) + " ms)");
+        print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+        return;
+    }
+
+    let agree_path: string = flag_val(a, "--agree");
+    if agree_path != "" {
+        // Teacher-forced agreement with the f64 oracle: identical
+        // fixed prefixes (the evalproto window starts), identical
+        // true-token inputs; compare next-token argmax at the last
+        // 16 positions of each of the 8 windows (128 comparisons).
+        let ckpt: string = flag_val(a, "--ckpt");
+        if ckpt == "" {
+            eprint("pvqrun: --agree needs --ckpt <oracle.cmodel>");
+            exit(2);
+        }
+        let loaded: LMLoad = lm_load_any(ckpt);
+        let lm: LM = loaded.lm;
+        let ids: Array<i64> = tok_encode(lm.tok, read_file(agree_path));
+        let span: i64 = len(ids) - lm.seq - 1;
+        var agree: i64 = 0;
+        var total_cmp: i64 = 0;
+        var w: i64 = 0;
+        while w < 8 {
+            var start: i64 = 0;
+            if span > 0 {
+                start = (w * 113) % span;
+                start = start - (start % 9);
+            }
+            var inputs: Array<i64> = [];
+            var i: i64 = 0;
+            while i < lm.seq {
+                push(inputs, ids[start + i]);
+                i = i + 1;
+            }
+            let mark: i64 = tape_mark();
+            let node: i64 = lm_forward(lm, inputs);
+            var orow: Array<Array<f64>> = [];
+            var p: i64 = lm.seq - 16;
+            while p < lm.seq {
+                push(orow, lm_row(node, p));
+                p = p + 1;
+            }
+            tape_rewind(mark);
+            let vlog: Array<f64> = pvq_forward(vm, inputs);
+            p = lm.seq - 16;
+            while p < lm.seq {
+                let oa: i64 = pvq_argmax(orow[p - (lm.seq - 16)], 0, lm.vocab);
+                let va: i64 = pvq_argmax(vlog, p * vm.vocab, vm.vocab);
+                if oa == va {
+                    agree = agree + 1;
+                }
+                total_cmp = total_cmp + 1;
+                p = p + 1;
+            }
+            w = w + 1;
+        }
+        print("teacher-forced agreement: " + str_i64(agree) + "/" + str_i64(total_cmp) + " positions (8 prefixes x 16)");
+        print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+        return;
+    }
+
+    let prompt: string = flag_val(a, "--prompt");
+    var gen: i64 = 32;
+    if flag_val(a, "--gen") != "" {
+        gen = to_i64(flag_val(a, "--gen"));
+    }
+    var temp: f64 = 0.0;
+    if flag_val(a, "--temp") != "" {
+        temp = to_f64(flag_val(a, "--temp"));
+    }
+    let pids: Array<i64> = tok_encode(vm.tok, prompt);
+    let t0: i64 = now_ms();
+    let out: Array<i64> = pvq_generate(vm, pids, gen, temp);
+    let ms: i64 = now_ms() - t0;
+    print("GENERATED: " + tok_decode(vm.tok, out));
+    var tps: f64 = 0.0;
+    if ms > 0 {
+        tps = (gen * 1000.0) / (ms * 1.0);
+    }
+    print("tokens " + str_i64(gen) + " in " + str_i64(ms) + " ms (" + str_f64(tps) + " tok/s)");
+    print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+}

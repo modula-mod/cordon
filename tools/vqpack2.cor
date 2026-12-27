@@ -1,0 +1,386 @@
+// vqpack2.cor — Pandora Scale structural experiment 1: the
+// PVQ1 artifact WRITER. Runs the exact deterministic k-means of
+// tools/vqpack.cor (same initialisation, same Lloyd rounds, same
+// final assignment pass — the clustering is bit-identical to the
+// grid run), quantises the codebook to int8 under one global
+// scale exactly as the experiment's (b) variant did, and then
+// serialises the result as a PVQ1 artifact (runtime/packedvq.cor)
+// instead of only scoring a reconstruction.
+//
+// After writing, the writer reloads the artifact through the
+// packed dictionary runtime and verifies it: the runtime's own
+// heldout on the frozen corpus must match the reconstruction
+// score computed here, and sampled weights gathered through
+// pvq_at must equal the dequantised codebook values exactly.
+//
+// Usage:
+//   vqpack2 --ckpt <m.cmodel> --data <heldout.txt> \
+//           --block <B> --clusters <K> --out <file.pvq>
+
+fn vq_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+fn vq_bits_for(k: i64) -> i64 {
+    var b: i64 = 0;
+    var p: i64 = 1;
+    while p < k {
+        p = p * 2;
+        b = b + 1;
+    }
+    return b;
+}
+
+fn vq_apply(lm: LM, orig: Array<Array<f64>>, cent: Array<f64>, assign: Array<i64>, blksz: i64, nblocks: i64) {
+    var w2: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        let cc: i64 = assign[bi];
+        var j: i64 = 0;
+        while j < blksz {
+            push(w2, cent[cc * blksz + j]);
+            j = j + 1;
+        }
+        bi = bi + 1;
+    }
+    var off: i64 = 0;
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let n: i64 = len(orig[pi]);
+        var slice: Array<f64> = [];
+        var j2: i64 = 0;
+        while j2 < n {
+            push(slice, w2[off + j2]);
+            j2 = j2 + 1;
+        }
+        tset_data(lm.params[pi], slice);
+        off = off + n;
+        pi = pi + 1;
+    }
+}
+
+fn vq_restore(lm: LM, orig: Array<Array<f64>>) {
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        tset_data(lm.params[pi], orig[pi]);
+        pi = pi + 1;
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = flag_val(a, "--ckpt");
+    let data_path: string = flag_val(a, "--data");
+    let blksz: i64 = to_i64(flag_val(a, "--block"));
+    let nclust: i64 = to_i64(flag_val(a, "--clusters"));
+    let out_path: string = flag_val(a, "--out");
+    if ckpt == "" || data_path == "" || blksz <= 0 || nclust <= 0 || out_path == "" {
+        eprint("usage: vqpack2 --ckpt <m.cmodel> --data <heldout.txt> --block <B> --clusters <K> --out <file.pvq>");
+        exit(2);
+    }
+    let loaded: LMLoad = lm_load_any(ckpt);
+    let lm: LM = loaded.lm;
+    if lm.experts > 0 || lm.rope == 1 {
+        eprint("vqpack2: PVQ v1 covers the dense absolute-position architecture only; MoE/RoPE checkpoints are refused");
+        exit(1);
+    }
+
+    // Original per-tensor data (kept for restore) + one flat stream.
+    var orig: Array<Array<f64>> = [];
+    var w: Array<f64> = [];
+    var pi: i64 = 0;
+    while pi < len(lm.params) {
+        let d: Array<f64> = tdata_flat(lm.params[pi]);
+        push(orig, d);
+        var j: i64 = 0;
+        while j < len(d) {
+            push(w, d[j]);
+            j = j + 1;
+        }
+        pi = pi + 1;
+    }
+    let n: i64 = len(w);
+    if n % blksz != 0 {
+        eprint("vqpack2: parameter count " + str_i64(n) + " not divisible by block size " + str_i64(blksz));
+        exit(1);
+    }
+    let nblocks: i64 = n / blksz;
+
+    let ids: Array<i64> = tok_encode(lm.tok, read_file(data_path));
+    let base: f64 = lm_eval_windows(lm, ids, 8);
+    print("VQBASE heldout " + str_f64(base) + " params " + str_i64(n) + " tensors " + str_i64(len(lm.params)));
+
+    // ---- deterministic k-means over all blocks (verbatim from vqpack.cor) ----
+    var cent: Array<f64> = [];
+    var k: i64 = 0;
+    while k < nclust {
+        let src: i64 = (k * nblocks) / nclust;
+        var j2: i64 = 0;
+        while j2 < blksz {
+            push(cent, w[src * blksz + j2]);
+            j2 = j2 + 1;
+        }
+        k = k + 1;
+    }
+    var assign: Array<i64> = [];
+    var errs: Array<f64> = [];
+    var bi: i64 = 0;
+    while bi < nblocks {
+        push(assign, 0);
+        push(errs, 0.0);
+        bi = bi + 1;
+    }
+    var rounds: i64 = 0;
+    var converged: bool = false;
+    var inertia: f64 = 0.0;
+    while rounds < 25 && !converged {
+        var changed: i64 = 0;
+        inertia = 0.0;
+        bi = 0;
+        while bi < nblocks {
+            var best: i64 = 0;
+            var bestd: f64 = 0.0 - 1.0;
+            var kk: i64 = 0;
+            let boff: i64 = bi * blksz;
+            while kk < nclust {
+                var d: f64 = 0.0;
+                var j3: i64 = 0;
+                let coff: i64 = kk * blksz;
+                while j3 < blksz {
+                    let diff: f64 = w[boff + j3] - cent[coff + j3];
+                    d = d + diff * diff;
+                    j3 = j3 + 1;
+                }
+                if bestd < 0.0 || d < bestd {
+                    bestd = d;
+                    best = kk;
+                }
+                kk = kk + 1;
+            }
+            if assign[bi] != best {
+                changed = changed + 1;
+                assign[bi] = best;
+            }
+            errs[bi] = bestd;
+            inertia = inertia + bestd;
+            bi = bi + 1;
+        }
+        var sums: Array<f64> = [];
+        var counts: Array<i64> = [];
+        k = 0;
+        while k < nclust * blksz {
+            push(sums, 0.0);
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            push(counts, 0);
+            k = k + 1;
+        }
+        bi = 0;
+        while bi < nblocks {
+            let cc: i64 = assign[bi];
+            counts[cc] = counts[cc] + 1;
+            var j4: i64 = 0;
+            while j4 < blksz {
+                sums[cc * blksz + j4] = sums[cc * blksz + j4] + w[bi * blksz + j4];
+                j4 = j4 + 1;
+            }
+            bi = bi + 1;
+        }
+        var movement: f64 = 0.0;
+        k = 0;
+        while k < nclust {
+            if counts[k] > 0 {
+                var j5: i64 = 0;
+                while j5 < blksz {
+                    let nv: f64 = sums[k * blksz + j5] / (counts[k] * 1.0);
+                    let dv: f64 = nv - cent[k * blksz + j5];
+                    movement = movement + dv * dv;
+                    cent[k * blksz + j5] = nv;
+                    j5 = j5 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while k < nclust {
+            if counts[k] == 0 {
+                var worst: i64 = 0;
+                var we: f64 = 0.0 - 1.0;
+                var b2: i64 = 0;
+                while b2 < nblocks {
+                    if errs[b2] > we {
+                        we = errs[b2];
+                        worst = b2;
+                    }
+                    b2 = b2 + 1;
+                }
+                var j6: i64 = 0;
+                while j6 < blksz {
+                    cent[k * blksz + j6] = w[worst * blksz + j6];
+                    j6 = j6 + 1;
+                }
+            }
+            k = k + 1;
+        }
+        rounds = rounds + 1;
+        print("  round " + str_i64(rounds) + " inertia " + str_f64(inertia) + " changed " + str_i64(changed) + " movement " + str_f64(movement));
+        if changed == 0 || movement < 0.000000000001 {
+            converged = true;
+        }
+    }
+    // final assignment pass against the final centroids
+    var dead: i64 = 0;
+    var fcounts: Array<i64> = [];
+    k = 0;
+    while k < nclust {
+        push(fcounts, 0);
+        k = k + 1;
+    }
+    inertia = 0.0;
+    bi = 0;
+    while bi < nblocks {
+        var best: i64 = 0;
+        var bestd: f64 = 0.0 - 1.0;
+        var kk: i64 = 0;
+        let boff: i64 = bi * blksz;
+        while kk < nclust {
+            var d: f64 = 0.0;
+            var j3: i64 = 0;
+            let coff: i64 = kk * blksz;
+            while j3 < blksz {
+                let diff: f64 = w[boff + j3] - cent[coff + j3];
+                d = d + diff * diff;
+                j3 = j3 + 1;
+            }
+            if bestd < 0.0 || d < bestd {
+                bestd = d;
+                best = kk;
+            }
+            kk = kk + 1;
+        }
+        assign[bi] = best;
+        errs[bi] = bestd;
+        inertia = inertia + bestd;
+        fcounts[best] = fcounts[best] + 1;
+        bi = bi + 1;
+    }
+    k = 0;
+    while k < nclust {
+        if fcounts[k] == 0 {
+            dead = dead + 1;
+        }
+        k = k + 1;
+    }
+    let mse: f64 = inertia / (n * 1.0);
+
+    // ---- int8 codebook (the experiment's (b) variant), keeping the codes ----
+    var mx: f64 = 0.0;
+    var ci: i64 = 0;
+    while ci < len(cent) {
+        var av: f64 = cent[ci];
+        if av < 0.0 {
+            av = 0.0 - av;
+        }
+        if av > mx {
+            mx = av;
+        }
+        ci = ci + 1;
+    }
+    var gs: f64 = mx / 127.0;
+    if gs == 0.0 {
+        gs = 1.0;
+    }
+    var centq: Array<f64> = [];
+    var centc: Array<i64> = [];
+    ci = 0;
+    while ci < len(cent) {
+        var q: i64 = vq_round(cent[ci] / gs);
+        if q > 127 {
+            q = 127;
+        }
+        if q < -127 {
+            q = -127;
+        }
+        push(centc, q);
+        push(centq, (q * 1.0) * gs);
+        ci = ci + 1;
+    }
+    vq_apply(lm, orig, centq, assign, blksz, nblocks);
+    let h_i8: f64 = lm_eval_windows(lm, ids, 8);
+    vq_restore(lm, orig);
+    print("VQRECON heldout_i8cb " + str_f64(h_i8) + " dev_i8cb " + str_f64(h_i8 - base) + " mse_per_weight " + str_f64(mse) + " dead " + str_i64(dead) + " rounds " + str_i64(rounds));
+
+    // ---- serialise the PVQ1 artifact ----
+    var cb: string = "";
+    ci = 0;
+    while ci < len(centc) {
+        cb = cb + chr(centc[ci] + 128);
+        ci = ci + 1;
+    }
+    let idxbits: i64 = vq_bits_for(nclust);
+    let idxs: string = pvq_pack_index(assign, idxbits);
+    var vtensors: Array<VQTensor> = [];
+    var flat: i64 = 0;
+    pi = 0;
+    while pi < len(lm.params) {
+        let td: TNode = TAPE[lm.params[pi]];
+        var rows: i64 = td.shape[0];
+        var cols: i64 = 1;
+        if len(td.shape) > 1 {
+            cols = td.shape[1];
+        }
+        push(vtensors, VQTensor { name: lm.names[pi], rows: rows, cols: cols, flat: flat, ib0: 0 });
+        flat = flat + rows * cols;
+        pi = pi + 1;
+    }
+    var vm: VQModel = VQModel { vocab: lm.vocab, layers: lm.layers, width: lm.width, heads: lm.heads, seq: lm.seq, tied: lm.tied, block: blksz, clusters: nclust, idxbits: idxbits, cbscale: gs, codebook: cb, index: idxs, tok: lm.tok, tensors: vtensors, ibsize: 0, iboff: [], iblen: [], ibcoded: [], ibcount: [], ibblk0: [] };
+    if !pvq_save(vm, out_path) {
+        eprint("vqpack2: cannot write " + out_path);
+        exit(1);
+    }
+
+    // ---- accounting: actual bytes vs the experiment's estimate ----
+    let hdr_bytes: i64 = len(pvq_header(vm));
+    let file_bytes: i64 = len(read_file(out_path));
+    let idx_bytes: i64 = (nblocks * idxbits + 7) / 8;
+    let cb_bytes: i64 = nclust * blksz + 8;
+    let report_total: i64 = idx_bytes + cb_bytes + 1024;
+    print("PVQBYTES header_actual " + str_i64(hdr_bytes)
+        + " codebook " + str_i64(len(cb))
+        + " index " + str_i64(len(idxs))
+        + " file_total " + str_i64(file_bytes)
+        + " report_accounting_total " + str_i64(report_total)
+        + " delta_vs_report " + str_i64(file_bytes - report_total)
+        + " (report counted a flat 1024-byte header estimate and 8 bytes for the f64 scale; the real header is " + str_i64(hdr_bytes) + " bytes and the scale rides inside it)");
+
+    // ---- verify through the runtime itself ----
+    let vm2: VQModel = pvq_load(out_path);
+    var bad: i64 = 0;
+    var checked: i64 = 0;
+    var fi: i64 = 0;
+    while fi < n {
+        let want: f64 = centq[assign[fi / blksz] * blksz + (fi % blksz)];
+        // locate the tensor holding flat position fi
+        var ti: i64 = 0;
+        var loc: i64 = fi;
+        while ti < len(vm2.tensors) && loc >= vm2.tensors[ti].rows * vm2.tensors[ti].cols {
+            loc = loc - vm2.tensors[ti].rows * vm2.tensors[ti].cols;
+            ti = ti + 1;
+        }
+        let got: f64 = pvq_at(vm2, vm2.tensors[ti], loc);
+        if got != want {
+            bad = bad + 1;
+        }
+        checked = checked + 1;
+        fi = fi + 613;
+    }
+    print("PVQSPOT checked " + str_i64(checked) + " mismatches " + str_i64(bad));
+    let h_rt: f64 = pvq_eval_windows(vm2, ids, 8);
+    print("PVQRUNTIME heldout " + str_f64(h_rt) + " dev " + str_f64(h_rt - base) + " delta_vs_recon " + str_f64(h_rt - h_i8));
+    print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+}

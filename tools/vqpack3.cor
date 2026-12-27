@@ -1,0 +1,198 @@
+// vqpack3.cor — Pandora Scale: PVQ1 -> PVQ2 converter.
+// Loads a PVQ1 artifact, recovers its full dictionary-index
+// assignment, and re-serialises it as PVQ2: each tensor's index
+// range is partitioned into independent blocks of at most
+// --ibsize indices (default 8192), each block Huffman-coded
+// separately (canonical codes, cap2 conventions) with a
+// shrink-or-plain fallback per block, and a block directory in
+// the header. The quantised model is unchanged — PVQ2 is a
+// different storage of the SAME indices — so PVQ2 execution must
+// reproduce PVQ1 execution exactly; this writer verifies the
+// coding layer exhaustively (every block decoded back and
+// compared against the source slice) and spot-checks the
+// runtime's gather path before reporting.
+//
+// Usage:
+//   vqpack3 --in <m.pvq> --out <m.pvq2> [--ibsize 8192]
+
+fn main() {
+    let a: Array<string> = args();
+    let in_path: string = flag_val(a, "--in");
+    let out_path: string = flag_val(a, "--out");
+    var ibsize: i64 = 8192;
+    if flag_val(a, "--ibsize") != "" {
+        ibsize = to_i64(flag_val(a, "--ibsize"));
+    }
+    if in_path == "" || out_path == "" || ibsize <= 0 {
+        eprint("usage: vqpack3 --in <m.pvq> --out <m.pvq2> [--ibsize 8192]");
+        exit(2);
+    }
+    let vm: VQModel = pvq_load(in_path);
+    if vm.ibsize != 0 {
+        eprint("vqpack3: input is already a PVQ2 artifact");
+        exit(1);
+    }
+    let total: i64 = pvq_total_params(vm);
+    if total % vm.block != 0 {
+        eprint("vqpack3: parameter count not divisible by block size");
+        exit(1);
+    }
+    let nblocks: i64 = total / vm.block;
+
+    // Recover the full assignment from the PVQ1 packed stream.
+    var assign: Array<i64> = [];
+    var blk: i64 = 0;
+    while blk < nblocks {
+        push(assign, pvq_index_at(vm, blk));
+        blk = blk + 1;
+    }
+
+    // Partition per tensor; code each block; assemble directory.
+    var regions: Array<string> = [];
+    var iboff: Array<i64> = [];
+    var iblen: Array<i64> = [];
+    var ibcoded: Array<i64> = [];
+    var ibcount: Array<i64> = [];
+    var ibblk0: Array<i64> = [];
+    var vtensors: Array<VQTensor> = [];
+    var off: i64 = 0;
+    var plain_total: i64 = 0;
+    var stored_total: i64 = 0;
+    var table_total: i64 = 0;
+    var ncoded: i64 = 0;
+    var ti: i64 = 0;
+    while ti < len(vm.tensors) {
+        let t: VQTensor = vm.tensors[ti];
+        let tn: i64 = t.rows * t.cols;
+        if t.flat % vm.block != 0 || tn % vm.block != 0 {
+            eprint("vqpack3: tensor " + t.name + " is not block-aligned; PVQ2 v1 requires block-aligned tensor ranges");
+            exit(1);
+        }
+        let tb: i64 = tn / vm.block;
+        let blk0: i64 = t.flat / vm.block;
+        push(vtensors, VQTensor { name: t.name, rows: t.rows, cols: t.cols, flat: t.flat, ib0: len(iboff) });
+        var s: i64 = 0;
+        while s < tb {
+            var cnt: i64 = ibsize;
+            if cnt > tb - s {
+                cnt = tb - s;
+            }
+            var slice: Array<i64> = [];
+            var u: i64 = 0;
+            while u < cnt {
+                push(slice, assign[blk0 + s + u]);
+                u = u + 1;
+            }
+            let plain_bytes: i64 = (cnt * vm.idxbits + 7) / 8;
+            plain_total = plain_total + plain_bytes;
+            let coded: string = pvq2_encode_block(slice, vm.clusters, vm.idxbits);
+            var region: string = "";
+            var iscoded: i64 = 0;
+            if len(coded) > 0 {
+                region = coded;
+                iscoded = 1;
+                ncoded = ncoded + 1;
+                // table bytes = region minus pure stream bytes
+                var freq: Array<i64> = [];
+                var fi: i64 = 0;
+                while fi < vm.clusters {
+                    push(freq, 0);
+                    fi = fi + 1;
+                }
+                u = 0;
+                while u < cnt {
+                    freq[slice[u]] = freq[slice[u]] + 1;
+                    u = u + 1;
+                }
+                let lens2: Array<i64> = pvq2_huff_lengths(freq, vm.clusters);
+                var tb2: i64 = 0;
+                fi = 0;
+                while fi < vm.clusters {
+                    tb2 = tb2 + freq[fi] * lens2[fi];
+                    fi = fi + 1;
+                }
+                table_total = table_total + (len(coded) - (tb2 + 7) / 8);
+            } else {
+                region = pvq_pack_index(slice, vm.idxbits);
+            }
+            push(regions, region);
+            push(iboff, off);
+            push(iblen, len(region));
+            push(ibcoded, iscoded);
+            push(ibcount, cnt);
+            push(ibblk0, blk0 + s);
+            off = off + len(region);
+            stored_total = stored_total + len(region);
+            s = s + cnt;
+        }
+        ti = ti + 1;
+    }
+
+    var vm2: VQModel = VQModel { vocab: vm.vocab, layers: vm.layers, width: vm.width, heads: vm.heads, seq: vm.seq, tied: vm.tied, block: vm.block, clusters: vm.clusters, idxbits: vm.idxbits, cbscale: vm.cbscale, codebook: vm.codebook, index: join(regions, ""), tok: vm.tok, tensors: vtensors, ibsize: ibsize, iboff: iboff, iblen: iblen, ibcoded: ibcoded, ibcount: ibcount, ibblk0: ibblk0 };
+    if !pvq2_save(vm2, out_path) {
+        eprint("vqpack3: cannot write " + out_path);
+        exit(1);
+    }
+    let hdr_bytes: i64 = len(pvq2_header(vm2));
+    let file_bytes: i64 = len(read_file(out_path));
+    print("PVQ2BYTES header " + str_i64(hdr_bytes)
+        + " codebook " + str_i64(len(vm2.codebook))
+        + " index_plain_equiv " + str_i64(plain_total)
+        + " index_stored " + str_i64(stored_total)
+        + " tables_in_stored " + str_i64(table_total)
+        + " blocks " + str_i64(len(iboff))
+        + " blocks_coded " + str_i64(ncoded)
+        + " file_total " + str_i64(file_bytes));
+
+    // Exhaustive coding-layer verification: decode every block
+    // of the RELOADED artifact and compare against the source.
+    let vm3: VQModel = pvq_load(out_path);
+    var bad: i64 = 0;
+    var checked: i64 = 0;
+    var ib: i64 = 0;
+    while ib < len(vm3.iboff) {
+        let dec: Array<i64> = pvq2_decode_iblock(vm3, ib);
+        if len(dec) != vm3.ibcount[ib] {
+            bad = bad + 1;
+        } else {
+            var u2: i64 = 0;
+            while u2 < len(dec) {
+                if dec[u2] != assign[vm3.ibblk0[ib] + u2] {
+                    bad = bad + 1;
+                }
+                u2 = u2 + 1;
+            }
+        }
+        checked = checked + vm3.ibcount[ib];
+        ib = ib + 1;
+    }
+    print("PVQ2VERIFY indices_checked " + str_i64(checked) + " mismatches " + str_i64(bad));
+
+    // Spot-check the runtime gather path (through the bounded
+    // cache) against the source model's dequantised values.
+    var bad2: i64 = 0;
+    var checked2: i64 = 0;
+    var f: i64 = 0;
+    while f < total {
+        var ti2: i64 = 0;
+        var loc: i64 = f;
+        while ti2 < len(vm3.tensors) && loc >= vm3.tensors[ti2].rows * vm3.tensors[ti2].cols {
+            loc = loc - vm3.tensors[ti2].rows * vm3.tensors[ti2].cols;
+            ti2 = ti2 + 1;
+        }
+        let want_blk: i64 = f / vm.block;
+        let want_ci: i64 = assign[want_blk];
+        let want: f64 = (ord_at(vm3.codebook, want_ci * vm.block + (f % vm.block)) - 128) * vm3.cbscale;
+        let got: f64 = pvq_at(vm3, vm3.tensors[ti2], loc);
+        if got != want {
+            bad2 = bad2 + 1;
+        }
+        checked2 = checked2 + 1;
+        f = f + 613;
+    }
+    print("PVQ2SPOT checked " + str_i64(checked2) + " mismatches " + str_i64(bad2));
+    print("peak RSS (VmHWM): " + str_i64(mem_peak_rss_kb()) + " kB");
+    if bad > 0 || bad2 > 0 {
+        exit(1);
+    }
+}

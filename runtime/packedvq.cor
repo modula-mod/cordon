@@ -1,0 +1,1370 @@
+// packedvq.cor — packed dictionary inference (Pandora Scale,
+// structural experiment 1: the runtime). The VQ experiment
+// (tools/vqpack.cor) proved a shared block dictionary beats the
+// scalar quantisation ladder, but it scored the dictionary by
+// RECONSTRUCTING dense f64 tensors and running the oracle path —
+// a smaller file, the same working memory. This runtime is the
+// missing half: a PVQ1 artifact is executed directly from its
+// shared patterns.
+//
+// A PVQ1 model is one global codebook (K centroid blocks of B
+// weights, int8-coded under one global scale) plus one packed
+// index stream: the model's flat weight stream is chopped into
+// blocks of B, and block i is stored as a ceil(log2(K))-bit index
+// into the codebook. Per-tensor records carry shape and the
+// tensor's offset in the flat stream. Weights are NEVER expanded
+// into a dense tensor: every value the forward pass touches is
+// gathered from (index -> centroid block) at the point of use,
+// into a bounded scratch — one centroid block (B f64) at a time
+// inside a row gather, one row at a time inside a matmul. That
+// is the same residency contract as CPAK (runtime/packed.cor),
+// whose structure this file mirrors function for function; the
+// only difference is the weight-access layer.
+//
+// Workspace bound, stated plainly: activations are dense f64
+// (t x width, as in the oracle), plus one gathered row (width or
+// 4*width f64) and one centroid block (B f64). No dense copy of
+// any weight tensor exists at any point.
+//
+// PVQ v1 covers the dense absolute-position architecture
+// (experts=0, rope=0), like packed v1; other checkpoints are
+// refused by the writer, loudly.
+
+struct VQTensor {
+    name: string;
+    rows: i64;
+    cols: i64;
+    flat: i64;
+    ib0: i64;
+}
+
+struct VQModel {
+    vocab: i64;
+    layers: i64;
+    width: i64;
+    heads: i64;
+    seq: i64;
+    tied: i64;
+    block: i64;
+    clusters: i64;
+    idxbits: i64;
+    cbscale: f64;
+    codebook: string;
+    index: string;
+    tok: Tok;
+    tensors: Array<VQTensor>;
+    ibsize: i64;
+    iboff: Array<i64>;
+    iblen: Array<i64>;
+    ibcoded: Array<i64>;
+    ibcount: Array<i64>;
+    ibblk0: Array<i64>;
+}
+
+fn pvq_pow2(e: i64) -> i64 {
+    var r: i64 = 1;
+    var i: i64 = 0;
+    while i < e {
+        r = r * 2;
+        i = i + 1;
+    }
+    return r;
+}
+
+// ---------- PVQ2: block-wise entropy-coded index stream ----------
+//
+// PVQ2 partitions each tensor's dictionary-index range into
+// independent blocks of at most ibsize indices. Each block is
+// Huffman-coded separately (canonical codes, cap2/packed.cor
+// conventions: two-queue length build capped at 24 bits, table =
+// varint(nused) + per used symbol varint(symbol) + one length
+// byte, MSB-first bit stream) with a shrink-or-plain fallback per
+// block: a block whose table + stream would not beat its plain
+// packed bytes is stored plain. A directory in the header gives
+// every block's payload offset, stored length, coding flag and
+// index count, so any block can be decoded without touching any
+// other. The runtime decodes a block only when a gather first
+// touches it and keeps at most PVQ2_MAXC decoded blocks resident
+// (LRU eviction); the decoded residency is therefore bounded by
+// PVQ2_MAXC * ibsize indices regardless of model size, and load
+// decodes NOTHING (see the PVQ2_* counters, which the CLIs print
+// as the startup proof).
+
+global PVQ2_MAXC: i64 = 8;
+global PVQ2_CID: Array<i64> = [];
+global PVQ2_CDATA: Array<Array<i64>> = [];
+global PVQ2_CUSED: Array<i64> = [];
+global PVQ2_CLOCK: i64 = 0;
+global PVQ2_DEC_EVENTS: i64 = 0;
+global PVQ2_DEC_BYTES: i64 = 0;
+global PVQ2_DISTINCT: i64 = 0;
+global PVQ2_SEEN: Array<i64> = [];
+global PVQ2_PEAK_RES: i64 = 0;
+
+fn pvq2_reset_cache(nib: i64) {
+    truncate(PVQ2_CID, 0);
+    truncate(PVQ2_CDATA, 0);
+    truncate(PVQ2_CUSED, 0);
+    truncate(PVQ2_SEEN, 0);
+    var i: i64 = 0;
+    while i < nib {
+        push(PVQ2_SEEN, 0);
+        i = i + 1;
+    }
+    PVQ2_CLOCK = 0;
+    PVQ2_DEC_EVENTS = 0;
+    PVQ2_DEC_BYTES = 0;
+    PVQ2_DISTINCT = 0;
+    PVQ2_PEAK_RES = 0;
+}
+
+fn pvq2_stat_events() -> i64 { return PVQ2_DEC_EVENTS; }
+fn pvq2_stat_bytes() -> i64 { return PVQ2_DEC_BYTES; }
+fn pvq2_stat_distinct() -> i64 { return PVQ2_DISTINCT; }
+fn pvq2_stat_peak_res() -> i64 { return PVQ2_PEAK_RES; }
+
+fn pvq2_stat_resident() -> i64 {
+    var res: i64 = 0;
+    var z: i64 = 0;
+    while z < len(PVQ2_CDATA) {
+        res = res + len(PVQ2_CDATA[z]) * 8;
+        z = z + 1;
+    }
+    return res;
+}
+
+// merge sort of (sym, freq) ascending by freq, ties by symbol
+// (ported from packed.cor pk_msort)
+fn pvq2_msort(var s: Array<i64>, var f: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 {
+        return;
+    }
+    let mid: i64 = (lo + hi) / 2;
+    pvq2_msort(s, f, lo, mid);
+    pvq2_msort(s, f, mid, hi);
+    var ts: Array<i64> = [];
+    var tf: Array<i64> = [];
+    var i: i64 = lo;
+    var j: i64 = mid;
+    while i < mid && j < hi {
+        if f[i] <= f[j] {
+            push(ts, s[i]);
+            push(tf, f[i]);
+            i = i + 1;
+        } else {
+            push(ts, s[j]);
+            push(tf, f[j]);
+            j = j + 1;
+        }
+    }
+    while i < mid {
+        push(ts, s[i]);
+        push(tf, f[i]);
+        i = i + 1;
+    }
+    while j < hi {
+        push(ts, s[j]);
+        push(tf, f[j]);
+        j = j + 1;
+    }
+    var k: i64 = 0;
+    while k < len(ts) {
+        s[lo + k] = ts[k];
+        f[lo + k] = tf[k];
+        k = k + 1;
+    }
+}
+
+// returns code lengths per symbol (0 = unused); empty array on
+// failure (depth would exceed 24 bits). Ported from packed.cor.
+fn pvq2_huff_lengths(freq: Array<i64>, alpha: i64) -> Array<i64> {
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(lens, 0);
+        i = i + 1;
+    }
+    var ssym: Array<i64> = [];
+    var sfrq: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            push(ssym, i);
+            push(sfrq, freq[i]);
+        }
+        i = i + 1;
+    }
+    let n: i64 = len(ssym);
+    if n == 0 {
+        return lens;
+    }
+    if n == 1 {
+        lens[ssym[0]] = 1;
+        return lens;
+    }
+    pvq2_msort(ssym, sfrq, 0, n);
+    var nf: Array<i64> = [];
+    var nl: Array<i64> = [];
+    var nr: Array<i64> = [];
+    i = 0;
+    while i < n {
+        push(nf, sfrq[i]);
+        push(nl, -1);
+        push(nr, -1);
+        i = i + 1;
+    }
+    var li: i64 = 0;
+    var ii: i64 = n;
+    var created: i64 = n;
+    while created < 2 * n - 1 {
+        var a: i64 = -1;
+        var b: i64 = -1;
+        var pick: i64 = 0;
+        while pick < 2 {
+            var take_leaf: i64 = 0;
+            if li < n && ii >= created {
+                take_leaf = 1;
+            }
+            if li < n && ii < created && nf[li] <= nf[ii] {
+                take_leaf = 1;
+            }
+            if li >= n {
+                take_leaf = 0;
+            }
+            if take_leaf == 1 {
+                if pick == 0 {
+                    a = li;
+                } else {
+                    b = li;
+                }
+                li = li + 1;
+            } else {
+                if pick == 0 {
+                    a = ii;
+                } else {
+                    b = ii;
+                }
+                ii = ii + 1;
+            }
+            pick = pick + 1;
+        }
+        push(nf, nf[a] + nf[b]);
+        push(nl, a);
+        push(nr, b);
+        created = created + 1;
+    }
+    var st_node: Array<i64> = [];
+    var st_dep: Array<i64> = [];
+    push(st_node, 2 * n - 2);
+    push(st_dep, 0);
+    var top: i64 = 1;
+    var maxd: i64 = 0;
+    while top > 0 {
+        top = top - 1;
+        let nd: i64 = st_node[top];
+        let dp: i64 = st_dep[top];
+        if nl[nd] < 0 {
+            lens[ssym[nd]] = dp;
+            if dp > maxd {
+                maxd = dp;
+            }
+        } else {
+            if top == len(st_node) {
+                push(st_node, nl[nd]);
+                push(st_dep, dp + 1);
+            } else {
+                st_node[top] = nl[nd];
+                st_dep[top] = dp + 1;
+            }
+            top = top + 1;
+            if top == len(st_node) {
+                push(st_node, nr[nd]);
+                push(st_dep, dp + 1);
+            } else {
+                st_node[top] = nr[nd];
+                st_dep[top] = dp + 1;
+            }
+            top = top + 1;
+        }
+    }
+    if maxd > 24 {
+        var empty: Array<i64> = [];
+        return empty;
+    }
+    return lens;
+}
+
+// canonical codes from lengths: returns codes per symbol
+fn pvq2_huff_codes(lens: Array<i64>, alpha: i64) -> Array<i64> {
+    var codes: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(codes, 0);
+        i = i + 1;
+    }
+    var order: Array<i64> = [];
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 {
+            push(order, i);
+        }
+        i = i + 1;
+    }
+    var a: i64 = 0;
+    while a < len(order) {
+        var b: i64 = a + 1;
+        while b < len(order) {
+            var swap: i64 = 0;
+            if lens[order[b]] < lens[order[a]] {
+                swap = 1;
+            }
+            if lens[order[b]] == lens[order[a]] && order[b] < order[a] {
+                swap = 1;
+            }
+            if swap == 1 {
+                let t: i64 = order[a];
+                order[a] = order[b];
+                order[b] = t;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var code: i64 = 0;
+    var prev_len: i64 = 0;
+    i = 0;
+    while i < len(order) {
+        let s: i64 = order[i];
+        code = code * pvq_pow2(lens[s] - prev_len);
+        codes[s] = code;
+        code = code + 1;
+        prev_len = lens[s];
+        i = i + 1;
+    }
+    return codes;
+}
+
+struct PVQ2Tab {
+    count: Array<i64>;
+    first: Array<i64>;
+    offset: Array<i64>;
+    sorted: Array<i64>;
+}
+
+fn pvq2_huff_tab(lens: Array<i64>, alpha: i64) -> PVQ2Tab {
+    var count: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 25 {
+        push(count, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < alpha {
+        if lens[i] > 0 {
+            count[lens[i]] = count[lens[i]] + 1;
+        }
+        i = i + 1;
+    }
+    var first: Array<i64> = [];
+    var offset: Array<i64> = [];
+    i = 0;
+    while i < 25 {
+        push(first, 0);
+        push(offset, 0);
+        i = i + 1;
+    }
+    var code: i64 = 0;
+    var off: i64 = 0;
+    var ln: i64 = 1;
+    while ln < 25 {
+        first[ln] = code;
+        offset[ln] = off;
+        off = off + count[ln];
+        code = (code + count[ln]) * 2;
+        ln = ln + 1;
+    }
+    var sorted: Array<i64> = [];
+    ln = 1;
+    while ln < 25 {
+        i = 0;
+        while i < alpha {
+            if lens[i] == ln {
+                push(sorted, i);
+            }
+            i = i + 1;
+        }
+        ln = ln + 1;
+    }
+    return PVQ2Tab { count: count, first: first, offset: offset, sorted: sorted };
+}
+
+// MSB-first bit writer over a chunked string buffer
+struct PVQ2BitW {
+    parts: Array<string>;
+    cur: string;
+    acc: i64;
+    nbits: i64;
+}
+
+fn pvq2_bw_put(var w: PVQ2BitW, code: i64, ln: i64) {
+    w.acc = w.acc * pvq_pow2(ln) + code;
+    w.nbits = w.nbits + ln;
+    while w.nbits >= 8 {
+        let sh: i64 = w.nbits - 8;
+        let by: i64 = (w.acc / pvq_pow2(sh)) % 256;
+        w.cur = w.cur + chr(by);
+        if len(w.cur) >= 8192 {
+            push(w.parts, w.cur);
+            w.cur = "";
+        }
+        w.acc = w.acc % pvq_pow2(sh);
+        w.nbits = sh;
+    }
+}
+
+fn pvq2_bw_done(var w: PVQ2BitW) -> string {
+    if w.nbits > 0 {
+        w.cur = w.cur + chr(w.acc * pvq_pow2(8 - w.nbits));
+        w.acc = 0;
+        w.nbits = 0;
+    }
+    if len(w.cur) > 0 {
+        push(w.parts, w.cur);
+        w.cur = "";
+    }
+    return join(w.parts, "");
+}
+
+struct PVQ2BitR {
+    data: string;
+    pos: i64;
+    bit: i64;
+}
+
+fn pvq2_br_bit(var r: PVQ2BitR) -> i64 {
+    if r.pos >= len(r.data) {
+        eprint("packedvq2: Huffman bit stream overruns its block region");
+        exit(1);
+    }
+    let by: i64 = ord_at(r.data, r.pos);
+    let b: i64 = (by / pvq_pow2(7 - r.bit)) % 2;
+    r.bit = r.bit + 1;
+    if r.bit == 8 {
+        r.bit = 0;
+        r.pos = r.pos + 1;
+    }
+    return b;
+}
+
+fn pvq2_tab_decode(var r: PVQ2BitR, t: PVQ2Tab) -> i64 {
+    var code: i64 = 0;
+    var ln: i64 = 1;
+    while ln < 25 {
+        code = code * 2 + pvq2_br_bit(r);
+        let idx: i64 = code - t.first[ln];
+        if idx >= 0 && idx < t.count[ln] {
+            return t.sorted[t.offset[ln] + idx];
+        }
+        ln = ln + 1;
+    }
+    return -1;
+}
+
+// byte reader for the code table (varints, cap2 format)
+struct PVQ2Rd {
+    data: string;
+    pos: i64;
+}
+
+fn pvq2_rd_byte(var r: PVQ2Rd) -> i64 {
+    if r.pos >= len(r.data) {
+        eprint("packedvq2: Huffman code table overruns its block region");
+        exit(1);
+    }
+    let b: i64 = ord_at(r.data, r.pos);
+    r.pos = r.pos + 1;
+    return b;
+}
+
+fn pvq2_rd_varint(var r: PVQ2Rd) -> i64 {
+    var v: i64 = 0;
+    var shift: i64 = 1;
+    var done: i64 = 0;
+    while done == 0 {
+        let b: i64 = pvq2_rd_byte(r);
+        if b >= 128 {
+            v = v + (b - 128) * shift;
+            shift = shift * 128;
+        } else {
+            v = v + b * shift;
+            done = 1;
+        }
+    }
+    return v;
+}
+
+fn pvq2_varint_str(v: i64) -> string {
+    var out: string = "";
+    var x: i64 = v;
+    var done: i64 = 0;
+    while done == 0 {
+        let by: i64 = x % 128;
+        x = x / 128;
+        if x > 0 {
+            out = out + chr(by + 128);
+        } else {
+            out = out + chr(by);
+            done = 1;
+        }
+    }
+    return out;
+}
+
+// Extract index at position pos from a PLAIN block region
+// (PVQ1 packing: LSB-first at idxbits per index).
+fn pvq2_plain_at(region: string, pos: i64, idxbits: i64) -> i64 {
+    let bitpos: i64 = pos * idxbits;
+    let byte_i: i64 = bitpos / 8;
+    let shift: i64 = bitpos % 8;
+    var acc: i64 = ord_at(region, byte_i);
+    if byte_i + 1 < len(region) {
+        acc = acc + ord_at(region, byte_i + 1) * 256;
+    }
+    if byte_i + 2 < len(region) {
+        acc = acc + ord_at(region, byte_i + 2) * 65536;
+    }
+    return (acc / pvq_pow2(shift)) % pvq_pow2(idxbits);
+}
+
+// Serialise a block's code table (cap2 format): varint(nused),
+// then per used symbol ascending varint(symbol) + length byte.
+fn pvq2_table_str(lens: Array<i64>, freq: Array<i64>, alpha: i64) -> string {
+    var table: string = "";
+    var nused: i64 = 0;
+    var i: i64 = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            nused = nused + 1;
+        }
+        i = i + 1;
+    }
+    table = pvq2_varint_str(nused);
+    i = 0;
+    while i < alpha {
+        if freq[i] > 0 {
+            table = table + pvq2_varint_str(i) + chr(lens[i]);
+        }
+        i = i + 1;
+    }
+    return table;
+}
+
+// Huffman-encode one block of dictionary indices. Returns the
+// coded region (table + stream), or "" when the block must stay
+// plain (length build failed, or table + stream would not beat
+// the plain packed bytes — the shrink-or-plain fallback).
+fn pvq2_encode_block(syms: Array<i64>, alpha: i64, idxbits: i64) -> string {
+    let count: i64 = len(syms);
+    if count <= 0 {
+        return "";
+    }
+    var freq: Array<i64> = [];
+    var i: i64 = 0;
+    while i < alpha {
+        push(freq, 0);
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < count {
+        freq[syms[j]] = freq[syms[j]] + 1;
+        j = j + 1;
+    }
+    let lens: Array<i64> = pvq2_huff_lengths(freq, alpha);
+    if len(lens) != alpha {
+        return "";
+    }
+    var total_bits: i64 = 0;
+    i = 0;
+    while i < alpha {
+        total_bits = total_bits + freq[i] * lens[i];
+        i = i + 1;
+    }
+    let table: string = pvq2_table_str(lens, freq, alpha);
+    let plain_bytes: i64 = (count * idxbits + 7) / 8;
+    if len(table) + (total_bits + 7) / 8 >= plain_bytes {
+        return "";
+    }
+    let codes: Array<i64> = pvq2_huff_codes(lens, alpha);
+    var w: PVQ2BitW = PVQ2BitW { parts: [], cur: "", acc: 0, nbits: 0 };
+    j = 0;
+    while j < count {
+        let s: i64 = syms[j];
+        pvq2_bw_put(w, codes[s], lens[s]);
+        j = j + 1;
+    }
+    return table + pvq2_bw_done(w);
+}
+
+// Decode block ib of a PVQ2 model into its index array. This is
+// the ONLY place index payload is materialised, and it happens
+// strictly on first touch (via the cache below) — never at load.
+fn pvq2_decode_iblock(vm: VQModel, ib: i64) -> Array<i64> {
+    let region: string = substring(vm.index, vm.iboff[ib], vm.iblen[ib]);
+    let count: i64 = vm.ibcount[ib];
+    var out: Array<i64> = [];
+    if vm.ibcoded[ib] == 0 {
+        var p: i64 = 0;
+        while p < count {
+            push(out, pvq2_plain_at(region, p, vm.idxbits));
+            p = p + 1;
+        }
+        return out;
+    }
+    var r: PVQ2Rd = PVQ2Rd { data: region, pos: 0 };
+    let nused: i64 = pvq2_rd_varint(r);
+    var lens: Array<i64> = [];
+    var i: i64 = 0;
+    while i < vm.clusters {
+        push(lens, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < nused {
+        let s: i64 = pvq2_rd_varint(r);
+        if s < 0 || s >= vm.clusters {
+            eprint("packedvq2: code table names a symbol outside the alphabet");
+            exit(1);
+        }
+        lens[s] = pvq2_rd_byte(r);
+        i = i + 1;
+    }
+    let tab: PVQ2Tab = pvq2_huff_tab(lens, vm.clusters);
+    var br: PVQ2BitR = PVQ2BitR { data: region, pos: r.pos, bit: 0 };
+    i = 0;
+    while i < count {
+        let s2: i64 = pvq2_tab_decode(br, tab);
+        if s2 < 0 {
+            eprint("packedvq2: Huffman stream does not decode");
+            exit(1);
+        }
+        push(out, s2);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Bounded decoded-block cache (LRU, PVQ2_MAXC slots). A miss
+// decodes exactly one block; residency never exceeds
+// PVQ2_MAXC * ibsize indices (tracked in PVQ2_PEAK_RES bytes).
+fn pvq2_cache_get(vm: VQModel, ib: i64) -> Array<i64> {
+    PVQ2_CLOCK = PVQ2_CLOCK + 1;
+    var s: i64 = 0;
+    while s < len(PVQ2_CID) {
+        if PVQ2_CID[s] == ib {
+            PVQ2_CUSED[s] = PVQ2_CLOCK;
+            return PVQ2_CDATA[s];
+        }
+        s = s + 1;
+    }
+    let data: Array<i64> = pvq2_decode_iblock(vm, ib);
+    PVQ2_DEC_EVENTS = PVQ2_DEC_EVENTS + 1;
+    PVQ2_DEC_BYTES = PVQ2_DEC_BYTES + (vm.ibcount[ib] * vm.idxbits + 7) / 8;
+    if PVQ2_SEEN[ib] == 0 {
+        PVQ2_SEEN[ib] = 1;
+        PVQ2_DISTINCT = PVQ2_DISTINCT + 1;
+    }
+    if len(PVQ2_CID) >= PVQ2_MAXC {
+        var victim: i64 = 0;
+        var vu: i64 = PVQ2_CUSED[0];
+        var q: i64 = 1;
+        while q < len(PVQ2_CID) {
+            if PVQ2_CUSED[q] < vu {
+                vu = PVQ2_CUSED[q];
+                victim = q;
+            }
+            q = q + 1;
+        }
+        PVQ2_CID[victim] = ib;
+        PVQ2_CDATA[victim] = data;
+        PVQ2_CUSED[victim] = PVQ2_CLOCK;
+    } else {
+        push(PVQ2_CID, ib);
+        push(PVQ2_CDATA, data);
+        push(PVQ2_CUSED, PVQ2_CLOCK);
+    }
+    let res: i64 = pvq2_stat_resident();
+    if res > PVQ2_PEAK_RES {
+        PVQ2_PEAK_RES = res;
+    }
+    return data;
+}
+
+// The PVQ2 weight-access point: dictionary index for global
+// block blk of tensor t. PVQ1 models (ibsize == 0) take the
+// original packed-stream path unchanged.
+fn pvq2_block(vm: VQModel, t: VQTensor, blk: i64) -> i64 {
+    if vm.ibsize == 0 {
+        return pvq_index_at(vm, blk);
+    }
+    let local: i64 = blk - t.flat / vm.block;
+    let ib: i64 = t.ib0 + local / vm.ibsize;
+    let pos: i64 = local % vm.ibsize;
+    let data: Array<i64> = pvq2_cache_get(vm, ib);
+    return data[pos];
+}
+
+// Extract block blk's dictionary index from the packed stream
+// (LSB-first packing; a bounds-checked 3-byte window covers any
+// idxbits <= 16 at any bit offset).
+fn pvq_index_at(vm: VQModel, blk: i64) -> i64 {
+    let bitpos: i64 = blk * vm.idxbits;
+    let byte_i: i64 = bitpos / 8;
+    let shift: i64 = bitpos % 8;
+    var acc: i64 = ord_at(vm.index, byte_i);
+    if byte_i + 1 < len(vm.index) {
+        acc = acc + ord_at(vm.index, byte_i + 1) * 256;
+    }
+    if byte_i + 2 < len(vm.index) {
+        acc = acc + ord_at(vm.index, byte_i + 2) * 65536;
+    }
+    return (acc / pvq_pow2(shift)) % pvq_pow2(vm.idxbits);
+}
+
+// The value of one weight, gathered from its shared pattern:
+// flat position -> block -> centroid slot -> dequantised code.
+fn pvq_at(vm: VQModel, t: VQTensor, local: i64) -> f64 {
+    let f: i64 = t.flat + local;
+    let blk: i64 = f / vm.block;
+    let pos: i64 = f % vm.block;
+    let ci: i64 = pvq2_block(vm, t, blk);
+    return (ord_at(vm.codebook, ci * vm.block + pos) - 128) * vm.cbscale;
+}
+
+// Gather row r of a tensor into a fresh row buffer, consuming
+// the row one centroid block at a time (scratch: one block).
+fn pvq_row(vm: VQModel, t: VQTensor, r: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    let base: i64 = t.flat + r * t.cols;
+    var j: i64 = 0;
+    while j < t.cols {
+        let f: i64 = base + j;
+        let blk: i64 = f / vm.block;
+        let pos: i64 = f % vm.block;
+        let ci: i64 = pvq2_block(vm, t, blk);
+        var take: i64 = vm.block - pos;
+        if take > t.cols - j {
+            take = t.cols - j;
+        }
+        var u: i64 = 0;
+        while u < take {
+            push(out, (ord_at(vm.codebook, ci * vm.block + pos + u) - 128) * vm.cbscale);
+            u = u + 1;
+        }
+        j = j + take;
+    }
+    return out;
+}
+
+fn pvq_find(vm: VQModel, name: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(vm.tensors) {
+        if vm.tensors[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// A = n x in (flat). out = A @ W[name]. Each weight row is
+// consumed block by block: the centroid block for the segment
+// is gathered, its contributions accumulated, then discarded.
+// Accumulation order matches the scalar reference exactly
+// (ascending inner index per output element), so the ONLY
+// deviation from the reconstructed model is float noise from
+// any order change — and there is none by construction.
+fn pvq_matmul(vm: VQModel, a: Array<f64>, n: i64, name: string) -> Array<f64> {
+    let idx: i64 = pvq_find(vm, name);
+    if idx < 0 {
+        eprint("packedvq: missing tensor " + name);
+        exit(1);
+    }
+    let w: VQTensor = vm.tensors[idx];
+    let inn: i64 = w.rows;
+    let out: i64 = w.cols;
+    var res: Array<f64> = zeros_arr(n * out);
+    var i: i64 = 0;
+    while i < inn {
+        let base: i64 = w.flat + i * out;
+        var j: i64 = 0;
+        while j < out {
+            let f: i64 = base + j;
+            let blk: i64 = f / vm.block;
+            let pos: i64 = f % vm.block;
+            let ci: i64 = pvq2_block(vm, w, blk);
+            var take: i64 = vm.block - pos;
+            if take > out - j {
+                take = out - j;
+            }
+            // Gather the segment's dequantised values ONCE into
+            // the block scratch (bounded: B f64), then apply the
+            // segment to every activation row — the same order of
+            // accumulation as gathering the full row would give.
+            var seg: Array<f64> = [];
+            var u0: i64 = 0;
+            while u0 < take {
+                push(seg, (ord_at(vm.codebook, ci * vm.block + pos + u0) - 128) * vm.cbscale);
+                u0 = u0 + 1;
+            }
+            var r: i64 = 0;
+            while r < n {
+                let av: f64 = a[r * inn + i];
+                if av != 0.0 {
+                    var u: i64 = 0;
+                    while u < take {
+                        res[r * out + j + u] = res[r * out + j + u] + av * seg[u];
+                        u = u + 1;
+                    }
+                }
+                r = r + 1;
+            }
+            j = j + take;
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+fn pvq_add_bias(vm: VQModel, a: Array<f64>, n: i64, d: i64, name: string) -> Array<f64> {
+    let idx: i64 = pvq_find(vm, name);
+    if idx < 0 {
+        eprint("packedvq: missing bias " + name);
+        exit(1);
+    }
+    let brow: Array<f64> = pvq_row(vm, vm.tensors[idx], 0);
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n * d {
+        push(out, a[i] + brow[i % d]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pvq_add(a: Array<f64>, b: Array<f64>) -> Array<f64> {
+    var out: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(a) {
+        push(out, a[i] + b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// LayerNorm over rows of width d, matching lm_ln exactly
+// (biased variance, eps 1e-5 inside the inverse sqrt).
+fn pvq_ln(vm: VQModel, x: Array<f64>, t: i64, d: i64, gname: string, bname: string) -> Array<f64> {
+    let gi: i64 = pvq_find(vm, gname);
+    let bi: i64 = pvq_find(vm, bname);
+    if gi < 0 || bi < 0 {
+        eprint("packedvq: layernorm params unavailable");
+        exit(1);
+    }
+    let g: Array<f64> = pvq_row(vm, vm.tensors[gi], 0);
+    let b: Array<f64> = pvq_row(vm, vm.tensors[bi], 0);
+    var out: Array<f64> = zeros_arr(t * d);
+    var r: i64 = 0;
+    while r < t {
+        var mean: f64 = 0.0;
+        var j: i64 = 0;
+        while j < d {
+            mean = mean + x[r * d + j];
+            j = j + 1;
+        }
+        mean = mean / (d * 1.0);
+        var varr: f64 = 0.0;
+        j = 0;
+        while j < d {
+            let xc: f64 = x[r * d + j] - mean;
+            varr = varr + xc * xc;
+            j = j + 1;
+        }
+        varr = varr / (d * 1.0);
+        let inv: f64 = pow(varr + 0.00001, 0.0 - 0.5);
+        j = 0;
+        while j < d {
+            out[r * d + j] = (x[r * d + j] - mean) * inv * g[j] + b[j];
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+fn pvq_softmax_row(vals: Array<f64>, start: i64, n: i64) -> Array<f64> {
+    var mx: f64 = vals[start];
+    var i: i64 = 1;
+    while i < n {
+        if vals[start + i] > mx {
+            mx = vals[start + i];
+        }
+        i = i + 1;
+    }
+    var out: Array<f64> = [];
+    var sum: f64 = 0.0;
+    i = 0;
+    while i < n {
+        let e: f64 = exp2(vals[start + i] - mx);
+        push(out, e);
+        sum = sum + e;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        out[i] = out[i] / sum;
+        i = i + 1;
+    }
+    return out;
+}
+
+// The packed-dictionary forward pass: the same math as
+// lm_forward / pk_forward (dense, absolute positions), with
+// every weight gathered from the shared codebook at the point
+// of use. Returns logits, t x vocab.
+fn pvq_forward(vm: VQModel, ids: Array<i64>) -> Array<f64> {
+    let t: i64 = len(ids);
+    let d: i64 = vm.width;
+    let v: i64 = vm.vocab;
+    let ei: i64 = pvq_find(vm, "emb");
+    if ei < 0 {
+        eprint("packedvq: embedding unavailable");
+        exit(1);
+    }
+    var x: Array<f64> = zeros_arr(t * d);
+    var i: i64 = 0;
+    while i < t {
+        let row: Array<f64> = pvq_row(vm, vm.tensors[ei], ids[i]);
+        var j: i64 = 0;
+        while j < d {
+            x[i * d + j] = row[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let pi: i64 = pvq_find(vm, "pos");
+    if pi >= 0 {
+        i = 0;
+        while i < t {
+            let prow: Array<f64> = pvq_row(vm, vm.tensors[pi], i);
+            var j2: i64 = 0;
+            while j2 < d {
+                x[i * d + j2] = x[i * d + j2] + prow[j2];
+                j2 = j2 + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let hd: i64 = d / vm.heads;
+    let scale: f64 = 1.0 / sqrt(hd * 1.0);
+    var li: i64 = 0;
+    while li < vm.layers {
+        let p: string = "l" + str_i64(li) + ".";
+        let h: Array<f64> = pvq_ln(vm, x, t, d, p + "ln1g", p + "ln1b");
+        let q: Array<f64> = pvq_matmul(vm, h, t, p + "wq");
+        let k: Array<f64> = pvq_matmul(vm, h, t, p + "wk");
+        let vv: Array<f64> = pvq_matmul(vm, h, t, p + "wv");
+        var attn: Array<f64> = zeros_arr(t * d);
+        var head: i64 = 0;
+        while head < vm.heads {
+            let off: i64 = head * hd;
+            var r: i64 = 0;
+            while r < t {
+                var scores: Array<f64> = [];
+                var c: i64 = 0;
+                while c < t {
+                    var s: f64 = 0.0;
+                    var e: i64 = 0;
+                    while e < hd {
+                        s = s + q[r * d + off + e] * k[c * d + off + e];
+                        e = e + 1;
+                    }
+                    s = s * scale;
+                    if c > r {
+                        s = s - 1000000000.0;
+                    }
+                    push(scores, s);
+                    c = c + 1;
+                }
+                let probs: Array<f64> = pvq_softmax_row(scores, 0, t);
+                var e2: i64 = 0;
+                while e2 < hd {
+                    var acc: f64 = 0.0;
+                    var c2: i64 = 0;
+                    while c2 < t {
+                        acc = acc + probs[c2] * vv[c2 * d + off + e2];
+                        c2 = c2 + 1;
+                    }
+                    attn[r * d + off + e2] = acc;
+                    e2 = e2 + 1;
+                }
+                r = r + 1;
+            }
+            head = head + 1;
+        }
+        let attn_out: Array<f64> = pvq_matmul(vm, attn, t, p + "wo");
+        x = pvq_add(x, attn_out);
+        let h2: Array<f64> = pvq_ln(vm, x, t, d, p + "ln2g", p + "ln2b");
+        var y: Array<f64> = pvq_matmul(vm, h2, t, p + "w1");
+        y = pvq_add_bias(vm, y, t, 4 * d, p + "b1");
+        i = 0;
+        while i < len(y) {
+            if y[i] < 0.0 {
+                y[i] = 0.0;
+            }
+            i = i + 1;
+        }
+        y = pvq_matmul(vm, y, t, p + "w2");
+        y = pvq_add_bias(vm, y, t, d, p + "b2");
+        x = pvq_add(x, y);
+        li = li + 1;
+    }
+    let xf: Array<f64> = pvq_ln(vm, x, t, d, "lnfg", "lnfb");
+    if vm.tied == 1 {
+        // logits = xf @ emb^T, gathered row-wise from the codebook
+        let emb: VQTensor = vm.tensors[ei];
+        var logits: Array<f64> = zeros_arr(t * v);
+        var r2: i64 = 0;
+        while r2 < t {
+            var tv: i64 = 0;
+            while tv < v {
+                let erow: Array<f64> = pvq_row(vm, emb, tv);
+                var s2: f64 = 0.0;
+                var j3: i64 = 0;
+                while j3 < d {
+                    s2 = s2 + xf[r2 * d + j3] * erow[j3];
+                    j3 = j3 + 1;
+                }
+                logits[r2 * v + tv] = s2;
+                tv = tv + 1;
+            }
+            r2 = r2 + 1;
+        }
+        return logits;
+    }
+    var logits2: Array<f64> = pvq_matmul(vm, xf, t, "wout");
+    logits2 = pvq_add_bias(vm, logits2, t, v, "bout");
+    return logits2;
+}
+
+fn pvq_window_loss(vm: VQModel, window: Array<i64>) -> f64 {
+    var inputs: Array<i64> = [];
+    var i: i64 = 0;
+    while i < vm.seq {
+        push(inputs, window[i]);
+        i = i + 1;
+    }
+    let logits: Array<f64> = pvq_forward(vm, inputs);
+    var total: f64 = 0.0;
+    i = 0;
+    while i < vm.seq {
+        let probs: Array<f64> = pvq_softmax_row(logits, i * vm.vocab, vm.vocab);
+        total = total - ln(probs[window[i + 1]] + 0.000000001);
+        i = i + 1;
+    }
+    return total / (vm.seq * 1.0);
+}
+
+// Mirrors lm_eval_windows exactly (same window starts), so
+// packed-dictionary scores are comparable to the reference
+// oracle's and to the VQ experiment's reconstruction scores.
+fn pvq_eval_windows(vm: VQModel, ids: Array<i64>, windows: i64) -> f64 {
+    var total: f64 = 0.0;
+    var w: i64 = 0;
+    let span: i64 = len(ids) - vm.seq - 1;
+    while w < windows {
+        var start: i64 = 0;
+        if span > 0 {
+            start = (w * 113) % span;
+            start = start - (start % 9);
+        }
+        var window: Array<i64> = [];
+        var i: i64 = 0;
+        while i < vm.seq + 1 {
+            push(window, ids[start + i]);
+            i = i + 1;
+        }
+        total = total + pvq_window_loss(vm, window);
+        w = w + 1;
+    }
+    return total / (windows * 1.0);
+}
+
+fn pvq_argmax(vals: Array<f64>, start: i64, n: i64) -> i64 {
+    var best: i64 = 0;
+    var i: i64 = 1;
+    while i < n {
+        if vals[start + i] > vals[start + best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn pvq_generate(vm: VQModel, prompt: Array<i64>, n: i64, temp: f64) -> Array<i64> {
+    // Same sliding-window semantics as lm_generate / pk_generate:
+    // a seq-length window, zero-left-padded, prompt fed in, then
+    // sampled from the last position — so generations across the
+    // three runtimes are directly comparable token for token.
+    var window: Array<i64> = [];
+    var i: i64 = 0;
+    while i < vm.seq {
+        push(window, 0);
+        i = i + 1;
+    }
+    var p: i64 = 0;
+    while p < len(prompt) {
+        var w2: i64 = 1;
+        while w2 < vm.seq {
+            window[w2 - 1] = window[w2];
+            w2 = w2 + 1;
+        }
+        window[vm.seq - 1] = prompt[p];
+        p = p + 1;
+    }
+    var out: Array<i64> = [];
+    var step: i64 = 0;
+    while step < n {
+        let logits: Array<f64> = pvq_forward(vm, window);
+        let base: i64 = (vm.seq - 1) * vm.vocab;
+        var next: i64 = 0;
+        if temp <= 0.05 {
+            next = pvq_argmax(logits, base, vm.vocab);
+        } else {
+            var scaled: Array<f64> = [];
+            var j: i64 = 0;
+            while j < vm.vocab {
+                push(scaled, logits[base + j] / temp);
+                j = j + 1;
+            }
+            let probs: Array<f64> = pvq_softmax_row(scaled, 0, vm.vocab);
+            let r: f64 = rand_uniform();
+            var acc: f64 = 0.0;
+            next = vm.vocab - 1;
+            j = 0;
+            while j < vm.vocab {
+                acc = acc + probs[j];
+                if r < acc {
+                    next = j;
+                    j = vm.vocab;
+                }
+                j = j + 1;
+            }
+        }
+        push(out, next);
+        var w3: i64 = 1;
+        while w3 < vm.seq {
+            window[w3 - 1] = window[w3];
+            w3 = w3 + 1;
+        }
+        window[vm.seq - 1] = next;
+        step = step + 1;
+    }
+    return out;
+}
+
+// ---------- PVQ1 serialisation ----------
+
+// Pack block indices LSB-first at idxbits per index. The byte
+// count is exactly ceil(nblocks * idxbits / 8) — the accounting
+// the VQ experiment reported; no padding bytes are added.
+fn pvq_pack_index(assign: Array<i64>, idxbits: i64) -> string {
+    let nbytes: i64 = (len(assign) * idxbits + 7) / 8;
+    var bytes: Array<i64> = zeros_i64(nbytes);
+    var b: i64 = 0;
+    while b < len(assign) {
+        let bitpos: i64 = b * idxbits;
+        var bit: i64 = 0;
+        while bit < idxbits {
+            if (assign[b] / pvq_pow2(bit)) % 2 == 1 {
+                let bp: i64 = bitpos + bit;
+                bytes[bp / 8] = bytes[bp / 8] + pvq_pow2(bp % 8);
+            }
+            bit = bit + 1;
+        }
+        b = b + 1;
+    }
+    var s: string = "";
+    var i: i64 = 0;
+    while i < nbytes {
+        s = s + chr(bytes[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn zeros_i64(n: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(out, 0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pvq_header(vm: VQModel) -> string {
+    var hdr: string = "PVQ1\n";
+    hdr = hdr + "config vocab=" + str_i64(vm.vocab) + " layers=" + str_i64(vm.layers) + " width=" + str_i64(vm.width) + " heads=" + str_i64(vm.heads) + " seq=" + str_i64(vm.seq) + " tied=" + str_i64(vm.tied) + " block=" + str_i64(vm.block) + " clusters=" + str_i64(vm.clusters) + " idxbits=" + str_i64(vm.idxbits) + " cbscale=" + str_f64(vm.cbscale) + "\n";
+    var m: i64 = 0;
+    while m < len(vm.tok.ma) {
+        hdr = hdr + "merge " + str_i64(vm.tok.ma[m]) + " " + str_i64(vm.tok.mb[m]) + "\n";
+        m = m + 1;
+    }
+    var i: i64 = 0;
+    while i < len(vm.tensors) {
+        let t: VQTensor = vm.tensors[i];
+        hdr = hdr + "tensor " + t.name + " " + str_i64(t.rows) + " " + str_i64(t.cols) + " " + str_i64(t.flat) + "\n";
+        i = i + 1;
+    }
+    hdr = hdr + "codebook " + str_i64(len(vm.codebook)) + "\n";
+    hdr = hdr + "index " + str_i64(len(vm.index)) + "\n";
+    hdr = hdr + "ENDHDR\n";
+    return hdr;
+}
+
+fn pvq_save(vm: VQModel, path: string) -> bool {
+    return write_file(path, pvq_header(vm) + vm.codebook + vm.index);
+}
+
+// PVQ2 header: same shape as PVQ1, plus ibsize= on the config
+// line, ib0 as a sixth field on each tensor line, and one
+// directory line per index block:
+//   iblock <payload-offset> <stored-len> <coded 0/1> <count> <first-block>
+// Offsets are relative to the start of the index payload (which
+// follows the codebook, exactly as in PVQ1).
+fn pvq2_header(vm: VQModel) -> string {
+    var hdr: string = "PVQ2\n";
+    hdr = hdr + "config vocab=" + str_i64(vm.vocab) + " layers=" + str_i64(vm.layers) + " width=" + str_i64(vm.width) + " heads=" + str_i64(vm.heads) + " seq=" + str_i64(vm.seq) + " tied=" + str_i64(vm.tied) + " block=" + str_i64(vm.block) + " clusters=" + str_i64(vm.clusters) + " idxbits=" + str_i64(vm.idxbits) + " cbscale=" + str_f64(vm.cbscale) + " ibsize=" + str_i64(vm.ibsize) + "\n";
+    var m: i64 = 0;
+    while m < len(vm.tok.ma) {
+        hdr = hdr + "merge " + str_i64(vm.tok.ma[m]) + " " + str_i64(vm.tok.mb[m]) + "\n";
+        m = m + 1;
+    }
+    var i: i64 = 0;
+    while i < len(vm.tensors) {
+        let t: VQTensor = vm.tensors[i];
+        hdr = hdr + "tensor " + t.name + " " + str_i64(t.rows) + " " + str_i64(t.cols) + " " + str_i64(t.flat) + " " + str_i64(t.ib0) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(vm.iboff) {
+        hdr = hdr + "iblock " + str_i64(vm.iboff[i]) + " " + str_i64(vm.iblen[i]) + " " + str_i64(vm.ibcoded[i]) + " " + str_i64(vm.ibcount[i]) + " " + str_i64(vm.ibblk0[i]) + "\n";
+        i = i + 1;
+    }
+    hdr = hdr + "codebook " + str_i64(len(vm.codebook)) + "\n";
+    hdr = hdr + "index " + str_i64(len(vm.index)) + "\n";
+    hdr = hdr + "ENDHDR\n";
+    return hdr;
+}
+
+fn pvq2_save(vm: VQModel, path: string) -> bool {
+    return write_file(path, pvq2_header(vm) + vm.codebook + vm.index);
+}
+
+fn pvq_find_marker(body: string, marker: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(marker) <= len(body) {
+        if substring(body, i, len(marker)) == marker {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pvq_load(path: string) -> VQModel {
+    let body: string = read_file(path);
+    let pos: i64 = pvq_find_marker(body, "ENDHDR\n");
+    if pos < 0 {
+        eprint("packedvq: not a PVQ file: " + path);
+        exit(1);
+    }
+    let hdr: string = substring(body, 0, pos);
+    let payload: string = substring(body, pos + 7, len(body) - pos - 7);
+    var vm: VQModel = VQModel { vocab: 0, layers: 0, width: 0, heads: 0, seq: 0, tied: 0, block: 0, clusters: 0, idxbits: 0, cbscale: 1.0, codebook: "", index: "", tok: Tok { ma: [], mb: [] }, tensors: [], ibsize: 0, iboff: [], iblen: [], ibcoded: [], ibcount: [], ibblk0: [] };
+    let lines: Array<string> = str_split(hdr, 10);
+    var cblen: i64 = -1;
+    var idxlen: i64 = -1;
+    var i: i64 = 0;
+    while i < len(lines) {
+        let line: string = lines[i];
+        if len(line) > 7 && substring(line, 0, 7) == "config " {
+            vm.vocab = cfg_val(line, "vocab");
+            vm.layers = cfg_val(line, "layers");
+            vm.width = cfg_val(line, "width");
+            vm.heads = cfg_val(line, "heads");
+            vm.seq = cfg_val(line, "seq");
+            vm.tied = cfg_val(line, "tied");
+            vm.block = cfg_val(line, "block");
+            vm.clusters = cfg_val(line, "clusters");
+            vm.idxbits = cfg_val(line, "idxbits");
+            vm.ibsize = cfg_val(line, "ibsize");
+            let ws: Array<string> = str_words(line);
+            var wi: i64 = 0;
+            while wi < len(ws) {
+                if len(ws[wi]) > 8 && substring(ws[wi], 0, 8) == "cbscale=" {
+                    vm.cbscale = to_f64(substring(ws[wi], 8, len(ws[wi]) - 8));
+                }
+                wi = wi + 1;
+            }
+        }
+        if len(line) > 6 && substring(line, 0, 6) == "merge " {
+            let ws2: Array<string> = str_words(line);
+            push(vm.tok.ma, to_i64(ws2[1]));
+            push(vm.tok.mb, to_i64(ws2[2]));
+        }
+        if len(line) > 7 && substring(line, 0, 7) == "tensor " {
+            let ws3: Array<string> = str_words(line);
+            var ib0v: i64 = 0;
+            if len(ws3) > 5 {
+                ib0v = to_i64(ws3[5]);
+            }
+            push(vm.tensors, VQTensor { name: ws3[1], rows: to_i64(ws3[2]), cols: to_i64(ws3[3]), flat: to_i64(ws3[4]), ib0: ib0v });
+        }
+        if len(line) > 7 && substring(line, 0, 7) == "iblock " {
+            let ws4: Array<string> = str_words(line);
+            push(vm.iboff, to_i64(ws4[1]));
+            push(vm.iblen, to_i64(ws4[2]));
+            push(vm.ibcoded, to_i64(ws4[3]));
+            push(vm.ibcount, to_i64(ws4[4]));
+            push(vm.ibblk0, to_i64(ws4[5]));
+        }
+        if len(line) > 9 && substring(line, 0, 9) == "codebook " {
+            cblen = to_i64(str_words(line)[1]);
+        }
+        if len(line) > 6 && substring(line, 0, 6) == "index " {
+            idxlen = to_i64(str_words(line)[1]);
+        }
+        i = i + 1;
+    }
+    if cblen < 0 || idxlen < 0 || cblen + idxlen != len(payload) {
+        eprint("packedvq: payload size mismatch in " + path);
+        exit(1);
+    }
+    vm.codebook = substring(payload, 0, cblen);
+    vm.index = substring(payload, cblen, idxlen);
+    // PVQ2 state starts empty: loading decodes no index block.
+    pvq2_reset_cache(len(vm.iboff));
+    return vm;
+}
+
+fn pvq_total_params(vm: VQModel) -> i64 {
+    var t: i64 = 0;
+    var i: i64 = 0;
+    while i < len(vm.tensors) {
+        t = t + vm.tensors[i].rows * vm.tensors[i].cols;
+        i = i + 1;
+    }
+    return t;
+}
