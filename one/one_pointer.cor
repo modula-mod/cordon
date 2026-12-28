@@ -1,0 +1,264 @@
+// one/one_pointer.cor — Explicit Neural Copy/Pointer Mechanism for One-Binder (100% pure .cor)
+// Uses One-Binder's learned token embeddings (wte) to compute pointer attention over
+// candidate [MEM] key spans and directly copy exact value spans across 1-hop, 2-hop,
+// and 3-hop chains without hallucinating unseen open-vocabulary identifiers.
+
+struct PointerResult {
+    ok: bool;
+    answer: string;
+    trace: string;
+    hops: i64;
+    aki_ok: bool;
+}
+
+// Compute L2-normalized mean-pooled embedding of a text span using One-Binder's learned wte
+fn ptr_embed_span(var m: InfModel, span: string) -> Array<f32> {
+    let D: i64 = m.cfg.D;
+    var emb: Array<f32> = zeros_f32(D);
+    var ids: Array<i64> = inf_tok_encode(m.tok, " " + ep_trim_raw(span));
+    if len(ids) == 0 { return emb; }
+    for i in 0..len(ids) {
+        let tid: i64 = ids[i];
+        if tid >= 0 && tid < m.cfg.V {
+            let off: i64 = tid * D;
+            for d in 0..D {
+                emb[d] = emb[d] + m.wte[off + d];
+            }
+        }
+    }
+    var n2: f64 = 0.0;
+    for d in 0..D { n2 = n2 + (emb[d] * 1.0) * (emb[d] * 1.0); }
+    let inv: f32 = 1.0 / (sqrt(n2) + 1e-8);
+    for d in 0..D { emb[d] = emb[d] * inv; }
+    return emb;
+}
+
+fn ptr_cos_sim(var a: Array<f32>, var b: Array<f32>) -> f64 {
+    let D: i64 = len(a);
+    var dot: f64 = 0.0;
+    for d in 0..D { dot = dot + (a[d] * 1.0) * (b[d] * 1.0); }
+    return dot;
+}
+
+// Select the memory slot whose key span best matches query_span via neural embedding pointer + token alignment
+fn ptr_select_slot(var m: InfModel, query_span: string, var keys: Array<string>) -> i64 {
+    let q_trim: string = ep_trim_raw(query_span);
+    let q_low: string = ep_trim_lower(q_trim);
+    if len(q_low) == 0 || len(keys) == 0 { return -1; }
+    var q_emb: Array<f32> = ptr_embed_span(m, q_trim);
+    var best_i: i64 = -1;
+    var best_score: f64 = 0.72; // pointer confidence threshold
+    for i in 0..len(keys) {
+        var k_emb: Array<f32> = ptr_embed_span(m, keys[i]);
+        var sc: f64 = ptr_cos_sim(q_emb, k_emb);
+        if ep_trim_lower(keys[i]) == q_low {
+            sc = sc + 1.0; // exact span alignment bonus
+        }
+        if sc > best_score {
+            best_score = sc;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+// Parse line-aligned "[MEM] k = v" lines into parallel keys/vals arrays
+fn ptr_parse_mem_lines(mem_ctx: string, var keys: Array<string>, var vals: Array<string>) {
+    var lines: Array<string> = collab_split_by(mem_ctx, "\n");
+    for i in 0..len(lines) {
+        let ln: string = ep_trim_raw(lines[i]);
+        let eq: i64 = ep_find_sub(ln, " = ");
+        if eq > 6 && ep_find_sub(ln, "[MEM] ") == 0 {
+            let k: string = ep_trim_raw(substring(ln, 6, eq - 6));
+            let v: string = ep_trim_raw(substring(ln, eq + 3, len(ln) - eq - 3));
+            if len(k) > 0 && len(v) > 0 {
+                push(keys, k);
+                push(vals, v);
+            }
+        }
+    }
+}
+
+// Extract starting query key from "Q: <k>", "Q: Trace <k>", or "What is <k>?"
+fn ptr_extract_start_key(query: string) -> string {
+    var s: string = ep_trim_raw(query);
+    if len(s) >= 2 && substring(s, 0, 2) == "Q:" {
+        s = ep_trim_raw(substring(s, 2, len(s) - 2));
+    }
+    if len(s) >= 6 && ep_trim_lower(substring(s, 0, 6)) == "trace" {
+        s = ep_trim_raw(substring(s, 6, len(s) - 6));
+    }
+    if len(s) >= 8 && ep_trim_lower(substring(s, 0, 8)) == "what is" {
+        s = ep_trim_raw(substring(s, 8, len(s) - 8));
+    }
+    return nodus_strip_punct(s);
+}
+
+// Explicit Pointer-Assisted Copy & Multi-Hop Chain Solver (NO .cor execution!)
+fn ptr_solve_binding(var binder: InfModel, mem_ctx: string, query: string, max_hops: i64) -> PointerResult {
+    var keys: Array<string> = [];
+    var vals: Array<string> = [];
+    ptr_parse_mem_lines(mem_ctx, keys, vals);
+    let start_k: string = ptr_extract_start_key(query);
+    if len(keys) == 0 || len(start_k) == 0 {
+        return PointerResult { ok: false, answer: "", trace: "", hops: 0, aki_ok: false };
+    }
+
+    var cur: string = start_k;
+    var path: Array<string> = [cur];
+    var hops: i64 = 0;
+    for h in 0..max_hops {
+        let slot: i64 = ptr_select_slot(binder, cur, keys);
+        if slot < 0 { break; }
+        let nxt: string = vals[slot];
+        // Prevent cycles
+        var seen: bool = false;
+        for pi in 0..len(path) {
+            if path[pi] == nxt { seen = true; break; }
+        }
+        if seen { break; }
+        push(path, nxt);
+        cur = nxt;
+        hops = hops + 1;
+    }
+    if hops == 0 {
+        return PointerResult { ok: false, answer: "", trace: "", hops: 0, aki_ok: false };
+    }
+    let trace: string = "STEP: " + join(path, " -> ") + "\nANSWER: " + cur + "\n";
+    let aki: bool = one_aki_verify_binder(mem_ctx, query, trace);
+    return PointerResult { ok: true, answer: cur, trace: trace, hops: hops, aki_ok: aki };
+}
+
+// Pointer-resolve memory-grounded arithmetic ("Compute k1 + k2" / "Compute k1 - k2")
+// into a direct arithmetic query ("Q: What is a + b?\n") for One-Exec + AKI!
+fn ptr_resolve_mem_arith(var binder: InfModel, mem_ctx: string, query: string) -> string {
+    var keys: Array<string> = [];
+    var vals: Array<string> = [];
+    ptr_parse_mem_lines(mem_ctx, keys, vals);
+    if len(keys) < 2 { return ""; }
+
+    var s: string = ep_trim_raw(query);
+    if len(s) >= 2 && substring(s, 0, 2) == "Q:" {
+        s = ep_trim_raw(substring(s, 2, len(s) - 2));
+    }
+    if len(s) >= 8 && ep_trim_lower(substring(s, 0, 8)) == "compute" {
+        s = ep_trim_raw(substring(s, 8, len(s) - 8));
+    }
+    s = nodus_strip_punct(s);
+
+    var op: string = "";
+    var op_pos: i64 = ep_find_sub(s, " + ");
+    if op_pos > 0 { op = " + "; }
+    else {
+        op_pos = ep_find_sub(s, " - ");
+        if op_pos > 0 { op = " - "; }
+        else {
+            op_pos = ep_find_sub(s, " * ");
+            if op_pos > 0 { op = " * "; }
+        }
+    }
+    if len(op) == 0 { return ""; }
+    let k1: string = ep_trim_raw(substring(s, 0, op_pos));
+    let k2: string = ep_trim_raw(substring(s, op_pos + 3, len(s) - op_pos - 3));
+    let s1: i64 = ptr_select_slot(binder, k1, keys);
+    let s2: i64 = ptr_select_slot(binder, k2, keys);
+    if s1 < 0 || s2 < 0 { return ""; }
+    return "Q: What is " + vals[s1] + op + vals[s2] + "?\n";
+}
+
+// Pointer-resolve memory-grounded comparison ("Which is larger, k1 or k2?")
+// Returns [k1, v1, k2, v2] if resolved, else empty array.
+fn ptr_resolve_mem_cmp(var binder: InfModel, mem_ctx: string, query: string) -> Array<string> {
+    var keys: Array<string> = [];
+    var vals: Array<string> = [];
+    ptr_parse_mem_lines(mem_ctx, keys, vals);
+    var empty: Array<string> = [];
+    if len(keys) < 2 { return empty; }
+    let low: string = ep_trim_lower(query);
+    let p1: i64 = ep_find_sub(low, "larger, ");
+    if p1 < 0 { return empty; }
+    let tail: string = nodus_strip_punct(substring(query, p1 + 8, len(query) - (p1 + 8)));
+    let p_or: i64 = ep_find_sub(tail, " or ");
+    if p_or <= 0 { return empty; }
+    let k1: string = ep_trim_raw(substring(tail, 0, p_or));
+    let k2: string = ep_trim_raw(substring(tail, p_or + 4, len(tail) - p_or - 4));
+    let s1: i64 = ptr_select_slot(binder, k1, keys);
+    let s2: i64 = ptr_select_slot(binder, k2, keys);
+    if s1 < 0 || s2 < 0 { return empty; }
+    return [keys[s1], vals[s1], keys[s2], vals[s2]];
+}
+
+// =========================================================================
+// Fast Pure-.cor Identifier Checker (active identifier/value table)
+// Indexes all active keys & values from retrieved Nodus/[MEM] + prompt context,
+// and verifies any identifier referenced in a binding trace or .cor snippet in <0.1ms.
+// =========================================================================
+
+struct IdentTable {
+    keys: Array<string>;
+    vals: Array<string>;
+    all_syms: Array<string>;
+}
+
+fn ident_table_add(var tbl: IdentTable, sym: string) {
+    let s: string = ep_trim_raw(sym);
+    if len(s) == 0 { return; }
+    for i in 0..len(tbl.all_syms) {
+        if tbl.all_syms[i] == s { return; }
+    }
+    push(tbl.all_syms, s);
+}
+
+fn ident_table_build(mem_ctx: string, query: string) -> IdentTable {
+    var keys: Array<string> = [];
+    var vals: Array<string> = [];
+    var all_syms: Array<string> = [];
+    ptr_parse_mem_lines(mem_ctx, keys, vals);
+    var tbl: IdentTable = IdentTable { keys: keys, vals: vals, all_syms: all_syms };
+    for i in 0..len(keys) {
+        ident_table_add(tbl, keys[i]);
+        ident_table_add(tbl, vals[i]);
+    }
+    // Also index any integer literals present in query
+    var q_nums: Array<string> = one_extract_ints(query);
+    for i in 0..len(q_nums) {
+        ident_table_add(tbl, q_nums[i]);
+    }
+    return tbl;
+}
+
+fn ident_table_has(var tbl: IdentTable, sym: string) -> bool {
+    let s: string = ep_trim_raw(sym);
+    for i in 0..len(tbl.all_syms) {
+        if tbl.all_syms[i] == s { return true; }
+    }
+    return false;
+}
+
+// Verify every identifier in a binding trace ("STEP: a -> b -> c\nANSWER: c") belongs to IdentTable
+fn ident_check_trace(var tbl: IdentTable, trace: string) -> bool {
+    let ans: string = collab_extract_answer(trace);
+    if len(ans) == 0 || !ident_table_has(tbl, ans) { return false; }
+    let step_s: string = collab_extract_step(trace);
+    if len(step_s) > 0 {
+        var hops: Array<string> = collab_split_by(step_s, "->");
+        for i in 0..len(hops) {
+            if !ident_table_has(tbl, ep_trim_raw(hops[i])) { return false; }
+        }
+    }
+    return true;
+}
+
+// Verify every integer literal in a generated .cor snippet belongs to the active IdentTable
+fn ident_check_cor_literals(var tbl: IdentTable, code: string) -> bool {
+    var c_nums: Array<string> = one_extract_ints(code);
+    var checked: i64 = 0;
+    for i in 0..len(c_nums) {
+        let num: string = c_nums[i];
+        // Ignore type suffix "64" from i64 / str_i64
+        if num == "64" { continue; }
+        checked = checked + 1;
+        if !ident_table_has(tbl, num) { return false; }
+    }
+    return checked >= 2;
+}

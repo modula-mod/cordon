@@ -1,0 +1,145 @@
+// one/one_server.cor — 100% Pure-.cor Native HTTP/1.1 JSON API Server for Cordon One
+// Uses Cordon's native net_listen / net_accept / net_read / net_write / net_close builtins.
+// Models stay hot in RAM across requests. Endpoints:
+//   GET  /health
+//   POST /v1/chat
+//   POST /v1/session/save
+//   POST /v1/session/load
+
+fn json_escape(s: string) -> string {
+    var out: Array<string> = [];
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 34 { push(out, "\\\""); }
+        else { if c == 92 { push(out, "\\\\"); }
+        else { if c == 10 { push(out, "\\n"); }
+        else { if c == 13 { push(out, "\\r"); }
+        else { if c == 9  { push(out, "\\t"); }
+        else { push(out, chr(c)); } } } } }
+    }
+    return join(out, "");
+}
+
+// Extract a string field value from flat JSON: {"key":"value",...}
+fn json_get_str(body: string, key: string) -> string {
+    let pat: string = "\"" + key + "\"";
+    let p: i64 = ep_find_sub(body, pat);
+    if p < 0 { return ""; }
+    var i: i64 = p + len(pat);
+    let n: i64 = len(body);
+    while i < n && (ord_at(body, i) == 32 || ord_at(body, i) == 58 || ord_at(body, i) == 9) {
+        i = i + 1;
+    }
+    if i >= n || ord_at(body, i) != 34 { return ""; }
+    i = i + 1;
+    var out: Array<string> = [];
+    while i < n {
+        let c: i64 = ord_at(body, i) & 255;
+        if c == 92 && i + 1 < n {
+            let nx: i64 = ord_at(body, i + 1) & 255;
+            if nx == 110 { push(out, "\n"); }
+            else { if nx == 116 { push(out, "\t"); }
+            else { push(out, chr(nx)); } }
+            i = i + 2;
+        } else {
+            if c == 34 { break; }
+            push(out, chr(c));
+            i = i + 1;
+        }
+    }
+    return join(out, "");
+}
+
+fn http_send_json(cfd: i64, status: string, json_body: string) {
+    let crlf: string = chr(13) + chr(10);
+    let resp: string = "HTTP/1.1 " + status + crlf + "Content-Type: application/json" + crlf + "Content-Length: " + str_i64(len(json_body)) + crlf + "Connection: close" + crlf + crlf + json_body;
+    let _w: i64 = net_write(cfd, resp);
+}
+
+fn one_cmd_serve(port: i64, core_path: string, binder_path: string, exec_path: string, max_reqs: i64) {
+    var eng: OneEngine = one_engine_load(core_path, binder_path, exec_path);
+    let t_start: i64 = now_ms();
+    let lfd: i64 = net_listen(port);
+    if lfd < 0 {
+        eprint("Failed to bind TCP port " + str_i64(port));
+        exit(1);
+    }
+    print("CORDON_ONE_SERVER_READY port=" + str_i64(port) + " version=" + eng.version + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+
+    var served: i64 = 0;
+    while max_reqs <= 0 || served < max_reqs {
+        let cfd: i64 = net_accept(lfd);
+        if cfd < 0 { continue; }
+        let req: string = net_read(cfd, 65536);
+        served = served + 1;
+
+        if len(req) == 0 {
+            let _c0: i64 = net_close(cfd);
+            continue;
+        }
+        // Parse request line: METHOD PATH HTTP/1.1
+        let crlf: string = chr(13) + chr(10);
+        let eol: i64 = ep_find_sub(req, crlf);
+        var first_line: string = req;
+        if eol >= 0 { first_line = substring(req, 0, eol); }
+        var body: string = "";
+        let sep: i64 = ep_find_sub(req, crlf + crlf);
+        if sep >= 0 { body = substring(req, sep + 4, len(req) - sep - 4); }
+
+        if ep_find_sub(first_line, "GET /health") == 0 {
+            let up_ms: i64 = now_ms() - t_start;
+            let jb: string = "{\"status\":\"ok\",\"version\":\"" + eng.version + "\","
+                + "\"core_sha256\":\"" + substring(eng.core_sha, 0, 16) + "\","
+                + "\"binder_sha256\":\"" + substring(eng.binder_sha, 0, 16) + "\","
+                + "\"exec_sha256\":\"" + substring(eng.exec_sha, 0, 16) + "\","
+                + "\"uptime_ms\":" + str_i64(up_ms) + ","
+                + "\"ram_mb\":" + str_f64(inf_read_vmhwm_mb()) + ","
+                + "\"nodus_records\":" + str_i64(len(eng.nodus.recs))
+                + "}";
+            http_send_json(cfd, "200 OK", jb);
+        } else { if ep_find_sub(first_line, "POST /v1/chat") == 0 {
+            let sid: string = json_get_str(body, "session_id");
+            let msg: string = json_get_str(body, "message");
+            if len(msg) == 0 {
+                http_send_json(cfd, "400 Bad Request", "{\"error\":\"missing message\"}");
+            } else {
+                let res: OneTurnResult = one_chat_turn(eng, msg);
+                var v_str: string = "false";
+                if res.verified { v_str = "true"; }
+                let jb: string = "{\"session_id\":\"" + json_escape(sid) + "\","
+                    + "\"reply\":\"" + json_escape(res.reply) + "\","
+                    + "\"route\":\"" + json_escape(res.route) + "\","
+                    + "\"verified\":" + v_str + ","
+                    + "\"sources\":\"" + json_escape(res.sources) + "\","
+                    + "\"latency_ms\":" + str_i64(res.latency_ms) + ","
+                    + "\"ram_mb\":" + str_f64(res.ram_mb)
+                    + "}";
+                http_send_json(cfd, "200 OK", jb);
+            }
+        } else { if ep_find_sub(first_line, "POST /v1/session/save") == 0 {
+            var sid: string = json_get_str(body, "session_id");
+            if len(sid) == 0 { sid = "default"; }
+            let ok: bool = one_engine_save_session(eng, "/tmp/cordon_one_sess_" + sid);
+            if ok {
+                http_send_json(cfd, "200 OK", "{\"saved\":true,\"session_id\":\"" + json_escape(sid) + "\"}");
+            } else {
+                http_send_json(cfd, "500 Internal Server Error", "{\"saved\":false}");
+            }
+        } else { if ep_find_sub(first_line, "POST /v1/session/load") == 0 {
+            var sid: string = json_get_str(body, "session_id");
+            if len(sid) == 0 { sid = "default"; }
+            let ok: bool = one_engine_load_session(eng, "/tmp/cordon_one_sess_" + sid);
+            if ok {
+                http_send_json(cfd, "200 OK", "{\"loaded\":true,\"session_id\":\"" + json_escape(sid) + "\",\"nodus_records\":" + str_i64(len(eng.nodus.recs)) + "}");
+            } else {
+                http_send_json(cfd, "404 Not Found", "{\"loaded\":false}");
+            }
+        } else {
+            http_send_json(cfd, "404 Not Found", "{\"error\":\"not_found\"}");
+        } } } }
+        let _c1: i64 = net_close(cfd);
+    }
+    let _cl: i64 = net_close(lfd);
+    print("CORDON_ONE_SERVER_STOPPED served=" + str_i64(served));
+}

@@ -1,0 +1,345 @@
+// one/one_nodus.cor — Provenance-Bearing Nodus Memory for Cordon One (100% pure .cor)
+// Stores facts with key, value, source, timestamp (turn), confidence, version, and status:
+//   status: 0 = ACTIVE, 1 = SUPERSEDED, 2 = CONFLICT
+// Supports automatic fact extraction, fact updates ("Actually, X is now Y"),
+// multi-source conflict detection, multi-hop retrieval, and durable CNOD snapshot save/load.
+
+struct NodusRecord {
+    key: string;
+    key_norm: string;
+    val: string;
+    source: string;
+    turn: i64;
+    confidence: f64;
+    version: i64;
+    status: i64;
+}
+
+struct NodusStore {
+    recs: Array<NodusRecord>;
+    turn_counter: i64;
+    epoch: i64;
+}
+
+fn nodus_new() -> NodusStore {
+    var recs: Array<NodusRecord> = [];
+    return NodusStore { recs: recs, turn_counter: 0, epoch: 1 };
+}
+
+fn nodus_reset(var ns: NodusStore) {
+    truncate(ns.recs, 0);
+    ns.turn_counter = 0;
+    ns.epoch = ns.epoch + 1;
+}
+
+fn nodus_status_str(st: i64) -> string {
+    if st == 0 { return "ACTIVE"; }
+    if st == 1 { return "SUPERSEDED"; }
+    return "CONFLICT";
+}
+
+fn nodus_strip_punct(s: string) -> string {
+    var t: string = ep_trim_raw(s);
+    while len(t) > 0 {
+        let c: i64 = ord_at(t, len(t) - 1) & 255;
+        if c == 46 || c == 63 || c == 33 || c == 44 || c == 59 || c == 58 {
+            t = substring(t, 0, len(t) - 1);
+            t = ep_trim_raw(t);
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+
+fn nodus_norm_key(k: string) -> string {
+    var t: string = ep_trim_lower(nodus_strip_punct(k));
+    // Strip leading articles "the ", "my ", "a ", "an "
+    if len(t) > 4 && substring(t, 0, 4) == "the " { t = substring(t, 4, len(t) - 4); }
+    if len(t) > 3 && substring(t, 0, 3) == "my " { t = substring(t, 3, len(t) - 3); }
+    if len(t) > 2 && substring(t, 0, 2) == "a " { t = substring(t, 2, len(t) - 2); }
+    if len(t) > 3 && substring(t, 0, 3) == "an " { t = substring(t, 3, len(t) - 3); }
+    return ep_trim_lower(t);
+}
+
+// Put a fact into Nodus with provenance.
+// If is_update == true OR same source updates same key: prior ACTIVE records become SUPERSEDED.
+// If a DIFFERENT source asserts a DIFFERENT value while an ACTIVE record exists and !is_update:
+// BOTH active records are marked CONFLICT so Cordon One surfaces the conflict honestly!
+fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: string, confidence: f64, is_update: bool) -> i64 {
+    let k: string = nodus_strip_punct(key_raw);
+    let kn: string = nodus_norm_key(k);
+    let v: string = nodus_strip_punct(val_raw);
+    if len(kn) == 0 || len(v) == 0 { return -1; }
+
+    var max_ver: i64 = 0;
+    var has_diff_source_active: bool = false;
+    var same_val_exists: bool = false;
+
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn {
+            if ns.recs[i].version > max_ver { max_ver = ns.recs[i].version; }
+            if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
+                if ep_trim_lower(ns.recs[i].val) == ep_trim_lower(v) && ns.recs[i].source == source {
+                    same_val_exists = true;
+                }
+                if is_update || ns.recs[i].source == source {
+                    ns.recs[i].status = 1; // SUPERSEDED
+                } else {
+                    if ep_trim_lower(ns.recs[i].val) != ep_trim_lower(v) {
+                        has_diff_source_active = true;
+                    }
+                }
+            }
+        }
+    }
+
+    var new_status: i64 = 0;
+    if has_diff_source_active && !is_update {
+        new_status = 2; // CONFLICT
+        for i in 0..len(ns.recs) {
+            if ns.recs[i].key_norm == kn && ns.recs[i].status == 0 {
+                ns.recs[i].status = 2;
+            }
+        }
+    }
+
+    let rec: NodusRecord = NodusRecord {
+        key: k,
+        key_norm: kn,
+        val: v,
+        source: source,
+        turn: ns.turn_counter,
+        confidence: confidence,
+        version: max_ver + 1,
+        status: new_status
+    };
+    push(ns.recs, rec);
+    ns.epoch = ns.epoch + 1;
+    return len(ns.recs) - 1;
+}
+
+// Return indices of all ACTIVE or CONFLICT records for a normalized key
+fn nodus_get_active(var ns: NodusStore, key_raw: string) -> Array<i64> {
+    let kn: string = nodus_norm_key(key_raw);
+    var out: Array<i64> = [];
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn && (ns.recs[i].status == 0 || ns.recs[i].status == 2) {
+            push(out, i);
+        }
+    }
+    return out;
+}
+
+// Return the most recent SUPERSEDED value for a key (or "" if none)
+fn nodus_get_prev_val(var ns: NodusStore, key_raw: string) -> string {
+    let kn: string = nodus_norm_key(key_raw);
+    var prev: string = "";
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn && ns.recs[i].status == 1 {
+            prev = ns.recs[i].val;
+        }
+    }
+    return prev;
+}
+
+// Check if a key currently has conflicting active records
+fn nodus_has_conflict(var ns: NodusStore, key_raw: string) -> bool {
+    let kn: string = nodus_norm_key(key_raw);
+    var n_conf: i64 = 0;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn && ns.recs[i].status == 2 {
+            n_conf = n_conf + 1;
+        }
+    }
+    return n_conf >= 2;
+}
+
+// Retrieve relevant active/conflict record indices for a natural query (including multi-hop 2-3 hops!)
+fn nodus_query_relevant(var ns: NodusStore, query: string, max_recs: i64) -> Array<i64> {
+    let qlow: string = ep_trim_lower(query);
+    var out: Array<i64> = [];
+    // Hop 1: direct key match inside query
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
+            if len(ns.recs[i].key_norm) >= 2 && ep_contains_token(qlow, ns.recs[i].key_norm) {
+                if !ep_slot_in_list(out, i) && len(out) < max_recs {
+                    push(out, i);
+                }
+            }
+        }
+    }
+    // Hop 2 & 3: expand along values -> keys (for multi-hop chains)
+    for hop in 0..2 {
+        let cur_n: i64 = len(out);
+        for oi in 0..cur_n {
+            let vlow: string = ep_trim_lower(ns.recs[out[oi]].val);
+            if len(vlow) >= 2 {
+                for j in 0..len(ns.recs) {
+                    if ns.recs[j].status == 0 || ns.recs[j].status == 2 {
+                        if ep_contains_token(ns.recs[j].key_norm, vlow) || ns.recs[j].key_norm == vlow {
+                            if !ep_slot_in_list(out, j) && len(out) < max_recs {
+                                push(out, j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Format retrieved Nodus records for model grounding (both [MEM] and [NODUS] styles)
+fn nodus_format_mem_lines(var ns: NodusStore, var idxs: Array<i64>) -> string {
+    var lines: Array<string> = [];
+    for i in 0..len(idxs) {
+        let r: NodusRecord = ns.recs[idxs[i]];
+        push(lines, "[MEM] " + r.key + " = " + r.val + "\n");
+    }
+    return join(lines, "");
+}
+
+fn nodus_format_provenance(var ns: NodusStore, var idxs: Array<i64>) -> string {
+    if len(idxs) == 0 {
+        return "[NODUS] (none)\n";
+    }
+    var lines: Array<string> = [];
+    for i in 0..len(idxs) {
+        let r: NodusRecord = ns.recs[idxs[i]];
+        var line: string = "[NODUS] " + r.key + " = " + r.val + " (source=" + r.source + ", v" + str_i64(r.version) + ", " + nodus_status_str(r.status) + ")";
+        if r.status == 0 && r.version > 1 {
+            let prev: string = nodus_get_prev_val(ns, r.key);
+            if len(prev) > 0 {
+                line = line + " [updated from " + prev + "]";
+            }
+        }
+        push(lines, line + "\n");
+    }
+    return join(lines, "");
+}
+
+// Parse natural user utterances for fact assertions & corrections!
+// Returns number of facts ingested.
+fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i64 {
+    let trimmed: string = ep_trim_raw(text);
+    if len(trimmed) == 0 { return 0; }
+    let low: string = ep_trim_lower(trimmed);
+    // Do not ingest questions as facts
+    if ord_at(trimmed, len(trimmed) - 1) == 63 { return 0; }
+    if ep_find_sub(low, "what is ") == 0 || ep_find_sub(low, "who is ") == 0 || ep_find_sub(low, "where is ") == 0 {
+        return 0;
+    }
+
+    var is_update: bool = false;
+    var work: string = trimmed;
+    if ep_find_sub(low, "actually, ") == 0 {
+        is_update = true;
+        work = ep_trim_raw(substring(trimmed, 10, len(trimmed) - 10));
+    } else { if ep_find_sub(low, "actually ") == 0 {
+        is_update = true;
+        work = ep_trim_raw(substring(trimmed, 9, len(trimmed) - 9));
+    } else { if ep_find_sub(low, "update: ") == 0 {
+        is_update = true;
+        work = ep_trim_raw(substring(trimmed, 8, len(trimmed) - 8));
+    } else { if ep_find_sub(low, "correction: ") == 0 {
+        is_update = true;
+        work = ep_trim_raw(substring(trimmed, 12, len(trimmed) - 12));
+    } else { if ep_find_sub(low, "remember that ") == 0 {
+        work = ep_trim_raw(substring(trimmed, 14, len(trimmed) - 14));
+    } else { if ep_find_sub(low, "remember: ") == 0 {
+        work = ep_trim_raw(substring(trimmed, 10, len(trimmed) - 10));
+    } else { if ep_find_sub(low, "fact: ") == 0 {
+        work = ep_trim_raw(substring(trimmed, 6, len(trimmed) - 6));
+    } } } } } } }
+
+    if ep_find_sub(ep_trim_lower(work), " is now ") >= 0 {
+        is_update = true;
+    }
+
+    var ingested: i64 = 0;
+    // Support semicolon-separated clauses
+    var clauses: Array<string> = collab_split_by(work, ";");
+    for ci in 0..len(clauses) {
+        let cl: string = ep_trim_raw(clauses[ci]);
+        if len(cl) < 3 { continue; }
+        let cl_low: string = ep_trim_lower(cl);
+
+        // Pattern 1: "key = val"
+        let eq: i64 = ep_find_sub(cl, "=");
+        if eq > 0 && eq + 1 < len(cl) {
+            let k: string = ep_trim_raw(substring(cl, 0, eq));
+            let v: string = ep_trim_raw(substring(cl, eq + 1, len(cl) - eq - 1));
+            if len(k) > 0 && len(v) > 0 && len(k) <= 48 && len(v) <= 80 {
+                let idx: i64 = nodus_put(ns, k, v, source, 1.0, is_update);
+                if idx >= 0 { ingested = ingested + 1; }
+                continue;
+            }
+        }
+        // Pattern 2: "X is now Y"
+        let p_now: i64 = ep_find_sub(cl_low, " is now ");
+        if p_now > 0 {
+            let k: string = ep_trim_raw(substring(cl, 0, p_now));
+            let v: string = ep_trim_raw(substring(cl, p_now + 8, len(cl) - p_now - 8));
+            if len(k) > 0 && len(v) > 0 && len(k) <= 48 && len(v) <= 80 {
+                let idx: i64 = nodus_put(ns, k, v, source, 1.0, true);
+                if idx >= 0 { ingested = ingested + 1; }
+                continue;
+            }
+        }
+        // Pattern 3: "X is Y" (excluding common non-fact chat phrases)
+        let p_is: i64 = ep_find_sub(cl_low, " is ");
+        if p_is > 0 && p_is < 44 {
+            let k: string = ep_trim_raw(substring(cl, 0, p_is));
+            let kl: string = ep_trim_lower(k);
+            if kl != "it" && kl != "this" && kl != "that" && kl != "there" && kl != "here" && kl != "what" && kl != "who" && kl != "how" {
+                let v: string = ep_trim_raw(substring(cl, p_is + 4, len(cl) - p_is - 4));
+                if len(k) > 0 && len(v) > 0 && len(v) <= 80 {
+                    let idx: i64 = nodus_put(ns, k, v, source, 0.95, is_update);
+                    if idx >= 0 { ingested = ingested + 1; }
+                    continue;
+                }
+            }
+        }
+    }
+    return ingested;
+}
+
+// Durable CNOD text snapshot save/load (tab-separated, exact round-trip)
+fn nodus_save(var ns: NodusStore, path: string) -> bool {
+    var lines: Array<string> = [];
+    push(lines, "CNOD1\t" + str_i64(ns.turn_counter) + "\t" + str_i64(len(ns.recs)));
+    for i in 0..len(ns.recs) {
+        let r: NodusRecord = ns.recs[i];
+        push(lines, r.key + "\t" + r.key_norm + "\t" + r.val + "\t" + r.source + "\t" + str_i64(r.turn) + "\t" + str_f64(r.confidence) + "\t" + str_i64(r.version) + "\t" + str_i64(r.status));
+    }
+    return write_file(path, join(lines, "\n") + "\n");
+}
+
+fn nodus_load(var ns: NodusStore, path: string) -> bool {
+    if !file_exists(path) { return false; }
+    let txt: string = read_file(path);
+    var lines: Array<string> = collab_split_by(txt, "\n");
+    if len(lines) == 0 { return false; }
+    var hdr: Array<string> = collab_split_by(lines[0], "\t");
+    if len(hdr) < 3 || hdr[0] != "CNOD1" { return false; }
+    nodus_reset(ns);
+    ns.turn_counter = to_i64(hdr[1]);
+    for i in 1..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var cols: Array<string> = collab_split_by(lines[i], "\t");
+        if len(cols) >= 8 {
+            push(ns.recs, NodusRecord {
+                key: cols[0],
+                key_norm: cols[1],
+                val: cols[2],
+                source: cols[3],
+                turn: to_i64(cols[4]),
+                confidence: to_f64(cols[5]),
+                version: to_i64(cols[6]),
+                status: to_i64(cols[7])
+            });
+        }
+    }
+    return true;
+}

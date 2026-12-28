@@ -1,0 +1,476 @@
+// one/one_train.cor — Answer-Masked Loss Gradcheck + Gate 0 Verified Training for Cordon One
+// Strictly keeps:
+//   - t < mask_start: prompt tokens masked out (0 gradient)
+//   - t == mask_start: VERY FIRST target transition token (ANSWER:/STEP:/COR_CODE:/Assistant:) UNMASKED (1)
+//   - t == T - 1: TRAILING STOP/EOS NEWLINE TOKEN ('\n') UNMASKED (1), never truncated!
+
+struct OneTokPack {
+    ids: Array<i64>;
+    mask_start: i64;
+    valid: bool;
+}
+
+fn one_tokenize_ex(var tok: InfTok, prompt: string, completion: string, T_cap: i64) -> OneTokPack {
+    var p_ids: Array<i64> = inf_tok_encode(tok, prompt);
+    var c_ids: Array<i64> = inf_tok_encode(tok, completion);
+    if len(p_ids) < 2 || len(c_ids) < 2 {
+        return OneTokPack { ids: [], mask_start: 0, valid: false };
+    }
+    // Never truncate trailing stop/EOS newline token!
+    if len(p_ids) + len(c_ids) > T_cap + 1 {
+        return OneTokPack { ids: [], mask_start: 0, valid: false };
+    }
+    var ids: Array<i64> = [];
+    for i in 0..len(p_ids) { push(ids, p_ids[i]); }
+    let mask_start: i64 = len(p_ids) - 1; // predicts c_ids[0] (first transition token)
+    for i in 0..len(c_ids) { push(ids, c_ids[i]); }
+    return OneTokPack { ids: ids, mask_start: mask_start, valid: true };
+}
+
+fn one_tokenize_pool(var tok: InfTok, var exs: Array<OneExample>, T_cap: i64) -> Array<OneTokPack> {
+    var out: Array<OneTokPack> = [];
+    for i in 0..len(exs) {
+        let p: OneTokPack = one_tokenize_ex(tok, exs[i].prompt, exs[i].completion, T_cap);
+        if p.valid {
+            push(out, p);
+        }
+    }
+    return out;
+}
+
+// Compute exact masked CE loss without backward (for finite-difference gradcheck)
+fn one_masked_loss_only(var m: InfModel, var seq: Array<i64>, T: i64, mask_start: i64, var init_st: InfStreamState, var buf: InfBuf) -> f64 {
+    var st: InfStreamState = inf_clone_state(init_st);
+    let _u: f64 = inf_forward_chunk(m, seq, 0, 1, 0, T, st, buf);
+    let V: i64 = m.cfg.V;
+    var active: i64 = T - mask_start;
+    if active < 1 { active = 1; }
+    var loss_sum: f64 = 0.0;
+    for t in mask_start..T {
+        let l_off: i64 = t * V;
+        var mx: f32 = buf.logits[l_off];
+        for v in 1..V {
+            if buf.logits[l_off + v] > mx { mx = buf.logits[l_off + v]; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((buf.logits[l_off + v] - mx) * 1.0);
+        }
+        let tgt: i64 = seq[1 + t];
+        let p_tgt: f64 = exp((buf.logits[l_off + tgt] - mx) * 1.0) / sm;
+        loss_sum = loss_sum - ln(p_tgt);
+    }
+    return loss_sum / (active * 1.0);
+}
+
+// Step 1 Proof: Finite-difference gradcheck of answer-masked loss (inf_backward_ce_masked)
+fn one_cmd_gradcheck() {
+    let c: InfConfig = InfConfig { V: 32, L: 2, D: 16, H: 2, MLP: 24, W: 8 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 4242);
+    var init_st: InfStreamState = inf_alloc_state(c);
+    var buf: InfBuf = inf_alloc_buf(c, 16);
+    var g: InfGrads = inf_alloc_grads(c);
+
+    // Sequence of 11 tokens (T=10): prompt 0..5, mask_start=5 (first target transition), trailing EOS at t=9
+    var seq: Array<i64> = [3, 7, 11, 4, 9, 15, 2, 18, 6, 12, 10];
+    let T: i64 = 10;
+    let mask_start: i64 = 5;
+
+    var st_fwd: InfStreamState = inf_clone_state(init_st);
+    let _u: f64 = inf_forward_chunk(m, seq, 0, 1, 0, T, st_fwd, buf);
+    inf_zero_grads(g);
+    let loss_bwd: f64 = inf_backward_ce_masked(m, seq, 0, 1, T, mask_start, buf, g, 1.0);
+    let loss_chk: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+
+    let eps: f32 = 0.001;
+    var max_rel: f64 = 0.0;
+    var checked: i64 = 0;
+
+    // Check wte, layer0 (Delta-Rule) wq/w_beta/w1, layer1 (RoPE-SW) wq/wo/w2, rms_final
+    var names: Array<string> = ["wte", "L0.wq", "L0.w_beta", "L0.w1", "L1.wq", "L1.wo", "L1.w2", "rms_final"];
+    for ni in 0..len(names) {
+        var idx: i64 = 0;
+        var ana: f64 = 0.0;
+        var num: f64 = 0.0;
+        if ni == 0 {
+            idx = 15 * c.D + 3; // token at mask_start
+            ana = g.wte[idx] * 1.0;
+            let orig: f32 = m.wte[idx];
+            m.wte[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.wte[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.wte[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else { if ni == 1 {
+            idx = 5;
+            ana = g.layers[0].wq[idx] * 1.0;
+            let orig: f32 = m.layers[0].wq[idx];
+            m.layers[0].wq[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[0].wq[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[0].wq[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else { if ni == 2 {
+            idx = 3;
+            ana = g.layers[0].w_beta[idx] * 1.0;
+            let orig: f32 = m.layers[0].w_beta[idx];
+            m.layers[0].w_beta[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[0].w_beta[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[0].w_beta[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else { if ni == 3 {
+            idx = 7;
+            ana = g.layers[0].w1[idx] * 1.0;
+            let orig: f32 = m.layers[0].w1[idx];
+            m.layers[0].w1[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[0].w1[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[0].w1[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else { if ni == 4 {
+            idx = 11;
+            ana = g.layers[1].wq[idx] * 1.0;
+            let orig: f32 = m.layers[1].wq[idx];
+            m.layers[1].wq[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[1].wq[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[1].wq[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else { if ni == 5 {
+            idx = 9;
+            ana = g.layers[1].wo[idx] * 1.0;
+            let orig: f32 = m.layers[1].wo[idx];
+            m.layers[1].wo[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[1].wo[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[1].wo[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else { if ni == 6 {
+            idx = 13;
+            ana = g.layers[1].w2[idx] * 1.0;
+            let orig: f32 = m.layers[1].w2[idx];
+            m.layers[1].w2[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[1].w2[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.layers[1].w2[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } else {
+            idx = 4;
+            ana = g.rms_final[idx] * 1.0;
+            let orig: f32 = m.rms_final[idx];
+            m.rms_final[idx] = orig + eps; let lp: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.rms_final[idx] = orig - eps; let lm: f64 = one_masked_loss_only(m, seq, T, mask_start, init_st, buf);
+            m.rms_final[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+        } } } } } } }
+        var denom: f64 = abs(ana) + abs(num);
+        if denom < 1e-6 { denom = 1e-6; }
+        let rel: f64 = abs(ana - num) / denom;
+        if rel > max_rel { max_rel = rel; }
+        checked = checked + 1;
+        print("  MASKED_GC[" + names[ni] + "] ana=" + str_f64(ana) + " num=" + str_f64(num) + " rel=" + str_f64(rel));
+    }
+
+    // Verify prompt-only dlogits are strictly 0.0
+    var prompt_dlog_nz: i64 = 0;
+    for t in 0..mask_start {
+        for v in 0..c.V {
+            if abs(buf.dlogits[t * c.V + v]) > 0.0 { prompt_dlog_nz = prompt_dlog_nz + 1; }
+        }
+    }
+    print("ONE_MASKED_GRADCHECK loss_bwd=" + str_f64(loss_bwd) + " loss_chk=" + str_f64(loss_chk) + " checked=" + str_i64(checked) + " max_rel=" + str_f64(max_rel) + " prompt_dlogits_nz=" + str_i64(prompt_dlog_nz));
+    if max_rel < 0.01 && prompt_dlog_nz == 0 && abs(loss_bwd - loss_chk) < 1e-5 {
+        print("ONE_MASKED_GRADCHECK PASS");
+    } else {
+        print("ONE_MASKED_GRADCHECK FAIL");
+        exit(1);
+    }
+}
+
+// Greedy generation with clean stop-token detection (returns gen; sets hit_stop[0]=1 if EOS/stop reached)
+fn one_greedy_gen(
+    var m: InfModel,
+    var st: InfStreamState,
+    var sc: InfStepScratch,
+    prompt: string,
+    max_new: i64,
+    stop_str: string,
+    stop_on_nl: bool,
+    var hit_stop: Array<i64>
+) -> string {
+    hit_stop[0] = 0;
+    var p_ids: Array<i64> = inf_tok_encode(m.tok, prompt);
+    for i in 0..len(p_ids) {
+        inf_step_token(m, p_ids[i], st, sc);
+    }
+    var gen_ids: Array<i64> = [];
+    let V: i64 = m.cfg.V;
+    for step in 0..max_new {
+        var best_v: i64 = 0;
+        var best_s: f32 = -1000000000.0;
+        for v in 0..V {
+            if sc.logits[v] > best_s {
+                best_s = sc.logits[v];
+                best_v = v;
+            }
+        }
+        push(gen_ids, best_v);
+        let dec: string = inf_tok_decode(m.tok, gen_ids);
+        if len(stop_str) > 0 && ep_find_sub(dec, stop_str) >= 0 {
+            hit_stop[0] = 1;
+            break;
+        }
+        if stop_on_nl && ep_find_sub(dec, "\n") >= 0 {
+            hit_stop[0] = 1;
+            break;
+        }
+        // Also stop cleanly after "ANSWER: ...\n"
+        let ap: i64 = ep_find_sub(dec, "ANSWER:");
+        if ap >= 0 {
+            let tail: string = substring(dec, ap, len(dec) - ap);
+            if ep_find_sub(tail, "\n") >= 0 {
+                hit_stop[0] = 1;
+                break;
+            }
+        }
+        inf_step_token(m, best_v, st, sc);
+    }
+    return inf_tok_decode(m.tok, gen_ids);
+}
+
+// Validation helper for One-Binder on disjoint bucket 1 (logs accuracy + EOS calibration)
+fn one_val_binder(var mdl: InfModel, step: i64) {
+    var val_exs: Array<OneExample> = one_build_binder_pool(91001, 30, 1);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var hit_stop: Array<i64> = [0];
+    var ok_copy: i64 = 0; var tot_copy: i64 = 0;
+    var ok_c2: i64 = 0;   var tot_c2: i64 = 0;
+    var ok_c3: i64 = 0;   var tot_c3: i64 = 0;
+    var eos_ok: i64 = 0;
+    for i in 0..len(val_exs) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, val_exs[i].prompt, 40, "", false, hit_stop);
+        if hit_stop[0] == 1 { eos_ok = eos_ok + 1; }
+        let ans: string = collab_extract_answer(gen);
+        let hit: bool = (ans == val_exs[i].expected);
+        if val_exs[i].kind == "copy" { tot_copy = tot_copy + 1; if hit { ok_copy = ok_copy + 1; } }
+        if val_exs[i].kind == "chain2" { tot_c2 = tot_c2 + 1; if hit { ok_c2 = ok_c2 + 1; } }
+        if val_exs[i].kind == "chain3" { tot_c3 = tot_c3 + 1; if hit { ok_c3 = ok_c3 + 1; } }
+    }
+    let tot_ok: i64 = ok_copy + ok_c2 + ok_c3;
+    print("  VAL_BINDER step=" + str_i64(step) + " total=" + str_i64(tot_ok) + "/" + str_i64(len(val_exs)) + " copy=" + str_i64(ok_copy) + "/" + str_i64(tot_copy) + " c2=" + str_i64(ok_c2) + "/" + str_i64(tot_c2) + " c3=" + str_i64(ok_c3) + "/" + str_i64(tot_c3) + " eos_cal=" + str_i64(eos_ok) + "/" + str_i64(len(val_exs)));
+}
+
+// Validation helper for One-Exec on disjoint bucket 1 (logs exact exec accuracy + EOS calibration + .cor syntax pass rate)
+fn one_val_exec(var mdl: InfModel, step: i64) {
+    var val_exs: Array<OneExample> = one_build_exec_pool(92001, 24, 1);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var hit_stop: Array<i64> = [0];
+    var exec_ok: i64 = 0;
+    var syntax_ok: i64 = 0;
+    var eos_ok: i64 = 0;
+    for i in 0..len(val_exs) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, val_exs[i].prompt, 84, "END_COR\n", false, hit_stop);
+        if hit_stop[0] == 1 { eos_ok = eos_ok + 1; }
+        let code: string = exec_extract_cor_code(gen);
+        let er: ExecResult = exec_run_sandboxed_cor(code, 50000 + step * 100 + i);
+        if er.ok {
+            syntax_ok = syntax_ok + 1;
+            if ep_trim_raw(er.output) == val_exs[i].expected {
+                exec_ok = exec_ok + 1;
+            }
+        }
+    }
+    print("  VAL_EXEC step=" + str_i64(step) + " exact=" + str_i64(exec_ok) + "/" + str_i64(len(val_exs)) + " cor_syntax=" + str_i64(syntax_ok) + "/" + str_i64(len(val_exs)) + " eos_cal=" + str_i64(eos_ok) + "/" + str_i64(len(val_exs)));
+}
+
+// Train One-Binder or One-Exec with 100% fresh state + answer-masked loss (with EOS & transition unmasked)
+fn one_train_specialist(role: string, base_path: string, out_path: string, steps: i64, lr_max: f64, seed: i64) {
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok {
+        eprint("Failed to load base: " + base_path);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let B: i64 = 8;
+    let T_cap: i64 = 192;
+    let min_lr: f64 = 0.0001;
+    let wd: f32 = 0.01;
+
+    var exs: Array<OneExample> = [];
+    if role == "binder" { exs = one_build_binder_pool(seed, 8000, 2); }
+    else { exs = one_build_exec_pool(seed, 6000, 2); }
+    var pool: Array<OneTokPack> = one_tokenize_pool(mdl.tok, exs, T_cap);
+    print("ONE_TRAIN_SPEC role=" + role + " base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " pool=" + str_i64(len(pool)));
+
+    var opt: InfAdamW = inf_adamw_init(c);
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var w_losses: Array<f32> = zeros_f32(B);
+    for w in 0..B {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+    }
+
+    var rng: InfRng = inf_rng_make(seed + 77);
+    let t0: i64 = now_ms();
+    let inv_B: f32 = 1.0 / (B * 1.0);
+    let n_pool: i64 = len(pool);
+
+    for step in 1..(steps + 1) {
+        var lr_cur: f64 = lr_max;
+        if step <= 40 {
+            lr_cur = lr_max * (step * 1.0) / 40.0;
+        } else {
+            let prog: f64 = ((step - 40) * 1.0) / ((steps - 40) * 1.0);
+            lr_cur = min_lr + 0.5 * (lr_max - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        var idxs: Array<i64> = zeros_i64(B);
+        for w in 0..B { idxs[w] = inf_rng_int(rng, n_pool); }
+
+        parallel for w in 0..B {
+            inf_zero_grads(wgrads[w]);
+            inf_reset_state(sts[w]); // 100% fresh state for clean induction heads!
+            let pk: OneTokPack = pool[idxs[w]];
+            let T: i64 = len(pk.ids) - 1;
+            let _u: f64 = inf_forward_chunk(mdl, pk.ids, 0, 1, 0, T, sts[w], bufs[w]);
+            let lval: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, T, pk.mask_start, bufs[w], wgrads[w], inv_B);
+            w_losses[w] = lval;
+        }
+
+        inf_zero_grads(g_acc);
+        var avg_l: f64 = 0.0;
+        for w in 0..B {
+            inf_add_grads(g_acc, wgrads[w]);
+            avg_l = avg_l + w_losses[w];
+        }
+        avg_l = avg_l / (B * 1.0);
+        let gnorm: f32 = inf_adamw_step(opt, mdl, g_acc, lr_cur, wd, 1.0);
+
+        if step == 1 || (step % 200) == 0 || step == steps {
+            let ms_per: f64 = ((now_ms() - t0) * 1.0) / (step * 1.0);
+            print("spec[" + role + "] step=" + str_i64(step) + "/" + str_i64(steps) + " loss=" + str_f64(avg_l) + " gnorm=" + str_f64(gnorm * 1.0) + " lr=" + str_f64(lr_cur) + " ms/step=" + str_f64(ms_per));
+        }
+        if (step % 400) == 0 || step == steps {
+            if role == "binder" { one_val_binder(mdl, step); }
+            else { one_val_exec(mdl, step); }
+        }
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    let sok: bool = inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path);
+    if !sok {
+        eprint("Failed to save " + out_path);
+        exit(1);
+    }
+    print("ONE_TRAIN_SPEC_DONE role=" + role + " saved=" + out_path + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// Train One-Core: tag-free multi-turn chat, Nodus recall/updates/conflicts, coding, factual,
+// + carried-state English books replay (2/8 workers unmasked) so heldout.txt streaming stays strong!
+fn one_train_core(base_path: string, books_path: string, out_path: string, steps: i64, lr_max: f64, seed: i64) {
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok {
+        eprint("Failed to load base: " + base_path);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let B: i64 = 8;
+    let T_cap: i64 = 192;
+    let T_book: i64 = 64;
+    let min_lr: f64 = 0.0001;
+    let wd: f32 = 0.01;
+
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+    var exs: Array<OneExample> = one_build_core_pool(seed, 2400);
+    var pool: Array<OneTokPack> = one_tokenize_pool(mdl.tok, exs, T_cap);
+    print("ONE_TRAIN_CORE base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " books_tok=" + str_i64(len(books_ids)) + " pool=" + str_i64(len(pool)));
+
+    var opt: InfAdamW = inf_adamw_init(c);
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_sts: Array<InfStreamState> = [];
+    var book_cur: Array<i64> = [0, 300000];
+    var w_losses: Array<f32> = zeros_f32(B);
+    for w in 0..B {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+    }
+    push(book_sts, inf_alloc_state(c));
+    push(book_sts, inf_alloc_state(c));
+
+    var rng: InfRng = inf_rng_make(seed + 1337);
+    let t0: i64 = now_ms();
+    let inv_B: f32 = 1.0 / (B * 1.0);
+    let n_pool: i64 = len(pool);
+    let n_books: i64 = len(books_ids);
+
+    for step in 1..(steps + 1) {
+        var lr_cur: f64 = lr_max;
+        if step <= 50 {
+            lr_cur = lr_max * (step * 1.0) / 50.0;
+        } else {
+            let prog: f64 = ((step - 50) * 1.0) / ((steps - 50) * 1.0);
+            lr_cur = min_lr + 0.5 * (lr_max - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        var idxs: Array<i64> = zeros_i64(B);
+        for w in 0..B { idxs[w] = inf_rng_int(rng, n_pool); }
+        var bpos: Array<i64> = [book_cur[0], book_cur[1]];
+        for bi in 0..2 {
+            book_cur[bi] = book_cur[bi] + T_book;
+            if book_cur[bi] + T_book + 2 >= n_books {
+                book_cur[bi] = bi * 250000;
+                inf_reset_state(book_sts[bi]);
+            }
+        }
+
+        parallel for w in 0..B {
+            inf_zero_grads(wgrads[w]);
+            if w < 2 {
+                // Unmasked carried-state English books replay
+                let lval: f64 = inf_forward_chunk(mdl, books_ids, bpos[w], bpos[w] + 1, 1, T_book, book_sts[w], bufs[w]);
+                inf_backward_ce(mdl, books_ids, bpos[w], bpos[w] + 1, T_book, bufs[w], wgrads[w], inv_B / (T_book * 1.0));
+                w_losses[w] = lval;
+            } else {
+                // Answer-masked tag-free chat, Nodus recall, coding, factual, instruction
+                inf_reset_state(sts[w]);
+                let pk: OneTokPack = pool[idxs[w]];
+                let T: i64 = len(pk.ids) - 1;
+                let _u: f64 = inf_forward_chunk(mdl, pk.ids, 0, 1, 0, T, sts[w], bufs[w]);
+                let lval: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, T, pk.mask_start, bufs[w], wgrads[w], inv_B);
+                w_losses[w] = lval;
+            }
+        }
+
+        inf_zero_grads(g_acc);
+        var book_l: f64 = (w_losses[0] + w_losses[1]) * 0.5;
+        var chat_l: f64 = 0.0;
+        for w in 0..B {
+            inf_add_grads(g_acc, wgrads[w]);
+            if w >= 2 { chat_l = chat_l + w_losses[w]; }
+        }
+        chat_l = chat_l / 6.0;
+        let gnorm: f32 = inf_adamw_step(opt, mdl, g_acc, lr_cur, wd, 1.0);
+
+        if step == 1 || (step % 200) == 0 || step == steps {
+            let ms_per: f64 = ((now_ms() - t0) * 1.0) / (step * 1.0);
+            print("core step=" + str_i64(step) + "/" + str_i64(steps) + " books=" + str_f64(book_l) + " chat_masked=" + str_f64(chat_l) + " gnorm=" + str_f64(gnorm * 1.0) + " lr=" + str_f64(lr_cur) + " ms/step=" + str_f64(ms_per));
+        }
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    let sok: bool = inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path);
+    if !sok {
+        eprint("Failed to save " + out_path);
+        exit(1);
+    }
+    print("ONE_TRAIN_CORE_DONE saved=" + out_path + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
