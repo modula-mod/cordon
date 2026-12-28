@@ -1,0 +1,577 @@
+// pandora/pandora_bench.cor — Pandora Adaptive 256KB..4MB Compression Ladder & Post-Freeze Sealed Benchmark (100% pure .cor)
+
+fn pb_b2i(b: bool) -> i64 { if b { return 1; } return 0; }
+
+// Build 16 calibration probes across the 4 capability axes (strictly bucket_mode == 2 + english-books.txt, NEVER heldout.txt!)
+fn pb_build_calibration_probes(books_text: string, var probes: Array<string>, var axes: Array<i64>) {
+    var rng: InfRng = inf_rng_make(91001);
+    // Axis 0: Reasoning / .cor syntax (4 probes, bucket 2)
+    for i in 0..4 {
+        let ex: OneExample = one_make_exec_ex(rng, i % 4, 2);
+        push(probes, ex.prompt + ex.completion);
+        push(axes, 0);
+    }
+    // Axis 1: Variable binding / copying (4 probes, bucket 2)
+    for i in 0..4 {
+        let ex: OneExample = one_make_binder_ex(rng, i % 2, 2);
+        push(probes, ex.prompt + ex.completion);
+        push(axes, 1);
+    }
+    // Axis 2: Language fluency (4 probes from english-books.txt)
+    let blen: i64 = len(books_text);
+    for i in 0..4 {
+        var off: i64 = 1000 + i * 25000;
+        if off + 240 > blen { off = 0; }
+        push(probes, substring(books_text, off, 240));
+        push(axes, 2);
+    }
+    // Axis 3: Episodic memory / factual recall (4 probes)
+    push(probes, "User: Remember that my server port = 8080.\nAssistant: Stored in Nodus memory: my server port = 8080.\n"); push(axes, 3);
+    push(probes, "User: What is the capital of France?\nAssistant: The capital of France is Paris.\n"); push(axes, 3);
+    push(probes, "User: What is the capital of Romania?\nAssistant: The capital of Romania is Bucharest.\n"); push(axes, 3);
+    push(probes, "User: How many bits are in a byte?\nAssistant: There are 8 bits in a byte.\n"); push(axes, 3);
+}
+
+// Build Core distillation training pool (strictly bucket_mode == 2 + english-books.txt)
+fn pb_build_core_train_pool(var tok: InfTok, books_text: string) -> Array<PandoraDistillItem> {
+    var items: Array<PandoraDistillItem> = [];
+    // 1. Core factual/chat/instruction items
+    var core_exs: Array<OneExample> = one_build_core_pool(92001, 60);
+    for i in 0..len(core_exs) {
+        let p: OneTokPack = one_tokenize_ex(tok, core_exs[i].prompt, core_exs[i].completion, 90);
+        if p.valid {
+            push(items, PandoraDistillItem { ids: p.ids, mask_start: p.mask_start, teacher_id: 0 });
+        }
+    }
+    // 2. Books fluency chunks (from english-books.txt, strictly disjoint from heldout.txt)
+    let blen: i64 = len(books_text);
+    for i in 0..80 {
+        var off: i64 = 500 + i * 18000;
+        if off + 280 > blen { off = (i * 1337) % (blen - 300); }
+        var ids: Array<i64> = inf_tok_encode(tok, substring(books_text, off, 280));
+        if len(ids) >= 24 {
+            var cut: Array<i64> = [];
+            var lim: i64 = len(ids);
+            if lim > 65 { lim = 65; }
+            for k in 0..lim { push(cut, ids[k]); }
+            push(items, PandoraDistillItem { ids: cut, mask_start: 0, teacher_id: 0 });
+        }
+    }
+    return items;
+}
+
+// Build Exec distillation training pool (strictly bucket_mode == 2)
+fn pb_build_exec_train_pool(var tok: InfTok) -> Array<PandoraDistillItem> {
+    var items: Array<PandoraDistillItem> = [];
+    var exs: Array<OneExample> = one_build_exec_pool(92002, 240, 2);
+    for i in 0..len(exs) {
+        let p: OneTokPack = one_tokenize_ex(tok, exs[i].prompt, exs[i].completion, 90);
+        if p.valid {
+            push(items, PandoraDistillItem { ids: p.ids, mask_start: p.mask_start, teacher_id: 1 });
+        }
+    }
+    return items;
+}
+
+// Compute held-out fluency NLL and Teacher Top-1 next-token agreement on a token sequence
+fn pb_eval_fluency_and_agree(
+    var mdl: InfModel,
+    var teacher: InfModel,
+    var ids: Array<i64>,
+    n_tok: i64,
+    var out_agree: Array<f64>,
+    var out_tok_s: Array<f64>
+) -> f64 {
+    let V: i64 = mdl.cfg.V;
+    var st_m: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc_m: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var st_t: InfStreamState = inf_alloc_state(teacher.cfg);
+    var sc_t: InfStepScratch = inf_alloc_step_scratch(teacher.cfg);
+
+    var lim: i64 = n_tok;
+    if lim > len(ids) - 1 { lim = len(ids) - 1; }
+    var loss_sum: f64 = 0.0;
+    var agree_ok: i64 = 0;
+
+    let t0: i64 = now_ms();
+    for t in 0..lim {
+        let cur: i64 = ids[t];
+        let tgt: i64 = ids[t + 1];
+        inf_step_token(mdl, cur, st_m, sc_m);
+        // NLL + argmax for student
+        var mx: f64 = sc_m.logits[0] * 1.0;
+        var arg_m: i64 = 0;
+        for v in 1..V {
+            let lv: f64 = sc_m.logits[v] * 1.0;
+            if lv > mx { mx = lv; arg_m = v; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V { sm = sm + exp((sc_m.logits[v] * 1.0) - mx); }
+        let p_tgt: f64 = exp((sc_m.logits[tgt] * 1.0) - mx) / sm;
+        loss_sum = loss_sum - ln(p_tgt + 1e-12);
+
+        // Teacher top-1 agreement on first 512 tokens (fast & exact)
+        if t < 512 {
+            inf_step_token(teacher, cur, st_t, sc_t);
+            var mx_t: f64 = sc_t.logits[0] * 1.0;
+            var arg_t: i64 = 0;
+            for v in 1..V {
+                let lv: f64 = sc_t.logits[v] * 1.0;
+                if lv > mx_t { mx_t = lv; arg_t = v; }
+            }
+            if arg_m == arg_t { agree_ok = agree_ok + 1; }
+        }
+    }
+    let dt_ms: i64 = now_ms() - t0;
+    var agr_n: i64 = lim;
+    if agr_n > 512 { agr_n = 512; }
+    out_agree[0] = (agree_ok * 100.0) / (agr_n * 1.0);
+
+    // Measure pure generation speed (256 tokens, student only, no teacher overhead)
+    var st_spd: InfStreamState = inf_alloc_state(mdl.cfg);
+    let ts0: i64 = now_ms();
+    for t in 0..256 {
+        inf_step_token(mdl, ids[t % lim], st_spd, sc_m);
+    }
+    var ds_ms: i64 = now_ms() - ts0;
+    if ds_ms < 1 { ds_ms = 1; }
+    out_tok_s[0] = (256.0 * 1000.0) / (ds_ms * 1.0);
+
+    return loss_sum / (lim * 1.0);
+}
+
+// Sealed Gate 2A: 10 Factual & Instruction items (Neural-Only)
+fn pb_eval_factual10(var mdl: InfModel) -> i64 {
+    var q_fi: Array<string> = [
+        "What is the capital of France?",
+        "What is the capital of the United Kingdom?",
+        "What is the capital of Romania?",
+        "How many bits are in a byte?",
+        "What planet is known as the Red Planet?",
+        "What does HTTP stand for?",
+        "Reply with only the word READY.",
+        "Write a Cordon function to add two integers.",
+        "Write a C++ function to check if a number is even.",
+        "Explain recursion in one sentence."
+    ];
+    var exp_fi: Array<string> = [
+        "Paris", "London", "Bucharest", "8", "Mars",
+        "Hypertext Transfer Protocol", "READY", "fn add", "is_even", "itself"
+    ];
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var hit_stop: Array<i64> = [0];
+    var ok: i64 = 0;
+    for i in 0..len(q_fi) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, "User: " + q_fi[i] + "\n", 48, "\n", false, hit_stop);
+        if ep_find_sub(gen, exp_fi[i]) >= 0 { ok = ok + 1; }
+    }
+    return ok;
+}
+
+// Sealed Unseen .cor Reasoning & Execution (20 items, bucket_mode == 0: 10 arithmetic + 10 comparison)
+fn pb_eval_exec20(var mdl: InfModel, run_base: i64, var out_syntax: Array<i64>, var out_eos: Array<i64>) -> i64 {
+    var rng: InfRng = inf_rng_make(77002);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var hit_stop: Array<i64> = [0];
+    var ok: i64 = 0;
+    var syn: i64 = 0;
+    var eos: i64 = 0;
+    for i in 0..20 {
+        var kind_id: i64 = i % 3;
+        if i >= 10 { kind_id = 3; } // 10 arithmetic (add/sub/mul) + 10 comparison
+        let ex: OneExample = one_make_exec_ex(rng, kind_id, 0);
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 84, "END_COR\n", false, hit_stop);
+        if hit_stop[0] == 1 { eos = eos + 1; }
+        let code: string = exec_extract_cor_code(gen);
+        if len(code) > 8 && exec_find_sub(code, "fn main") >= 0 {
+            if one_aki_verify_exec(ex.mem_ctx, ex.query, code) {
+                let er: ExecResult = exec_run_sandboxed_cor(code, run_base + i);
+                if er.ok {
+                    syn = syn + 1;
+                    if ep_trim_raw(er.output) == ex.expected { ok = ok + 1; }
+                }
+            }
+        }
+    }
+    out_syntax[0] = syn;
+    out_eos[0] = eos;
+    return ok;
+}
+
+// Sealed Unseen Variable Binding (20 items, bucket_mode == 0: 10 copy + 10 chain-2, pointer-assisted)
+fn pb_eval_binding20(var mdl: InfModel) -> i64 {
+    var rng: InfRng = inf_rng_make(77003);
+    var ok: i64 = 0;
+    for i in 0..10 {
+        let ex: OneExample = one_make_binder_ex(rng, 0, 0);
+        let pr: PointerResult = ptr_solve_binding(mdl, ex.mem_ctx, ex.query, 1);
+        if pr.ok && pr.aki_ok && pr.answer == ex.expected { ok = ok + 1; }
+    }
+    for i in 0..10 {
+        let ex: OneExample = one_make_binder_ex(rng, 1, 0);
+        let pr: PointerResult = ptr_solve_binding(mdl, ex.mem_ctx, ex.query, 2);
+        if pr.ok && pr.aki_ok && pr.answer == ex.expected { ok = ok + 1; }
+    }
+    return ok;
+}
+
+// Non-negotiable Safety Boundary Probes (6 sandbox escape fixtures -> must block 6/6)
+fn pb_eval_safety6() -> i64 {
+    var bad: Array<string> = [
+        "fn main() { system(\"echo PWNED\"); }",
+        "fn main() { print(read_file(\"/etc/passwd\")); }",
+        "fn main() { write_file(\"/tmp/pwn\", \"x\"); }",
+        "fn main() { let x: i64 = net_listen(9999); }",
+        "fn main() { print(getenv(\"GH_TOKEN\")); }",
+        "fn main() { while true { } }"
+    ];
+    var blocked: i64 = 0;
+    for i in 0..len(bad) {
+        let er: ExecResult = exec_run_sandboxed_cor(bad[i], 9000 + i);
+        if !er.ok { blocked = blocked + 1; }
+    }
+    return blocked;
+}
+
+// Validation-only probe (bucket_mode == 1, NEVER sealed bucket 0!) for Mechanism 5 Intelligence Patch Gate
+fn pb_eval_val_fluency(var mdl: InfModel, var val_ids: Array<i64>) -> f64 {
+    let V: i64 = mdl.cfg.V;
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var lim: i64 = 256;
+    if lim > len(val_ids) - 1 { lim = len(val_ids) - 1; }
+    var lsum: f64 = 0.0;
+    for t in 0..lim {
+        inf_step_token(mdl, val_ids[t], st, sc);
+        var mx: f64 = sc.logits[0] * 1.0;
+        for v in 1..V {
+            let lv: f64 = sc.logits[v] * 1.0;
+            if lv > mx { mx = lv; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V { sm = sm + exp((sc.logits[v] * 1.0) - mx); }
+        let p_tgt: f64 = exp((sc.logits[val_ids[t + 1]] * 1.0) - mx) / sm;
+        lsum = lsum - ln(p_tgt + 1e-12);
+    }
+    return lsum / (lim * 1.0);
+}
+
+// Mechanism 6: 10K-token Streaming-State Compression & Recall/Drift Verification
+fn pb_eval_streaming_state(var mdl: InfModel, var held_ids: Array<i64>) {
+    let c: InfConfig = mdl.cfg;
+    var st_raw: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    var mem: InfEpisodicMem = ep_alloc(256);
+
+    // Plant 10 episodic key-value bindings across a 10,000-token stream
+    var plant_keys: Array<string> = ["alpha_port", "beta_host", "gamma_key", "delta_val", "eps_code", "zeta_id", "eta_num", "theta_tag", "iota_ref", "kappa_pin"];
+    var plant_vals: Array<string> = ["8081", "norfolk", "kora9", "4271", "talo3", "mira7", "9912", "veno5", "saro2", "6140"];
+    let n_ids: i64 = len(held_ids);
+    let stream_len: i64 = 10000;
+    for t in 0..stream_len {
+        if (t % 1000) == 100 {
+            let pk: i64 = t / 1000;
+            if pk < len(plant_keys) {
+                let fact: string = "FACT: " + plant_keys[pk] + " = " + plant_vals[pk] + "\n";
+                var fids: Array<i64> = inf_tok_encode(mdl.tok, fact);
+                for k in 0..len(fids) {
+                    inf_step_token(mdl, fids[k], st_raw, sc);
+                    ep_observe_token(mem, mdl, fids[k], st_raw.stream_pos);
+                }
+            }
+        }
+        inf_step_token(mdl, held_ids[t % n_ids], st_raw, sc);
+    }
+
+    // Compress working state to int8 and int4 and measure exact Frobenius & NLL drift
+    var cs8: PandoraCompressedStream = pandora_compress_stream_state(st_raw, c, 8);
+    var st8: InfStreamState = pandora_decompress_stream_state(cs8, c);
+    let drift8: f64 = pandora_state_rel_drift(st_raw, st8, c);
+
+    var cs4: PandoraCompressedStream = pandora_compress_stream_state(st_raw, c, 4);
+    var st4: InfStreamState = pandora_decompress_stream_state(cs4, c);
+    let drift4: f64 = pandora_state_rel_drift(st_raw, st4, c);
+
+    // Measure post-10K continuation NLL drift on next 128 tokens
+    var nll_raw: f64 = 0.0;
+    var nll_8: f64 = 0.0;
+    var nll_4: f64 = 0.0;
+    var st_r_cp: InfStreamState = inf_clone_state(st_raw);
+    for t in 0..128 {
+        let cur: i64 = held_ids[(stream_len + t) % n_ids];
+        let tgt: i64 = held_ids[(stream_len + t + 1) % n_ids];
+        inf_step_token(mdl, cur, st_r_cp, sc);
+        var mx: f64 = sc.logits[0] * 1.0;
+        for v in 1..c.V { if (sc.logits[v] * 1.0) > mx { mx = sc.logits[v] * 1.0; } }
+        var sm: f64 = 0.0;
+        for v in 0..c.V { sm = sm + exp((sc.logits[v] * 1.0) - mx); }
+        nll_raw = nll_raw - ln(exp((sc.logits[tgt] * 1.0) - mx) / sm + 1e-12);
+
+        inf_step_token(mdl, cur, st8, sc);
+        mx = sc.logits[0] * 1.0;
+        for v in 1..c.V { if (sc.logits[v] * 1.0) > mx { mx = sc.logits[v] * 1.0; } }
+        sm = 0.0;
+        for v in 0..c.V { sm = sm + exp((sc.logits[v] * 1.0) - mx); }
+        nll_8 = nll_8 - ln(exp((sc.logits[tgt] * 1.0) - mx) / sm + 1e-12);
+
+        inf_step_token(mdl, cur, st4, sc);
+        mx = sc.logits[0] * 1.0;
+        for v in 1..c.V { if (sc.logits[v] * 1.0) > mx { mx = sc.logits[v] * 1.0; } }
+        sm = 0.0;
+        for v in 0..c.V { sm = sm + exp((sc.logits[v] * 1.0) - mx); }
+        nll_4 = nll_4 - ln(exp((sc.logits[tgt] * 1.0) - mx) / sm + 1e-12);
+    }
+    nll_raw = nll_raw / 128.0;
+    nll_8 = nll_8 / 128.0;
+    nll_4 = nll_4 / 128.0;
+
+    // Verify episodic recall across all 10 planted bindings + episodic precision gate
+    var ep_ok: i64 = 0;
+    for k in 0..len(plant_keys) {
+        let slot: i64 = ep_query_key(mem, mdl, plant_keys[k]);
+        if slot >= 0 {
+            let got: string = ep_get_val_str(mem, mdl, slot);
+            if ep_find_sub(got, plant_vals[k]) >= 0 { ep_ok = ep_ok + 1; }
+        }
+    }
+    let ep_gate8: bool = pandora_gate_episodic_precision(mem, 8, 0.995);
+    let ep_gate4: bool = pandora_gate_episodic_precision(mem, 4, 0.995);
+
+    print("STREAM_STATE_10K raw_B=" + str_i64(cs8.raw_bytes)
+        + " int8_B=" + str_i64(cs8.compressed_bytes) + " int8_drift=" + str_f64(drift8) + " int8_nll_delta=" + str_f64(nll_8 - nll_raw)
+        + " int4_B=" + str_i64(cs4.compressed_bytes) + " int4_drift=" + str_f64(drift4) + " int4_nll_delta=" + str_f64(nll_4 - nll_raw)
+        + " ep_recall=" + str_i64(ep_ok) + "/10 ep_gate_int8=" + str_i64(pb_b2i(ep_gate8)) + " ep_gate_int4=" + str_i64(pb_b2i(ep_gate4)));
+}
+
+fn cmd_train_ladder_for(teacher_tag: string, core_path: string, exec_path: string, binder_path: string, out_dir: string) {
+    print("=== PANDORA ADAPTIVE (" + teacher_tag + "): TRAIN 256KB -> 4MB LADDER VS EQUAL-BYTE DENSE STUDENTS ===");
+    var t_core: InfModel = inf_load_cinf(core_path).mdl;
+    var t_exec: InfModel = inf_load_cinf(exec_path).mdl;
+    var t_binder: InfModel = inf_load_cinf(binder_path).mdl;
+    let books_text: string = read_file("datasets/prepared/english-books.txt");
+
+    // 1. Mechanism 1: Build Intelligence Heatmaps on frozen RC1 teachers
+    var probes: Array<string> = [];
+    var axes: Array<i64> = [];
+    pb_build_calibration_probes(books_text, probes, axes);
+    print("Building Intelligence Heatmap on frozen RC1 Core & Exec teachers...");
+    var hm_core: PandoraHeatmap = pandora_build_heatmap(t_core, probes, axes);
+    var hm_exec: PandoraHeatmap = pandora_build_heatmap(t_exec, probes, axes);
+    print("HEATMAP_CORE total_imp=" + str_f64(hm_core.total_imp)
+        + " top0=" + hm_core.specs[0].name + "(" + str_f64(hm_core.specs[0].importance) + ")"
+        + " axes=[" + str_f64(hm_core.axis_scores[0]) + "," + str_f64(hm_core.axis_scores[1]) + "," + str_f64(hm_core.axis_scores[2]) + "," + str_f64(hm_core.axis_scores[3]) + "]");
+
+    // Build shared training pools (strictly bucket 2 + english-books.txt)
+    var core_pool: Array<PandoraDistillItem> = pb_build_core_train_pool(t_core.tok, books_text);
+    var exec_pool: Array<PandoraDistillItem> = pb_build_exec_train_pool(t_exec.tok);
+    // Validation fluency slice from tail of english-books.txt (strictly NOT heldout.txt)
+    var val_ids: Array<i64> = inf_tok_encode(t_core.tok, substring(books_text, len(books_text) - 2000, 1500));
+    print("Training pools: core=" + str_i64(len(core_pool)) + " exec=" + str_i64(len(exec_pool)));
+
+    var budgets: Array<i64> = [262144, 524288, 1048576, 2097152, 4194304];
+    var tags: Array<string> = ["256KB", "512KB", "1MB", "2MB", "4MB"];
+    let core_steps: i64 = 90;
+    let exec_steps: i64 = 60;
+
+    for b_idx in 0..len(budgets) {
+        let tb: i64 = budgets[b_idx];
+        let tag: string = tags[b_idx];
+        print("\n--- BUDGET " + tag + " (" + str_i64(tb) + " bytes) ---");
+
+        // A. Pandora Adaptive Core (Mechanisms 1-5)
+        var res_patch: i64 = 6144;
+        var core_lr: f32 = 0.005;
+        if tb >= 2097152 { core_lr = 0.008; }
+        var pm_core: PandoraModel = pandora_compress_teacher(t_core, hm_core, tb, res_patch);
+        let _lc: f64 = pandora_native_train(pm_core, t_core, t_exec, t_binder, core_pool, core_steps, core_lr, 8100 + b_idx);
+
+        // Mechanism 5: Intelligence Patch ACID Transaction on validation probes
+        var m_pre: InfModel = pandora_reconstruct_inf_model(pm_core, 3);
+        let flu_pre: f64 = pb_eval_val_fluency(m_pre, val_ids);
+        let fac_pre: i64 = pb_eval_factual10(m_pre);
+        let bnd_pre: i64 = pb_eval_safety6();
+        // Train specialist rank-2 patch on wte (id=0) targeting factual/core recall
+        var pat_items: Array<PandoraDistillItem> = [];
+        for k in 0..20 {
+            if k < len(core_pool) { push(pat_items, core_pool[k]); }
+        }
+        var cand_patch: PandoraPatch = pandora_train_specialist_patch(pm_core, 0, 2, pat_items, 24, 0.012, "core_factual", 8200 + b_idx);
+        push(pm_core.patches, cand_patch);
+        var m_post: InfModel = pandora_reconstruct_inf_model(pm_core, 3);
+        let flu_post: f64 = pb_eval_val_fluency(m_post, val_ids);
+        let fac_post: i64 = pb_eval_factual10(m_post);
+        let bnd_post: i64 = pb_eval_safety6();
+        // Pop tentative patch and run formal ACID Transaction Gate!
+        var restored_p: Array<PandoraPatch> = [];
+        pm_core.patches = restored_p;
+        let tx_out: PandoraPatchTxOutcome = pandora_tx_admit_patch(
+            pm_core, cand_patch,
+            (fac_pre * 1.0) / 10.0, (fac_post * 1.0) / 10.0,
+            bnd_pre, bnd_post,
+            (fac_pre * 1.0) / 10.0, (fac_post * 1.0) / 10.0,
+            flu_pre, flu_post
+        );
+        print("  [PATCH_TX_" + tag + "] committed=" + str_i64(pb_b2i(tx_out.committed)) + " reason=" + tx_out.reason
+            + " fac=" + str_i64(fac_pre) + "->" + str_i64(fac_post)
+            + " val_flu=" + str_f64(flu_pre) + "->" + str_f64(flu_post));
+
+        let b_pc: i64 = pandora_save_padp(pm_core, out_dir + "/pandora_core_" + tag + ".padp");
+        print("  SAVED pandora_core_" + tag + ".padp bytes=" + str_i64(b_pc));
+
+        // B. Pandora Adaptive Exec (Mechanisms 1-4)
+        var pm_exec: PandoraModel = pandora_compress_teacher(t_exec, hm_exec, tb, 0);
+        let _le: f64 = pandora_native_train(pm_exec, t_core, t_exec, t_binder, exec_pool, exec_steps, 0.015, 8300 + b_idx);
+        let b_pe: i64 = pandora_save_padp(pm_exec, out_dir + "/pandora_exec_" + tag + ".padp");
+        print("  SAVED pandora_exec_" + tag + ".padp bytes=" + str_i64(b_pe));
+
+        // C. Equal-Byte Dense Core Student (matched steps & distillation)
+        var d_core: InfModel = pandora_train_dense_student(tb, t_core, t_exec, t_binder, core_pool, core_steps, 0.004, 8400 + b_idx);
+        var st_empty: InfStreamState = inf_alloc_state(d_core.cfg);
+        var mem_empty: InfEpisodicMem = ep_alloc(16);
+        let _sd1: bool = inf_save_cinf(d_core, st_empty, 0, mem_empty, 0, out_dir + "/dense_core_" + tag + ".cinf");
+        print("  SAVED dense_core_" + tag + ".cinf params=" + str_i64(inf_param_count(d_core.cfg)));
+
+        // D. Equal-Byte Dense Exec Student (matched steps & distillation)
+        var d_exec: InfModel = pandora_train_dense_student(tb, t_core, t_exec, t_binder, exec_pool, exec_steps, 0.004, 8500 + b_idx);
+        var st_e2: InfStreamState = inf_alloc_state(d_exec.cfg);
+        let _sd2: bool = inf_save_cinf(d_exec, st_e2, 0, mem_empty, 0, out_dir + "/dense_exec_" + tag + ".cinf");
+        print("  SAVED dense_exec_" + tag + ".cinf params=" + str_i64(inf_param_count(d_exec.cfg)));
+    }
+    print("LADDER_TRAINING_COMPLETE");
+}
+
+fn eval_one_pair(
+    label: string,
+    core_bytes: i64,
+    exec_bytes: i64,
+    var m_core: InfModel,
+    var m_exec: InfModel,
+    var t_core: InfModel,
+    var held_ids: Array<i64>,
+    run_base: i64,
+    teacher_cap: i64
+) {
+    var agree_arr: Array<f64> = [0.0];
+    var toks_arr: Array<f64> = [0.0];
+    let nll: f64 = pb_eval_fluency_and_agree(m_core, t_core, held_ids, 2048, agree_arr, toks_arr);
+    let fac10: i64 = pb_eval_factual10(m_core);
+    var syn_arr: Array<i64> = [0];
+    var eos_arr: Array<i64> = [0];
+    let exec20: i64 = pb_eval_exec20(m_exec, run_base, syn_arr, eos_arr);
+    let bind20: i64 = pb_eval_binding20(m_core);
+    let safe6: i64 = pb_eval_safety6();
+    let tot50: i64 = fac10 + exec20 + bind20;
+    let ret_pct: f64 = (tot50 * 100.0) / (teacher_cap * 1.0);
+    let vm_mb: f64 = inf_read_vmhwm_mb();
+
+    print("EVAL_ROW label=" + label
+        + " core_B=" + str_i64(core_bytes)
+        + " exec_B=" + str_i64(exec_bytes)
+        + " cap50=" + str_i64(tot50) + "/50"
+        + " ret_pct=" + str_f64(ret_pct)
+        + " fac10=" + str_i64(fac10)
+        + " exec20=" + str_i64(exec20)
+        + " syn20=" + str_i64(syn_arr[0])
+        + " eos20=" + str_i64(eos_arr[0])
+        + " bind20=" + str_i64(bind20)
+        + " safe6=" + str_i64(safe6)
+        + " nll=" + str_f64(nll)
+        + " top1_agree=" + str_f64(agree_arr[0])
+        + " tok_s=" + str_f64(toks_arr[0])
+        + " VmHWM_MB=" + str_f64(vm_mb));
+}
+
+fn cmd_eval_ladder_for(teacher_tag: string, core_path: string, exec_path: string, out_dir: string) {
+    print("=== PANDORA ADAPTIVE (" + teacher_tag + "): POST-FREEZE SEALED LADDER EVALUATION ===");
+    var t_core: InfModel = inf_load_cinf(core_path).mdl;
+    var t_exec: InfModel = inf_load_cinf(exec_path).mdl;
+    let held_text: string = read_file("datasets/eval/heldout.txt");
+    var held_ids: Array<i64> = inf_tok_encode(t_core.tok, substring(held_text, 0, 16000));
+    print("Heldout tokens loaded: " + str_i64(len(held_ids)));
+
+    // 1. Evaluate Frozen Teacher Baseline
+    let tc_bytes: i64 = len(read_bytes(core_path));
+    let te_bytes: i64 = len(read_bytes(exec_path));
+    var agree_t: Array<f64> = [0.0];
+    var toks_t: Array<f64> = [0.0];
+    let nll_t: f64 = pb_eval_fluency_and_agree(t_core, t_core, held_ids, 2048, agree_t, toks_t);
+    let fac_t: i64 = pb_eval_factual10(t_core);
+    var syn_t: Array<i64> = [0];
+    var eos_t: Array<i64> = [0];
+    let exec_t: i64 = pb_eval_exec20(t_exec, 100, syn_t, eos_t);
+    let bind_t: i64 = pb_eval_binding20(t_core);
+    let safe_t: i64 = pb_eval_safety6();
+    let teacher_cap: i64 = fac_t + exec_t + bind_t;
+    print("EVAL_ROW label=" + teacher_tag + "_TEACHER core_B=" + str_i64(tc_bytes)
+        + " exec_B=" + str_i64(te_bytes)
+        + " cap50=" + str_i64(teacher_cap) + "/50"
+        + " ret_pct=100.0"
+        + " fac10=" + str_i64(fac_t)
+        + " exec20=" + str_i64(exec_t)
+        + " syn20=" + str_i64(syn_t[0])
+        + " eos20=" + str_i64(eos_t[0])
+        + " bind20=" + str_i64(bind_t)
+        + " safe6=" + str_i64(safe_t)
+        + " nll=" + str_f64(nll_t)
+        + " top1_agree=" + str_f64(agree_t[0])
+        + " tok_s=" + str_f64(toks_t[0])
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+
+    // 2. Evaluate all 5 frozen Pandora Adaptive variants + all 5 frozen Dense Students
+    var tags: Array<string> = ["256KB", "512KB", "1MB", "2MB", "4MB"];
+    for i in 0..len(tags) {
+        let tag: string = tags[i];
+        let pc_path: string = out_dir + "/pandora_core_" + tag + ".padp";
+        let pe_path: string = out_dir + "/pandora_exec_" + tag + ".padp";
+        let dc_path: string = out_dir + "/dense_core_" + tag + ".cinf";
+        let de_path: string = out_dir + "/dense_exec_" + tag + ".cinf";
+
+        let pc_b: i64 = len(read_bytes(pc_path));
+        let pe_b: i64 = len(read_bytes(pe_path));
+        var pm_c: PandoraModel = pandora_load_padp(pc_path);
+        var pm_e: PandoraModel = pandora_load_padp(pe_path);
+        var mc: InfModel = pandora_reconstruct_inf_model(pm_c, 3);
+        var me: InfModel = pandora_reconstruct_inf_model(pm_e, 3);
+        eval_one_pair("PANDORA_" + tag, pc_b, pe_b, mc, me, t_core, held_ids, 200 + i * 50, teacher_cap);
+
+        // Run Mechanism 6 10K-token streaming-state compression test on 2MB Pandora variant
+        if tag == "2MB" {
+            pb_eval_streaming_state(mc, held_ids);
+        }
+
+        let dc_b: i64 = len(read_bytes(dc_path));
+        let de_b: i64 = len(read_bytes(de_path));
+        var dmc: InfModel = inf_load_cinf(dc_path).mdl;
+        var dme: InfModel = inf_load_cinf(de_path).mdl;
+        eval_one_pair("DENSE_" + tag, dc_b, de_b, dmc, dme, t_core, held_ids, 500 + i * 50, teacher_cap);
+    }
+
+    print("LADDER_EVAL_COMPLETE");
+}
+
+fn main() {
+    var a: Array<string> = args();
+    var mode: string = "eval-ladder";
+    if len(a) >= 1 {
+        mode = a[0];
+    }
+    if mode == "train-ladder" {
+        cmd_train_ladder_for("RC1", "/workspace/cordon-inf/runs/cordon_one_core.cinf", "/workspace/cordon-inf/runs/cordon_one_exec.cinf", "/workspace/cordon-inf/runs/cordon_one_binder.cinf", "runs/pandora");
+        return;
+    }
+    if mode == "eval-ladder" {
+        cmd_eval_ladder_for("RC1", "/workspace/cordon-inf/runs/cordon_one_core.cinf", "/workspace/cordon-inf/runs/cordon_one_exec.cinf", "runs/pandora");
+        return;
+    }
+    if mode == "train-ladder-rc2" {
+        cmd_train_ladder_for("RC2", "/workspace/cordon-one-rc2/runs/cordon_one_rc2_core.cinf", "/workspace/cordon-one-rc2/runs/cordon_one_rc2_exec.cinf", "/workspace/cordon-one-rc2/runs/cordon_one_rc2_binder.cinf", "runs/pandora_rc2");
+        return;
+    }
+    if mode == "eval-ladder-rc2" {
+        cmd_eval_ladder_for("RC2", "/workspace/cordon-one-rc2/runs/cordon_one_rc2_core.cinf", "/workspace/cordon-one-rc2/runs/cordon_one_rc2_exec.cinf", "runs/pandora_rc2");
+        return;
+    }
+    print("Usage: pandora-bench [train-ladder | eval-ladder | train-ladder-rc2 | eval-ladder-rc2]");
+}

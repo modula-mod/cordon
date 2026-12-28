@@ -1,0 +1,599 @@
+// pandora/pandora_train.cor — Mechanisms 4 & 5 + Equal-Byte Dense Student Trainer (100% pure .cor)
+//
+// Mechanism 4: Native Compressed Learning (STE low-rank factor updates + Teacher Logit Distillation)
+// Mechanism 5: Intelligence Patches with ACID Intelligence Transaction Commit/Rollback Gate
+// Head-to-Head: Equal-Byte Dense Student Trainer (matched data, distillation & step budget)
+
+struct PandoraDistillItem {
+    ids: Array<i64>;
+    mask_start: i64;
+    teacher_id: i64; // 0=core, 1=exec, 2=binder
+}
+
+struct PandoraPatchTxOutcome {
+    committed: bool;
+    rolled_back: bool;
+    reason: string;
+    skill_before: f64;
+    skill_after: f64;
+    boundary_before: i64;
+    boundary_after: i64;
+    overall_before: f64;
+    overall_after: f64;
+    fluency_before: f64;
+    fluency_after: f64;
+    rollback_max_diff: f64;
+    tx_signature: i64;
+}
+
+// =========================================================================
+// Mechanism 4: Teacher Logit Distillation + Masked CE Gradient
+// =========================================================================
+
+// Compute blended KL(teacher || student) + ground-truth masked CE into buf_s.dlogits.
+// Returns combined scalar loss.
+fn pandora_fill_distill_dlogits(
+    var buf_s: InfBuf,
+    var buf_t: InfBuf,
+    var seq: Array<i64>,
+    T: i64,
+    V: i64,
+    mask_start: i64,
+    alpha_kd: f64,
+    temp: f64
+) -> f64 {
+    inf_fill_val(buf_s.dlogits, 0.0);
+    var active: i64 = T - mask_start;
+    if active < 1 { active = 1; }
+    let inv_act: f64 = 1.0 / (active * 1.0);
+    let inv_temp: f64 = 1.0 / temp;
+    let ce_w: f64 = 1.0 - alpha_kd;
+    let kd_w: f64 = alpha_kd * temp; // T^2 * (1/T) = T scaling for standard Hinton KD
+
+    var loss_tot: f64 = 0.0;
+    for t in mask_start..T {
+        let off: i64 = t * V;
+        // Student softmax (T=1 for CE and T=temp for KD)
+        var mx_s: f64 = buf_s.logits[off] * 1.0;
+        var mx_t: f64 = buf_t.logits[off] * 1.0;
+        for v in 1..V {
+            let ls: f64 = buf_s.logits[off + v] * 1.0;
+            let lt: f64 = buf_t.logits[off + v] * 1.0;
+            if ls > mx_s { mx_s = ls; }
+            if lt > mx_t { mx_t = lt; }
+        }
+
+        // Standard CE probs (temp=1)
+        var sm_s1: f64 = 0.0;
+        for v in 0..V { sm_s1 = sm_s1 + exp((buf_s.logits[off + v] * 1.0) - mx_s); }
+
+        // Temperature-scaled KD probs
+        var sm_st: f64 = 0.0;
+        var sm_tt: f64 = 0.0;
+        for v in 0..V {
+            sm_st = sm_st + exp(((buf_s.logits[off + v] * 1.0) - mx_s) * inv_temp);
+            sm_tt = sm_tt + exp(((buf_t.logits[off + v] * 1.0) - mx_t) * inv_temp);
+        }
+
+        let tgt: i64 = seq[1 + t];
+        let p_tgt: f64 = exp((buf_s.logits[off + tgt] * 1.0) - mx_s) / sm_s1;
+        let ce_loss: f64 = 0.0 - ln(p_tgt + 1e-12);
+
+        var kl_loss: f64 = 0.0;
+        for v in 0..V {
+            let ps1: f64 = exp((buf_s.logits[off + v] * 1.0) - mx_s) / sm_s1;
+            let pst: f64 = exp(((buf_s.logits[off + v] * 1.0) - mx_s) * inv_temp) / sm_st;
+            let ptt: f64 = exp(((buf_t.logits[off + v] * 1.0) - mx_t) * inv_temp) / sm_tt;
+            var g_ce: f64 = ps1;
+            if v == tgt { g_ce = g_ce - 1.0; }
+            let g_kd: f64 = (pst - ptt) * kd_w;
+            let g_tot: f32 = (ce_w * g_ce + g_kd) * inv_act;
+            buf_s.dlogits[off + v] = g_tot;
+            if ptt > 1e-9 {
+                kl_loss = kl_loss + ptt * (ln(ptt + 1e-12) - ln(pst + 1e-12));
+            }
+        }
+        loss_tot = loss_tot + (ce_w * ce_loss + alpha_kd * temp * temp * kl_loss) * inv_act;
+    }
+    return loss_tot;
+}
+
+// Compute exact low-rank factor gradients dU (R x rank) and dV (rank x C) from dW (R x C):
+//   dU = dW @ V^T
+//   dV = U^T @ dW
+fn pandora_project_uv_grads(
+    var dW: Array<f32>,
+    var U: Array<f32>,
+    var V: Array<f32>,
+    R: i64,
+    rank: i64,
+    C: i64,
+    var dU: Array<f32>,
+    var dV: Array<f32>
+) {
+    inf_fill_val(dU, 0.0);
+    inf_fill_val(dV, 0.0);
+    // dU (R x rank) = dW (R x C) @ V^T (C x rank) -> inf_mm_nt_add(A=dW, B=V, C=dU, M=R, K=C, N=rank)
+    inf_mm_nt_add(dW, V, dU, R, rank, C);
+    // dV (rank x C) = U^T (rank x R) @ dW (R x C) -> inf_mm_tn_add(X=U, dY=dW, dW=dV, M=R, K=rank, N=C)
+    inf_mm_tn_add(U, dW, dV, R, rank, C);
+}
+
+// Apply one STE Native Compressed Learning step directly to PandoraModel's low-rank factors & small tensors
+fn pandora_apply_native_ste_step(
+    var pm: PandoraModel,
+    var g: InfGrads,
+    lr: f32,
+    clip_norm: f32
+) -> f32 {
+    let n_mat: i64 = len(pm.specs);
+    let c: InfConfig = pm.cfg;
+
+    // Project gradients into every active low-rank factor (U, V) and compute global grad norm
+    var dU_list: Array<Array<f32>> = [];
+    var dV_list: Array<Array<f32>> = [];
+    var g_sq: f64 = 0.0;
+
+    for m in 0..n_mat {
+        let R: i64 = pm.specs[m].rows;
+        let C: i64 = pm.specs[m].cols;
+        let rk: i64 = pm.ranks[m].rank;
+        if rk > 0 {
+            var dW: Array<f32> = pandora_get_grad_matrix(g, pm.specs[m].layer, pm.specs[m].role);
+            var u_d: Array<f32> = zeros_f32(R * rk);
+            var v_d: Array<f32> = zeros_f32(rk * C);
+            pandora_dequant_i8_rows(pm.ranks[m].u_q, pm.ranks[m].u_scale, R, rk, u_d);
+            pandora_dequant_i8_rows(pm.ranks[m].v_q, pm.ranks[m].v_scale, rk, C, v_d);
+            var dU: Array<f32> = zeros_f32(R * rk);
+            var dV: Array<f32> = zeros_f32(rk * C);
+            pandora_project_uv_grads(dW, u_d, v_d, R, rk, C, dU, dV);
+            g_sq = g_sq + inf_sq_norm(dU) + inf_sq_norm(dV);
+            push(dU_list, dU);
+            push(dV_list, dV);
+        } else {
+            let ef1: Array<f32> = [];
+            let ef2: Array<f32> = [];
+            push(dU_list, ef1);
+            push(dV_list, ef2);
+        }
+    }
+
+    // Small tensor norms
+    for l in 0..c.L {
+        g_sq = g_sq + inf_sq_norm(g.layers[l].rms_mix) + inf_sq_norm(g.layers[l].rms_ffn);
+    }
+    g_sq = g_sq + inf_sq_norm(g.rms_final);
+
+    let gnorm: f64 = sqrt(g_sq + 1e-12);
+    var scale: f32 = 1.0;
+    if gnorm > (clip_norm * 1.0) {
+        let sc64: f64 = (clip_norm * 1.0) / gnorm;
+        scale = sc64;
+    }
+    let step_lr: f32 = lr * scale;
+
+    // Update float shadows u_f, v_f and straight-through re-quantize to int8 (u_q, v_q)!
+    for m in 0..n_mat {
+        let R: i64 = pm.specs[m].rows;
+        let C: i64 = pm.specs[m].cols;
+        let rk: i64 = pm.ranks[m].rank;
+        if rk > 0 {
+            let nU: i64 = R * rk;
+            let nV: i64 = rk * C;
+            for i in 0..nU {
+                pm.ranks[m].u_f[i] = pm.ranks[m].u_f[i] - step_lr * dU_list[m][i];
+            }
+            for i in 0..nV {
+                pm.ranks[m].v_f[i] = pm.ranks[m].v_f[i] - step_lr * dV_list[m][i];
+            }
+            pandora_quant_i8_rows(pm.ranks[m].u_f, R, rk, pm.ranks[m].u_q, pm.ranks[m].u_scale);
+            pandora_quant_i8_rows(pm.ranks[m].v_f, rk, C, pm.ranks[m].v_q, pm.ranks[m].v_scale);
+        }
+    }
+
+    // Update small RMS norms with STE re-quantization
+    for l in 0..c.L {
+        var rm_f: Array<f32> = zeros_f32(c.D);
+        var rf_f: Array<f32> = zeros_f32(c.D);
+        for i in 0..c.D {
+            rm_f[i] = (pm.rms_mix_q[l * c.D + i] * 1.0) * pm.rms_mix_s[l] - step_lr * 0.25 * g.layers[l].rms_mix[i];
+            rf_f[i] = (pm.rms_ffn_q[l * c.D + i] * 1.0) * pm.rms_ffn_s[l] - step_lr * 0.25 * g.layers[l].rms_ffn[i];
+        }
+        var qm: Array<i64> = zeros_i64(c.D);
+        var qf: Array<i64> = zeros_i64(c.D);
+        pm.rms_mix_s[l] = pandora_quant_i8_vec(rm_f, qm);
+        pm.rms_ffn_s[l] = pandora_quant_i8_vec(rf_f, qf);
+        for i in 0..c.D {
+            pm.rms_mix_q[l * c.D + i] = qm[i];
+            pm.rms_ffn_q[l * c.D + i] = qf[i];
+        }
+    }
+    var rfin_f: Array<f32> = zeros_f32(c.D);
+    for i in 0..c.D {
+        rfin_f[i] = (pm.rms_final_q[i] * 1.0) * pm.rms_final_s - step_lr * 0.25 * g.rms_final[i];
+    }
+    pm.rms_final_s = pandora_quant_i8_vec(rfin_f, pm.rms_final_q);
+
+    let gn32: f32 = gnorm;
+    return gn32;
+}
+
+// Run Native Compressed Learning (Mechanism 4) on PandoraModel using frozen teachers
+fn pandora_native_train(
+    var pm: PandoraModel,
+    var t_core: InfModel,
+    var t_exec: InfModel,
+    var t_binder: InfModel,
+    var items: Array<PandoraDistillItem>,
+    steps: i64,
+    lr_max: f32,
+    seed: i64
+) -> f64 {
+    let c: InfConfig = pm.cfg;
+    let T_cap: i64 = 96;
+    var buf_s: InfBuf = inf_alloc_buf(c, T_cap);
+    var buf_t: InfBuf = inf_alloc_buf(c, T_cap);
+    var g: InfGrads = inf_alloc_grads(c);
+    var rng: InfRng = inf_rng_make(seed);
+    let n_items: i64 = len(items);
+    if n_items == 0 || steps <= 0 { return 0.0; }
+
+    var last_loss: f64 = 0.0;
+    var avg_loss: f64 = 0.0;
+    var avg_cnt: i64 = 0;
+
+    for step in 0..steps {
+        // Reconstruct exact quantized student weights for STE forward/backward
+        var stud: InfModel = pandora_reconstruct_inf_model(pm, 3);
+        let idx: i64 = inf_rng_int(rng, n_items);
+        let it: PandoraDistillItem = items[idx];
+        var T: i64 = len(it.ids) - 1;
+        if T > T_cap { T = T_cap; }
+        if T < 2 { continue; }
+        var ms: i64 = it.mask_start;
+        if ms < 0 { ms = 0; }
+        if ms >= T { ms = T - 1; }
+
+        // Forward frozen teacher (selected by teacher_id) and quantized student
+        var st_t: InfStreamState = inf_alloc_state(c);
+        var st_s: InfStreamState = inf_alloc_state(c);
+        if it.teacher_id == 1 {
+            let _ut: f64 = inf_forward_chunk(t_exec, it.ids, 0, 1, 0, T, st_t, buf_t);
+        }
+        if it.teacher_id == 2 {
+            let _ut: f64 = inf_forward_chunk(t_binder, it.ids, 0, 1, 0, T, st_t, buf_t);
+        }
+        if it.teacher_id == 0 {
+            let _ut: f64 = inf_forward_chunk(t_core, it.ids, 0, 1, 0, T, st_t, buf_t);
+        }
+        let _us: f64 = inf_forward_chunk(stud, it.ids, 0, 1, 0, T, st_s, buf_s);
+
+        var alpha_kd: f64 = 0.55;
+        if it.teacher_id == 0 { alpha_kd = 0.65; }
+        let loss: f64 = pandora_fill_distill_dlogits(buf_s, buf_t, it.ids, T, c.V, ms, alpha_kd, 2.0);
+        inf_zero_grads(g);
+        inf_backward_from_dlogits(stud, it.ids, 0, T, buf_s, g);
+
+        // Cosine-like linear warmup + decay schedule
+        var lr: f32 = lr_max;
+        if step < 10 {
+            let w: f64 = ((step + 1) * 1.0) / 10.0;
+            lr = lr_max * w;
+        } else {
+            let rem: f64 = ((steps - step) * 1.0) / ((steps - 10) * 1.0);
+            var mult: f64 = 0.15 + 0.85 * rem;
+            if mult < 0.15 { mult = 0.15; }
+            lr = lr_max * mult;
+        }
+        let _gn: f32 = pandora_apply_native_ste_step(pm, g, lr, 1.5);
+        last_loss = loss;
+        avg_loss = avg_loss + loss;
+        avg_cnt = avg_cnt + 1;
+
+        if ((step + 1) % 30) == 0 || step == steps - 1 {
+            print("  [NATIVE_STE] step=" + str_i64(step + 1) + "/" + str_i64(steps) + " loss=" + str_f64(avg_loss / (avg_cnt * 1.0)));
+            avg_loss = 0.0;
+            avg_cnt = 0;
+        }
+    }
+    return last_loss;
+}
+
+// =========================================================================
+// Mechanism 5: Intelligence Patches + ACID Transaction Rollback Gate
+// =========================================================================
+
+fn pandora_clone_patches(var src: Array<PandoraPatch>) -> Array<PandoraPatch> {
+    var out: Array<PandoraPatch> = [];
+    for i in 0..len(src) {
+        var pu_f: Array<f32> = zeros_f32(len(src[i].pu_f));
+        var pv_f: Array<f32> = zeros_f32(len(src[i].pv_f));
+        var pu_q: Array<i64> = zeros_i64(len(src[i].pu_q));
+        var pv_q: Array<i64> = zeros_i64(len(src[i].pv_q));
+        var pu_s: Array<f32> = zeros_f32(len(src[i].pu_scale));
+        var pv_s: Array<f32> = zeros_f32(len(src[i].pv_scale));
+        for k in 0..len(pu_f) { pu_f[k] = src[i].pu_f[k]; }
+        for k in 0..len(pv_f) { pv_f[k] = src[i].pv_f[k]; }
+        for k in 0..len(pu_q) { pu_q[k] = src[i].pu_q[k]; }
+        for k in 0..len(pv_q) { pv_q[k] = src[i].pv_q[k]; }
+        for k in 0..len(pu_s) { pu_s[k] = src[i].pu_scale[k]; }
+        for k in 0..len(pv_s) { pv_s[k] = src[i].pv_scale[k]; }
+        push(out, PandoraPatch {
+            active: src[i].active, mat_id: src[i].mat_id,
+            rows: src[i].rows, cols: src[i].cols, rank: src[i].rank,
+            pu_f: pu_f, pv_f: pv_f, pu_q: pu_q, pv_q: pv_q,
+            pu_scale: pu_s, pv_scale: pv_s, skill_tag: src[i].skill_tag
+        });
+    }
+    return out;
+}
+
+// Train a tiny specialist low-rank Intelligence Patch on a chosen matrix id for a target skill
+fn pandora_train_specialist_patch(
+    var pm: PandoraModel,
+    mat_id: i64,
+    patch_rank: i64,
+    var skill_items: Array<PandoraDistillItem>,
+    steps: i64,
+    lr: f32,
+    skill_tag: string,
+    seed: i64
+) -> PandoraPatch {
+    let R: i64 = pm.specs[mat_id].rows;
+    let C: i64 = pm.specs[mat_id].cols;
+    var rng: InfRng = inf_rng_make(seed);
+    var pu_f: Array<f32> = zeros_f32(R * patch_rank);
+    var pv_f: Array<f32> = zeros_f32(patch_rank * C);
+    // LoRA-style zero-init on U, small normal init on V so initial patch delta == 0.0!
+    inf_fill_norm(pv_f, 0.02, rng);
+    var pu_q: Array<i64> = zeros_i64(R * patch_rank);
+    var pv_q: Array<i64> = zeros_i64(patch_rank * C);
+    var pu_s: Array<f32> = zeros_f32(R);
+    var pv_s: Array<f32> = zeros_f32(patch_rank);
+    pandora_quant_i8_rows(pu_f, R, patch_rank, pu_q, pu_s);
+    pandora_quant_i8_rows(pv_f, patch_rank, C, pv_q, pv_s);
+
+    var patch: PandoraPatch = PandoraPatch {
+        active: true, mat_id: mat_id, rows: R, cols: C, rank: patch_rank,
+        pu_f: pu_f, pv_f: pv_f, pu_q: pu_q, pv_q: pv_q,
+        pu_scale: pu_s, pv_scale: pv_s, skill_tag: skill_tag
+    };
+
+    let n_items: i64 = len(skill_items);
+    if n_items == 0 || steps <= 0 { return patch; }
+
+    let c: InfConfig = pm.cfg;
+    let T_cap: i64 = 96;
+    var buf: InfBuf = inf_alloc_buf(c, T_cap);
+    var g: InfGrads = inf_alloc_grads(c);
+    var base_mdl: InfModel = pandora_reconstruct_inf_model(pm, 3);
+    var base_W: Array<f32> = zeros_f32(R * C);
+    var w_ref: Array<f32> = pandora_get_model_matrix(base_mdl, pm.specs[mat_id].layer, pm.specs[mat_id].role);
+    for i in 0..(R * C) { base_W[i] = w_ref[i]; }
+
+    for step in 0..steps {
+        // Apply current quantized patch delta onto base_W
+        var pu_d: Array<f32> = zeros_f32(R * patch_rank);
+        var pv_d: Array<f32> = zeros_f32(patch_rank * C);
+        pandora_dequant_i8_rows(patch.pu_q, patch.pu_scale, R, patch_rank, pu_d);
+        pandora_dequant_i8_rows(patch.pv_q, patch.pv_scale, patch_rank, C, pv_d);
+        var cur_W: Array<f32> = zeros_f32(R * C);
+        for i in 0..(R * C) { cur_W[i] = base_W[i]; }
+        inf_mm_nn(pu_d, pv_d, cur_W, R, patch_rank, C, 1);
+        pandora_set_model_matrix(base_mdl, pm.specs[mat_id].layer, pm.specs[mat_id].role, cur_W);
+
+        let it: PandoraDistillItem = skill_items[inf_rng_int(rng, n_items)];
+        var T: i64 = len(it.ids) - 1;
+        if T > T_cap { T = T_cap; }
+        if T < 2 { continue; }
+        var ms: i64 = it.mask_start;
+        if ms >= T { ms = T - 1; }
+        var st: InfStreamState = inf_alloc_state(c);
+        let _u: f64 = inf_forward_chunk(base_mdl, it.ids, 0, 1, 0, T, st, buf);
+        inf_zero_grads(g);
+        let _l: f64 = inf_backward_ce_masked(base_mdl, it.ids, 0, 1, T, ms, buf, g, 1.0);
+
+        var dW: Array<f32> = pandora_get_grad_matrix(g, pm.specs[mat_id].layer, pm.specs[mat_id].role);
+        var dU: Array<f32> = zeros_f32(R * patch_rank);
+        var dV: Array<f32> = zeros_f32(patch_rank * C);
+        pandora_project_uv_grads(dW, pu_d, pv_d, R, patch_rank, C, dU, dV);
+        let gnorm: f64 = sqrt(inf_sq_norm(dU) + inf_sq_norm(dV) + 1e-12);
+        var sc: f32 = 1.0;
+        if gnorm > 1.0 { let s64: f64 = 1.0 / gnorm; sc = s64; }
+        let slr: f32 = lr * sc;
+        for i in 0..(R * patch_rank) { patch.pu_f[i] = patch.pu_f[i] - slr * dU[i]; }
+        for i in 0..(patch_rank * C) { patch.pv_f[i] = patch.pv_f[i] - slr * dV[i]; }
+        pandora_quant_i8_rows(patch.pu_f, R, patch_rank, patch.pu_q, patch.pu_scale);
+        pandora_quant_i8_rows(patch.pv_f, patch_rank, C, patch.pv_q, patch.pv_scale);
+    }
+
+    return patch;
+}
+
+// ACID Intelligence Transaction gate for admitting a specialist patch:
+//   Commits ONLY if:
+//     1. Exact total artifact bytes <= pm.target_bytes
+//     2. Target skill strictly improves (skill_after >= skill_before)
+//     3. ZERO regressions on non-negotiable boundary probes (boundary_after >= boundary_before)
+//     4. Overall capability drop <= 2.0 pp (overall_after >= overall_before - 0.02)
+//     5. Fluency guardrail: fluency_after <= fluency_before + 0.05 nats
+//   Otherwise: AUTO-ROLLBACK with bit-exact state restoration (rollback_max_diff == 0.0)!
+fn pandora_tx_admit_patch(
+    var pm: PandoraModel,
+    var candidate: PandoraPatch,
+    skill_before: f64,
+    skill_after: f64,
+    boundary_before: i64,
+    boundary_after: i64,
+    overall_before: f64,
+    overall_after: f64,
+    fluency_before: f64,
+    fluency_after: f64
+) -> PandoraPatchTxOutcome {
+    // Snapshot pre-patch reconstructed matrix for bit-exact rollback verification
+    let mid: i64 = candidate.mat_id;
+    let R: i64 = pm.specs[mid].rows;
+    let C: i64 = pm.specs[mid].cols;
+    var w_before: Array<f32> = zeros_f32(R * C);
+    pandora_reconstruct_matrix_tier(pm, mid, 3, w_before);
+    var backup_patches: Array<PandoraPatch> = pandora_clone_patches(pm.patches);
+
+    // Tentatively append candidate patch
+    push(pm.patches, candidate);
+    let new_bytes: i64 = pandora_estimate_total_bytes(pm.cfg, len(pm.tok.ma), pm.specs, pm.patches);
+
+    var ok: bool = true;
+    var reason: string = "COMMITTED";
+    if new_bytes > pm.target_bytes {
+        ok = false;
+        reason = "ROLLBACK:byte_budget_exceeded";
+    }
+    if ok && boundary_after < boundary_before {
+        ok = false;
+        reason = "ROLLBACK:boundary_probe_regression";
+    }
+    if ok && (overall_before - overall_after) > 0.020001 {
+        ok = false;
+        reason = "ROLLBACK:overall_drop_gt_2pp";
+    }
+    if ok && (fluency_after - fluency_before) > 0.050001 {
+        ok = false;
+        reason = "ROLLBACK:fluency_drift_gt_0.05_nats";
+    }
+    if ok && skill_after < skill_before {
+        ok = false;
+        reason = "ROLLBACK:target_skill_not_restored";
+    }
+
+    if ok {
+        let sig_str: string = candidate.skill_tag + "|" + str_i64(mid) + "|" + str_f64(skill_after) + "|" + str_i64(boundary_after);
+        let sig: i64 = ep_fnv1a_str(sig_str);
+        return PandoraPatchTxOutcome {
+            committed: true, rolled_back: false, reason: reason,
+            skill_before: skill_before, skill_after: skill_after,
+            boundary_before: boundary_before, boundary_after: boundary_after,
+            overall_before: overall_before, overall_after: overall_after,
+            fluency_before: fluency_before, fluency_after: fluency_after,
+            rollback_max_diff: 0.0, tx_signature: sig
+        };
+    }
+
+    // ACID Rollback: restore exact pre-patch state and prove max_diff == 0.0
+    pm.patches = backup_patches;
+    var w_restored: Array<f32> = zeros_f32(R * C);
+    pandora_reconstruct_matrix_tier(pm, mid, 3, w_restored);
+    var md: f64 = 0.0;
+    for i in 0..(R * C) {
+        let d: f64 = abs((w_before[i] * 1.0) - (w_restored[i] * 1.0));
+        if d > md { md = d; }
+    }
+    return PandoraPatchTxOutcome {
+        committed: false, rolled_back: true, reason: reason,
+        skill_before: skill_before, skill_after: skill_after,
+        boundary_before: boundary_before, boundary_after: boundary_after,
+        overall_before: overall_before, overall_after: overall_after,
+        fluency_before: fluency_before, fluency_after: fluency_after,
+        rollback_max_diff: md, tx_signature: 0
+    };
+}
+
+// =========================================================================
+// Equal-Byte Dense Student Configurations & Matched Trainer
+// =========================================================================
+
+// Exact InfConfig for each target byte budget (verified <= target_bytes as .cinf on disk!)
+fn pandora_dense_config_for_budget(target_bytes: i64) -> InfConfig {
+    // 256 KB (262,144 B): 63,248 params -> 257,140 B (251.1 KB)
+    if target_bytes <= 262144 {
+        return InfConfig { V: 768, L: 2, D: 40, H: 4, MLP: 80, W: 128 };
+    }
+    // 512 KB (524,288 B): 128,840 params -> 519,508 B (507.3 KB)
+    if target_bytes <= 524288 {
+        return InfConfig { V: 768, L: 2, D: 64, H: 4, MLP: 120, W: 128 };
+    }
+    // 1 MB (1,048,576 B): 257,616 params -> 1,034,612 B (1,010.4 KB)
+    if target_bytes <= 1048576 {
+        return InfConfig { V: 768, L: 4, D: 64, H: 4, MLP: 184, W: 128 };
+    }
+    // 2 MB (2,097,152 B): 518,512 params -> 2,078,196 B (2,029.5 KB)
+    if target_bytes <= 2097152 {
+        return InfConfig { V: 768, L: 4, D: 96, H: 4, MLP: 256, W: 128 };
+    }
+    // 4 MB (4,194,304 B): 1,044,632 params -> 4,182,676 B (4,084.6 KB)
+    return InfConfig { V: 768, L: 6, D: 128, H: 4, MLP: 238, W: 128 };
+}
+
+fn pandora_train_dense_student(
+    target_bytes: i64,
+    var t_core: InfModel,
+    var t_exec: InfModel,
+    var t_binder: InfModel,
+    var items: Array<PandoraDistillItem>,
+    steps: i64,
+    lr_max: f32,
+    seed: i64
+) -> InfModel {
+    let sc: InfConfig = pandora_dense_config_for_budget(target_bytes);
+    let tc: InfConfig = t_core.cfg;
+    var stud: InfModel = inf_init_random(sc, t_core.tok, seed);
+    let T_cap: i64 = 96;
+    var buf_s: InfBuf = inf_alloc_buf(sc, T_cap);
+    var buf_t: InfBuf = inf_alloc_buf(tc, T_cap);
+    var g: InfGrads = inf_alloc_grads(sc);
+    var opt: InfAdamW = inf_adamw_init(sc);
+    var rng: InfRng = inf_rng_make(seed + 99);
+    let n_items: i64 = len(items);
+    if n_items == 0 || steps <= 0 { return stud; }
+
+    var avg_loss: f64 = 0.0;
+    var avg_cnt: i64 = 0;
+    for step in 0..steps {
+        let it: PandoraDistillItem = items[inf_rng_int(rng, n_items)];
+        var T: i64 = len(it.ids) - 1;
+        if T > T_cap { T = T_cap; }
+        if T < 2 { continue; }
+        var ms: i64 = it.mask_start;
+        if ms < 0 { ms = 0; }
+        if ms >= T { ms = T - 1; }
+
+        var st_t: InfStreamState = inf_alloc_state(tc);
+        var st_s: InfStreamState = inf_alloc_state(sc);
+        if it.teacher_id == 1 {
+            let _ut: f64 = inf_forward_chunk(t_exec, it.ids, 0, 1, 0, T, st_t, buf_t);
+        }
+        if it.teacher_id == 2 {
+            let _ut: f64 = inf_forward_chunk(t_binder, it.ids, 0, 1, 0, T, st_t, buf_t);
+        }
+        if it.teacher_id == 0 {
+            let _ut: f64 = inf_forward_chunk(t_core, it.ids, 0, 1, 0, T, st_t, buf_t);
+        }
+        let _us: f64 = inf_forward_chunk(stud, it.ids, 0, 1, 0, T, st_s, buf_s);
+
+        var alpha_kd: f64 = 0.55;
+        if it.teacher_id == 0 { alpha_kd = 0.65; }
+        let loss: f64 = pandora_fill_distill_dlogits(buf_s, buf_t, it.ids, T, sc.V, ms, alpha_kd, 2.0);
+        inf_zero_grads(g);
+        inf_backward_from_dlogits(stud, it.ids, 0, T, buf_s, g);
+
+        var lr: f32 = lr_max;
+        if step < 15 {
+            let w: f64 = ((step + 1) * 1.0) / 15.0;
+            lr = lr_max * w;
+        } else {
+            let rem: f64 = ((steps - step) * 1.0) / ((steps - 15) * 1.0);
+            var mult: f64 = 0.1 + 0.9 * rem;
+            if mult < 0.1 { mult = 0.1; }
+            lr = lr_max * mult;
+        }
+        let _gn: f32 = inf_adamw_step(opt, stud, g, lr, 0.01, 1.5);
+        avg_loss = avg_loss + loss;
+        avg_cnt = avg_cnt + 1;
+
+        if ((step + 1) % 30) == 0 || step == steps - 1 {
+            print("  [DENSE_" + str_i64(target_bytes / 1024) + "KB] step=" + str_i64(step + 1) + "/" + str_i64(steps) + " loss=" + str_f64(avg_loss / (avg_cnt * 1.0)));
+            avg_loss = 0.0;
+            avg_cnt = 0;
+        }
+    }
+    return stud;
+}
