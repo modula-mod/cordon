@@ -124,3 +124,47 @@ sha256sum runs/pandora/*.padp runs/pandora/*.cinf > runs/pandora/SHA256SUMS_PAND
 # 4. Run post-freeze sealed ladder evaluation
 OMP_NUM_THREADS=3 ./build/pandora-bench eval-ladder
 ```
+
+
+---
+
+## 7. Integration Verification: Pandora Adaptive vs Frozen Cordon One RC2
+
+After merging `cordon-one/release-rc2` into `pandora/adaptive-engine`, the full 256 KB–4 MB compression ladder and 10K-token streaming-state compression benchmark were repeated against frozen **Cordon One RC2** (`runs/cordon_one_rc2_{core,binder,exec}.cinf`, `18,941,172` bytes per model). Frozen RC1 checkpoints remained untouched.
+
+### Side-by-Side Compression Ladder (RC2 Teacher vs Pandora Adaptive vs Equal-Byte Dense)
+
+| Variant | Core Bytes | Compression | Cap (/50) | Retention | Factual (/10) | Exec (/20) | Bind (/20) | Safe (/6) | Held-out NLL | Top-1 Agree | Speed (tok/s) | Peak RSS (MB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **RC2 Teacher (frozen)** | 18,941,172 | 1.00× | **42/50** | **100.0%** | 10 | 12 | 20 | 6 | **3.8228** | 100.0% | 1,019.9 | 97.32 |
+| **Pandora 4 MB (RC2)** | 4,192,944 | **4.52×** | **42/50** | **100.0%** | **10** | **12** | **20** | **6** | **3.8254** | **95.31%** | 955.2 | 123.72 |
+| Dense 4 MB (RC2) | 4,182,676 | 4.53× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 7.2487 | 0.00% | 4,571.4 | 123.72 |
+| **Pandora 2 MB (RC2)** | 2,096,096 | **9.04×** | **35/50** | **83.3%** | **3** | **12** | **20** | **6** | **4.1402** | **40.82%** | 1,028.1 | 115.10 |
+| Dense 2 MB (RC2) | 2,078,196 | 9.11× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 6.7592 | 0.00% | 8,533.3 | 115.10 |
+| Pandora 1 MB (RC2) | 1,047,128 | 18.09× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 6.8162 | 5.08% | 1,019.9 | 109.85 |
+| Dense 1 MB (RC2) | 1,034,612 | 18.31× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 7.9321 | 0.00% | 15,058.8 | 109.85 |
+| Pandora 512 KB (RC2) | 522,884 | 36.22× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 9.4675 | 0.78% | 914.3 | 107.84 |
+| Dense 512 KB (RC2) | 519,508 | 36.46× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 6.6083 | 0.20% | 28,444.4 | 107.84 |
+| Pandora 256 KB (RC2) | 260,760 | 72.64× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 7.3138 | 0.00% | 996.1 | 102.59 |
+| Dense 256 KB (RC2) | 257,140 | 73.66× | 20/50 | 47.6% | 0 | 0 | 20 | 6 | 6.3542 | 0.20% | 51,200.0 | 102.59 |
+
+### RC1 vs RC2 Comparison Summary (Pandora 4 MB & 2 MB)
+
+| Budget | RC1 Retention / NLL | RC2 Retention / NLL | Notes |
+|---|---:|---:|---|
+| **4 MB (4.52×)** | 42/50 (100.0%) · NLL 4.61 | **42/50 (100.0%) · NLL 3.8254** | Exact teacher parity on RC2 fluency (+0.0026 NLL) and 95.31% top-1 agreement |
+| **2 MB (9.04×)** | 38/50 (90.5%) | **35/50 (83.3%) · NLL 4.1402** | Retains 12/20 exec + 20/20 bind + 3/10 factual; sharper RC2 fluency slightly raises 2 MB factual compression pressure |
+| **<= 1 MB** | 20/50 (47.6%) | **20/50 (47.6%)** | Same sub-1 MB factual/exec cliff; Pandora 1 MB still beats Dense 1 MB on NLL (6.82 vs 7.93) |
+
+### 10K-Token Streaming-State Compression on RC2 (`PANDORA_2MB`)
+
+- **Raw state:** `884,768` bytes
+- **`int8` compressed:** `224,392` bytes (**`3.94×`**), L2 drift `0.00736`, NLL delta `+0.00021`, episodic recall **`10/10`**, episodic precision gate **PASS**
+- **`int4` compressed:** `113,800` bytes (`7.77×`), L2 drift `0.13357`, NLL delta `-0.00128`, episodic precision gate **REJECTED** (honest precision gate)
+
+Frozen artifact hashes are recorded in `runs/pandora/SHA256SUMS_PANDORA_RC2.txt`. Reproducible commands:
+
+```bash
+OMP_NUM_THREADS=6 ./build/pandora-bench train-ladder-rc2
+OMP_NUM_THREADS=6 ./build/pandora-bench eval-ladder-rc2
+```
