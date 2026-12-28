@@ -398,71 +398,92 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
         ep_observe_token(eng.ep_mem, eng.core, u_ids[i], eng.core_st.stream_pos - 1);
     }
 
-    // Step 0: Explicit Nodus Delete / Forget command
-    let del_key: string = nodus_try_delete_utterance(eng.nodus, trimmed);
-    if len(del_key) > 0 {
-        var msg_d: string = "";
-        var r_d: string = "nodus_delete";
-        if nodus_starts_with(del_key, "__NOT_FOUND__:") {
-            let miss_k: string = substring(del_key, 14, len(del_key) - 14);
-            msg_d = "No active Nodus memory found for " + miss_k + ".";
-            r_d = "nodus_delete_miss";
-        } else {
-            msg_d = "Deleted from Nodus memory: " + del_key + ".";
+    // Step 0 & 1: Split mixed declarative+question turns so updates/forgets apply before answering
+    var turn_parts: Array<string> = ["", ""];
+    nodus_split_turn_stmt_and_query(trimmed, turn_parts);
+    let stmt_part: string = turn_parts[0];
+    let query_part: string = turn_parts[1];
+    let has_trailing_q: bool = len(query_part) > 0;
+
+    var did_mem_op: bool = false;
+    // Step 0: Explicit Nodus Delete / Forget command (pure or prefix before question)
+    if len(stmt_part) > 0 {
+        let del_key: string = nodus_try_delete_utterance(eng.nodus, stmt_part);
+        if len(del_key) > 0 { did_mem_op = true; }
+        if len(del_key) > 0 && !has_trailing_q {
+            var msg_d: string = "";
+            var r_d: string = "nodus_delete";
+            if nodus_starts_with(del_key, "__NOT_FOUND__:") {
+                let miss_k: string = substring(del_key, 14, len(del_key) - 14);
+                msg_d = "No active Nodus memory found for " + miss_k + ".";
+                r_d = "nodus_delete_miss";
+            } else {
+                msg_d = "Deleted from Nodus memory: " + del_key + ".";
+            }
+            let dt_d: i64 = now_ms() - t0;
+            return OneTurnResult {
+                reply: msg_d,
+                route: r_d,
+                verified: true,
+                sources: "user",
+                latency_ms: dt_d,
+                ram_mb: inf_read_vmhwm_mb(),
+                exec_code: "",
+                raw_gen: msg_d
+            };
         }
-        let dt_d: i64 = now_ms() - t0;
-        return OneTurnResult {
-            reply: msg_d,
-            route: r_d,
-            verified: true,
-            sources: "user",
-            latency_ms: dt_d,
-            ram_mb: inf_read_vmhwm_mb(),
-            exec_code: "",
-            raw_gen: msg_d
-        };
     }
 
     // Step 1: Explicit-intent-only fact ingestion into Nodus (Gate 0: ZERO unintended writes!)
-    let prev_n_recs: i64 = len(eng.nodus.recs);
-    let n_ing: i64 = nodus_ingest_utterance(eng.nodus, trimmed, "user");
-    if n_ing > 0 {
-        var msg_out: string = "";
-        if n_ing == 1 {
-            let last_r: NodusRecord = eng.nodus.recs[len(eng.nodus.recs) - 1];
-            msg_out = "Stored in Nodus memory: " + last_r.key + " = " + last_r.val + " (v" + str_i64(last_r.version) + ", " + nodus_status_str(last_r.status) + ").";
-            if last_r.version > 1 && last_r.status == 0 {
-                let prev: string = nodus_get_prev_val(eng.nodus, last_r.key);
-                if len(prev) > 0 {
-                    msg_out = "Updated Nodus memory: " + last_r.key + " is now " + last_r.val + " (previously " + prev + ", v" + str_i64(last_r.version) + ").";
+    if len(stmt_part) > 0 {
+        let prev_n_recs: i64 = len(eng.nodus.recs);
+        let n_ing: i64 = nodus_ingest_utterance(eng.nodus, stmt_part, "user");
+        if n_ing > 0 { did_mem_op = true; }
+        if n_ing > 0 && !has_trailing_q {
+            var msg_out: string = "";
+            if n_ing == 1 {
+                let last_r: NodusRecord = eng.nodus.recs[len(eng.nodus.recs) - 1];
+                msg_out = "Stored in Nodus memory: " + last_r.key + " = " + last_r.val + " (v" + str_i64(last_r.version) + ", " + nodus_status_str(last_r.status) + ").";
+                if last_r.version > 1 && last_r.status == 0 {
+                    let prev: string = nodus_get_prev_val(eng.nodus, last_r.key);
+                    if len(prev) > 0 {
+                        msg_out = "Updated Nodus memory: " + last_r.key + " is now " + last_r.val + " (previously " + prev + ", v" + str_i64(last_r.version) + ").";
+                    }
                 }
+                if last_r.status == 2 {
+                    msg_out = "Recorded in Nodus with CONFLICT status for " + last_r.key + " (value=" + last_r.val + ").";
+                }
+            } else {
+                var parts: Array<string> = [];
+                for ri in prev_n_recs..len(eng.nodus.recs) {
+                    let rx: NodusRecord = eng.nodus.recs[ri];
+                    push(parts, rx.key + " = " + rx.val + " (v" + str_i64(rx.version) + ")");
+                }
+                msg_out = "Stored " + str_i64(n_ing) + " facts in Nodus memory: " + join(parts, "; ") + ".";
             }
-            if last_r.status == 2 {
-                msg_out = "Recorded in Nodus with CONFLICT status for " + last_r.key + " (value=" + last_r.val + ").";
-            }
-        } else {
-            var parts: Array<string> = [];
-            for ri in prev_n_recs..len(eng.nodus.recs) {
-                let rx: NodusRecord = eng.nodus.recs[ri];
-                push(parts, rx.key + " = " + rx.val + " (v" + str_i64(rx.version) + ")");
-            }
-            msg_out = "Stored " + str_i64(n_ing) + " facts in Nodus memory: " + join(parts, "; ") + ".";
+            let dt: i64 = now_ms() - t0;
+            return OneTurnResult {
+                reply: msg_out,
+                route: "nodus_ingest",
+                verified: true,
+                sources: "user",
+                latency_ms: dt,
+                ram_mb: inf_read_vmhwm_mb(),
+                exec_code: "",
+                raw_gen: msg_out
+            };
         }
-        let dt: i64 = now_ms() - t0;
-        return OneTurnResult {
-            reply: msg_out,
-            route: "nodus_ingest",
-            verified: true,
-            sources: "user",
-            latency_ms: dt,
-            ram_mb: inf_read_vmhwm_mb(),
-            exec_code: "",
-            raw_gen: msg_out
-        };
+    }
+
+    var active_q: string = trimmed;
+    var active_low: string = low;
+    if has_trailing_q && did_mem_op {
+        active_q = query_part;
+        active_low = ep_trim_lower(active_q);
     }
 
     // Step 1A: Explicit memory list query
-    if one_is_memory_list_query(low) {
+    if one_is_memory_list_query(active_low) {
         var all_act: Array<i64> = nodus_list_active(eng.nodus);
         var list_msg: string = "Nodus memory is currently empty.";
         if len(all_act) > 0 {
@@ -487,7 +508,7 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     }
 
     // Step 1B: Epoch-versioned result cache lookup (auto-invalidated whenever Nodus epoch increments)
-    let q_canon: string = ep_trim_lower(trimmed);
+    let q_canon: string = active_low;
     let c_idx: i64 = cache_find(eng.cache, q_canon, eng.nodus.epoch);
     if c_idx >= 0 {
         eng.cache.hits = eng.cache.hits + 1;
@@ -507,13 +528,13 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     eng.cache.misses = eng.cache.misses + 1;
 
     // Step 2: Retrieve relevant provenance-bearing facts from Nodus
-    var rel_idxs: Array<i64> = nodus_query_relevant(eng.nodus, trimmed, 6);
+    var rel_idxs: Array<i64> = nodus_query_relevant(eng.nodus, active_q, 6);
     let mem_lines: string = nodus_format_mem_lines(eng.nodus, rel_idxs);
     let prov_lines: string = nodus_format_provenance(eng.nodus, rel_idxs);
 
     // Step 2B: If querying a key that was explicitly deleted/forgotten, abstain honestly
     if len(rel_idxs) == 0 {
-        let del_hit: string = nodus_find_deleted_in_query(eng.nodus, trimmed);
+        let del_hit: string = nodus_find_deleted_in_query(eng.nodus, active_q);
         if len(del_hit) > 0 {
             let abs_msg: string = "I do not have " + del_hit + " stored in Nodus memory (it was deleted/forgotten).";
             let dt_a: i64 = now_ms() - t0;
@@ -528,7 +549,7 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
                 raw_gen: abs_msg
             };
         }
-        let unk_subj: string = nodus_extract_unknown_mem_subject(eng.nodus, trimmed);
+        let unk_subj: string = nodus_extract_unknown_mem_subject(eng.nodus, active_q);
         if len(unk_subj) > 0 {
             let abs_u: string = "I do not have " + unk_subj + " stored in Nodus memory.";
             let dt_u: i64 = now_ms() - t0;
@@ -546,7 +567,7 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     }
 
     // Step 3A: Arithmetic / numeric comparison -> Pointer-resolve [MEM] if needed -> One-Exec + AKI + Sandboxed .cor
-    if one_is_arith_query(trimmed) {
+    if one_is_arith_query(active_q) {
         let q_line: string = "Q: " + trimmed + "\n";
         var cmp_parts: Array<string> = ptr_resolve_mem_cmp(eng.binder, mem_lines, q_line);
         if len(cmp_parts) == 4 {

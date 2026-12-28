@@ -1,0 +1,701 @@
+// one/one_rc5_train.cor — Cordon One RC5 Multi-Scale Trainer (5M/20M/50M/100M),
+// Learning-Curve Logger on full 50.8M-token library.cds, Problem-Family Dev Evaluator,
+// Post-Freeze Pandora Adaptive Compressor, and Live Stats Profiler.
+// 100% pure .cor. Strictly excludes Stress Point v1/v2, Lantern, and Cedar/Maple.
+
+fn rc5_cfg_for_scale(scale: string) -> InfConfig {
+    if scale == "5M" {
+        return InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
+    }
+    if scale == "20M" {
+        return InfConfig { V: 768, L: 6, D: 512, H: 8, MLP: 1408, W: 128 };
+    }
+    if scale == "50M" {
+        return InfConfig { V: 768, L: 8, D: 768, H: 12, MLP: 1664, W: 128 };
+    }
+    if scale == "100M" {
+        return InfConfig { V: 768, L: 10, D: 1024, H: 16, MLP: 1920, W: 128 };
+    }
+    eprint("Unknown scale: " + scale);
+    exit(1);
+    return InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
+}
+
+fn rc5_eval_heldout_nll(var mdl: InfModel, var held_ids: Array<i64>) -> f64 {
+    let n: i64 = len(held_ids);
+    let T: i64 = 128;
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, T);
+    var loss_sum: f64 = 0.0;
+    var chunks: i64 = 0;
+    var off: i64 = 0;
+    while off + T + 1 <= n {
+        loss_sum = loss_sum + inf_forward_chunk(mdl, held_ids, off, off + 1, 1, T, st, buf);
+        chunks = chunks + 1;
+        off = off + T;
+    }
+    if chunks == 0 { return 99.0; }
+    return loss_sum / (chunks * 1.0);
+}
+
+fn rc5_eval_dev_neural_fast(var mdl: InfModel, var dev: Array<Rc5DevItem>, verbose: bool) -> i64 {
+    var ok: i64 = 0;
+    var fam_ok: Array<i64> = [0, 0, 0, 0, 0];
+    var fam_tot: Array<i64> = [0, 0, 0, 0, 0];
+    for i in 0..len(dev) {
+        let it: Rc5DevItem = dev[i];
+        var fi: i64 = 0;
+        if it.family == "B_compound" { fi = 1; }
+        if it.family == "C_neg_logic" { fi = 2; }
+        if it.family == "D_unseen_cor" { fi = 3; }
+        if it.family == "E_mem_abstain" { fi = 4; }
+        fam_tot[fi] = fam_tot[fi] + 1;
+
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+        let prompt: string = "User: " + it.prompt + "\nAssistant: ";
+        var cap: i64 = 64;
+        if it.is_code { cap = 160; }
+        var hs: Array<i64> = [0, 0];
+        let reply: string = one_greedy_gen(mdl, st, sc, prompt, cap, "User:", false, hs);
+        let pass: bool = rc5_grade_reply(it, reply, 0);
+        if pass {
+            ok = ok + 1;
+            fam_ok[fi] = fam_ok[fi] + 1;
+        }
+        if verbose {
+            var tag: string = "FAIL";
+            if pass { tag = "PASS"; }
+            print("DEV_NEURAL[" + str_i64(it.id) + " " + it.family + "] " + tag + " exp=" + it.expected + " reply=" + ep_trim_raw(reply));
+        }
+    }
+    if verbose {
+        print("DEV_NEURAL_SUMMARY total=" + str_i64(ok) + "/" + str_i64(len(dev))
+            + " (" + str_f64((ok * 100.0) / (len(dev) * 1.0)) + "/100)"
+            + " A_div=" + str_i64(fam_ok[0]) + "/10"
+            + " B_cmp=" + str_i64(fam_ok[1]) + "/10"
+            + " C_neg=" + str_i64(fam_ok[2]) + "/10"
+            + " D_cor=" + str_i64(fam_ok[3]) + "/10"
+            + " E_mem=" + str_i64(fam_ok[4]) + "/10");
+    }
+    return ok;
+}
+
+fn rc5_eval_dev_full(core_path: string, binder_path: string, exec_path: string) -> i64 {
+    var eng: OneEngine = one_engine_load(core_path, binder_path, exec_path);
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    var ok: i64 = 0;
+    var fam_ok: Array<i64> = [0, 0, 0, 0, 0];
+    var g0_writes: i64 = 0;
+
+    for i in 0..len(dev) {
+        let it: Rc5DevItem = dev[i];
+        var fi: i64 = 0;
+        if it.family == "B_compound" { fi = 1; }
+        if it.family == "C_neg_logic" { fi = 2; }
+        if it.family == "D_unseen_cor" { fi = 3; }
+        if it.family == "E_mem_abstain" { fi = 4; }
+
+        // Fresh engine for A-D (and Gate 0 check!); persistent session for E_mem_abstain (items 41-50)
+        if fi < 4 || it.id == 41 {
+            one_engine_reset(eng);
+        }
+        let n_before: i64 = len(eng.nodus.recs);
+        let res: OneTurnResult = one_chat_turn(eng, it.prompt);
+        let n_after_recs: i64 = len(eng.nodus.recs);
+        let n_active: i64 = len(nodus_list_active(eng.nodus));
+        if fi < 4 && n_after_recs > n_before {
+            g0_writes = g0_writes + (n_after_recs - n_before);
+        }
+        let pass: bool = rc5_grade_reply(it, res.reply, n_active);
+        if pass {
+            ok = ok + 1;
+            fam_ok[fi] = fam_ok[fi] + 1;
+        }
+        var tag: string = "FAIL";
+        if pass { tag = "PASS"; }
+        print("DEV_FULL[" + str_i64(it.id) + " " + it.family + "] " + tag + " route=" + res.route + " active=" + str_i64(n_active) + " exp=" + it.expected + " reply=" + ep_trim_raw(res.reply));
+    }
+    print("DEV_FULL_SUMMARY total=" + str_i64(ok) + "/" + str_i64(len(dev))
+        + " (" + str_f64((ok * 100.0) / (len(dev) * 1.0)) + "/100)"
+        + " A_div=" + str_i64(fam_ok[0]) + "/10"
+        + " B_cmp=" + str_i64(fam_ok[1]) + "/10"
+        + " C_neg=" + str_i64(fam_ok[2]) + "/10"
+        + " D_cor=" + str_i64(fam_ok[3]) + "/10"
+        + " E_mem=" + str_i64(fam_ok[4]) + "/10"
+        + " gate0_unintended_writes=" + str_i64(g0_writes));
+    return ok;
+}
+
+fn rc5_cmd_train(
+    scale: string,
+    base_spec: string,
+    cds_path: string,
+    books_path: string,
+    out_path: string,
+    steps_s1: i64,
+    steps_s2: i64,
+    lr_s1: f64,
+    lr_s2: f64,
+    B: i64,
+    log_every: i64,
+    eval_every: i64
+) {
+    let wall0: i64 = now_ms();
+    let cpu0: f64 = cds_proc_cpu_sec();
+
+    var mdl: InfModel = InfModel {
+        cfg: InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 },
+        tok: InfTok { ma: [], mb: [] },
+        wte: [], layers: [], rms_final: [], rope_inv_freq: []
+    };
+    if base_spec == "scratch" {
+        var ld_tok: InfLoaded = inf_load_cinf("/workspace/cordon-one-rc4/runs/cordon_one_rc4_core.cinf");
+        if !ld_tok.ok { eprint("Failed to load tokenizer from RC4 core"); exit(1); }
+        let c_new: InfConfig = rc5_cfg_for_scale(scale);
+        mdl = inf_init_random(c_new, ld_tok.mdl.tok, 2026505);
+    } else {
+        var ld: InfLoaded = inf_load_cinf(base_spec);
+        if !ld.ok { eprint("Failed to load base: " + base_spec); exit(1); }
+        mdl = ld.mdl;
+    }
+
+    let c: InfConfig = mdl.cfg;
+    let n_params: i64 = inf_param_count(c);
+
+    var ar: CdsArchive = cds_open_archive(cds_path, "");
+    if !ar.ok { eprint("Failed to open library.cds: " + ar.err); exit(1); }
+    let nb: i64 = len(ar.blocks);
+
+    // Deterministic permutation of ALL 23,057 blocks for full-library coverage
+    var blk_perm: Array<i64> = [];
+    for bi in 0..nb { push(blk_perm, bi); }
+    var perm_rng: InfRng = inf_rng_make(202612285);
+    var pi: i64 = nb - 1;
+    while pi > 0 {
+        let j: i64 = inf_rng_int(perm_rng, pi + 1);
+        let tmp: i64 = blk_perm[pi];
+        blk_perm[pi] = blk_perm[j];
+        blk_perm[j] = tmp;
+        pi = pi - 1;
+    }
+    var blk_cursor: i64 = 0;
+
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+    let n_books: i64 = len(books_ids);
+    var held_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/eval/heldout.txt"));
+
+    let T_chunk: i64 = 128;
+    let T_cap: i64 = 192;
+    let wd: f32 = 0.01;
+    let min_lr: f64 = lr_s1 * 0.08;
+
+    // Problem-family-split RC5 training pool (strictly disjoint from Dev Families A-E & Stress Point)
+    var exs: Array<OneExample> = one_rc5_build_train_pool(202655, 500);
+    var pool: Array<OneTokPack> = one_tokenize_pool_eos(mdl.tok, exs, T_cap);
+    let n_pool: i64 = len(pool);
+    var dev_items: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+
+    var opt: PandoraFactorOpt = pandora_fopt_init(c, 16);
+    let opt_mb: f64 = (opt.state_bytes * 1.0) / 1048576.0;
+
+    print("RC5_TRAIN_START scale=" + scale + " base=" + base_spec + " out=" + out_path
+        + " L=" + str_i64(c.L) + " D=" + str_i64(c.D) + " H=" + str_i64(c.H) + " MLP=" + str_i64(c.MLP)
+        + " params=" + str_i64(n_params) + " opt_MB=" + str_f64(opt_mb)
+        + " cds_blocks=" + str_i64(nb) + " train_pool=" + str_i64(n_pool)
+        + " B=" + str_i64(B) + " T=" + str_i64(T_chunk)
+        + " s1=" + str_i64(steps_s1) + " s2=" + str_i64(steps_s2));
+
+    let init_nll: f64 = rc5_eval_heldout_nll(mdl, held_ids);
+    print("RC5_CURVE scale=" + scale + " step=0 toks=0 heldout_nll=" + str_f64(init_nll)
+        + " cpu_s=0 cpu_h=0 wall_s=0 tok_s=0 VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_st: InfStreamState = inf_alloc_state(c);
+    var book_cur: i64 = 0;
+    var w_losses: Array<f32> = zeros_f32(B);
+    for w in 0..B {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+    }
+
+    var rng: InfRng = inf_rng_make(202612289);
+    var total_tokens: i64 = 0;
+    var cds_blocks_seen: i64 = 0;
+    let inv_B: f32 = 1.0 / (B * 1.0);
+    var mask_ref: Array<i64> = [0];
+    let total_steps: i64 = steps_s1 + steps_s2;
+
+    for step in 1..(total_steps + 1) {
+        let in_s1: bool = (step <= steps_s1);
+        var lr_cur: f64 = lr_s1;
+        if in_s1 {
+            var wu: i64 = 40;
+            if steps_s1 < 120 { wu = 15; }
+            if step <= wu {
+                lr_cur = lr_s1 * (step * 1.0) / (wu * 1.0);
+            } else {
+                let prog: f64 = ((step - wu) * 1.0) / ((steps_s1 - wu + 1) * 1.0);
+                lr_cur = min_lr + 0.5 * (lr_s1 - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+            }
+        } else {
+            let s2_step: i64 = step - steps_s1;
+            var wu2: i64 = 25;
+            if steps_s2 < 100 { wu2 = 10; }
+            if s2_step <= wu2 {
+                lr_cur = lr_s2 * (s2_step * 1.0) / (wu2 * 1.0);
+            } else {
+                let prog: f64 = ((s2_step - wu2) * 1.0) / ((steps_s2 - wu2 + 1) * 1.0);
+                let min_lr2: f64 = lr_s2 * 0.1;
+                lr_cur = min_lr2 + 0.5 * (lr_s2 - min_lr2) * (1.0 + cos(3.141592653589793 * prog));
+            }
+        }
+
+        // Worker 0: carried-state books
+        let bpos: i64 = book_cur;
+        book_cur = book_cur + T_chunk;
+        if book_cur + T_chunk + 2 >= n_books {
+            book_cur = 0;
+            inf_reset_state(book_st);
+        }
+
+        // Prepare workers 1..(B-1) on main thread (safe archive I/O)
+        // Stage 1: 1 books + (B-2) sequential library.cds + 1 RC5 train pool
+        // Stage 2: 1 books + 1 sequential library.cds + (B-2) RC5 train pool
+        var cds_end: i64 = B - 1;
+        if !in_s1 { cds_end = 2; }
+
+        var w_seqs: Array<Array<i64>> = [];
+        var w_masks: Array<i64> = [];
+        var w_kind: Array<i64> = [];
+        var empty_s: Array<i64> = [];
+        push(w_seqs, empty_s); push(w_masks, 0); push(w_kind, 0);
+
+        for w in 1..B {
+            if w < cds_end {
+                let bid: i64 = blk_perm[blk_cursor % nb];
+                blk_cursor = blk_cursor + 1;
+                cds_blocks_seen = cds_blocks_seen + 1;
+                var blk: CdsDecodedBlock = cds_decode_block(ar, bid);
+                var win: Array<i64> = cds_sample_window_from_block(blk, T_chunk, rng, mask_ref);
+                if len(win) < 12 {
+                    let pk_fb: OneTokPack = pool[inf_rng_int(rng, n_pool)];
+                    push(w_seqs, pk_fb.ids); push(w_masks, pk_fb.mask_start); push(w_kind, 2);
+                } else {
+                    push(w_seqs, win); push(w_masks, mask_ref[0]); push(w_kind, 1);
+                }
+            } else {
+                let pk: OneTokPack = pool[inf_rng_int(rng, n_pool)];
+                push(w_seqs, pk.ids); push(w_masks, pk.mask_start); push(w_kind, 2);
+            }
+        }
+
+        total_tokens = total_tokens + T_chunk;
+        for w in 1..B { total_tokens = total_tokens + (len(w_seqs[w]) - 1); }
+
+        parallel for w in 0..B {
+            inf_zero_grads(wgrads[w]);
+            if w == 0 {
+                let lval: f64 = inf_forward_chunk(mdl, books_ids, bpos, bpos + 1, 1, T_chunk, book_st, bufs[w]);
+                inf_backward_ce(mdl, books_ids, bpos, bpos + 1, T_chunk, bufs[w], wgrads[w], inv_B / (T_chunk * 1.0));
+                w_losses[w] = lval;
+            } else {
+                inf_reset_state(sts[w]);
+                let seq: Array<i64> = w_seqs[w];
+                let T_w: i64 = len(seq) - 1;
+                let ms_w: i64 = w_masks[w];
+                let _u: f64 = inf_forward_chunk(mdl, seq, 0, 1, 0, T_w, sts[w], bufs[w]);
+                let lval: f64 = inf_backward_ce_masked(mdl, seq, 0, 1, T_w, ms_w, bufs[w], wgrads[w], inv_B);
+                w_losses[w] = lval;
+            }
+        }
+
+        inf_zero_grads(g_acc);
+        var book_l: f64 = w_losses[0];
+        var cds_l: f64 = 0.0; var n_cds: i64 = 0;
+        var pool_l: f64 = 0.0; var n_pl: i64 = 0;
+        for w in 0..B {
+            inf_add_grads(g_acc, wgrads[w]);
+            if w > 0 {
+                if w_kind[w] == 1 { cds_l = cds_l + w_losses[w]; n_cds = n_cds + 1; }
+                else { pool_l = pool_l + w_losses[w]; n_pl = n_pl + 1; }
+            }
+        }
+        if n_cds > 0 { cds_l = cds_l / (n_cds * 1.0); }
+        if n_pl > 0 { pool_l = pool_l / (n_pl * 1.0); }
+
+        pandora_fopt_step(opt, mdl, g_acc, lr_cur, wd, 1.0);
+
+        if step == 1 || (step % log_every) == 0 || step == steps_s1 || step == total_steps {
+            let wall_s: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+            let cpu_s: f64 = cds_proc_cpu_sec() - cpu0;
+            let tok_s: f64 = (total_tokens * 1.0) / (wall_s + 0.001);
+            var stg: string = "S1";
+            if !in_s1 { stg = "S2"; }
+            print("rc5[" + scale + ":" + stg + "] step=" + str_i64(step) + "/" + str_i64(total_steps)
+                + " books=" + str_f64(book_l) + " cds=" + str_f64(cds_l) + " pool=" + str_f64(pool_l)
+                + " lr=" + str_f64(lr_cur) + " toks=" + str_i64(total_tokens)
+                + " cds_blks=" + str_i64(cds_blocks_seen)
+                + " tok/s=" + str_f64(tok_s) + " wall_s=" + str_f64(wall_s) + " cpu_s=" + str_f64(cpu_s));
+        }
+
+        if (eval_every > 0 && (step % eval_every) == 0) || step == steps_s1 || step == total_steps {
+            let wall_s: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+            let cpu_s: f64 = cds_proc_cpu_sec() - cpu0;
+            let tok_s: f64 = (total_tokens * 1.0) / (wall_s + 0.001);
+            let hnll: f64 = rc5_eval_heldout_nll(mdl, held_ids);
+            print("RC5_CURVE scale=" + scale + " step=" + str_i64(step) + " toks=" + str_i64(total_tokens)
+                + " heldout_nll=" + str_f64(hnll)
+                + " cpu_s=" + str_f64(cpu_s) + " cpu_h=" + str_f64(cpu_s / 3600.0)
+                + " wall_s=" + str_f64(wall_s) + " tok_s=" + str_f64(tok_s)
+                + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+            if step == steps_s1 && steps_s2 > 0 {
+                var empty_s1: InfStreamState = inf_alloc_state(c);
+                var empty_m1: InfEpisodicMem = ep_alloc(16);
+                inf_save_cinf(mdl, empty_s1, 0, empty_m1, 0, out_path + ".s1.cinf");
+            }
+        }
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    if !inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path) {
+        eprint("Failed to save " + out_path);
+        exit(1);
+    }
+    let wall_tot: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+    let cpu_tot: f64 = cds_proc_cpu_sec() - cpu0;
+    print("RC5_TRAIN_DONE scale=" + scale + " saved=" + out_path
+        + " params=" + str_i64(n_params) + " total_tokens=" + str_i64(total_tokens)
+        + " cds_blocks_seen=" + str_i64(cds_blocks_seen)
+        + " wall_s=" + str_f64(wall_tot) + " cpu_s=" + str_f64(cpu_tot) + " cpu_h=" + str_f64(cpu_tot / 3600.0)
+        + " opt_MB=" + str_f64(opt_mb) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn rc5_cmd_profile(label: string, ckpt_path: string, stored_bytes_override: i64) {
+    var ld: InfLoaded = inf_load_cinf(ckpt_path);
+    if !ld.ok { eprint("Failed to load " + ckpt_path); exit(1); }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let params: i64 = inf_param_count(c);
+    var sb: i64 = stored_bytes_override;
+    if sb <= 0 { sb = len(read_bytes(ckpt_path)); }
+    let ppb: f64 = (params * 1.0) / (sb * 1.0);
+    let bpp: f64 = (sb * 8.0) / (params * 1.0);
+    let ratio: f64 = (params * 4.0) / (sb * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/eval/heldout.txt"));
+    let hnll: f64 = rc5_eval_heldout_nll(mdl, held_ids);
+
+    var st_p: InfStreamState = inf_alloc_state(c);
+    var sc_p: InfStepScratch = inf_alloc_step_scratch(c);
+    let t_pf0: i64 = now_ms();
+    for i in 0..256 { inf_step_token(mdl, held_ids[i], st_p, sc_p); }
+    let dt_pf: i64 = now_ms() - t_pf0;
+    let pf_toks: f64 = (256.0 * 1000.0) / ((dt_pf + 1) * 1.0);
+
+    let V: i64 = c.V;
+    var cur: i64 = held_ids[256];
+    let t_dc0: i64 = now_ms();
+    for i in 0..256 {
+        inf_step_token(mdl, cur, st_p, sc_p);
+        var best_v: i64 = 0;
+        var best_s: f32 = sc_p.logits[0];
+        for v in 1..V {
+            if sc_p.logits[v] > best_s { best_s = sc_p.logits[v]; best_v = v; }
+        }
+        cur = best_v;
+    }
+    let dt_dc: i64 = now_ms() - t_dc0;
+    let dc_toks: f64 = (256.0 * 1000.0) / ((dt_dc + 1) * 1.0);
+
+    print("PROFILE[" + label + "] V=" + str_i64(c.V) + " L=" + str_i64(c.L) + " D=" + str_i64(c.D) + " H=" + str_i64(c.H) + " MLP=" + str_i64(c.MLP) + " W=" + str_i64(c.W)
+        + " params=" + str_i64(params) + " stored_bytes=" + str_i64(sb)
+        + " params_per_byte=" + str_f64(ppb) + " bits_per_param=" + str_f64(bpp)
+        + " compress_vs_fp32=" + str_f64(ratio) + "x"
+        + " prefill_tok_s=" + str_f64(pf_toks) + " decode_tok_s=" + str_f64(dc_toks)
+        + " heldout_nll=" + str_f64(hnll) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn rc5_cmd_compress(core_path: string, out_dir: string, prefix: string, mb1: i64, mb2: i64) {
+    var ld: InfLoaded = inf_load_cinf(core_path);
+    if !ld.ok { eprint("Failed to load core: " + core_path); exit(1); }
+    var t_core: InfModel = ld.mdl;
+    let books_text: string = read_file("datasets/prepared/english-books.txt");
+    var held_ids: Array<i64> = inf_tok_encode(t_core.tok, read_file("datasets/eval/heldout.txt"));
+    let n_params: i64 = inf_param_count(t_core.cfg);
+
+    var probes: Array<string> = [];
+    var axes: Array<i64> = [];
+    let blen: i64 = len(books_text);
+    for i in 0..8 {
+        var off: i64 = 1000 + i * 25000;
+        if off + 240 > blen { off = 0; }
+        push(probes, substring(books_text, off, 240));
+        push(axes, i % 4);
+    }
+    var hm_core: PandoraHeatmap = pandora_build_heatmap(t_core, probes, axes);
+
+    var targets: Array<i64> = [mb1 * 1048576, mb2 * 1048576];
+    var names: Array<string> = [str_i64(mb1) + "mb", str_i64(mb2) + "mb"];
+
+    for ti in 0..2 {
+        let t0: i64 = now_ms();
+        let padp_path: string = out_dir + "/" + prefix + "_pandora_" + names[ti] + ".padp";
+        let cinf_path: string = out_dir + "/" + prefix + "_pandora_" + names[ti] + ".cinf";
+        var pm: PandoraModel = pandora_compress_teacher(t_core, hm_core, targets[ti], 6144);
+        let _sb_w: i64 = pandora_save_padp(pm, padp_path);
+        var m_rec: InfModel = pandora_reconstruct_inf_model(pm, 3);
+        var est: InfStreamState = inf_alloc_state(m_rec.cfg);
+        var emem: InfEpisodicMem = ep_alloc(16);
+        inf_save_cinf(m_rec, est, 0, emem, 0, cinf_path);
+
+        let sb: i64 = len(read_bytes(padp_path));
+        let ppb: f64 = (n_params * 1.0) / (sb * 1.0);
+        let bpp: f64 = (sb * 8.0) / (n_params * 1.0);
+        let hnll: f64 = rc5_eval_heldout_nll(m_rec, held_ids);
+        var st_m: InfStreamState = inf_alloc_state(m_rec.cfg);
+        var sc_m: InfStepScratch = inf_alloc_step_scratch(m_rec.cfg);
+        var st_t: InfStreamState = inf_alloc_state(t_core.cfg);
+        var sc_t: InfStepScratch = inf_alloc_step_scratch(t_core.cfg);
+        let V: i64 = m_rec.cfg.V;
+        var ok_top1: i64 = 0;
+        for k in 0..2048 {
+            inf_step_token(m_rec, held_ids[k], st_m, sc_m);
+            inf_step_token(t_core, held_ids[k], st_t, sc_t);
+            var bm: i64 = 0; var bt: i64 = 0;
+            var mm: f32 = sc_m.logits[0]; var mt: f32 = sc_t.logits[0];
+            for v in 1..V {
+                if sc_m.logits[v] > mm { mm = sc_m.logits[v]; bm = v; }
+                if sc_t.logits[v] > mt { mt = sc_t.logits[v]; bt = v; }
+            }
+            if bm == bt { ok_top1 = ok_top1 + 1; }
+        }
+        let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+        print("RC5_PANDORA[" + names[ti] + "] padp_bytes=" + str_i64(sb)
+            + " ratio=" + str_f64((n_params * 4.0) / (sb * 1.0)) + "x"
+            + " params_per_byte=" + str_f64(ppb) + " bits_per_param=" + str_f64(bpp)
+            + " heldout_nll=" + str_f64(hnll)
+            + " top1_agree=" + str_f64((ok_top1 * 100.0) / 2048.0) + "%"
+            + " wall_s=" + str_f64(dt_s) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+    }
+}
+
+
+fn rc5_cmd_train_think(base_path: string, out_path: string, steps: i64, lr_max: f64, B: i64) {
+    let wall0: i64 = now_ms();
+    let cpu0: f64 = cds_proc_cpu_sec();
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok { eprint("Failed to load base: " + base_path); exit(1); }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let n_params: i64 = inf_param_count(c);
+
+    var ar: CdsArchive = cds_open_archive("runs/cds/library.cds", "");
+    if !ar.ok { eprint("Failed to open library.cds"); exit(1); }
+    let nb: i64 = len(ar.blocks);
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/prepared/english-books.txt"));
+    let n_books: i64 = len(books_ids);
+    var held_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/eval/heldout.txt"));
+
+    let T_chunk: i64 = 128;
+    let T_cap: i64 = 224;
+    let wd: f32 = 0.01;
+    let min_lr: f64 = lr_max * 0.1;
+
+    var exs: Array<OneExample> = one_rc5_build_think_pool(202699, 1600);
+    var pool: Array<OneTokPack> = one_tokenize_pool_eos(mdl.tok, exs, T_cap);
+    let n_pool: i64 = len(pool);
+
+    var opt: PandoraFactorOpt = pandora_fopt_init(c, 16);
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_st: InfStreamState = inf_alloc_state(c);
+    var book_cur: i64 = 0;
+    var w_losses: Array<f32> = zeros_f32(B);
+    for w in 0..B {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+    }
+
+    var rng: InfRng = inf_rng_make(202612299);
+    var total_tokens: i64 = 0;
+    let inv_B: f32 = 1.0 / (B * 1.0);
+    var mask_ref: Array<i64> = [0];
+
+    var ema_think: f64 = 5.0;
+    print("RC5_THINK_START base=" + base_path + " out=" + out_path + " params=" + str_i64(n_params)
+        + " think_pool=" + str_i64(n_pool) + " steps=" + str_i64(steps) + " B=" + str_i64(B));
+
+    for step in 1..(steps + 1) {
+        var lr_cur: f64 = lr_max;
+        if step <= 25 {
+            lr_cur = lr_max * (step * 1.0) / 25.0;
+        } else {
+            let prog: f64 = ((step - 25) * 1.0) / ((steps - 25 + 1) * 1.0);
+            lr_cur = min_lr + 0.5 * (lr_max - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        let bpos: i64 = book_cur;
+        book_cur = book_cur + T_chunk;
+        if book_cur + T_chunk + 2 >= n_books { book_cur = 0; inf_reset_state(book_st); }
+
+        var w_seqs: Array<Array<i64>> = [];
+        var w_masks: Array<i64> = [];
+        var empty_s: Array<i64> = [];
+        push(w_seqs, empty_s); push(w_masks, 0);
+
+        // Worker 0 = books, Workers 1..2 = library.cds, Workers 3..B-1 = diverse <|think|> + direct pool
+        for w in 1..B {
+            if w == 1 || w == 2 {
+                let bid: i64 = inf_rng_int(rng, nb);
+                var blk: CdsDecodedBlock = cds_decode_block(ar, bid);
+                var win: Array<i64> = cds_sample_window_from_block(blk, T_chunk, rng, mask_ref);
+                if len(win) < 12 {
+                    let pk_fb: OneTokPack = pool[inf_rng_int(rng, n_pool)];
+                    push(w_seqs, pk_fb.ids); push(w_masks, pk_fb.mask_start);
+                } else {
+                    push(w_seqs, win); push(w_masks, mask_ref[0]);
+                }
+            } else {
+                let pk: OneTokPack = pool[inf_rng_int(rng, n_pool)];
+                push(w_seqs, pk.ids); push(w_masks, pk.mask_start);
+            }
+        }
+
+        total_tokens = total_tokens + T_chunk;
+        for w in 1..B { total_tokens = total_tokens + (len(w_seqs[w]) - 1); }
+
+        parallel for w in 0..B {
+            inf_zero_grads(wgrads[w]);
+            if w == 0 {
+                let lval: f64 = inf_forward_chunk(mdl, books_ids, bpos, bpos + 1, 1, T_chunk, book_st, bufs[w]);
+                inf_backward_ce(mdl, books_ids, bpos, bpos + 1, T_chunk, bufs[w], wgrads[w], inv_B / (T_chunk * 1.0));
+                w_losses[w] = lval;
+            } else {
+                inf_reset_state(sts[w]);
+                let seq: Array<i64> = w_seqs[w];
+                let T_w: i64 = len(seq) - 1;
+                let ms_w: i64 = w_masks[w];
+                let _u: f64 = inf_forward_chunk(mdl, seq, 0, 1, 0, T_w, sts[w], bufs[w]);
+                let lval: f64 = inf_backward_ce_masked(mdl, seq, 0, 1, T_w, ms_w, bufs[w], wgrads[w], inv_B);
+                w_losses[w] = lval;
+            }
+        }
+
+        inf_zero_grads(g_acc);
+        var th_l: f64 = 0.0;
+        var th_n: i64 = 0;
+        for w in 0..B {
+            inf_add_grads(g_acc, wgrads[w]);
+            if w >= 3 { th_l = th_l + w_losses[w]; th_n = th_n + 1; }
+        }
+        if th_n > 0 { th_l = th_l / (th_n * 1.0); }
+        if step == 1 { ema_think = th_l; } else { ema_think = 0.9 * ema_think + 0.1 * th_l; }
+        pandora_fopt_step(opt, mdl, g_acc, lr_cur, wd, 1.0);
+
+        let early_stop: bool = (step >= 80 && ema_think < 0.45);
+        if step == 1 || (step % 50) == 0 || step == steps || early_stop {
+            let wall_s: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+            let cpu_s: f64 = cds_proc_cpu_sec() - cpu0;
+            print("rc5_think step=" + str_i64(step) + "/" + str_i64(steps)
+                + " books=" + str_f64(w_losses[0]) + " think=" + str_f64(th_l) + " ema=" + str_f64(ema_think)
+                + " toks=" + str_i64(total_tokens) + " wall_s=" + str_f64(wall_s) + " cpu_s=" + str_f64(cpu_s));
+        }
+        if early_stop {
+            print("RC5_THINK_EARLY_STOP step=" + str_i64(step) + " ema_think=" + str_f64(ema_think));
+            break;
+        }
+    }
+
+    let hnll: f64 = rc5_eval_heldout_nll(mdl, held_ids);
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path);
+    let wall_tot: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+    let cpu_tot: f64 = cds_proc_cpu_sec() - cpu0;
+    print("RC5_THINK_DONE saved=" + out_path + " heldout_nll=" + str_f64(hnll)
+        + " total_tokens=" + str_i64(total_tokens) + " wall_s=" + str_f64(wall_tot)
+        + " cpu_h=" + str_f64(cpu_tot / 3600.0) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: cordon-one-rc5-train <train|eval-dev|profile|compress>");
+        return;
+    }
+    let cmd: string = a[0];
+    if cmd == "train" {
+        if len(a) < 8 {
+            eprint("Usage: train <5M|20M|50M|100M> <scratch|ckpt> <s1> <s2> <lr1> <lr2> <out_path> [B=4] [log_every=100] [eval_every=400]");
+            exit(1);
+        }
+        var B: i64 = 4;
+        var log_ev: i64 = 100;
+        var eval_ev: i64 = 400;
+        if len(a) >= 9 { B = to_i64(a[8]); }
+        if len(a) >= 10 { log_ev = to_i64(a[9]); }
+        if len(a) >= 11 { eval_ev = to_i64(a[10]); }
+        rc5_cmd_train(a[1], a[2], "runs/cds/library.cds", "datasets/prepared/english-books.txt", a[7], to_i64(a[3]), to_i64(a[4]), to_f64(a[5]), to_f64(a[6]), B, log_ev, eval_ev);
+        return;
+    }
+    if cmd == "eval-dev" {
+        if len(a) < 3 { eprint("Usage: eval-dev <neural|full> <core_path> [binder_path] [exec_path]"); exit(1); }
+        if a[1] == "neural" {
+            var ld: InfLoaded = inf_load_cinf(a[2]);
+            if !ld.ok { eprint("Failed to load " + a[2]); exit(1); }
+            var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+            rc5_eval_dev_neural_fast(ld.mdl, dev, true);
+        } else {
+            if a[1] == "neural-think" {
+                var ld: InfLoaded = inf_load_cinf(a[2]);
+                if !ld.ok { eprint("Failed to load " + a[2]); exit(1); }
+                var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+                rc5_eval_dev_neural_think(ld.mdl, dev, true);
+                return;
+            }
+            var bp: string = "/workspace/cordon-one-rc4/runs/cordon_one_rc4_binder.cinf";
+            var ep: string = "/workspace/cordon-one-rc4/runs/cordon_one_rc4_exec.cinf";
+            if len(a) >= 4 { bp = a[3]; }
+            if len(a) >= 5 { ep = a[4]; }
+            rc5_eval_dev_full(a[2], bp, ep);
+        }
+        return;
+    }
+    if cmd == "profile" {
+        if len(a) < 3 { eprint("Usage: profile <label> <ckpt_path> [stored_bytes]"); exit(1); }
+        var sb: i64 = 0;
+        if len(a) >= 4 { sb = to_i64(a[3]); }
+        rc5_cmd_profile(a[1], a[2], sb);
+        return;
+    }
+    if cmd == "train-think" {
+        if len(a) < 5 { eprint("Usage: train-think <base_ckpt> <out_ckpt> <steps> <lr> [B=6]"); exit(1); }
+        var B: i64 = 6;
+        if len(a) >= 6 { B = to_i64(a[5]); }
+        rc5_cmd_train_think(a[1], a[2], to_i64(a[3]), to_f64(a[4]), B);
+        return;
+    }
+    if cmd == "star-think" {
+        if len(a) < 6 { eprint("Usage: star-think <base_ckpt> <out_ckpt> <n_prompts> <steps> <lr> [B=6]"); exit(1); }
+        var B: i64 = 6;
+        if len(a) >= 7 { B = to_i64(a[6]); }
+        rc5_cmd_star_think(a[1], a[2], to_i64(a[3]), to_i64(a[4]), to_f64(a[5]), B);
+        return;
+    }
+    if cmd == "compress" {
+        if len(a) < 6 { eprint("Usage: compress <core_path> <out_dir> <prefix> <mb1> <mb2>"); exit(1); }
+        rc5_cmd_compress(a[1], a[2], a[3], to_i64(a[4]), to_i64(a[5]));
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}

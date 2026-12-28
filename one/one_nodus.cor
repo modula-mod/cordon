@@ -66,6 +66,24 @@ fn nodus_ends_with(s: string, sfx: string) -> bool {
     return substring(s, len(s) - n, n) == sfx;
 }
 
+// Normalize UTF-8 curly apostrophes/quotes to ASCII so natural text from phones/editors parses cleanly
+fn nodus_normalize_quotes(s: string) -> string {
+    var out: string = s;
+    let rq: string = chr(226) + chr(128) + chr(153);
+    let lq: string = chr(226) + chr(128) + chr(152);
+    var p: i64 = ep_find_sub(out, rq);
+    while p >= 0 {
+        out = substring(out, 0, p) + "'" + substring(out, p + 3, len(out) - p - 3);
+        p = ep_find_sub(out, rq);
+    }
+    p = ep_find_sub(out, lq);
+    while p >= 0 {
+        out = substring(out, 0, p) + "'" + substring(out, p + 3, len(out) - p - 3);
+        p = ep_find_sub(out, lq);
+    }
+    return out;
+}
+
 fn nodus_strip_possessive(s: string) -> string {
     let n: i64 = len(s);
     if n >= 2 && substring(s, n - 2, 2) == "'s" {
@@ -75,7 +93,7 @@ fn nodus_strip_possessive(s: string) -> string {
 }
 
 fn nodus_norm_key(k: string) -> string {
-    var t: string = ep_trim_lower(nodus_strip_punct(k));
+    var t: string = ep_trim_lower(nodus_strip_punct(nodus_normalize_quotes(k)));
     // Normalize "'s " inside keys (e.g. "helios's budget" -> "helios budget")
     var p_pos: i64 = ep_find_sub(t, "'s ");
     while p_pos >= 0 {
@@ -94,7 +112,7 @@ fn nodus_norm_key(k: string) -> string {
 
 // Canonicalize "<attr> of <entity>" and "<entity>'s <attr>" into "<entity> <attr>"
 fn nodus_canonicalize_key(k_raw: string) -> string {
-    var k: string = nodus_strip_punct(k_raw);
+    var k: string = nodus_strip_punct(nodus_normalize_quotes(k_raw));
     var kl: string = ep_trim_lower(k);
     if nodus_starts_with(kl, "the ") { k = ep_trim_raw(substring(k, 4, len(k) - 4)); kl = ep_trim_lower(k); }
     if nodus_starts_with(kl, "my ") { k = ep_trim_raw(substring(k, 3, len(k) - 3)); kl = ep_trim_lower(k); }
@@ -666,14 +684,14 @@ fn nodus_is_valid_key(k: string) -> bool {
 
 // Handle explicit delete / forget / clear utterances. Returns deleted key name (or "" if not a delete command).
 fn nodus_try_delete_utterance(var ns: NodusStore, text: string) -> string {
-    let trimmed: string = ep_trim_raw(text);
+    let trimmed: string = ep_trim_raw(nodus_normalize_quotes(text));
     if len(trimmed) == 0 { return ""; }
     let low: string = ep_trim_lower(trimmed);
     if nodus_has_refusal(low) || ep_find_sub(trimmed, "?") >= 0 { return ""; }
 
     var pfxs: Array<string> = [
         "please forget that ", "please forget ", "please delete ", "please remove ", "please clear ",
-        "forget that ", "forget ", "delete ", "remove ", "erase ", "clear "
+        "stop remembering ", "forget that ", "forget ", "delete ", "remove ", "erase ", "clear "
     ];
     var work: string = "";
     var matched: bool = false;
@@ -690,6 +708,19 @@ fn nodus_try_delete_utterance(var ns: NodusStore, text: string) -> string {
     if nodus_starts_with(ep_trim_lower(work), "memory ") { work = ep_trim_raw(substring(work, 7, len(work) - 7)); }
     if nodus_starts_with(ep_trim_lower(work), "the ") { work = ep_trim_raw(substring(work, 4, len(work) - 4)); }
     if nodus_starts_with(ep_trim_lower(work), "my ") { work = ep_trim_raw(substring(work, 3, len(work) - 3)); }
+    work = nodus_strip_punct(work);
+    let wl_del: string = ep_trim_lower(work);
+    if nodus_ends_with(wl_del, " from nodus memory") {
+        work = ep_trim_raw(substring(work, 0, len(work) - 18));
+    } else {
+        if nodus_ends_with(wl_del, " from memory") {
+            work = ep_trim_raw(substring(work, 0, len(work) - 12));
+        } else {
+            if nodus_ends_with(wl_del, " from nodus") {
+                work = ep_trim_raw(substring(work, 0, len(work) - 11));
+            }
+        }
+    }
     work = nodus_strip_punct(work);
     if len(work) == 0 || len(work) > 48 { return ""; }
     let resolved: string = nodus_resolve_existing_key(ns, work);
@@ -812,7 +843,7 @@ fn nodus_is_entity_intro_key(kn: string) -> bool {
 // Parse natural user utterances for EXPLICIT fact assertions & corrections ONLY (Gate 0 hardened).
 // Returns number of facts ingested (0 for all non-memory prompts!).
 fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i64 {
-    let trimmed: string = ep_trim_raw(text);
+    let trimmed: string = ep_trim_raw(nodus_normalize_quotes(text));
     if len(trimmed) == 0 { return 0; }
     let low: string = ep_trim_lower(trimmed);
 
@@ -1061,6 +1092,53 @@ fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i
         }
     }
     return ingested;
+}
+
+
+// Split a mixed turn into [declarative_prefix, trailing_query] without ever passing questions to ingestion
+fn nodus_is_query_sentence(s: string) -> bool {
+    let t: string = ep_trim_raw(s);
+    if len(t) == 0 { return false; }
+    if ep_find_sub(t, "?") >= 0 { return true; }
+    let l: string = ep_trim_lower(t);
+    if nodus_starts_with(l, "who ") || nodus_starts_with(l, "what ") || nodus_starts_with(l, "which ")
+        || nodus_starts_with(l, "where ") || nodus_starts_with(l, "when ") || nodus_starts_with(l, "why ")
+        || nodus_starts_with(l, "how ") || nodus_starts_with(l, "list ") || nodus_starts_with(l, "tell me ") {
+        return true;
+    }
+    return false;
+}
+
+fn nodus_split_turn_stmt_and_query(text: string, var out_parts: Array<string>) {
+    out_parts[0] = "";
+    out_parts[1] = "";
+    let trimmed: string = ep_trim_raw(text);
+    if len(trimmed) == 0 { return; }
+    if ep_find_sub(trimmed, "?") < 0 {
+        out_parts[0] = trimmed;
+        return;
+    }
+    var stmts: Array<string> = [];
+    var queries: Array<string> = [];
+    var lines: Array<string> = collab_split_by(trimmed, "\n");
+    for li in 0..len(lines) {
+        var sents: Array<string> = collab_split_by(lines[li], ". ");
+        for si in 0..len(sents) {
+            let ch: string = ep_trim_raw(sents[si]);
+            if len(ch) == 0 { continue; }
+            if nodus_is_query_sentence(ch) {
+                push(queries, ch);
+            } else {
+                if len(queries) == 0 {
+                    push(stmts, ch);
+                } else {
+                    push(queries, ch);
+                }
+            }
+        }
+    }
+    if len(stmts) > 0 { out_parts[0] = join(stmts, ". ") + "."; }
+    if len(queries) > 0 { out_parts[1] = join(queries, " "); }
 }
 
 // Durable CNOD text snapshot save/load (tab-separated, exact round-trip)
