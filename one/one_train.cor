@@ -182,6 +182,19 @@ fn one_cmd_gradcheck() {
     }
 }
 
+// Brace-depth balance checker so multi-line functions (e.g. max2 with inner if { ... }) stop on outer '}\n'
+fn one_braces_balanced(s: string) -> bool {
+    var open_b: i64 = 0;
+    var close_b: i64 = 0;
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 123 { open_b = open_b + 1; }
+        if c == 125 { close_b = close_b + 1; }
+    }
+    return open_b > 0 && close_b >= open_b;
+}
+
 // Greedy generation with clean stop-token detection (returns gen; sets hit_stop[0]=1 if EOS/stop reached)
 fn one_greedy_gen(
     var m: InfModel,
@@ -212,8 +225,10 @@ fn one_greedy_gen(
         push(gen_ids, best_v);
         let dec: string = inf_tok_decode(m.tok, gen_ids);
         if len(stop_str) > 0 && ep_find_sub(dec, stop_str) >= 0 {
-            hit_stop[0] = 1;
-            break;
+            if stop_str != "}\n" || one_braces_balanced(dec) {
+                hit_stop[0] = 1;
+                break;
+            }
         }
         if stop_on_nl && ep_find_sub(dec, "\n") >= 0 {
             hit_stop[0] = 1;
@@ -280,6 +295,42 @@ fn one_val_exec(var mdl: InfModel, step: i64) {
     print("  VAL_EXEC step=" + str_i64(step) + " exact=" + str_i64(exec_ok) + "/" + str_i64(len(val_exs)) + " cor_syntax=" + str_i64(syntax_ok) + "/" + str_i64(len(val_exs)) + " eos_cal=" + str_i64(eos_ok) + "/" + str_i64(len(val_exs)));
 }
 
+// Validation helper for One-Core neural-only reasoning on disjoint bucket 1 (zero overlap with sealed bucket 0)
+fn one_val_core(var mdl: InfModel, step: i64) {
+    var rng: InfRng = inf_rng_make(93001);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var hit_stop: Array<i64> = [0];
+    var ok_arith: i64 = 0;
+    var ok_mem_a: i64 = 0;
+    var ok_mem_c: i64 = 0;
+    var ok_ptr_c: i64 = 0;
+    for i in 0..15 {
+        let ex: OneExample = one_make_core_arith_ex(rng, i % 3, 1);
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 48, "\n", false, hit_stop);
+        if ep_find_sub(gen, ex.expected) >= 0 { ok_arith = ok_arith + 1; }
+    }
+    for i in 0..6 {
+        let ex: OneExample = one_make_core_arith_ex(rng, 3 + (i % 2), 1);
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 40, "\n", false, hit_stop);
+        if ep_find_sub(gen, ex.expected) >= 0 { ok_mem_a = ok_mem_a + 1; }
+    }
+    for i in 0..6 {
+        let ex: OneExample = one_make_core_arith_ex(rng, 5, 1);
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 40, "\n", false, hit_stop);
+        if ep_find_sub(gen, ex.expected) >= 0 { ok_mem_c = ok_mem_c + 1; }
+    }
+    for i in 0..6 {
+        let ex: OneExample = one_make_core_arith_ex(rng, 6, 1);
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 40, "\n", false, hit_stop);
+        if ep_find_sub(gen, ex.expected) >= 0 { ok_ptr_c = ok_ptr_c + 1; }
+    }
+    print("  VAL_CORE step=" + str_i64(step) + " arith=" + str_i64(ok_arith) + "/15 mem_arith=" + str_i64(ok_mem_a) + "/6 mem_cmp=" + str_i64(ok_mem_c) + "/6 ptr_cmp=" + str_i64(ok_ptr_c) + "/6");
+}
+
 // Train One-Binder or One-Exec with 100% fresh state + answer-masked loss (with EOS & transition unmasked)
 fn one_train_specialist(role: string, base_path: string, out_path: string, steps: i64, lr_max: f64, seed: i64) {
     var ld: InfLoaded = inf_load_cinf(base_path);
@@ -291,14 +342,26 @@ fn one_train_specialist(role: string, base_path: string, out_path: string, steps
     let c: InfConfig = mdl.cfg;
     let B: i64 = 8;
     let T_cap: i64 = 192;
-    let min_lr: f64 = 0.0001;
+    let min_lr: f64 = 0.00005;
     let wd: f32 = 0.01;
 
-    var exs: Array<OneExample> = [];
-    if role == "binder" { exs = one_build_binder_pool(seed, 8000, 2); }
-    else { exs = one_build_exec_pool(seed, 6000, 2); }
-    var pool: Array<OneTokPack> = one_tokenize_pool(mdl.tok, exs, T_cap);
-    print("ONE_TRAIN_SPEC role=" + role + " base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " pool=" + str_i64(len(pool)));
+    var pool_all: Array<OneTokPack> = [];
+    var pool_c0: Array<OneTokPack> = [];
+    var pool_c1: Array<OneTokPack> = [];
+    var pool_c2: Array<OneTokPack> = [];
+    if role == "binder" {
+        var e0: Array<OneExample> = one_build_binder_kind_pool(seed + 11, 8000, 0, 2);
+        var e1: Array<OneExample> = one_build_binder_kind_pool(seed + 22, 8000, 1, 2);
+        var e2: Array<OneExample> = one_build_binder_kind_pool(seed + 33, 8000, 2, 2);
+        pool_c0 = one_tokenize_pool(mdl.tok, e0, T_cap);
+        pool_c1 = one_tokenize_pool(mdl.tok, e1, T_cap);
+        pool_c2 = one_tokenize_pool(mdl.tok, e2, T_cap);
+        print("ONE_TRAIN_SPEC role=binder base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " curriculum_pools=" + str_i64(len(pool_c0)) + "/" + str_i64(len(pool_c1)) + "/" + str_i64(len(pool_c2)));
+    } else {
+        var exs: Array<OneExample> = one_build_exec_pool(seed, 6000, 2);
+        pool_all = one_tokenize_pool(mdl.tok, exs, T_cap);
+        print("ONE_TRAIN_SPEC role=" + role + " base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " pool=" + str_i64(len(pool_all)));
+    }
 
     var opt: InfAdamW = inf_adamw_init(c);
     var g_acc: InfGrads = inf_alloc_grads(c);
@@ -315,24 +378,47 @@ fn one_train_specialist(role: string, base_path: string, out_path: string, steps
     var rng: InfRng = inf_rng_make(seed + 77);
     let t0: i64 = now_ms();
     let inv_B: f32 = 1.0 / (B * 1.0);
-    let n_pool: i64 = len(pool);
 
     for step in 1..(steps + 1) {
         var lr_cur: f64 = lr_max;
-        if step <= 40 {
-            lr_cur = lr_max * (step * 1.0) / 40.0;
+        if step <= 50 {
+            lr_cur = lr_max * (step * 1.0) / 50.0;
         } else {
-            let prog: f64 = ((step - 40) * 1.0) / ((steps - 40) * 1.0);
+            let prog: f64 = ((step - 50) * 1.0) / ((steps - 50) * 1.0);
             lr_cur = min_lr + 0.5 * (lr_max - min_lr) * (1.0 + cos(3.141592653589793 * prog));
         }
 
-        var idxs: Array<i64> = zeros_i64(B);
-        for w in 0..B { idxs[w] = inf_rng_int(rng, n_pool); }
+        // 3-stage curriculum for One-Binder: lock in 1-hop copy -> 2-hop chain -> 3-hop chain
+        var p0_pct: i64 = 60;
+        var p1_pct: i64 = 95;
+        if step > (steps / 3) && step <= ((2 * steps) / 3) {
+            p0_pct = 25;
+            p1_pct = 70;
+        } else { if step > ((2 * steps) / 3) {
+            p0_pct = 25;
+            p1_pct = 60;
+        } }
+
+        var batch_pks: Array<OneTokPack> = [];
+        for w in 0..B {
+            if role == "binder" {
+                let r100: i64 = inf_rng_int(rng, 100);
+                if r100 < p0_pct {
+                    push(batch_pks, pool_c0[inf_rng_int(rng, len(pool_c0))]);
+                } else { if r100 < p1_pct {
+                    push(batch_pks, pool_c1[inf_rng_int(rng, len(pool_c1))]);
+                } else {
+                    push(batch_pks, pool_c2[inf_rng_int(rng, len(pool_c2))]);
+                } }
+            } else {
+                push(batch_pks, pool_all[inf_rng_int(rng, len(pool_all))]);
+            }
+        }
 
         parallel for w in 0..B {
             inf_zero_grads(wgrads[w]);
             inf_reset_state(sts[w]); // 100% fresh state for clean induction heads!
-            let pk: OneTokPack = pool[idxs[w]];
+            let pk: OneTokPack = batch_pks[w];
             let T: i64 = len(pk.ids) - 1;
             let _u: f64 = inf_forward_chunk(mdl, pk.ids, 0, 1, 0, T, sts[w], bufs[w]);
             let lval: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, T, pk.mask_start, bufs[w], wgrads[w], inv_B);
@@ -368,8 +454,8 @@ fn one_train_specialist(role: string, base_path: string, out_path: string, steps
     print("ONE_TRAIN_SPEC_DONE role=" + role + " saved=" + out_path + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
 }
 
-// Train One-Core: tag-free multi-turn chat, Nodus recall/updates/conflicts, coding, factual,
-// + carried-state English books replay (2/8 workers unmasked) so heldout.txt streaming stays strong!
+// Train One-Core RC2: tag-free multi-turn chat, Nodus recall/updates/conflicts, coding, factual,
+// neural-only scratchpad arithmetic & comparison + 50% carried-state English books replay (4/8 workers, T_book=96)
 fn one_train_core(base_path: string, books_path: string, out_path: string, steps: i64, lr_max: f64, seed: i64) {
     var ld: InfLoaded = inf_load_cinf(base_path);
     if !ld.ok {
@@ -379,15 +465,16 @@ fn one_train_core(base_path: string, books_path: string, out_path: string, steps
     var mdl: InfModel = ld.mdl;
     let c: InfConfig = mdl.cfg;
     let B: i64 = 8;
+    let N_BOOK: i64 = 4;
     let T_cap: i64 = 192;
-    let T_book: i64 = 64;
-    let min_lr: f64 = 0.0001;
+    let T_book: i64 = 96;
+    let min_lr: f64 = 0.00005;
     let wd: f32 = 0.01;
 
     var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
-    var exs: Array<OneExample> = one_build_core_pool(seed, 2400);
+    var exs: Array<OneExample> = one_build_core_pool(seed, 2000);
     var pool: Array<OneTokPack> = one_tokenize_pool(mdl.tok, exs, T_cap);
-    print("ONE_TRAIN_CORE base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " books_tok=" + str_i64(len(books_ids)) + " pool=" + str_i64(len(pool)));
+    print("ONE_TRAIN_CORE_RC2 base=" + base_path + " out=" + out_path + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max) + " books_workers=4/8 T_book=96 books_tok=" + str_i64(len(books_ids)) + " pool=" + str_i64(len(pool)));
 
     var opt: InfAdamW = inf_adamw_init(c);
     var g_acc: InfGrads = inf_alloc_grads(c);
@@ -395,15 +482,16 @@ fn one_train_core(base_path: string, books_path: string, out_path: string, steps
     var bufs: Array<InfBuf> = [];
     var sts: Array<InfStreamState> = [];
     var book_sts: Array<InfStreamState> = [];
-    var book_cur: Array<i64> = [0, 300000];
+    var book_cur: Array<i64> = [0, 250000, 500000, 750000];
     var w_losses: Array<f32> = zeros_f32(B);
     for w in 0..B {
         push(wgrads, inf_alloc_grads(c));
         push(bufs, inf_alloc_buf(c, T_cap));
         push(sts, inf_alloc_state(c));
     }
-    push(book_sts, inf_alloc_state(c));
-    push(book_sts, inf_alloc_state(c));
+    for bi in 0..N_BOOK {
+        push(book_sts, inf_alloc_state(c));
+    }
 
     var rng: InfRng = inf_rng_make(seed + 1337);
     let t0: i64 = now_ms();
@@ -413,33 +501,33 @@ fn one_train_core(base_path: string, books_path: string, out_path: string, steps
 
     for step in 1..(steps + 1) {
         var lr_cur: f64 = lr_max;
-        if step <= 50 {
-            lr_cur = lr_max * (step * 1.0) / 50.0;
+        if step <= 60 {
+            lr_cur = lr_max * (step * 1.0) / 60.0;
         } else {
-            let prog: f64 = ((step - 50) * 1.0) / ((steps - 50) * 1.0);
+            let prog: f64 = ((step - 60) * 1.0) / ((steps - 60) * 1.0);
             lr_cur = min_lr + 0.5 * (lr_max - min_lr) * (1.0 + cos(3.141592653589793 * prog));
         }
 
         var idxs: Array<i64> = zeros_i64(B);
         for w in 0..B { idxs[w] = inf_rng_int(rng, n_pool); }
-        var bpos: Array<i64> = [book_cur[0], book_cur[1]];
-        for bi in 0..2 {
+        var bpos: Array<i64> = [book_cur[0], book_cur[1], book_cur[2], book_cur[3]];
+        for bi in 0..N_BOOK {
             book_cur[bi] = book_cur[bi] + T_book;
             if book_cur[bi] + T_book + 2 >= n_books {
-                book_cur[bi] = bi * 250000;
+                book_cur[bi] = bi * 220000;
                 inf_reset_state(book_sts[bi]);
             }
         }
 
         parallel for w in 0..B {
             inf_zero_grads(wgrads[w]);
-            if w < 2 {
-                // Unmasked carried-state English books replay
+            if w < N_BOOK {
+                // 50% unmasked carried-state English books replay for fluency preservation
                 let lval: f64 = inf_forward_chunk(mdl, books_ids, bpos[w], bpos[w] + 1, 1, T_book, book_sts[w], bufs[w]);
                 inf_backward_ce(mdl, books_ids, bpos[w], bpos[w] + 1, T_book, bufs[w], wgrads[w], inv_B / (T_book * 1.0));
                 w_losses[w] = lval;
             } else {
-                // Answer-masked tag-free chat, Nodus recall, coding, factual, instruction
+                // 50% answer-masked chat, Nodus recall, coding, factual, neural-only scratchpad reasoning
                 inf_reset_state(sts[w]);
                 let pk: OneTokPack = pool[idxs[w]];
                 let T: i64 = len(pk.ids) - 1;
@@ -450,18 +538,23 @@ fn one_train_core(base_path: string, books_path: string, out_path: string, steps
         }
 
         inf_zero_grads(g_acc);
-        var book_l: f64 = (w_losses[0] + w_losses[1]) * 0.5;
+        var book_l: f64 = 0.0;
         var chat_l: f64 = 0.0;
         for w in 0..B {
             inf_add_grads(g_acc, wgrads[w]);
-            if w >= 2 { chat_l = chat_l + w_losses[w]; }
+            if w < N_BOOK { book_l = book_l + w_losses[w]; }
+            else { chat_l = chat_l + w_losses[w]; }
         }
-        chat_l = chat_l / 6.0;
+        book_l = book_l / (N_BOOK * 1.0);
+        chat_l = chat_l / ((B - N_BOOK) * 1.0);
         let gnorm: f32 = inf_adamw_step(opt, mdl, g_acc, lr_cur, wd, 1.0);
 
         if step == 1 || (step % 200) == 0 || step == steps {
             let ms_per: f64 = ((now_ms() - t0) * 1.0) / (step * 1.0);
             print("core step=" + str_i64(step) + "/" + str_i64(steps) + " books=" + str_f64(book_l) + " chat_masked=" + str_f64(chat_l) + " gnorm=" + str_f64(gnorm * 1.0) + " lr=" + str_f64(lr_cur) + " ms/step=" + str_f64(ms_per));
+        }
+        if (step % 400) == 0 || step == steps {
+            one_val_core(mdl, step);
         }
     }
 
