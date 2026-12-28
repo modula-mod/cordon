@@ -950,7 +950,8 @@ fn is_builtin(n: string) -> bool {
         || n == "getenv" || n == "exe_path"
         || n == "exp" || n == "read_bytes" || n == "write_bytes"
         || n == "zeros_f32" || n == "zeros_i64" || n == "zeros_u8"
-        || n == "hw_threads";
+        || n == "hw_threads"
+        || n == "net_listen" || n == "net_accept" || n == "net_read" || n == "net_write" || n == "net_close";
 }
 
 fn is_numeric_t(t: string) -> bool {
@@ -1624,6 +1625,12 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "hw_threads" {
                     return "i64";
                 }
+                if callee.text == "net_listen" || callee.text == "net_accept" || callee.text == "net_write" || callee.text == "net_close" {
+                    return "i64";
+                }
+                if callee.text == "net_read" {
+                    return "string";
+                }
                 return "";
             }
             if !in_ai {
@@ -1670,6 +1677,10 @@ fn prelude_lines() -> Array<string> {
     push(lines, "#include <bits/stdc++.h>");
     push(lines, "#include <thread>");
     push(lines, "#include <omp.h>");
+    push(lines, "#include <sys/socket.h>");
+    push(lines, "#include <netinet/in.h>");
+    push(lines, "#include <unistd.h>");
+    push(lines, "#include <signal.h>");
     push(lines, "using namespace std;");
     push(lines, "static vector<string> __cordon_args;");
     push(lines, "static string __cordon_exe;");
@@ -1804,6 +1815,48 @@ fn prelude_lines() -> Array<string> {
     push(lines, "static vector<long long> cordon_zeros_i64(long long n) { if (n < 0) n = 0; return vector<long long>((size_t)n, 0); }");
     push(lines, "static vector<unsigned char> cordon_zeros_u8(long long n) { if (n < 0) n = 0; return vector<unsigned char>((size_t)n, 0); }");
     push(lines, "static long long cordon_hw_threads() { int n = omp_get_max_threads(); if (n < 1) n = 1; return (long long)n; }");
+    push(lines, "static long long cordon_net_listen(long long port) {");
+    push(lines, "    signal(SIGPIPE, SIG_IGN);");
+    push(lines, "    int fd = ::socket(AF_INET, SOCK_STREAM, 0);");
+    push(lines, "    if (fd < 0) return -1;");
+    push(lines, "    int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));");
+    push(lines, "    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons((uint16_t)port);");
+    push(lines, "    if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0) { ::close(fd); return -1; }");
+    push(lines, "    if (::listen(fd, 32) < 0) { ::close(fd); return -1; }");
+    push(lines, "    return (long long)fd;");
+    push(lines, "}");
+    push(lines, "static long long cordon_net_accept(long long lfd) {");
+    push(lines, "    int cfd = ::accept((int)lfd, nullptr, nullptr);");
+    push(lines, "    if (cfd >= 0) { timeval tv{}; tv.tv_sec = 5; tv.tv_usec = 0; setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); }");
+    push(lines, "    return (long long)cfd;");
+    push(lines, "}");
+    push(lines, "static string cordon_net_read(long long fd, long long max_bytes) {");
+    push(lines, "    if (fd < 0 || max_bytes <= 0) return string();");
+    push(lines, "    string out; out.reserve((size_t)min(max_bytes, 65536LL));");
+    push(lines, "    char buf[4096];");
+    push(lines, "    while ((long long)out.size() < max_bytes) {");
+    push(lines, "        size_t want = (size_t)min(4096LL, max_bytes - (long long)out.size());");
+    push(lines, "        ssize_t n = ::recv((int)fd, buf, want, 0);");
+    push(lines, "        if (n <= 0) break;");
+    push(lines, "        out.append(buf, (size_t)n);");
+    push(lines, "        size_t hdr = out.find(\"\\r\\n\\r\\n\");");
+    push(lines, "        if (hdr != string::npos) {");
+    push(lines, "            long long clen = 0;");
+    push(lines, "            string low = out.substr(0, hdr);");
+    push(lines, "            for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);");
+    push(lines, "            size_t cp = low.find(\"content-length:\");");
+    push(lines, "            if (cp != string::npos) { cp += 15; while (cp < low.size() && low[cp] == ' ') cp++; clen = strtoll(low.c_str() + cp, nullptr, 10); }");
+    push(lines, "            if ((long long)(out.size() - (hdr + 4)) >= clen) break;");
+    push(lines, "        }");
+    push(lines, "    }");
+    push(lines, "    return out;");
+    push(lines, "}");
+    push(lines, "static long long cordon_net_write(long long fd, const string& data) {");
+    push(lines, "    if (fd < 0) return -1;");
+    push(lines, "    size_t sent = 0; while (sent < data.size()) { ssize_t n = ::send((int)fd, data.data() + sent, data.size() - sent, 0); if (n <= 0) return -1; sent += (size_t)n; }");
+    push(lines, "    return (long long)sent;");
+    push(lines, "}");
+    push(lines, "static long long cordon_net_close(long long fd) { if (fd < 0) return 0; return (long long)::close((int)fd); }");
     return lines;
 }
 
@@ -2053,6 +2106,12 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             }
             if n == "hw_threads" {
                 return "i64";
+            }
+            if n == "net_listen" || n == "net_accept" || n == "net_write" || n == "net_close" {
+                return "i64";
+            }
+            if n == "net_read" {
+                return "string";
             }
             if n == "abs" {
                 return cg_typeof(cg, e.children[1]);
@@ -2386,6 +2445,11 @@ fn gen_call(cg: Cg, e: Node) -> string {
     if n == "hw_threads" {
         return "cordon_hw_threads()";
     }
+    if n == "net_listen" { return "cordon_net_listen(" + args[0] + ")"; }
+    if n == "net_accept" { return "cordon_net_accept(" + args[0] + ")"; }
+    if n == "net_read" { return "cordon_net_read(" + args[0] + ", " + args[1] + ")"; }
+    if n == "net_write" { return "cordon_net_write(" + args[0] + ", " + args[1] + ")"; }
+    if n == "net_close" { return "cordon_net_close(" + args[0] + ")"; }
     if n == "now_ms" {
         return "cordon_now_ms()";
     }

@@ -1,0 +1,343 @@
+// one/one_data.cor — Disjoint-Bucket Open-Vocab & Tag-Free Conversational Data for Cordon One
+// Bucket discipline (STRICT ZERO OVERLAP):
+//   bucket_mode == 0 : SEALED POST-FREEZE TEST ONLY (h % 10 == 0 || h % 10 == 1)
+//   bucket_mode == 1 : GATE 0 VALIDATION ONLY       (h % 10 == 2)
+//   bucket_mode == 2 : TRAINING ONLY                (h % 10 >= 3)
+
+struct OneExample {
+    kind: string;
+    prompt: string;
+    completion: string;
+    expected: string;
+    mem_ctx: string;
+    query: string;
+}
+
+fn one_str_hash(s: string) -> i64 {
+    var h: i64 = 2166136261;
+    let n: i64 = len(s);
+    for i in 0..n {
+        let c: i64 = ord_at(s, i) & 255;
+        h = ((h ^ c) * 16777619) & 2147483647;
+    }
+    return h;
+}
+
+fn one_bucket_ok(h: i64, bucket_mode: i64) -> bool {
+    let m: i64 = h % 10;
+    if bucket_mode == 0 { return m == 0 || m == 1; }
+    if bucket_mode == 1 { return m == 2; }
+    return m >= 3;
+}
+
+// Pronounceable, clean open-vocabulary identifier generator (disjoint by bucket_mode)
+fn one_gen_word(var rng: InfRng, bucket_mode: i64) -> string {
+    var c1: Array<string> = [
+        "ba", "be", "bi", "bo", "bu", "da", "de", "di", "do", "fa", "fe", "fi", "fo",
+        "ga", "ge", "go", "ha", "he", "hi", "ka", "ke", "ki", "ko", "la", "le", "li", "lo",
+        "ma", "me", "mi", "mo", "na", "ne", "ni", "no", "pa", "pe", "pi", "po",
+        "ra", "re", "ri", "ro", "sa", "se", "si", "so", "ta", "te", "ti", "to", "va", "ve", "vi", "za", "ze"
+    ];
+    var c2: Array<string> = [
+        "n", "r", "l", "m", "t", "k", "s", "d", "p", "v", "x", "z",
+        "na", "ra", "la", "ma", "ta", "ka", "sa", "no", "ro", "lo", "mo", "to", "ni", "ri", "li", "mi"
+    ];
+    for attempt in 0..128 {
+        let w: string = c1[inf_rng_int(rng, len(c1))] + c2[inf_rng_int(rng, len(c2))];
+        if one_bucket_ok(one_str_hash(w), bucket_mode) {
+            return w;
+        }
+    }
+    if bucket_mode == 0 { return "talo"; }
+    if bucket_mode == 1 { return "mira"; }
+    return "kora";
+}
+
+// Disjoint 2-digit number pairs (a, b) in [11, 95], a != b
+fn one_gen_pair(var rng: InfRng, bucket_mode: i64) -> Array<i64> {
+    for attempt in 0..256 {
+        let a: i64 = 11 + inf_rng_int(rng, 85);
+        let b: i64 = 11 + inf_rng_int(rng, 85);
+        if a != b {
+            let h: i64 = (a * 131 + b * 47 + 19) % 1000000007;
+            if one_bucket_ok(h, bucket_mode) {
+                return [a, b];
+            }
+        }
+    }
+    return [24, 15];
+}
+
+// Disjoint smaller pair for multiplication in [3, 29]
+fn one_gen_mul_pair(var rng: InfRng, bucket_mode: i64) -> Array<i64> {
+    for attempt in 0..256 {
+        let a: i64 = 3 + inf_rng_int(rng, 27);
+        let b: i64 = 3 + inf_rng_int(rng, 27);
+        if a != b {
+            let h: i64 = (a * 97 + b * 53 + 7) % 1000000007;
+            if one_bucket_ok(h, bucket_mode) {
+                return [a, b];
+            }
+        }
+    }
+    return [7, 13];
+}
+
+fn one_shuffle_examples(var arr: Array<OneExample>, var rng: InfRng) {
+    let n: i64 = len(arr);
+    var i: i64 = n - 1;
+    while i > 0 {
+        let j: i64 = inf_rng_int(rng, i + 1);
+        let tmp: OneExample = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+        i = i - 1;
+    }
+}
+
+// Generate One-Binder example: kind_id 0=copy, 1=chain2, 2=chain3
+// Uses line-aligned "[MEM] k = v\n" so BPE-768 tokenizes values identically in [MEM] and ANSWER:
+fn one_make_binder_ex(var rng: InfRng, kind_id: i64, bucket_mode: i64) -> OneExample {
+    if kind_id == 0 {
+        let k1: string = one_gen_word(rng, bucket_mode);
+        let v1: string = one_gen_word(rng, bucket_mode);
+        var k2: string = one_gen_word(rng, bucket_mode);
+        while k2 == k1 { k2 = one_gen_word(rng, bucket_mode); }
+        let v2: string = one_gen_word(rng, bucket_mode);
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + v1 + "\n[MEM] " + k2 + " = " + v2 + "\n";
+        } else {
+            mem = "[MEM] " + k2 + " = " + v2 + "\n[MEM] " + k1 + " = " + v1 + "\n";
+        }
+        let q: string = "Q: " + k1 + "\n";
+        let comp: string = "ANSWER: " + v1 + "\n";
+        return OneExample { kind: "copy", prompt: mem + q, completion: comp, expected: v1, mem_ctx: mem, query: q };
+    }
+    if kind_id == 1 {
+        let k1: string = one_gen_word(rng, bucket_mode);
+        var v1: string = one_gen_word(rng, bucket_mode);
+        while v1 == k1 { v1 = one_gen_word(rng, bucket_mode); }
+        var v2: string = one_gen_word(rng, bucket_mode);
+        while v2 == v1 || v2 == k1 { v2 = one_gen_word(rng, bucket_mode); }
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + v1 + "\n[MEM] " + v1 + " = " + v2 + "\n";
+        } else {
+            mem = "[MEM] " + v1 + " = " + v2 + "\n[MEM] " + k1 + " = " + v1 + "\n";
+        }
+        let q: string = "Q: Trace " + k1 + "\n";
+        let comp: string = "STEP: " + k1 + " -> " + v1 + " -> " + v2 + "\nANSWER: " + v2 + "\n";
+        return OneExample { kind: "chain2", prompt: mem + q, completion: comp, expected: v2, mem_ctx: mem, query: q };
+    }
+    // kind_id == 2: 3-hop chain
+    let k1: string = one_gen_word(rng, bucket_mode);
+    var v1: string = one_gen_word(rng, bucket_mode);
+    while v1 == k1 { v1 = one_gen_word(rng, bucket_mode); }
+    var v2: string = one_gen_word(rng, bucket_mode);
+    while v2 == v1 || v2 == k1 { v2 = one_gen_word(rng, bucket_mode); }
+    var v3: string = one_gen_word(rng, bucket_mode);
+    while v3 == v2 || v3 == v1 || v3 == k1 { v3 = one_gen_word(rng, bucket_mode); }
+    var parts: Array<string> = [
+        "[MEM] " + k1 + " = " + v1,
+        "[MEM] " + v1 + " = " + v2,
+        "[MEM] " + v2 + " = " + v3
+    ];
+    v2_shuffle_strings(parts, rng);
+    let mem: string = join(parts, "\n") + "\n";
+    let q: string = "Q: Trace " + k1 + "\n";
+    let comp: string = "STEP: " + k1 + " -> " + v1 + " -> " + v2 + " -> " + v3 + "\nANSWER: " + v3 + "\n";
+    return OneExample { kind: "chain3", prompt: mem + q, completion: comp, expected: v3, mem_ctx: mem, query: q };
+}
+
+// Generate One-Exec example:
+//   kind_id 0 = direct add, 1 = direct sub, 2 = direct mul,
+//   kind_id 3 = mem add,    4 = mem sub,    5 = mem cmp
+// Uses canonical local variables x, y so generated .cor is minimal, reliable, and verifiable!
+fn one_make_exec_ex(var rng: InfRng, kind_id: i64, bucket_mode: i64) -> OneExample {
+    if kind_id == 0 {
+        var ab: Array<i64> = one_gen_pair(rng, bucket_mode);
+        let a: i64 = ab[0];
+        let b: i64 = ab[1];
+        let q: string = "Q: What is " + str_i64(a) + " + " + str_i64(b) + "?\n";
+        let comp: string = "COR_CODE:\nfn main() {\n    let x: i64 = " + str_i64(a) + ";\n    let y: i64 = " + str_i64(b) + ";\n    print(str_i64(x + y));\n}\nEND_COR\n";
+        return OneExample { kind: "direct_add", prompt: q, completion: comp, expected: str_i64(a + b), mem_ctx: "", query: q };
+    }
+    if kind_id == 1 {
+        var ab: Array<i64> = one_gen_pair(rng, bucket_mode);
+        var a: i64 = ab[0];
+        var b: i64 = ab[1];
+        if a < b { let t: i64 = a; a = b; b = t; }
+        let q: string = "Q: What is " + str_i64(a) + " - " + str_i64(b) + "?\n";
+        let comp: string = "COR_CODE:\nfn main() {\n    let x: i64 = " + str_i64(a) + ";\n    let y: i64 = " + str_i64(b) + ";\n    print(str_i64(x - y));\n}\nEND_COR\n";
+        return OneExample { kind: "direct_sub", prompt: q, completion: comp, expected: str_i64(a - b), mem_ctx: "", query: q };
+    }
+    if kind_id == 2 {
+        var ab: Array<i64> = one_gen_mul_pair(rng, bucket_mode);
+        let a: i64 = ab[0];
+        let b: i64 = ab[1];
+        let q: string = "Q: What is " + str_i64(a) + " * " + str_i64(b) + "?\n";
+        let comp: string = "COR_CODE:\nfn main() {\n    let x: i64 = " + str_i64(a) + ";\n    let y: i64 = " + str_i64(b) + ";\n    print(str_i64(x * y));\n}\nEND_COR\n";
+        return OneExample { kind: "direct_mul", prompt: q, completion: comp, expected: str_i64(a * b), mem_ctx: "", query: q };
+    }
+    if kind_id == 3 {
+        let k1: string = one_gen_word(rng, bucket_mode);
+        var k2: string = one_gen_word(rng, bucket_mode);
+        while k2 == k1 { k2 = one_gen_word(rng, bucket_mode); }
+        var ab: Array<i64> = one_gen_pair(rng, bucket_mode);
+        let a: i64 = ab[0];
+        let b: i64 = ab[1];
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + str_i64(a) + "\n[MEM] " + k2 + " = " + str_i64(b) + "\n";
+        } else {
+            mem = "[MEM] " + k2 + " = " + str_i64(b) + "\n[MEM] " + k1 + " = " + str_i64(a) + "\n";
+        }
+        let q: string = "Q: Compute " + k1 + " + " + k2 + "\n";
+        let comp: string = "COR_CODE:\nfn main() {\n    let x: i64 = " + str_i64(a) + ";\n    let y: i64 = " + str_i64(b) + ";\n    print(str_i64(x + y));\n}\nEND_COR\n";
+        return OneExample { kind: "mem_add", prompt: mem + q, completion: comp, expected: str_i64(a + b), mem_ctx: mem, query: q };
+    }
+    if kind_id == 4 {
+        let k1: string = one_gen_word(rng, bucket_mode);
+        var k2: string = one_gen_word(rng, bucket_mode);
+        while k2 == k1 { k2 = one_gen_word(rng, bucket_mode); }
+        var ab: Array<i64> = one_gen_pair(rng, bucket_mode);
+        var a: i64 = ab[0];
+        var b: i64 = ab[1];
+        if a < b { let t: i64 = a; a = b; b = t; }
+        var mem: string = "";
+        if inf_rng_int(rng, 2) == 0 {
+            mem = "[MEM] " + k1 + " = " + str_i64(a) + "\n[MEM] " + k2 + " = " + str_i64(b) + "\n";
+        } else {
+            mem = "[MEM] " + k2 + " = " + str_i64(b) + "\n[MEM] " + k1 + " = " + str_i64(a) + "\n";
+        }
+        let q: string = "Q: Compute " + k1 + " - " + k2 + "\n";
+        let comp: string = "COR_CODE:\nfn main() {\n    let x: i64 = " + str_i64(a) + ";\n    let y: i64 = " + str_i64(b) + ";\n    print(str_i64(x - y));\n}\nEND_COR\n";
+        return OneExample { kind: "mem_sub", prompt: mem + q, completion: comp, expected: str_i64(a - b), mem_ctx: mem, query: q };
+    }
+    // kind_id == 5: mem comparison
+    let k1: string = one_gen_word(rng, bucket_mode);
+    var k2: string = one_gen_word(rng, bucket_mode);
+    while k2 == k1 { k2 = one_gen_word(rng, bucket_mode); }
+    var ab: Array<i64> = one_gen_pair(rng, bucket_mode);
+    let a: i64 = ab[0];
+    let b: i64 = ab[1];
+    var win_k: string = k1;
+    if b > a { win_k = k2; }
+    var mem: string = "";
+    if inf_rng_int(rng, 2) == 0 {
+        mem = "[MEM] " + k1 + " = " + str_i64(a) + "\n[MEM] " + k2 + " = " + str_i64(b) + "\n";
+    } else {
+        mem = "[MEM] " + k2 + " = " + str_i64(b) + "\n[MEM] " + k1 + " = " + str_i64(a) + "\n";
+    }
+    let q: string = "Q: Which is larger, " + k1 + " or " + k2 + "?\n";
+    let comp: string = "COR_CODE:\nfn main() {\n    let x: i64 = " + str_i64(a) + ";\n    let y: i64 = " + str_i64(b) + ";\n    if x > y { print(\"" + k1 + "\"); } else { print(\"" + k2 + "\"); }\n}\nEND_COR\n";
+    return OneExample { kind: "mem_cmp", prompt: mem + q, completion: comp, expected: win_k, mem_ctx: mem, query: q };
+}
+
+fn one_build_binder_pool(seed: i64, n_total: i64, bucket_mode: i64) -> Array<OneExample> {
+    var rng: InfRng = inf_rng_make(seed);
+    var out: Array<OneExample> = [];
+    for i in 0..n_total {
+        let r: i64 = i % 5;
+        if r == 0 || r == 1 { push(out, one_make_binder_ex(rng, 0, bucket_mode)); }
+        else { if r == 2 || r == 3 { push(out, one_make_binder_ex(rng, 1, bucket_mode)); }
+        else { push(out, one_make_binder_ex(rng, 2, bucket_mode)); } }
+    }
+    one_shuffle_examples(out, rng);
+    return out;
+}
+
+fn one_build_exec_pool(seed: i64, n_total: i64, bucket_mode: i64) -> Array<OneExample> {
+    var rng: InfRng = inf_rng_make(seed);
+    var out: Array<OneExample> = [];
+    for i in 0..n_total {
+        let m8: i64 = i % 8;
+        if m8 < 2 { push(out, one_make_exec_ex(rng, (i / 8) % 3, bucket_mode)); }
+        else { push(out, one_make_exec_ex(rng, 3 + ((m8 - 2) % 3), bucket_mode)); }
+    }
+    one_shuffle_examples(out, rng);
+    return out;
+}
+
+// Rich, tag-free conversational + Nodus + coding + factual + instruction-following pool for One-Core
+fn one_build_core_pool(seed: i64, n_proc: i64) -> Array<OneExample> {
+    var rng: InfRng = inf_rng_make(seed);
+    var base: Array<OneExample> = [
+        // Natural greetings & identity
+        OneExample { kind: "chat", prompt: "User: Hi!\n", completion: "Assistant: Hello! I am Cordon One. How can I help you today?\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Hello there, how are you?\n", completion: "Assistant: I am doing well and ready to help. What would you like to work on?\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Hi there my friend, how are you? Ready for the world?\n", completion: "Assistant: Hello! I am doing great and ready to help with reasoning, memory, coding, or conversation. What shall we tackle first?\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Who are you?\n", completion: "Assistant: I am Cordon One, a native intelligence system built in pure Cordon with Nodus memory and AKI verification.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: What can you do?\n", completion: "Assistant: I can hold multi-turn conversations, remember and update facts in Nodus memory, solve verified arithmetic and logic in Cordon, write code, and summarise text.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Thanks for the help!\n", completion: "Assistant: You are welcome! Let me know whenever you need anything else.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Goodbye for now.\n", completion: "Assistant: Goodbye! Your session and Nodus memory can be saved anytime.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Introduce yourself briefly.\n", completion: "Assistant: I am Cordon One, a pure-Cordon AI built for coherent conversation, provenance-tracked Nodus memory, and AKI-verified reasoning.\n", expected: "", mem_ctx: "", query: "" },
+        // Multi-turn follow-ups
+        OneExample { kind: "chat", prompt: "User: What is Cordon?\nAssistant: Cordon is an AI-native compiled language designed to build, train, and verify intelligence natively.\nUser: Why does it use AKI?\n", completion: "Assistant: AKI checks evidence and sandboxed execution results so Cordon One verifies answers instead of guessing.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: What is Nodus memory?\n", completion: "Assistant: Nodus is Cordon One's provenance-bearing memory store that tracks facts, sources, updates, and conflicts across conversations.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: How do you handle uncertainty?\n", completion: "Assistant: When a fact is missing from Nodus or cannot be verified by AKI, I say I do not know instead of making up an answer.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "chat", prompt: "User: Can you remember things across turns?\n", completion: "Assistant: Yes. Tell me any fact or update and I will store it in Nodus with provenance and recall it in later turns.\n", expected: "", mem_ctx: "", query: "" },
+        // Honest uncertainty when Nodus has no record
+        OneExample { kind: "uncertain", prompt: "[NODUS] (none)\nUser: What is my secret server password?\n", completion: "Assistant: I do not have that information in Nodus memory, so I cannot verify it.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "uncertain", prompt: "[NODUS] (none)\nUser: What is the project codename I mentioned yesterday?\n", completion: "Assistant: I do not have a record of that in Nodus memory yet. Please tell me and I will store it.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "uncertain", prompt: "[NODUS] (none)\nUser: Who is the lead engineer on project Orion?\n", completion: "Assistant: I do not have any verified record for project Orion in Nodus memory.\n", expected: "", mem_ctx: "", query: "" },
+        // Natural tag-free coding (Cordon .cor and C++)
+        OneExample { kind: "code", prompt: "User: Write a Cordon function to add two integers.\n", completion: "Assistant: fn add(a: i64, b: i64) -> i64 {\n    return a + b;\n}\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "code", prompt: "User: Write a Cordon function to return the maximum of two integers.\n", completion: "Assistant: fn max2(a: i64, b: i64) -> i64 {\n    if a > b { return a; }\n    return b;\n}\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "code", prompt: "User: Write a Cordon function to compute factorial of n.\n", completion: "Assistant: fn fact(n: i64) -> i64 {\n    var res: i64 = 1;\n    for i in 2..(n + 1) { res = res * i; }\n    return res;\n}\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "code", prompt: "User: Write a C++ function to clamp a value between lo and hi.\n", completion: "Assistant: int clamp_val(int x, int lo, int hi) {\n    if (x < lo) return lo;\n    if (x > hi) return hi;\n    return x;\n}\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "code", prompt: "User: Write a C++ function to check if a number is even.\n", completion: "Assistant: bool is_even(int n) {\n    return (n % 2) == 0;\n}\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "code", prompt: "User: Write a C++ function to compute the sum from 1 to n.\n", completion: "Assistant: int sum_to(int n) {\n    return n * (n + 1) / 2;\n}\n", expected: "", mem_ctx: "", query: "" },
+        // Factual & general knowledge
+        OneExample { kind: "fact", prompt: "User: What is the capital of France?\n", completion: "Assistant: The capital of France is Paris.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "fact", prompt: "User: What is the capital of the United Kingdom?\n", completion: "Assistant: The capital of the United Kingdom is London.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "fact", prompt: "User: What is the capital of Romania?\n", completion: "Assistant: The capital of Romania is Bucharest.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "fact", prompt: "User: How many bits are in a byte?\n", completion: "Assistant: There are 8 bits in a byte.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "fact", prompt: "User: What planet is known as the Red Planet?\n", completion: "Assistant: Mars is known as the Red Planet.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "fact", prompt: "User: What does HTTP stand for?\n", completion: "Assistant: HTTP stands for Hypertext Transfer Protocol.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "fact", prompt: "User: Why is water H2O?\n", completion: "Assistant: Each water molecule is made of two hydrogen atoms bonded to one oxygen atom.\n", expected: "", mem_ctx: "", query: "" },
+        // Summarisation & instruction following
+        OneExample { kind: "instruct", prompt: "User: Summarise in one sentence: Cordon One combines a neural core, Nodus memory with provenance, and sandboxed Cordon execution verified by AKI.\n", completion: "Assistant: Cordon One unites a neural core, provenance-tracked Nodus memory, and AKI-verified Cordon execution into one system.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "instruct", prompt: "User: List three benefits of verified execution.\n", completion: "Assistant: 1. Exact arithmetic without guessing. 2. Safe sandboxed execution. 3. Auditable, reproducible outputs.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "instruct", prompt: "User: Give a quick recipe for scrambled eggs.\n", completion: "Assistant: Whisk two eggs with a pinch of salt, melt butter in a pan over low heat, and stir gently until soft curds form.\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "instruct", prompt: "User: Reply with only the word READY.\n", completion: "Assistant: READY\n", expected: "", mem_ctx: "", query: "" },
+        OneExample { kind: "instruct", prompt: "User: Explain recursion in one sentence.\n", completion: "Assistant: Recursion is when a function solves a problem by calling itself on smaller inputs until reaching a base case.\n", expected: "", mem_ctx: "", query: "" }
+    ];
+
+    var out: Array<OneExample> = [];
+    // Repeat curated conversational/skill examples so One-Core masters them cleanly
+    for rep in 0..45 {
+        for i in 0..len(base) {
+            push(out, base[i]);
+        }
+    }
+
+    // Add procedural Nodus-grounded Q&A (bucket 2 = train ONLY): active, updated, conflict, unknown
+    for i in 0..n_proc {
+        let k: string = one_gen_word(rng, 2);
+        let v1: string = one_gen_word(rng, 2);
+        var v2: string = one_gen_word(rng, 2);
+        while v2 == v1 { v2 = one_gen_word(rng, 2); }
+        let mode: i64 = i % 4;
+        if mode == 0 {
+            let p: string = "[NODUS] " + k + " = " + v1 + " (source=user, v1, ACTIVE)\nUser: What is " + k + "?\n";
+            let c: string = "Assistant: According to Nodus memory, " + k + " is " + v1 + ".\n";
+            push(out, OneExample { kind: "nodus_get", prompt: p, completion: c, expected: v1, mem_ctx: "", query: "" });
+        } else { if mode == 1 {
+            let p: string = "[NODUS] " + k + " = " + v2 + " (source=user, v2, ACTIVE) [updated from " + v1 + "]\nUser: What is " + k + "?\n";
+            let c: string = "Assistant: According to Nodus memory, " + k + " was updated from " + v1 + " to " + v2 + ".\n";
+            push(out, OneExample { kind: "nodus_upd", prompt: p, completion: c, expected: v2, mem_ctx: "", query: "" });
+        } else { if mode == 2 {
+            let p: string = "[NODUS] " + k + " = " + v1 + " (source=user, v1, CONFLICT)\n[NODUS] " + k + " = " + v2 + " (source=doc, v2, CONFLICT)\nUser: What is " + k + "?\n";
+            let c: string = "Assistant: Nodus has a conflict for " + k + ": user says " + v1 + " while doc says " + v2 + ". Please clarify which is correct.\n";
+            push(out, OneExample { kind: "nodus_conf", prompt: p, completion: c, expected: "conflict", mem_ctx: "", query: "" });
+        } else {
+            let p: string = "[NODUS] (none)\nUser: What is " + k + "?\n";
+            let c: string = "Assistant: I do not have a verified record for " + k + " in Nodus memory.\n";
+            push(out, OneExample { kind: "nodus_none", prompt: p, completion: c, expected: "none", mem_ctx: "", query: "" });
+        } } }
+    }
+    one_shuffle_examples(out, rng);
+    return out;
+}

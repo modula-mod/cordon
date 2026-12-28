@@ -1,0 +1,165 @@
+// one/one_cli.cor — Cordon One Single Unified Entry Point (100% pure .cor)
+// Subcommands:
+//   gradcheck                              — finite-difference gradcheck of answer-masked loss
+//   train-exec   [steps] [lr]              — train One-Exec specialist (Gate 0 validated)
+//   train-binder [steps] [lr]              — train One-Binder specialist (Gate 0 validated)
+//   train-core   [steps] [lr]              — train One-Core generalist + books replay
+//   ask  "<message>" [--session <prefix>]  — single turn with optional durable session
+//   chat [--session <prefix>]              — persistent multi-turn interactive CLI
+//   serve [--port 8080] [--max-reqs 0]     — native pure-.cor HTTP/1.1 JSON API server
+//   eval-one                               — post-freeze sealed 6-gate acceptance benchmark
+
+fn one_cmd_chat(core_path: string, binder_path: string, exec_path: string, sess_prefix: string) {
+    var eng: OneEngine = one_engine_load(core_path, binder_path, exec_path);
+    if len(sess_prefix) > 0 && file_exists(sess_prefix + ".cinf") {
+        let _ok: bool = one_engine_load_session(eng, sess_prefix);
+        print("Loaded session from " + sess_prefix + " (stream_pos=" + str_i64(eng.core_st.stream_pos) + ", nodus_records=" + str_i64(len(eng.nodus.recs)) + ")");
+    }
+    print("Cordon One (" + eng.version + ") ready. Commands: /save, /load, /reset, /stats, /memory, /version, /quit");
+    let stdin_all: string = read_file("/dev/stdin");
+    var lines: Array<string> = collab_split_by(stdin_all, "\n");
+    for i in 0..len(lines) {
+        let line: string = ep_trim_raw(lines[i]);
+        if len(line) == 0 { continue; }
+        if line == "/quit" || line == "/exit" {
+            if len(sess_prefix) > 0 {
+                let _s: bool = one_engine_save_session(eng, sess_prefix);
+            }
+            print("Goodbye.");
+            break;
+        }
+        if line == "/reset" {
+            one_engine_reset(eng);
+            print("Session and Nodus memory reset.");
+            continue;
+        }
+        if line == "/version" {
+            print("version=" + eng.version + " core=" + substring(eng.core_sha, 0, 16) + " binder=" + substring(eng.binder_sha, 0, 16) + " exec=" + substring(eng.exec_sha, 0, 16));
+            continue;
+        }
+        if line == "/stats" {
+            print("stream_pos=" + str_i64(eng.core_st.stream_pos) + " nodus_records=" + str_i64(len(eng.nodus.recs)) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+            continue;
+        }
+        if line == "/memory" {
+            if len(eng.nodus.recs) == 0 {
+                print("(Nodus memory is empty)");
+            } else {
+                for r in 0..len(eng.nodus.recs) {
+                    let rec: NodusRecord = eng.nodus.recs[r];
+                    print("  [" + nodus_status_str(rec.status) + " v" + str_i64(rec.version) + "] " + rec.key + " = " + rec.val + " (source=" + rec.source + ", turn=" + str_i64(rec.turn) + ")");
+                }
+            }
+            continue;
+        }
+        if ep_find_sub(line, "/save") == 0 {
+            var pfx: string = sess_prefix;
+            if len(line) > 6 { pfx = ep_trim_raw(substring(line, 6, len(line) - 6)); }
+            if len(pfx) == 0 { pfx = "/tmp/cordon_one_session"; }
+            let ok: bool = one_engine_save_session(eng, pfx);
+            print("Saved session to " + pfx + " ok=" + str_i64(one_b2i(ok)));
+            continue;
+        }
+        if ep_find_sub(line, "/load") == 0 {
+            var pfx: string = sess_prefix;
+            if len(line) > 6 { pfx = ep_trim_raw(substring(line, 6, len(line) - 6)); }
+            if len(pfx) == 0 { pfx = "/tmp/cordon_one_session"; }
+            let ok: bool = one_engine_load_session(eng, pfx);
+            print("Loaded session from " + pfx + " ok=" + str_i64(one_b2i(ok)));
+            continue;
+        }
+        let res: OneTurnResult = one_chat_turn(eng, line);
+        print("User: " + line);
+        print("Cordon One [" + res.route + ", " + str_i64(res.latency_ms) + "ms]: " + res.reply);
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: cordon-one <gradcheck|train-exec|train-binder|train-core|ask|chat|serve|eval-one>");
+        return;
+    }
+    let cmd: string = a[0];
+    var core_p: string = "runs/cordon_one_core.cinf";
+    var bind_p: string = "runs/cordon_one_binder.cinf";
+    var exec_p: string = "runs/cordon_one_exec.cinf";
+
+    if cmd == "gradcheck" { one_cmd_gradcheck(); return; }
+    if cmd == "train-exec" {
+        var steps: i64 = 1000;
+        var lr: f64 = 0.0018;
+        if len(a) >= 2 { steps = to_i64(a[1]); }
+        if len(a) >= 3 { lr = to_f64(a[2]); }
+        var base_e: string = "runs/cordon_inf_47m_books.cinf";
+        if len(a) >= 4 { base_e = a[3]; }
+        one_train_specialist("exec", base_e, exec_p, steps, lr, 202631);
+        return;
+    }
+    if cmd == "train-binder" {
+        var steps: i64 = 1800;
+        var lr: f64 = 0.0020;
+        if len(a) >= 2 { steps = to_i64(a[1]); }
+        if len(a) >= 3 { lr = to_f64(a[2]); }
+        var base_b: string = "runs/cordon_inf_47m_books.cinf";
+        if len(a) >= 4 { base_b = a[3]; }
+        one_train_specialist("binder", base_b, bind_p, steps, lr, 202632);
+        return;
+    }
+    if cmd == "train-core" {
+        var steps: i64 = 1600;
+        var lr: f64 = 0.0012;
+        if len(a) >= 2 { steps = to_i64(a[1]); }
+        if len(a) >= 3 { lr = to_f64(a[2]); }
+        one_train_core("runs/cordon_inf_v1_working.cinf", "datasets/prepared/english-books.txt", core_p, steps, lr, 202633);
+        return;
+    }
+    if cmd == "eval-one" {
+        one_cmd_eval(core_p, bind_p, exec_p);
+        return;
+    }
+    if cmd == "ask" {
+        if len(a) < 2 { eprint("Usage: cordon-one ask \"<message>\" [--session <prefix>]"); exit(1); }
+        let msg: string = a[1];
+        var sess: string = "";
+        var i: i64 = 2;
+        while i < len(a) {
+            if a[i] == "--session" && i + 1 < len(a) { sess = a[i + 1]; i = i + 2; }
+            else { i = i + 1; }
+        }
+        var eng: OneEngine = one_engine_load(core_p, bind_p, exec_p);
+        if len(sess) > 0 && file_exists(sess + ".cinf") {
+            let _ok: bool = one_engine_load_session(eng, sess);
+        }
+        let res: OneTurnResult = one_chat_turn(eng, msg);
+        if len(sess) > 0 {
+            let _s: bool = one_engine_save_session(eng, sess);
+        }
+        print(res.reply);
+        return;
+    }
+    if cmd == "chat" {
+        var sess: string = "";
+        var i: i64 = 1;
+        while i < len(a) {
+            if a[i] == "--session" && i + 1 < len(a) { sess = a[i + 1]; i = i + 2; }
+            else { i = i + 1; }
+        }
+        one_cmd_chat(core_p, bind_p, exec_p, sess);
+        return;
+    }
+    if cmd == "serve" {
+        var port: i64 = 8080;
+        var max_reqs: i64 = 0;
+        var i: i64 = 1;
+        while i < len(a) {
+            if a[i] == "--port" && i + 1 < len(a) { port = to_i64(a[i + 1]); i = i + 2; }
+            else { if a[i] == "--max-reqs" && i + 1 < len(a) { max_reqs = to_i64(a[i + 1]); i = i + 2; }
+            else { i = i + 1; } }
+        }
+        one_cmd_serve(port, core_p, bind_p, exec_p, max_reqs);
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}

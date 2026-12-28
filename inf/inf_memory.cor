@@ -1,0 +1,578 @@
+// inf/inf_memory.cor — Native pure-.cor Bounded-RAM Associative Episodic Memory.
+//
+// Strictly O(cap) constant RAM regardless of stream length (1K, 100K, 1M+ tokens).
+// Indexes salient factual / key-value bindings observed during token streaming
+// using exact 64-bit FNV-1a key hashes + compact 32-d L2-normalized embedding keys.
+
+struct InfEpisodicMem {
+    cap: i64;
+    max_k: i64;
+    max_v: i64;
+    d_mem: i64;
+    count: i64;
+    write_cursor: i64;
+    used: Array<u8>;
+    key_hash: Array<i64>;
+    pos: Array<i64>;
+    key_len: Array<i64>;
+    val_len: Array<i64>;
+    key_ids: Array<i64>;
+    val_ids: Array<i64>;
+    proj_key: Array<f32>;
+    // Rolling clause buffer (fixed 256 bytes, constant RAM!)
+    line_buf: Array<u8>;
+    line_len: i64;
+}
+
+fn ep_alloc(cap: i64) -> InfEpisodicMem {
+    let max_k: i64 = 16;
+    let max_v: i64 = 24;
+    let d_mem: i64 = 32;
+    return InfEpisodicMem {
+        cap: cap,
+        max_k: max_k,
+        max_v: max_v,
+        d_mem: d_mem,
+        count: 0,
+        write_cursor: 0,
+        used: zeros_u8(cap),
+        key_hash: zeros_i64(cap),
+        pos: zeros_i64(cap),
+        key_len: zeros_i64(cap),
+        val_len: zeros_i64(cap),
+        key_ids: zeros_i64(cap * max_k),
+        val_ids: zeros_i64(cap * max_v),
+        proj_key: zeros_f32(cap * d_mem),
+        line_buf: zeros_u8(256),
+        line_len: 0
+    };
+}
+
+fn ep_reset(var mem: InfEpisodicMem) {
+    mem.count = 0;
+    mem.write_cursor = 0;
+    mem.line_len = 0;
+    for i in 0..mem.cap {
+        mem.used[i] = 0;
+        mem.key_hash[i] = 0;
+        mem.pos[i] = 0;
+        mem.key_len[i] = 0;
+        mem.val_len[i] = 0;
+    }
+    inf_fill_val(mem.proj_key, 0.0);
+}
+
+fn ep_mem_bytes(var mem: InfEpisodicMem) -> i64 {
+    return mem.cap * (1 + 8 + 8 + 8 + 8 + mem.max_k * 8 + mem.max_v * 8 + mem.d_mem * 4) + 256;
+}
+
+fn ep_lower_ascii(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+fn ep_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn ep_trim_lower(s: string) -> string {
+    let n: i64 = len(s);
+    var lo: i64 = 0;
+    while lo < n && ep_is_ws(ord_at(s, lo) & 255) {
+        lo = lo + 1;
+    }
+    var hi: i64 = n;
+    while hi > lo && ep_is_ws(ord_at(s, hi - 1) & 255) {
+        hi = hi - 1;
+    }
+    // Strip trailing punctuation (?, ., :, !)
+    while hi > lo {
+        let ch: i64 = ord_at(s, hi - 1) & 255;
+        if ch == 63 || ch == 46 || ch == 58 || ch == 33 || ch == 44 {
+            hi = hi - 1;
+        } else {
+            break;
+        }
+    }
+    var parts: Array<string> = [];
+    var prev_sp: i64 = 0;
+    var i: i64 = lo;
+    while i < hi {
+        let c: i64 = ep_lower_ascii(ord_at(s, i) & 255);
+        if ep_is_ws(c) {
+            if prev_sp == 0 {
+                push(parts, " ");
+                prev_sp = 1;
+            }
+        } else {
+            push(parts, chr(c));
+            prev_sp = 0;
+        }
+        i = i + 1;
+    }
+    return join(parts, "");
+}
+
+fn ep_trim_raw(s: string) -> string {
+    let n: i64 = len(s);
+    var lo: i64 = 0;
+    while lo < n && ep_is_ws(ord_at(s, lo) & 255) {
+        lo = lo + 1;
+    }
+    var hi: i64 = n;
+    while hi > lo && ep_is_ws(ord_at(s, hi - 1) & 255) {
+        hi = hi - 1;
+    }
+    return substring(s, lo, hi - lo);
+}
+
+fn ep_fnv1a_str(s: string) -> i64 {
+    var h: i64 = 1469598103934665603;
+    let n: i64 = len(s);
+    for i in 0..n {
+        let b: i64 = ord_at(s, i) & 255;
+        h = (h ^ b) * 1099511628211;
+    }
+    return h;
+}
+
+fn ep_find_sub(s: string, sub: string) -> i64 {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 || nb > ns {
+        return -1;
+    }
+    var i: i64 = 0;
+    while i + nb <= ns {
+        var ok: i64 = 1;
+        for j in 0..nb {
+            if ord_at(s, i + j) != ord_at(sub, j) {
+                ok = 0;
+                break;
+            }
+        }
+        if ok == 1 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ep_compute_proj_key(var m: InfModel, var k_ids: Array<i64>, d_mem: i64, var out: Array<f32>, out_off: i64) {
+    let D: i64 = m.cfg.D;
+    var lim: i64 = d_mem;
+    if lim > D {
+        lim = D;
+    }
+    for j in 0..d_mem {
+        out[out_off + j] = 0.0;
+    }
+    let nk: i64 = len(k_ids);
+    if nk == 0 {
+        return;
+    }
+    for i in 0..nk {
+        let id: i64 = k_ids[i];
+        if id >= 0 && id < m.cfg.V {
+            let woff: i64 = id * D;
+            for j in 0..lim {
+                out[out_off + j] = out[out_off + j] + m.wte[woff + j];
+            }
+        }
+    }
+    var ss: f32 = 0.0;
+    for j in 0..d_mem {
+        let v: f32 = out[out_off + j];
+        ss = ss + v * v;
+    }
+    if ss > 0.00000001 {
+        let inv: f32 = 1.0 / sqrt(ss);
+        for j in 0..d_mem {
+            out[out_off + j] = out[out_off + j] * inv;
+        }
+    }
+}
+
+fn ep_put_binding(var mem: InfEpisodicMem, var m: InfModel, key_raw: string, val_raw: string, stream_pos: i64) {
+    let key_norm: string = ep_trim_lower(key_raw);
+    let val_clean: string = ep_trim_raw(val_raw);
+    if len(key_norm) < 2 || len(key_norm) > 80 || len(val_clean) < 1 || len(val_clean) > 80 {
+        return;
+    }
+    let kh: i64 = ep_fnv1a_str(key_norm);
+    var k_ids: Array<i64> = inf_tok_encode(m.tok, key_norm);
+    var v_ids: Array<i64> = inf_tok_encode(m.tok, val_clean);
+    if len(k_ids) == 0 || len(v_ids) == 0 {
+        return;
+    }
+
+    // Check if key already exists -> update in place
+    var slot: i64 = -1;
+    for s in 0..mem.cap {
+        if mem.used[s] == 1 && mem.key_hash[s] == kh {
+            slot = s;
+            break;
+        }
+    }
+    if slot == -1 {
+        slot = mem.write_cursor % mem.cap;
+        mem.write_cursor = mem.write_cursor + 1;
+        if mem.used[slot] == 0 {
+            mem.count = mem.count + 1;
+        }
+    }
+
+    mem.used[slot] = 1;
+    mem.key_hash[slot] = kh;
+    mem.pos[slot] = stream_pos;
+
+    var kl: i64 = len(k_ids);
+    if kl > mem.max_k { kl = mem.max_k; }
+    mem.key_len[slot] = kl;
+    for j in 0..kl {
+        mem.key_ids[slot * mem.max_k + j] = k_ids[j];
+    }
+
+    var vl: i64 = len(v_ids);
+    if vl > mem.max_v { vl = mem.max_v; }
+    mem.val_len[slot] = vl;
+    for j in 0..vl {
+        mem.val_ids[slot * mem.max_v + j] = v_ids[j];
+    }
+
+    ep_compute_proj_key(m, k_ids, mem.d_mem, mem.proj_key, slot * mem.d_mem);
+}
+
+fn ep_try_index_clause(var mem: InfEpisodicMem, var m: InfModel, clause: string, stream_pos: i64) {
+    let cl: string = ep_trim_raw(clause);
+    let n: i64 = len(cl);
+    if n < 5 {
+        return;
+    }
+    // Strip optional "FACT:" or "RECORD:" or "NOTE:" prefix
+    var body: string = cl;
+    if len(body) > 5 && substring(body, 0, 5) == "FACT:" {
+        body = ep_trim_raw(substring(body, 5, len(body) - 5));
+    } else {
+        if len(body) > 7 && substring(body, 0, 7) == "RECORD:" {
+            body = ep_trim_raw(substring(body, 7, len(body) - 7));
+        }
+    }
+
+    // 1. "<KEY> -> <VAL>"
+    let p_arr: i64 = ep_find_sub(body, " -> ");
+    if p_arr > 0 {
+        let k: string = substring(body, 0, p_arr);
+        let v: string = substring(body, p_arr + 4, len(body) - p_arr - 4);
+        ep_put_binding(mem, m, k, v, stream_pos);
+        return;
+    }
+    // 2. "<KEY> = <VAL>"
+    let p_eq: i64 = ep_find_sub(body, " = ");
+    if p_eq > 0 {
+        let k: string = substring(body, 0, p_eq);
+        let v: string = substring(body, p_eq + 3, len(body) - p_eq - 3);
+        ep_put_binding(mem, m, k, v, stream_pos);
+        return;
+    }
+    // 3. "<KEY> is <VAL>" (only for structured factual statements with prefix or "secret"/"code"/"key"/"passkey"/"capital"/"value")
+    let p_is: i64 = ep_find_sub(body, " is ");
+    if p_is > 0 && p_is < 64 {
+        let k: string = substring(body, 0, p_is);
+        let v: string = substring(body, p_is + 4, len(body) - p_is - 4);
+        let kl: string = ep_trim_lower(k);
+        if ep_find_sub(kl, "code") >= 0 || ep_find_sub(kl, "key") >= 0 || ep_find_sub(kl, "secret") >= 0 || ep_find_sub(kl, "token") >= 0 || ep_find_sub(kl, "id") >= 0 || ep_find_sub(kl, "vault") >= 0 || ep_find_sub(kl, "beacon") >= 0 || ep_find_sub(kl, "cipher") >= 0 {
+            ep_put_binding(mem, m, k, v, stream_pos);
+            return;
+        }
+    }
+}
+
+fn ep_observe_token(var mem: InfEpisodicMem, var m: InfModel, tok_id: i64, stream_pos: i64) {
+    var piece: Array<u8> = [];
+    inf_tok_decode_piece(m.tok, tok_id, piece);
+    for i in 0..len(piece) {
+        let b: i64 = piece[i];
+        if b == 10 || b == 46 || b == 59 {
+            if mem.line_len > 0 {
+                var parts: Array<string> = [];
+                for k in 0..mem.line_len {
+                    push(parts, chr(mem.line_buf[k]));
+                }
+                let clause: string = join(parts, "");
+                ep_try_index_clause(mem, m, clause, stream_pos);
+                mem.line_len = 0;
+            }
+        } else {
+            if mem.line_len < 256 {
+                mem.line_buf[mem.line_len] = b & 255;
+                mem.line_len = mem.line_len + 1;
+            } else {
+                // Shift left by 128 bytes to stay constant RAM
+                for k in 0..128 {
+                    mem.line_buf[k] = mem.line_buf[k + 128];
+                }
+                mem.line_len = 128;
+                mem.line_buf[mem.line_len] = b & 255;
+                mem.line_len = mem.line_len + 1;
+            }
+        }
+    }
+}
+
+fn ep_flush_clause(var mem: InfEpisodicMem, var m: InfModel, stream_pos: i64) {
+    if mem.line_len > 0 {
+        var parts: Array<string> = [];
+        for k in 0..mem.line_len {
+            push(parts, chr(mem.line_buf[k]));
+        }
+        let clause: string = join(parts, "");
+        ep_try_index_clause(mem, m, clause, stream_pos);
+        mem.line_len = 0;
+    }
+}
+
+// Query episodic memory by key string; returns slot index or -1 if not found.
+fn ep_query_key(var mem: InfEpisodicMem, var m: InfModel, key_raw: string) -> i64 {
+    let key_norm: string = ep_trim_lower(key_raw);
+    if len(key_norm) == 0 {
+        return -1;
+    }
+    let kh: i64 = ep_fnv1a_str(key_norm);
+    // 1. Exact hash match
+    for s in 0..mem.cap {
+        if mem.used[s] == 1 && mem.key_hash[s] == kh {
+            return s;
+        }
+    }
+    // 2. Semantic cosine similarity fallback on proj_key
+    var k_ids: Array<i64> = inf_tok_encode(m.tok, key_norm);
+    var q_proj: Array<f32> = zeros_f32(mem.d_mem);
+    ep_compute_proj_key(m, k_ids, mem.d_mem, q_proj, 0);
+    var best_s: i64 = -1;
+    var best_sim: f32 = 0.92;
+    for s in 0..mem.cap {
+        if mem.used[s] == 1 {
+            let off: i64 = s * mem.d_mem;
+            var dot: f32 = 0.0;
+            for j in 0..mem.d_mem {
+                dot = dot + q_proj[j] * mem.proj_key[off + j];
+            }
+            if dot > best_sim {
+                best_sim = dot;
+                best_s = s;
+            }
+        }
+    }
+    return best_s;
+}
+
+fn ep_get_val_ids(var mem: InfEpisodicMem, slot: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    if slot < 0 || slot >= mem.cap || mem.used[slot] == 0 {
+        return out;
+    }
+    let vl: i64 = mem.val_len[slot];
+    for j in 0..vl {
+        push(out, mem.val_ids[slot * mem.max_v + j]);
+    }
+    return out;
+}
+
+// Extract query key from a prompt such as "QUERY: <KEY> =" or "What is <KEY>?"
+fn ep_extract_query_key(prompt: string) -> string {
+    var s: string = ep_trim_raw(prompt);
+    // Find last line if multi-line
+    var last_nl: i64 = -1;
+    for i in 0..len(s) {
+        if ord_at(s, i) == 10 {
+            last_nl = i;
+        }
+    }
+    if last_nl >= 0 && last_nl + 1 < len(s) {
+        s = ep_trim_raw(substring(s, last_nl + 1, len(s) - last_nl - 1));
+    }
+    if len(s) > 6 && substring(s, 0, 6) == "QUERY:" {
+        s = ep_trim_raw(substring(s, 6, len(s) - 6));
+    }
+    if len(s) > 8 && substring(s, 0, 8) == "What is " {
+        s = ep_trim_raw(substring(s, 8, len(s) - 8));
+    }
+    // Strip trailing " =", " ->", " is", "?"
+    if len(s) >= 2 && substring(s, len(s) - 2, 2) == " =" {
+        s = ep_trim_raw(substring(s, 0, len(s) - 2));
+    }
+    if len(s) >= 1 && substring(s, len(s) - 1, 1) == "=" {
+        s = ep_trim_raw(substring(s, 0, len(s) - 1));
+    }
+    if len(s) >= 2 && substring(s, len(s) - 2, 2) == "->" {
+        s = ep_trim_raw(substring(s, 0, len(s) - 2));
+    }
+    if len(s) >= 3 && substring(s, len(s) - 3, 3) == " is" {
+        s = ep_trim_raw(substring(s, 0, len(s) - 3));
+    }
+    return ep_trim_lower(s);
+}
+
+// =========================================================================
+// Multi-Fact Retrieval (Raw Stored Facts Only — ZERO Arithmetic/Chaining Shortcuts)
+// =========================================================================
+
+fn ep_get_key_str(var mem: InfEpisodicMem, var m: InfModel, slot: i64) -> string {
+    if slot < 0 || slot >= mem.cap || mem.used[slot] == 0 {
+        return "";
+    }
+    var ids: Array<i64> = [];
+    let kl: i64 = mem.key_len[slot];
+    for j in 0..kl {
+        push(ids, mem.key_ids[slot * mem.max_k + j]);
+    }
+    return ep_trim_raw(inf_tok_decode(m.tok, ids));
+}
+
+fn ep_get_val_str(var mem: InfEpisodicMem, var m: InfModel, slot: i64) -> string {
+    if slot < 0 || slot >= mem.cap || mem.used[slot] == 0 {
+        return "";
+    }
+    var ids: Array<i64> = [];
+    let vl: i64 = mem.val_len[slot];
+    for j in 0..vl {
+        push(ids, mem.val_ids[slot * mem.max_v + j]);
+    }
+    return ep_trim_raw(inf_tok_decode(m.tok, ids));
+}
+
+fn ep_is_ident_char(c: i64) -> bool {
+    if c >= 48 && c <= 57 { return true; }
+    if c >= 65 && c <= 90 { return true; }
+    if c >= 97 && c <= 122 { return true; }
+    if c == 95 || c == 45 { return true; }
+    return false;
+}
+
+// Check if needle_lower appears as a bounded token/phrase in hay_lower
+fn ep_contains_token(hay_lower: string, needle_lower: string) -> bool {
+    let hn: i64 = len(hay_lower);
+    let nn: i64 = len(needle_lower);
+    if nn == 0 || nn > hn {
+        return false;
+    }
+    for i in 0..(hn - nn + 1) {
+        var ok: bool = true;
+        for j in 0..nn {
+            if ord_at(hay_lower, i + j) != ord_at(needle_lower, j) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            var left_ok: bool = true;
+            if i > 0 && ep_is_ident_char(ord_at(hay_lower, i - 1)) {
+                left_ok = false;
+            }
+            var right_ok: bool = true;
+            if i + nn < hn && ep_is_ident_char(ord_at(hay_lower, i + nn)) {
+                right_ok = false;
+            }
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn ep_slot_in_list(var list: Array<i64>, slot: i64) -> bool {
+    for i in 0..len(list) {
+        if list[i] == slot {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Retrieve multiple raw stored facts relevant to a query:
+// Pass 1: all slots whose stored key appears as a token in the query.
+// Pass 2: 1-hop associative expansion — slots whose key references a retrieved value token
+//         (e.g. "crate_loc = attic" -> also retrieves "attic_owner = Lira").
+// Returns slot indices only; performs ZERO arithmetic or reasoning!
+fn ep_query_multi(var mem: InfEpisodicMem, var m: InfModel, query: string, max_facts: i64) -> Array<i64> {
+    let ql: string = ep_trim_lower(query);
+    var out: Array<i64> = [];
+    if len(ql) == 0 || max_facts <= 0 {
+        return out;
+    }
+    // Pass 1: direct key mentions in query (ordered by first occurrence in query)
+    var p1_slots: Array<i64> = [];
+    var p1_pos: Array<i64> = [];
+    for s in 0..mem.cap {
+        if mem.used[s] == 1 {
+            let ks: string = ep_trim_lower(ep_get_key_str(mem, m, s));
+            if len(ks) >= 2 && ep_contains_token(ql, ks) {
+                let pos_in_q: i64 = ep_find_sub(ql, ks);
+                push(p1_slots, s);
+                push(p1_pos, pos_in_q);
+            }
+        }
+    }
+    // Simple selection sort by position in query
+    for i in 0..len(p1_slots) {
+        var best: i64 = i;
+        for j in (i + 1)..len(p1_slots) {
+            if p1_pos[j] < p1_pos[best] {
+                best = j;
+            }
+        }
+        if best != i {
+            let ts: i64 = p1_slots[i]; p1_slots[i] = p1_slots[best]; p1_slots[best] = ts;
+            let tp: i64 = p1_pos[i]; p1_pos[i] = p1_pos[best]; p1_pos[best] = tp;
+        }
+    }
+    for i in 0..len(p1_slots) {
+        if len(out) < max_facts && !ep_slot_in_list(out, p1_slots[i]) {
+            push(out, p1_slots[i]);
+        }
+    }
+
+    // Pass 2: 1-hop associative expansion on retrieved values (raw retrieval only)
+    let n_direct: i64 = len(out);
+    for i in 0..n_direct {
+        if len(out) >= max_facts {
+            break;
+        }
+        let v_str: string = ep_trim_lower(ep_get_val_str(mem, m, out[i]));
+        if len(v_str) >= 2 {
+            let v_prefix: string = v_str + "_";
+            for s in 0..mem.cap {
+                if len(out) >= max_facts {
+                    break;
+                }
+                if mem.used[s] == 1 && !ep_slot_in_list(out, s) {
+                    let ks2: string = ep_trim_lower(ep_get_key_str(mem, m, s));
+                    if ks2 == v_str || (len(ks2) > len(v_prefix) && substring(ks2, 0, len(v_prefix)) == v_prefix) || ep_contains_token(ks2, v_str) {
+                        push(out, s);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Format retrieved raw facts as a conditioning prefix: "[MEM] k1 = v1; k2 = v2\n"
+fn ep_format_mem_context(var mem: InfEpisodicMem, var m: InfModel, var slots: Array<i64>) -> string {
+    if len(slots) == 0 {
+        return "";
+    }
+    var parts: Array<string> = [];
+    for i in 0..len(slots) {
+        let s: i64 = slots[i];
+        let ks: string = ep_get_key_str(mem, m, s);
+        let vs: string = ep_get_val_str(mem, m, s);
+        push(parts, ks + " = " + vs);
+    }
+    return "[MEM] " + join(parts, "; ") + "\n";
+}

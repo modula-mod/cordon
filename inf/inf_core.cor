@@ -1,0 +1,1909 @@
+// inf/inf_core.cor — Cordon-Inf: 100% pure-.cor Unbounded-Context Neural Architecture.
+//
+// Zero S_max. Zero pos_emb table. Constant O(1) RAM per streamed token forever.
+// Hybrid interleaved architecture:
+//   - Even layers (kind = 0): Gated Delta-Rule Recurrent State (H x HD x HD per layer)
+//       v_pred = S^T k_t
+//       err    = v_t - v_pred
+//       S_t    = decay_t * S_{t-1} + beta_t * k_t * err^T
+//       y_t    = S_t^T q_t   (with L2-normalized q_t, k_t)
+//   - Odd layers  (kind = 1): Sliding-Window Local Attention (W-slot KV ring buffer)
+//       with analytical RoPE computed directly from unbounded 64-bit stream_pos.
+//   - Pre-RMSNorm + SwiGLU Gated MLP in every block, tied token embeddings.
+
+struct InfConfig {
+    V: i64;
+    L: i64;
+    D: i64;
+    H: i64;
+    MLP: i64;
+    W: i64;
+}
+
+struct InfTok {
+    ma: Array<i64>;
+    mb: Array<i64>;
+}
+
+struct InfLayer {
+    kind: i64;
+    rms_mix: Array<f32>;
+    wq: Array<f32>;
+    wk: Array<f32>;
+    wv: Array<f32>;
+    wo: Array<f32>;
+    w_decay: Array<f32>;
+    b_decay: Array<f32>;
+    w_beta: Array<f32>;
+    b_beta: Array<f32>;
+    rms_ffn: Array<f32>;
+    w1: Array<f32>;
+    w3: Array<f32>;
+    w2: Array<f32>;
+}
+
+struct InfModel {
+    cfg: InfConfig;
+    tok: InfTok;
+    wte: Array<f32>;
+    layers: Array<InfLayer>;
+    rms_final: Array<f32>;
+    rope_inv_freq: Array<f32>;
+}
+
+// Constant-RAM streaming state per layer (independent of stream length!)
+struct InfLayerState {
+    kind: i64;
+    S: Array<f32>;
+    kv_k: Array<f32>;
+    kv_v: Array<f32>;
+    kv_len: i64;
+}
+
+struct InfStreamState {
+    stream_pos: i64;
+    layers: Array<InfLayerState>;
+}
+
+// Fixed-size zero-allocation scratchpad for single-token O(1)-RAM streaming
+struct InfStepScratch {
+    x: Array<f32>;
+    xn: Array<f32>;
+    q: Array<f32>;
+    k: Array<f32>;
+    v: Array<f32>;
+    y: Array<f32>;
+    out: Array<f32>;
+    h1: Array<f32>;
+    h3: Array<f32>;
+    att_scores: Array<f32>;
+    v_pred: Array<f32>;
+    logits: Array<f32>;
+}
+
+// Chunk activation buffer for exact analytical BPTT + chunked SW attention
+struct InfLayerAct {
+    kind: i64;
+    x_in: Array<f32>;
+    inv_rms1: Array<f32>;
+    xn1: Array<f32>;
+    q: Array<f32>;
+    k: Array<f32>;
+    v: Array<f32>;
+    // Delta-rule specific saved tensors
+    q_unit: Array<f32>;
+    k_unit: Array<f32>;
+    q_r: Array<f32>;
+    k_r: Array<f32>;
+    decay: Array<f32>;
+    beta: Array<f32>;
+    err: Array<f32>;
+    S_prev_hist: Array<f32>;
+    // RoPE-SW specific saved tensors
+    kv_k_ctx: Array<f32>;
+    kv_v_ctx: Array<f32>;
+    kv_ctx_len: i64;
+    att_probs: Array<f32>;
+    // Shared post-mix and FFN saved tensors
+    mix_out: Array<f32>;
+    x_mid: Array<f32>;
+    inv_rms2: Array<f32>;
+    xn2: Array<f32>;
+    h_gate: Array<f32>;
+    h_up: Array<f32>;
+    h_act: Array<f32>;
+}
+
+struct InfBuf {
+    T_cap: i64;
+    W_cap: i64;
+    chunk_start_pos: i64;
+    layers: Array<InfLayerAct>;
+    x_final: Array<f32>;
+    inv_rms_f: Array<f32>;
+    x_norm_f: Array<f32>;
+    logits: Array<f32>;
+    dx: Array<f32>;
+    dx_next: Array<f32>;
+    dxn: Array<f32>;
+    dq: Array<f32>;
+    dk: Array<f32>;
+    dv: Array<f32>;
+    dmix: Array<f32>;
+    da_logit: Array<f32>;
+    db_logit: Array<f32>;
+    dS: Array<f32>;
+    dh_act: Array<f32>;
+    dh_gate: Array<f32>;
+    dh_up: Array<f32>;
+    dlogits: Array<f32>;
+    dp_row: Array<f32>;
+}
+
+struct InfGrads {
+    wte: Array<f32>;
+    layers: Array<InfLayer>;
+    rms_final: Array<f32>;
+}
+
+struct InfAdamW {
+    step: i64;
+    m: InfGrads;
+    v: InfGrads;
+}
+
+struct InfRng {
+    state: i64;
+}
+
+// =========================================================================
+// RNG & Utilities
+// =========================================================================
+
+fn inf_rng_make(seed: i64) -> InfRng {
+    var s: i64 = seed;
+    if s < 0 {
+        s = 0 - s;
+    }
+    s = s % 2147483646;
+    if s == 0 {
+        s = 123456789;
+    }
+    for i in 0..4 {
+        s = (s * 48271) % 2147483647;
+    }
+    return InfRng { state: s };
+}
+
+fn inf_rng_next(var r: InfRng) -> i64 {
+    r.state = (r.state * 48271) % 2147483647;
+    return r.state;
+}
+
+fn inf_rng_uniform(var r: InfRng) -> f64 {
+    let v: i64 = inf_rng_next(r);
+    return (v * 1.0) / 2147483647.0;
+}
+
+fn inf_rng_int(var r: InfRng, hi: i64) -> i64 {
+    if hi <= 1 {
+        return 0;
+    }
+    return inf_rng_next(r) % hi;
+}
+
+fn inf_rng_normal(var r: InfRng, stdv: f32) -> f32 {
+    var u1: f64 = inf_rng_uniform(r);
+    let u2: f64 = inf_rng_uniform(r);
+    if u1 < 0.0000000001 {
+        u1 = 0.0000000001;
+    }
+    let rad: f64 = sqrt(-2.0 * ln(u1));
+    let z: f64 = rad * cos(6.283185307179586 * u2);
+    let out: f32 = z * (stdv * 1.0);
+    return out;
+}
+
+fn inf_fill_norm(var a: Array<f32>, stdv: f32, var r: InfRng) {
+    let n: i64 = len(a);
+    for i in 0..n {
+        a[i] = inf_rng_normal(r, stdv);
+    }
+}
+
+fn inf_fill_val(var a: Array<f32>, val: f32) {
+    let n: i64 = len(a);
+    for i in 0..n {
+        a[i] = val;
+    }
+}
+
+fn inf_layer_kind(l: i64) -> i64 {
+    // Even layers = 0 (Gated Delta-Rule Recurrent State)
+    // Odd layers  = 1 (Sliding-Window Local Attention with Analytical RoPE)
+    return l % 2;
+}
+
+fn inf_param_count(c: InfConfig) -> i64 {
+    var total: i64 = c.V * c.D + c.D;
+    for l in 0..c.L {
+        let base: i64 = c.D + 4 * c.D * c.D + c.D + 3 * c.D * c.MLP;
+        if inf_layer_kind(l) == 0 {
+            total = total + base + 2 * c.D * c.H + 2 * c.H;
+        } else {
+            total = total + base;
+        }
+    }
+    return total;
+}
+
+fn inf_state_bytes(c: InfConfig) -> i64 {
+    let HD: i64 = c.D / c.H;
+    var total: i64 = 8; // stream_pos
+    for l in 0..c.L {
+        if inf_layer_kind(l) == 0 {
+            total = total + c.H * HD * HD * 4;
+        } else {
+            total = total + 2 * c.W * c.D * 4 + 8;
+        }
+    }
+    return total;
+}
+
+fn inf_is_finite(x: f32) -> bool {
+    if !(x == x) {
+        return false;
+    }
+    if x > 1000000000000000000000000000000.0 || x < -1000000000000000000000000000000.0 {
+        return false;
+    }
+    return true;
+}
+
+fn inf_count_nonfinite(var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var bad: i64 = 0;
+    for i in 0..n {
+        if !inf_is_finite(a[i]) {
+            bad = bad + 1;
+        }
+    }
+    return bad;
+}
+
+fn inf_sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        let z: f64 = exp((0.0 - x) * 1.0);
+        let out: f32 = 1.0 / (1.0 + z);
+        return out;
+    } else {
+        let z: f64 = exp(x * 1.0);
+        let out: f32 = z / (1.0 + z);
+        return out;
+    }
+}
+
+// =========================================================================
+// Exact BPE-768 Tokenizer (loads merges from CFND or cmodel)
+// =========================================================================
+
+fn inf_is_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57;
+}
+
+fn inf_parse_int_at(s: string, pos: i64, var next_pos: Array<i64>) -> i64 {
+    let n: i64 = len(s);
+    var p: i64 = pos;
+    while p < n && ord_at(s, p) == 32 {
+        p = p + 1;
+    }
+    var neg: i64 = 0;
+    if p < n && ord_at(s, p) == 45 {
+        neg = 1;
+        p = p + 1;
+    }
+    var val: i64 = 0;
+    while p < n && inf_is_digit(ord_at(s, p)) {
+        val = val * 10 + (ord_at(s, p) - 48);
+        p = p + 1;
+    }
+    next_pos[0] = p;
+    if neg == 1 {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn inf_io_get_u32(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    let b2: i64 = b[pos + 2];
+    let b3: i64 = b[pos + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn inf_load_tok_cfnd(path: string) -> InfTok {
+    var b: Array<u8> = read_bytes(path);
+    if len(b) < 36 || b[0] != 67 || b[1] != 70 || b[2] != 78 || b[3] != 68 {
+        eprint("ERROR: invalid CFND file for tokenizer: " + path);
+        exit(1);
+    }
+    let nm: i64 = inf_io_get_u32(b, 32);
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 36;
+    for i in 0..nm {
+        ma[i] = inf_io_get_u32(b, p);
+        mb[i] = inf_io_get_u32(b, p + 4);
+        p = p + 8;
+    }
+    return InfTok { ma: ma, mb: mb };
+}
+
+fn inf_load_tok_cmodel(path: string) -> InfTok {
+    let raw: string = read_file(path);
+    var ma: Array<i64> = [];
+    var mb: Array<i64> = [];
+    let n: i64 = len(raw);
+    var i: i64 = 0;
+    var np: Array<i64> = zeros_i64(1);
+    while i < n {
+        var j: i64 = i;
+        while j < n && ord_at(raw, j) != 10 {
+            j = j + 1;
+        }
+        var line_end: i64 = j;
+        if line_end > i && ord_at(raw, line_end - 1) == 13 {
+            line_end = line_end - 1;
+        }
+        let line: string = substring(raw, i, line_end - i);
+        if line == "data" || line == "end" {
+            break;
+        }
+        if len(line) > 6 && substring(line, 0, 6) == "merge " {
+            let a: i64 = inf_parse_int_at(line, 6, np);
+            let b: i64 = inf_parse_int_at(line, np[0], np);
+            push(ma, a);
+            push(mb, b);
+        }
+        i = j + 1;
+    }
+    return InfTok { ma: ma, mb: mb };
+}
+
+fn inf_load_tok_auto(path: string) -> InfTok {
+    var b: Array<u8> = read_bytes(path);
+    if len(b) >= 4 && b[0] == 67 && b[1] == 70 && b[2] == 78 && b[3] == 68 {
+        return inf_load_tok_cfnd(path);
+    }
+    return inf_load_tok_cmodel(path);
+}
+
+fn inf_tok_encode(var tok: InfTok, text: string) -> Array<i64> {
+    let n: i64 = len(text);
+    if n == 0 {
+        var empty: Array<i64> = [];
+        return empty;
+    }
+    let nm: i64 = len(tok.ma);
+    if nm == 0 {
+        var out0: Array<i64> = zeros_i64(n);
+        for i in 0..n {
+            out0[i] = ord_at(text, i) & 255;
+        }
+        return out0;
+    }
+    var val: Array<i64> = zeros_i64(n);
+    var prev: Array<i64> = zeros_i64(n);
+    var next: Array<i64> = zeros_i64(n);
+    var alive: Array<u8> = zeros_u8(n);
+    for i in 0..n {
+        val[i] = ord_at(text, i) & 255;
+        prev[i] = i - 1;
+        if i + 1 < n {
+            next[i] = i + 1;
+        } else {
+            next[i] = -1;
+        }
+        alive[i] = 1;
+    }
+    for m in 0..nm {
+        let a: i64 = tok.ma[m];
+        let b: i64 = tok.mb[m];
+        let nw: i64 = 256 + m;
+        var cur: i64 = 0;
+        while cur != -1 && alive[cur] == 0 {
+            cur = next[cur];
+        }
+        while cur != -1 {
+            let nx: i64 = next[cur];
+            if nx != -1 && val[cur] == a && val[nx] == b {
+                val[cur] = nw;
+                alive[nx] = 0;
+                let nx2: i64 = next[nx];
+                next[cur] = nx2;
+                if nx2 != -1 {
+                    prev[nx2] = cur;
+                }
+            } else {
+                cur = nx;
+            }
+        }
+    }
+    var cnt: i64 = 0;
+    var cur2: i64 = 0;
+    while cur2 != -1 && alive[cur2] == 0 {
+        cur2 = next[cur2];
+    }
+    var head: i64 = cur2;
+    while cur2 != -1 {
+        cnt = cnt + 1;
+        cur2 = next[cur2];
+    }
+    var out: Array<i64> = zeros_i64(cnt);
+    var idx: i64 = 0;
+    var p: i64 = head;
+    while p != -1 {
+        out[idx] = val[p];
+        idx = idx + 1;
+        p = next[p];
+    }
+    return out;
+}
+
+fn inf_tok_decode_piece(var tok: InfTok, id: i64, var bytes: Array<u8>) {
+    if id < 256 {
+        push(bytes, id & 255);
+        return;
+    }
+    let m: i64 = id - 256;
+    if m >= 0 && m < len(tok.ma) {
+        inf_tok_decode_piece(tok, tok.ma[m], bytes);
+        inf_tok_decode_piece(tok, tok.mb[m], bytes);
+    }
+}
+
+fn inf_tok_decode(var tok: InfTok, ids: Array<i64>) -> string {
+    var bytes: Array<u8> = [];
+    for i in 0..len(ids) {
+        inf_tok_decode_piece(tok, ids[i], bytes);
+    }
+    var parts: Array<string> = [];
+    for i in 0..len(bytes) {
+        push(parts, chr(bytes[i]));
+    }
+    return join(parts, "");
+}
+
+// =========================================================================
+// Fast Row-Major GEMM & GEMV Kernels
+// =========================================================================
+
+// C[M, N] = (add ? C : 0) + A[M, K] @ B[K, N]
+fn inf_mm_nn(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, M: i64, K: i64, N: i64, add: i64) {
+    if add == 0 {
+        for idx in 0..(M * N) {
+            C[idx] = 0.0;
+        }
+    }
+    for i in 0..M {
+        let a_off: i64 = i * K;
+        let c_off: i64 = i * N;
+        for k in 0..K {
+            let av: f32 = A[a_off + k];
+            let b_off: i64 = k * N;
+            for j in 0..N {
+                C[c_off + j] = C[c_off + j] + av * B[b_off + j];
+            }
+        }
+    }
+}
+
+// dX[M, K] += dY[M, N] @ W[K, N]^T
+fn inf_mm_nt_add(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, M: i64, K: i64, N: i64) {
+    for i in 0..M {
+        let dy_off: i64 = i * N;
+        let dx_off: i64 = i * K;
+        for k in 0..K {
+            let w_off: i64 = k * N;
+            var s: f32 = 0.0;
+            for j in 0..N {
+                s = s + dY[dy_off + j] * W[w_off + j];
+            }
+            dX[dx_off + k] = dX[dx_off + k] + s;
+        }
+    }
+}
+
+// dW[K, N] += X[M, K]^T @ dY[M, N]
+fn inf_mm_tn_add(var X: Array<f32>, var dY: Array<f32>, var dW: Array<f32>, M: i64, K: i64, N: i64) {
+    for i in 0..M {
+        let x_off: i64 = i * K;
+        let dy_off: i64 = i * N;
+        for k in 0..K {
+            let xv: f32 = X[x_off + k];
+            let dw_off: i64 = k * N;
+            for j in 0..N {
+                dW[dw_off + j] = dW[dw_off + j] + xv * dY[dy_off + j];
+            }
+        }
+    }
+}
+
+// y[N] = x[K] @ W[K, N] (single-token fast GEMV)
+fn inf_gemv(var x: Array<f32>, var W: Array<f32>, var y: Array<f32>, K: i64, N: i64) {
+    for j in 0..N {
+        y[j] = 0.0;
+    }
+    for k in 0..K {
+        let xv: f32 = x[k];
+        let w_off: i64 = k * N;
+        for j in 0..N {
+            y[j] = y[j] + xv * W[w_off + j];
+        }
+    }
+}
+
+// =========================================================================
+// Allocation & Initialization
+// =========================================================================
+
+fn inf_alloc_layer(kind: i64, D: i64, H: i64, MLP: i64, rms_ones: i64) -> InfLayer {
+    var rm: Array<f32> = zeros_f32(D);
+    var rf: Array<f32> = zeros_f32(D);
+    if rms_ones == 1 {
+        inf_fill_val(rm, 1.0);
+        inf_fill_val(rf, 1.0);
+    }
+    var wd_sz: i64 = 1;
+    var bd_sz: i64 = 1;
+    if kind == 0 {
+        wd_sz = D * H;
+        bd_sz = H;
+    }
+    return InfLayer {
+        kind: kind,
+        rms_mix: rm,
+        wq: zeros_f32(D * D),
+        wk: zeros_f32(D * D),
+        wv: zeros_f32(D * D),
+        wo: zeros_f32(D * D),
+        w_decay: zeros_f32(wd_sz),
+        b_decay: zeros_f32(bd_sz),
+        w_beta: zeros_f32(wd_sz),
+        b_beta: zeros_f32(bd_sz),
+        rms_ffn: rf,
+        w1: zeros_f32(D * MLP),
+        w3: zeros_f32(D * MLP),
+        w2: zeros_f32(MLP * D)
+    };
+}
+
+fn inf_zero_layer(var l: InfLayer) {
+    inf_fill_val(l.rms_mix, 0.0);
+    inf_fill_val(l.wq, 0.0);
+    inf_fill_val(l.wk, 0.0);
+    inf_fill_val(l.wv, 0.0);
+    inf_fill_val(l.wo, 0.0);
+    inf_fill_val(l.w_decay, 0.0);
+    inf_fill_val(l.b_decay, 0.0);
+    inf_fill_val(l.w_beta, 0.0);
+    inf_fill_val(l.b_beta, 0.0);
+    inf_fill_val(l.rms_ffn, 0.0);
+    inf_fill_val(l.w1, 0.0);
+    inf_fill_val(l.w3, 0.0);
+    inf_fill_val(l.w2, 0.0);
+}
+
+fn inf_build_rope_inv_freq(HD: i64) -> Array<f32> {
+    let half: i64 = HD / 2;
+    var inv_freq: Array<f32> = zeros_f32(half);
+    for i in 0..half {
+        let freq: f64 = 1.0 / pow(10000.0, (2.0 * (i * 1.0)) / (HD * 1.0));
+        let f32v: f32 = freq;
+        inv_freq[i] = f32v;
+    }
+    return inv_freq;
+}
+
+fn inf_init_random(c: InfConfig, tok: InfTok, seed: i64) -> InfModel {
+    var r: InfRng = inf_rng_make(seed);
+    let HD: i64 = c.D / c.H;
+    var wte: Array<f32> = zeros_f32(c.V * c.D);
+    inf_fill_norm(wte, 0.02, r);
+    let std_w: f32 = 1.0 / sqrt(c.D * 1.0);
+    let std_out: f32 = 1.0 / sqrt((2 * c.L * c.D) * 1.0);
+    let std_mlp2: f32 = 1.0 / sqrt((2 * c.L * c.MLP) * 1.0);
+    var ls: Array<InfLayer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var lw: InfLayer = inf_alloc_layer(knd, c.D, c.H, c.MLP, 1);
+        inf_fill_norm(lw.wq, std_w, r);
+        inf_fill_norm(lw.wk, std_w, r);
+        inf_fill_norm(lw.wv, std_w, r);
+        inf_fill_norm(lw.wo, std_out, r);
+        if knd == 0 {
+            inf_fill_norm(lw.w_decay, std_w * 0.5, r);
+            inf_fill_norm(lw.w_beta, std_w * 0.5, r);
+            // Multi-timescale decay initialization across heads: sigmoid(1.0 .. 4.5) => ~0.73 .. 0.989
+            for h in 0..c.H {
+                var frac: f32 = 0.0;
+                if c.H > 1 {
+                    frac = (h * 1.0) / ((c.H - 1) * 1.0);
+                }
+                lw.b_decay[h] = 1.0 + 3.5 * frac;
+                lw.b_beta[h] = -0.5;
+            }
+        }
+        inf_fill_norm(lw.w1, std_w, r);
+        inf_fill_norm(lw.w3, std_w, r);
+        inf_fill_norm(lw.w2, std_mlp2, r);
+        push(ls, lw);
+    }
+    var rf: Array<f32> = zeros_f32(c.D);
+    inf_fill_val(rf, 1.0);
+    return InfModel {
+        cfg: c,
+        tok: tok,
+        wte: wte,
+        layers: ls,
+        rms_final: rf,
+        rope_inv_freq: inf_build_rope_inv_freq(HD)
+    };
+}
+
+fn inf_alloc_state(c: InfConfig) -> InfStreamState {
+    let HD: i64 = c.D / c.H;
+    var ls: Array<InfLayerState> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        if knd == 0 {
+            push(ls, InfLayerState {
+                kind: 0,
+                S: zeros_f32(c.H * HD * HD),
+                kv_k: zeros_f32(1),
+                kv_v: zeros_f32(1),
+                kv_len: 0
+            });
+        } else {
+            push(ls, InfLayerState {
+                kind: 1,
+                S: zeros_f32(1),
+                kv_k: zeros_f32(c.W * c.D),
+                kv_v: zeros_f32(c.W * c.D),
+                kv_len: 0
+            });
+        }
+    }
+    return InfStreamState { stream_pos: 0, layers: ls };
+}
+
+fn inf_reset_state(var st: InfStreamState) {
+    st.stream_pos = 0;
+    for l in 0..len(st.layers) {
+        if st.layers[l].kind == 0 {
+            inf_fill_val(st.layers[l].S, 0.0);
+        } else {
+            inf_fill_val(st.layers[l].kv_k, 0.0);
+            inf_fill_val(st.layers[l].kv_v, 0.0);
+            st.layers[l].kv_len = 0;
+        }
+    }
+}
+
+fn inf_clone_state(var src: InfStreamState) -> InfStreamState {
+    var ls: Array<InfLayerState> = [];
+    for l in 0..len(src.layers) {
+        let ns: i64 = len(src.layers[l].S);
+        var Sc: Array<f32> = zeros_f32(ns);
+        for i in 0..ns { Sc[i] = src.layers[l].S[i]; }
+        let nk: i64 = len(src.layers[l].kv_k);
+        var kc: Array<f32> = zeros_f32(nk);
+        var vc: Array<f32> = zeros_f32(nk);
+        for i in 0..nk {
+            kc[i] = src.layers[l].kv_k[i];
+            vc[i] = src.layers[l].kv_v[i];
+        }
+        push(ls, InfLayerState {
+            kind: src.layers[l].kind,
+            S: Sc,
+            kv_k: kc,
+            kv_v: vc,
+            kv_len: src.layers[l].kv_len
+        });
+    }
+    return InfStreamState { stream_pos: src.stream_pos, layers: ls };
+}
+
+fn inf_state_frob_norm(var st: InfStreamState) -> f64 {
+    var ss: f64 = 0.0;
+    for l in 0..len(st.layers) {
+        if st.layers[l].kind == 0 {
+            let n: i64 = len(st.layers[l].S);
+            for i in 0..n {
+                let v: f64 = st.layers[l].S[i] * 1.0;
+                ss = ss + v * v;
+            }
+        }
+    }
+    return sqrt(ss);
+}
+
+fn inf_state_nonfinite(var st: InfStreamState) -> i64 {
+    var bad: i64 = 0;
+    for l in 0..len(st.layers) {
+        if st.layers[l].kind == 0 {
+            bad = bad + inf_count_nonfinite(st.layers[l].S);
+        } else {
+            bad = bad + inf_count_nonfinite(st.layers[l].kv_k);
+            bad = bad + inf_count_nonfinite(st.layers[l].kv_v);
+        }
+    }
+    return bad;
+}
+
+fn inf_alloc_step_scratch(c: InfConfig) -> InfStepScratch {
+    let HD: i64 = c.D / c.H;
+    return InfStepScratch {
+        x: zeros_f32(c.D),
+        xn: zeros_f32(c.D),
+        q: zeros_f32(c.D),
+        k: zeros_f32(c.D),
+        v: zeros_f32(c.D),
+        y: zeros_f32(c.D),
+        out: zeros_f32(c.D),
+        h1: zeros_f32(c.MLP),
+        h3: zeros_f32(c.MLP),
+        att_scores: zeros_f32(c.W),
+        v_pred: zeros_f32(HD),
+        logits: zeros_f32(c.V)
+    };
+}
+
+fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
+    let HD: i64 = c.D / c.H;
+    var ls: Array<InfLayerAct> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        if knd == 0 {
+            push(ls, InfLayerAct {
+                kind: 0,
+                x_in: zeros_f32(T_cap * c.D),
+                inv_rms1: zeros_f32(T_cap),
+                xn1: zeros_f32(T_cap * c.D),
+                q: zeros_f32(T_cap * c.D),
+                k: zeros_f32(T_cap * c.D),
+                v: zeros_f32(T_cap * c.D),
+                q_unit: zeros_f32(T_cap * c.D),
+                k_unit: zeros_f32(T_cap * c.D),
+                q_r: zeros_f32(T_cap * c.H),
+                k_r: zeros_f32(T_cap * c.H),
+                decay: zeros_f32(T_cap * c.H),
+                beta: zeros_f32(T_cap * c.H),
+                err: zeros_f32(T_cap * c.D),
+                S_prev_hist: zeros_f32(T_cap * c.H * HD * HD),
+                kv_k_ctx: zeros_f32(1),
+                kv_v_ctx: zeros_f32(1),
+                kv_ctx_len: 0,
+                att_probs: zeros_f32(1),
+                mix_out: zeros_f32(T_cap * c.D),
+                x_mid: zeros_f32(T_cap * c.D),
+                inv_rms2: zeros_f32(T_cap),
+                xn2: zeros_f32(T_cap * c.D),
+                h_gate: zeros_f32(T_cap * c.MLP),
+                h_up: zeros_f32(T_cap * c.MLP),
+                h_act: zeros_f32(T_cap * c.MLP)
+            });
+        } else {
+            push(ls, InfLayerAct {
+                kind: 1,
+                x_in: zeros_f32(T_cap * c.D),
+                inv_rms1: zeros_f32(T_cap),
+                xn1: zeros_f32(T_cap * c.D),
+                q: zeros_f32(T_cap * c.D),
+                k: zeros_f32(T_cap * c.D),
+                v: zeros_f32(T_cap * c.D),
+                q_unit: zeros_f32(1),
+                k_unit: zeros_f32(1),
+                q_r: zeros_f32(1),
+                k_r: zeros_f32(1),
+                decay: zeros_f32(1),
+                beta: zeros_f32(1),
+                err: zeros_f32(1),
+                S_prev_hist: zeros_f32(1),
+                kv_k_ctx: zeros_f32(c.W * c.D),
+                kv_v_ctx: zeros_f32(c.W * c.D),
+                kv_ctx_len: 0,
+                att_probs: zeros_f32(c.H * T_cap * (c.W + T_cap)),
+                mix_out: zeros_f32(T_cap * c.D),
+                x_mid: zeros_f32(T_cap * c.D),
+                inv_rms2: zeros_f32(T_cap),
+                xn2: zeros_f32(T_cap * c.D),
+                h_gate: zeros_f32(T_cap * c.MLP),
+                h_up: zeros_f32(T_cap * c.MLP),
+                h_act: zeros_f32(T_cap * c.MLP)
+            });
+        }
+    }
+    return InfBuf {
+        T_cap: T_cap,
+        W_cap: c.W,
+        chunk_start_pos: 0,
+        layers: ls,
+        x_final: zeros_f32(T_cap * c.D),
+        inv_rms_f: zeros_f32(T_cap),
+        x_norm_f: zeros_f32(T_cap * c.D),
+        logits: zeros_f32(T_cap * c.V),
+        dx: zeros_f32(T_cap * c.D),
+        dx_next: zeros_f32(T_cap * c.D),
+        dxn: zeros_f32(T_cap * c.D),
+        dq: zeros_f32(T_cap * c.D),
+        dk: zeros_f32(T_cap * c.D),
+        dv: zeros_f32(T_cap * c.D),
+        dmix: zeros_f32(T_cap * c.D),
+        da_logit: zeros_f32(T_cap * c.H),
+        db_logit: zeros_f32(T_cap * c.H),
+        dS: zeros_f32(c.H * HD * HD),
+        dh_act: zeros_f32(T_cap * c.MLP),
+        dh_gate: zeros_f32(T_cap * c.MLP),
+        dh_up: zeros_f32(T_cap * c.MLP),
+        dlogits: zeros_f32(T_cap * c.V),
+        dp_row: zeros_f32(c.W + T_cap)
+    };
+}
+
+fn inf_alloc_grads(c: InfConfig) -> InfGrads {
+    var ls: Array<InfLayer> = [];
+    for l in 0..c.L {
+        push(ls, inf_alloc_layer(inf_layer_kind(l), c.D, c.H, c.MLP, 0));
+    }
+    return InfGrads {
+        wte: zeros_f32(c.V * c.D),
+        layers: ls,
+        rms_final: zeros_f32(c.D)
+    };
+}
+
+fn inf_zero_grads(var g: InfGrads) {
+    inf_fill_val(g.wte, 0.0);
+    inf_fill_val(g.rms_final, 0.0);
+    for l in 0..len(g.layers) {
+        inf_zero_layer(g.layers[l]);
+    }
+}
+
+fn inf_add_arr(var dst: Array<f32>, var src: Array<f32>) {
+    let n: i64 = len(dst);
+    for i in 0..n {
+        dst[i] = dst[i] + src[i];
+    }
+}
+
+fn inf_add_grads(var dst: InfGrads, var src: InfGrads) {
+    inf_add_arr(dst.wte, src.wte);
+    inf_add_arr(dst.rms_final, src.rms_final);
+    for l in 0..len(dst.layers) {
+        inf_add_arr(dst.layers[l].rms_mix, src.layers[l].rms_mix);
+        inf_add_arr(dst.layers[l].wq, src.layers[l].wq);
+        inf_add_arr(dst.layers[l].wk, src.layers[l].wk);
+        inf_add_arr(dst.layers[l].wv, src.layers[l].wv);
+        inf_add_arr(dst.layers[l].wo, src.layers[l].wo);
+        if dst.layers[l].kind == 0 {
+            inf_add_arr(dst.layers[l].w_decay, src.layers[l].w_decay);
+            inf_add_arr(dst.layers[l].b_decay, src.layers[l].b_decay);
+            inf_add_arr(dst.layers[l].w_beta, src.layers[l].w_beta);
+            inf_add_arr(dst.layers[l].b_beta, src.layers[l].b_beta);
+        }
+        inf_add_arr(dst.layers[l].rms_ffn, src.layers[l].rms_ffn);
+        inf_add_arr(dst.layers[l].w1, src.layers[l].w1);
+        inf_add_arr(dst.layers[l].w3, src.layers[l].w3);
+        inf_add_arr(dst.layers[l].w2, src.layers[l].w2);
+    }
+}
+
+// =========================================================================
+// Core Primitives: RMSNorm & Analytical Unbounded RoPE
+// =========================================================================
+
+fn inf_rmsnorm_fwd(var x: Array<f32>, var g: Array<f32>, var y: Array<f32>, var inv_rms: Array<f32>, T: i64, D: i64) {
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    for t in 0..T {
+        let off: i64 = t * D;
+        var ss: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = x[off + d];
+            ss = ss + v * v;
+        }
+        let inv: f32 = 1.0 / sqrt(ss * invD + eps);
+        inv_rms[t] = inv;
+        for d in 0..D {
+            y[off + d] = x[off + d] * inv * g[d];
+        }
+    }
+}
+
+fn inf_rmsnorm_bwd(var x: Array<f32>, var g: Array<f32>, var inv_rms: Array<f32>, var dy: Array<f32>, var dx: Array<f32>, var dg: Array<f32>, T: i64, D: i64) {
+    let invD: f32 = 1.0 / (D * 1.0);
+    for t in 0..T {
+        let off: i64 = t * D;
+        let inv: f32 = inv_rms[t];
+        var dot: f32 = 0.0;
+        for d in 0..D {
+            let s: f32 = dy[off + d] * g[d];
+            dot = dot + s * x[off + d];
+            dg[d] = dg[d] + dy[off + d] * (x[off + d] * inv);
+        }
+        let coeff: f32 = dot * inv * inv * invD;
+        for d in 0..D {
+            dx[off + d] = dx[off + d] + (dy[off + d] * g[d] - x[off + d] * coeff) * inv;
+        }
+    }
+}
+
+// Analytical RoPE at arbitrary unbounded position pos (forward: sign = +1, backward: sign = -1)
+fn inf_rope_apply_pos(var vec: Array<f32>, base_off: i64, pos: i64, var inv_freq: Array<f32>, H: i64, HD: i64, sign: f32) {
+    let half: i64 = HD / 2;
+    let pf: f64 = pos * 1.0;
+    for i in 0..half {
+        let theta: f64 = pf * (inv_freq[i] * 1.0);
+        let cs: f32 = cos(theta);
+        let sn: f32 = sin(theta) * sign;
+        for h in 0..H {
+            let voff: i64 = base_off + h * HD;
+            let x0: f32 = vec[voff + i];
+            let x1: f32 = vec[voff + i + half];
+            vec[voff + i] = x0 * cs - x1 * sn;
+            vec[voff + i + half] = x0 * sn + x1 * cs;
+        }
+    }
+}
+
+// =========================================================================
+// Single-Token O(1)-RAM Streaming Forward (ZERO allocations, UNBOUNDED pos)
+// =========================================================================
+
+fn inf_step_token(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: InfStepScratch) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = m.cfg.MLP;
+    let W: i64 = m.cfg.W;
+    let V: i64 = m.cfg.V;
+    let pos: i64 = st.stream_pos;
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    // Token embedding (ZERO pos_emb!)
+    let wte_off: i64 = tok_id * D;
+    for d in 0..D {
+        sc.x[d] = m.wte[wte_off + d];
+    }
+
+    for l in 0..m.cfg.L {
+        // Pre-RMSNorm 1
+        var ss1: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss1 = ss1 + v * v;
+        }
+        let inv1: f32 = 1.0 / sqrt(ss1 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv1 * m.layers[l].rms_mix[d];
+        }
+
+        // Q, K, V projections
+        inf_gemv(sc.xn, m.layers[l].wq, sc.q, D, D);
+        inf_gemv(sc.xn, m.layers[l].wk, sc.k, D, D);
+        inf_gemv(sc.xn, m.layers[l].wv, sc.v, D, D);
+
+        if m.layers[l].kind == 0 {
+            // --- Gated Delta-Rule Recurrent State (O(1) RAM!) ---
+            let S_stride: i64 = HD * HD;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                // Compute decay_h and beta_h
+                var a_log: f32 = m.layers[l].b_decay[h];
+                var b_log: f32 = m.layers[l].b_beta[h];
+                for d in 0..D {
+                    let xv: f32 = sc.xn[d];
+                    a_log = a_log + xv * m.layers[l].w_decay[d * H + h];
+                    b_log = b_log + xv * m.layers[l].w_beta[d * H + h];
+                }
+                let dec: f32 = inf_sigmoid(a_log);
+                let bet: f32 = inf_sigmoid(b_log);
+
+                // L2 normalize q_h and k_h
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    let qv: f32 = sc.q[hoff + i];
+                    let kv: f32 = sc.k[hoff + i];
+                    qss = qss + qv * qv;
+                    kss = kss + kv * kv;
+                }
+                let inv_qr: f32 = 1.0 / sqrt(qss + eps);
+                let inv_kr: f32 = 1.0 / sqrt(kss + eps);
+                for i in 0..HD {
+                    sc.q[hoff + i] = sc.q[hoff + i] * inv_qr;
+                    sc.k[hoff + i] = sc.k[hoff + i] * inv_kr;
+                }
+
+                let soff: i64 = h * S_stride;
+                // v_pred = S^T k
+                for j in 0..HD {
+                    sc.v_pred[j] = 0.0;
+                }
+                for i in 0..HD {
+                    let ki: f32 = sc.k[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        sc.v_pred[j] = sc.v_pred[j] + st.layers[l].S[row_off + j] * ki;
+                    }
+                }
+                // S <- dec * S + bet * k * (v - v_pred)^T, and y = S^T q
+                for j in 0..HD {
+                    sc.y[hoff + j] = 0.0;
+                }
+                for i in 0..HD {
+                    let bki: f32 = bet * sc.k[hoff + i];
+                    let qi: f32 = sc.q[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        let erj: f32 = sc.v[hoff + j] - sc.v_pred[j];
+                        let s_new: f32 = dec * st.layers[l].S[row_off + j] + bki * erj;
+                        st.layers[l].S[row_off + j] = s_new;
+                        sc.y[hoff + j] = sc.y[hoff + j] + s_new * qi;
+                    }
+                }
+            }
+        } else {
+            // --- Sliding-Window Local Attention with Analytical RoPE (O(W) Ring Buffer!) ---
+            inf_rope_apply_pos(sc.q, 0, pos, m.rope_inv_freq, H, HD, 1.0);
+            inf_rope_apply_pos(sc.k, 0, pos, m.rope_inv_freq, H, HD, 1.0);
+
+            // Write rotated K and V into ring buffer slot = pos % W
+            let slot: i64 = pos % W;
+            let slot_off: i64 = slot * D;
+            for d in 0..D {
+                st.layers[l].kv_k[slot_off + d] = sc.k[d];
+                st.layers[l].kv_v[slot_off + d] = sc.v[d];
+            }
+            var n_valid: i64 = st.layers[l].kv_len + 1;
+            if n_valid > W {
+                n_valid = W;
+            }
+            st.layers[l].kv_len = n_valid;
+
+            // Attend over all n_valid slots in the ring buffer
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var mx: f32 = -1000000000.0;
+                for s in 0..n_valid {
+                    let k_off: i64 = s * D + hoff;
+                    var dot: f32 = 0.0;
+                    for i in 0..HD {
+                        dot = dot + sc.q[hoff + i] * st.layers[l].kv_k[k_off + i];
+                    }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    sc.att_scores[s] = scv;
+                    if scv > mx {
+                        mx = scv;
+                    }
+                }
+                var sm: f32 = 0.0;
+                for s in 0..n_valid {
+                    let ev: f32 = exp((sc.att_scores[s] - mx) * 1.0);
+                    sc.att_scores[s] = ev;
+                    sm = sm + ev;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for i in 0..HD {
+                    sc.y[hoff + i] = 0.0;
+                }
+                for s in 0..n_valid {
+                    let p: f32 = sc.att_scores[s] * inv_sm;
+                    let v_off: i64 = s * D + hoff;
+                    for i in 0..HD {
+                        sc.y[hoff + i] = sc.y[hoff + i] + p * st.layers[l].kv_v[v_off + i];
+                    }
+                }
+            }
+        }
+
+        // Output projection + residual
+        inf_gemv(sc.y, m.layers[l].wo, sc.out, D, D);
+        for d in 0..D {
+            sc.x[d] = sc.x[d] + sc.out[d];
+        }
+
+        // Pre-RMSNorm 2
+        var ss2: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss2 = ss2 + v * v;
+        }
+        let inv2: f32 = 1.0 / sqrt(ss2 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv2 * m.layers[l].rms_ffn[d];
+        }
+
+        // SwiGLU FFN
+        inf_gemv(sc.xn, m.layers[l].w1, sc.h1, D, MLP);
+        inf_gemv(sc.xn, m.layers[l].w3, sc.h3, D, MLP);
+        for j in 0..MLP {
+            let g: f32 = sc.h1[j];
+            let sig: f32 = inf_sigmoid(g);
+            sc.h1[j] = (g * sig) * sc.h3[j];
+        }
+        inf_gemv(sc.h1, m.layers[l].w2, sc.out, MLP, D);
+        for d in 0..D {
+            sc.x[d] = sc.x[d] + sc.out[d];
+        }
+    }
+
+    // Final RMSNorm + tied LM head logits
+    var ssf: f32 = 0.0;
+    for d in 0..D {
+        let v: f32 = sc.x[d];
+        ssf = ssf + v * v;
+    }
+    let invf: f32 = 1.0 / sqrt(ssf * invD + eps);
+    for d in 0..D {
+        sc.xn[d] = sc.x[d] * invf * m.rms_final[d];
+    }
+    for v in 0..V {
+        let woff: i64 = v * D;
+        var dot: f32 = 0.0;
+        for d in 0..D {
+            dot = dot + sc.xn[d] * m.wte[woff + d];
+        }
+        sc.logits[v] = dot;
+    }
+    st.stream_pos = pos + 1;
+}
+
+// =========================================================================
+// Chunked State-Carrying Forward & Exact Analytical Backward (Training)
+// =========================================================================
+
+fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, has_targets: i64, T: i64, var st: InfStreamState, var buf: InfBuf) -> f64 {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = m.cfg.MLP;
+    let W: i64 = m.cfg.W;
+    let V: i64 = m.cfg.V;
+    let start_pos: i64 = st.stream_pos;
+    buf.chunk_start_pos = start_pos;
+    let eps: f32 = 0.00001;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let S_stride: i64 = HD * HD;
+    let att_stride: i64 = W + T;
+
+    // Input token embeddings (ZERO pos_emb!)
+    for t in 0..T {
+        let id: i64 = seq[tok_off + t];
+        let src_off: i64 = id * D;
+        let dst_off: i64 = t * D;
+        for d in 0..D {
+            buf.layers[0].x_in[dst_off + d] = m.wte[src_off + d];
+        }
+    }
+
+    for l in 0..m.cfg.L {
+        inf_rmsnorm_fwd(buf.layers[l].x_in, m.layers[l].rms_mix, buf.layers[l].xn1, buf.layers[l].inv_rms1, T, D);
+        inf_mm_nn(buf.layers[l].xn1, m.layers[l].wq, buf.layers[l].q, T, D, D, 0);
+        inf_mm_nn(buf.layers[l].xn1, m.layers[l].wk, buf.layers[l].k, T, D, D, 0);
+        inf_mm_nn(buf.layers[l].xn1, m.layers[l].wv, buf.layers[l].v, T, D, D, 0);
+
+        if m.layers[l].kind == 0 {
+            // --- Gated Delta-Rule Recurrent State Forward (carries state st.layers[l].S!) ---
+            for t in 0..T {
+                let x_off: i64 = t * D;
+                let h_base: i64 = t * H;
+                for h in 0..H {
+                    var a_log: f32 = m.layers[l].b_decay[h];
+                    var b_log: f32 = m.layers[l].b_beta[h];
+                    for d in 0..D {
+                        let xv: f32 = buf.layers[l].xn1[x_off + d];
+                        a_log = a_log + xv * m.layers[l].w_decay[d * H + h];
+                        b_log = b_log + xv * m.layers[l].w_beta[d * H + h];
+                    }
+                    let dec: f32 = inf_sigmoid(a_log);
+                    let bet: f32 = inf_sigmoid(b_log);
+                    buf.layers[l].decay[h_base + h] = dec;
+                    buf.layers[l].beta[h_base + h] = bet;
+
+                    let hoff: i64 = t * D + h * HD;
+                    var qss: f32 = 0.0;
+                    var kss: f32 = 0.0;
+                    for i in 0..HD {
+                        let qv: f32 = buf.layers[l].q[hoff + i];
+                        let kv: f32 = buf.layers[l].k[hoff + i];
+                        qss = qss + qv * qv;
+                        kss = kss + kv * kv;
+                    }
+                    let qr: f32 = sqrt(qss + eps);
+                    let kr: f32 = sqrt(kss + eps);
+                    buf.layers[l].q_r[h_base + h] = qr;
+                    buf.layers[l].k_r[h_base + h] = kr;
+                    let inv_qr: f32 = 1.0 / qr;
+                    let inv_kr: f32 = 1.0 / kr;
+                    for i in 0..HD {
+                        buf.layers[l].q_unit[hoff + i] = buf.layers[l].q[hoff + i] * inv_qr;
+                        buf.layers[l].k_unit[hoff + i] = buf.layers[l].k[hoff + i] * inv_kr;
+                    }
+
+                    // Save S_{t-1} into S_prev_hist for exact BPTT
+                    let soff: i64 = h * S_stride;
+                    let hist_off: i64 = (t * H + h) * S_stride;
+                    for p in 0..S_stride {
+                        buf.layers[l].S_prev_hist[hist_off + p] = st.layers[l].S[soff + p];
+                    }
+
+                    // v_pred[j] = sum_i S_prev[i, j] * k_unit[i]
+                    // err[j] = v[j] - v_pred[j]
+                    for j in 0..HD {
+                        var vp: f32 = 0.0;
+                        for i in 0..HD {
+                            vp = vp + st.layers[l].S[soff + i * HD + j] * buf.layers[l].k_unit[hoff + i];
+                        }
+                        buf.layers[l].err[hoff + j] = buf.layers[l].v[hoff + j] - vp;
+                    }
+
+                    // S_cur[i, j] = dec * S_prev[i, j] + bet * k_unit[i] * err[j]
+                    // mix_out[j] = sum_i S_cur[i, j] * q_unit[i]
+                    for j in 0..HD {
+                        buf.layers[l].mix_out[hoff + j] = 0.0;
+                    }
+                    for i in 0..HD {
+                        let bki: f32 = bet * buf.layers[l].k_unit[hoff + i];
+                        let qi: f32 = buf.layers[l].q_unit[hoff + i];
+                        let row_off: i64 = soff + i * HD;
+                        for j in 0..HD {
+                            let s_new: f32 = dec * st.layers[l].S[row_off + j] + bki * buf.layers[l].err[hoff + j];
+                            st.layers[l].S[row_off + j] = s_new;
+                            buf.layers[l].mix_out[hoff + j] = buf.layers[l].mix_out[hoff + j] + s_new * qi;
+                        }
+                    }
+                }
+            }
+        } else {
+            // --- Sliding-Window Local Attention with Analytical RoPE & Carried KV Ring Buffer ---
+            // Snapshot incoming chronological KV context (up to W entries) from st.layers[l]
+            let ctx_len: i64 = st.layers[l].kv_len;
+            buf.layers[l].kv_ctx_len = ctx_len;
+            // Oldest chronological token in ring buffer is at (start_pos - ctx_len) % W
+            for c_idx in 0..ctx_len {
+                let abs_p: i64 = start_pos - ctx_len + c_idx;
+                let slot: i64 = abs_p % W;
+                let src_off: i64 = slot * D;
+                let dst_off: i64 = c_idx * D;
+                for d in 0..D {
+                    buf.layers[l].kv_k_ctx[dst_off + d] = st.layers[l].kv_k[src_off + d];
+                    buf.layers[l].kv_v_ctx[dst_off + d] = st.layers[l].kv_v[src_off + d];
+                }
+            }
+
+            // Apply analytical RoPE to Q and K at their true unbounded positions (start_pos + t)
+            for t in 0..T {
+                let abs_pos: i64 = start_pos + t;
+                inf_rope_apply_pos(buf.layers[l].q, t * D, abs_pos, m.rope_inv_freq, H, HD, 1.0);
+                inf_rope_apply_pos(buf.layers[l].k, t * D, abs_pos, m.rope_inv_freq, H, HD, 1.0);
+            }
+
+            // Causal sliding-window attention over combined timeline [0 .. ctx_len + t]
+            // For token t (timeline index pos_in_all = ctx_len + t), attend to [win_lo .. pos_in_all]
+            // where win_lo = max(0, pos_in_all - W + 1)
+            for h in 0..H {
+                for t in 0..T {
+                    let q_off: i64 = t * D + h * HD;
+                    let pos_all: i64 = ctx_len + t;
+                    var win_lo: i64 = pos_all - W + 1;
+                    if win_lo < 0 {
+                        win_lo = 0;
+                    }
+                    let p_off: i64 = (h * T + t) * att_stride;
+                    var mx: f32 = -1000000000.0;
+                    var s: i64 = win_lo;
+                    while s <= pos_all {
+                        var dot: f32 = 0.0;
+                        if s < ctx_len {
+                            let k_off: i64 = s * D + h * HD;
+                            for i in 0..HD {
+                                dot = dot + buf.layers[l].q[q_off + i] * buf.layers[l].kv_k_ctx[k_off + i];
+                            }
+                        } else {
+                            let s_t: i64 = s - ctx_len;
+                            let k_off: i64 = s_t * D + h * HD;
+                            for i in 0..HD {
+                                dot = dot + buf.layers[l].q[q_off + i] * buf.layers[l].k[k_off + i];
+                            }
+                        }
+                        let scv: f32 = dot * inv_sqrt_hd;
+                        buf.layers[l].att_probs[p_off + s] = scv;
+                        if scv > mx {
+                            mx = scv;
+                        }
+                        s = s + 1;
+                    }
+                    var sm: f32 = 0.0;
+                    s = win_lo;
+                    while s <= pos_all {
+                        let ev: f32 = exp((buf.layers[l].att_probs[p_off + s] - mx) * 1.0);
+                        buf.layers[l].att_probs[p_off + s] = ev;
+                        sm = sm + ev;
+                        s = s + 1;
+                    }
+                    let inv_sm: f32 = 1.0 / sm;
+                    for i in 0..HD {
+                        buf.layers[l].mix_out[q_off + i] = 0.0;
+                    }
+                    s = win_lo;
+                    while s <= pos_all {
+                        let pv: f32 = buf.layers[l].att_probs[p_off + s] * inv_sm;
+                        buf.layers[l].att_probs[p_off + s] = pv;
+                        if s < ctx_len {
+                            let v_off: i64 = s * D + h * HD;
+                            for i in 0..HD {
+                                buf.layers[l].mix_out[q_off + i] = buf.layers[l].mix_out[q_off + i] + pv * buf.layers[l].kv_v_ctx[v_off + i];
+                            }
+                        } else {
+                            let s_t: i64 = s - ctx_len;
+                            let v_off: i64 = s_t * D + h * HD;
+                            for i in 0..HD {
+                                buf.layers[l].mix_out[q_off + i] = buf.layers[l].mix_out[q_off + i] + pv * buf.layers[l].v[v_off + i];
+                            }
+                        }
+                        s = s + 1;
+                    }
+                }
+            }
+
+            // Update st.layers[l] ring buffer with the chunk's rotated K, V
+            for t in 0..T {
+                let abs_pos: i64 = start_pos + t;
+                let slot: i64 = abs_pos % W;
+                let src_off: i64 = t * D;
+                let dst_off: i64 = slot * D;
+                for d in 0..D {
+                    st.layers[l].kv_k[dst_off + d] = buf.layers[l].k[src_off + d];
+                    st.layers[l].kv_v[dst_off + d] = buf.layers[l].v[src_off + d];
+                }
+            }
+            var new_len: i64 = ctx_len + T;
+            if new_len > W {
+                new_len = W;
+            }
+            st.layers[l].kv_len = new_len;
+        }
+
+        // Output projection + residual -> x_mid
+        inf_mm_nn(buf.layers[l].mix_out, m.layers[l].wo, buf.layers[l].x_mid, T, D, D, 0);
+        for i in 0..(T * D) {
+            buf.layers[l].x_mid[i] = buf.layers[l].x_in[i] + buf.layers[l].x_mid[i];
+        }
+
+        // FFN Pre-RMSNorm + SwiGLU
+        inf_rmsnorm_fwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].xn2, buf.layers[l].inv_rms2, T, D);
+        inf_mm_nn(buf.layers[l].xn2, m.layers[l].w1, buf.layers[l].h_gate, T, D, MLP, 0);
+        inf_mm_nn(buf.layers[l].xn2, m.layers[l].w3, buf.layers[l].h_up, T, D, MLP, 0);
+        for i in 0..(T * MLP) {
+            let g: f32 = buf.layers[l].h_gate[i];
+            let sig: f32 = inf_sigmoid(g);
+            buf.layers[l].h_act[i] = (g * sig) * buf.layers[l].h_up[i];
+        }
+
+        if l + 1 < m.cfg.L {
+            inf_mm_nn(buf.layers[l].h_act, m.layers[l].w2, buf.layers[l + 1].x_in, T, MLP, D, 0);
+            for i in 0..(T * D) {
+                buf.layers[l + 1].x_in[i] = buf.layers[l].x_mid[i] + buf.layers[l + 1].x_in[i];
+            }
+        } else {
+            inf_mm_nn(buf.layers[l].h_act, m.layers[l].w2, buf.x_final, T, MLP, D, 0);
+            for i in 0..(T * D) {
+                buf.x_final[i] = buf.layers[l].x_mid[i] + buf.x_final[i];
+            }
+        }
+    }
+
+    st.stream_pos = start_pos + T;
+
+    // Final RMSNorm + tied LM head logits
+    inf_rmsnorm_fwd(buf.x_final, m.rms_final, buf.x_norm_f, buf.inv_rms_f, T, D);
+    for t in 0..T {
+        let x_off: i64 = t * D;
+        let l_off: i64 = t * V;
+        for v in 0..V {
+            let w_off: i64 = v * D;
+            var dot: f32 = 0.0;
+            for d in 0..D {
+                dot = dot + buf.x_norm_f[x_off + d] * m.wte[w_off + d];
+            }
+            buf.logits[l_off + v] = dot;
+        }
+    }
+
+    if has_targets == 0 {
+        return 0.0;
+    }
+
+    var total_loss: f64 = 0.0;
+    for t in 0..T {
+        let l_off: i64 = t * V;
+        var mx: f32 = buf.logits[l_off];
+        for v in 1..V {
+            if buf.logits[l_off + v] > mx {
+                mx = buf.logits[l_off + v];
+            }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((buf.logits[l_off + v] - mx) * 1.0);
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        let lse: f64 = (mx * 1.0) + ln(sm);
+        total_loss = total_loss + (lse - (buf.logits[l_off + tgt] * 1.0));
+    }
+    return total_loss / (T * 1.0);
+}
+
+fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64, T: i64, var buf: InfBuf, var g: InfGrads) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = m.cfg.MLP;
+    let W: i64 = m.cfg.W;
+    let V: i64 = m.cfg.V;
+    let start_pos: i64 = buf.chunk_start_pos;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let S_stride: i64 = HD * HD;
+    let att_stride: i64 = W + T;
+
+    // Output projection (tied wte): dxn = dlogits @ wte, dwte += dlogits^T @ x_norm_f
+    for i in 0..(T * D) {
+        buf.dxn[i] = 0.0;
+        buf.dx[i] = 0.0;
+    }
+    for t in 0..T {
+        let dl_off: i64 = t * V;
+        let dx_off: i64 = t * D;
+        for v in 0..V {
+            let dlv: f32 = buf.dlogits[dl_off + v];
+            let w_off: i64 = v * D;
+            for d in 0..D {
+                buf.dxn[dx_off + d] = buf.dxn[dx_off + d] + dlv * m.wte[w_off + d];
+                g.wte[w_off + d] = g.wte[w_off + d] + dlv * buf.x_norm_f[dx_off + d];
+            }
+        }
+    }
+
+    inf_rmsnorm_bwd(buf.x_final, m.rms_final, buf.inv_rms_f, buf.dxn, buf.dx, g.rms_final, T, D);
+
+    var l: i64 = m.cfg.L - 1;
+    while l >= 0 {
+        // --- FFN backward ---
+        for i in 0..(T * MLP) {
+            buf.dh_act[i] = 0.0;
+        }
+        inf_mm_nt_add(buf.dx, m.layers[l].w2, buf.dh_act, T, MLP, D);
+        inf_mm_tn_add(buf.layers[l].h_act, buf.dx, g.layers[l].w2, T, MLP, D);
+
+        for i in 0..(T * MLP) {
+            let gv: f32 = buf.layers[l].h_gate[i];
+            let sig: f32 = inf_sigmoid(gv);
+            let silu: f32 = gv * sig;
+            let dsilu: f32 = sig * (1.0 + gv * (1.0 - sig));
+            let da: f32 = buf.dh_act[i];
+            buf.dh_up[i] = da * silu;
+            buf.dh_gate[i] = da * buf.layers[l].h_up[i] * dsilu;
+        }
+
+        for i in 0..(T * D) {
+            buf.dxn[i] = 0.0;
+        }
+        inf_mm_nt_add(buf.dh_gate, m.layers[l].w1, buf.dxn, T, D, MLP);
+        inf_mm_tn_add(buf.layers[l].xn2, buf.dh_gate, g.layers[l].w1, T, D, MLP);
+        inf_mm_nt_add(buf.dh_up, m.layers[l].w3, buf.dxn, T, D, MLP);
+        inf_mm_tn_add(buf.layers[l].xn2, buf.dh_up, g.layers[l].w3, T, D, MLP);
+
+        // Residual around FFN: dx_mid = dx + rmsnorm_bwd(dxn)
+        for i in 0..(T * D) {
+            buf.dx_next[i] = buf.dx[i];
+        }
+        inf_rmsnorm_bwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].inv_rms2, buf.dxn, buf.dx_next, g.layers[l].rms_ffn, T, D);
+
+        // --- Mixer backward ---
+        for i in 0..(T * D) {
+            buf.dmix[i] = 0.0;
+            buf.dq[i] = 0.0;
+            buf.dk[i] = 0.0;
+            buf.dv[i] = 0.0;
+        }
+        inf_mm_nt_add(buf.dx_next, m.layers[l].wo, buf.dmix, T, D, D);
+        inf_mm_tn_add(buf.layers[l].mix_out, buf.dx_next, g.layers[l].wo, T, D, D);
+
+        if m.layers[l].kind == 0 {
+            // --- Exact Gated Delta-Rule BPTT Backward ---
+            for p in 0..(H * S_stride) {
+                buf.dS[p] = 0.0;
+            }
+            for p in 0..(T * H) {
+                buf.da_logit[p] = 0.0;
+                buf.db_logit[p] = 0.0;
+            }
+
+            var t: i64 = T - 1;
+            while t >= 0 {
+                let h_base: i64 = t * H;
+                for h in 0..H {
+                    let hoff: i64 = t * D + h * HD;
+                    let dec: f32 = buf.layers[l].decay[h_base + h];
+                    let bet: f32 = buf.layers[l].beta[h_base + h];
+                    let soff: i64 = h * S_stride;
+                    let hist_off: i64 = (t * H + h) * S_stride;
+
+                    // 1. From y_t[j] = sum_i S_cur[i,j] * q_unit[i]
+                    //    S_cur[i,j] = dec * S_prev[i,j] + bet * k_unit[i] * err[j]
+                    //    dq_unit[i] = sum_j S_cur[i,j] * dmix[j]
+                    //    dS[i,j] += q_unit[i] * dmix[j]
+                    var dq_dot_q: f32 = 0.0;
+                    for i in 0..HD {
+                        let bki: f32 = bet * buf.layers[l].k_unit[hoff + i];
+                        let qi: f32 = buf.layers[l].q_unit[hoff + i];
+                        let row_s: i64 = soff + i * HD;
+                        let row_h: i64 = hist_off + i * HD;
+                        var dqu: f32 = 0.0;
+                        for j in 0..HD {
+                            let s_cur: f32 = dec * buf.layers[l].S_prev_hist[row_h + j] + bki * buf.layers[l].err[hoff + j];
+                            let dyj: f32 = buf.dmix[hoff + j];
+                            dqu = dqu + s_cur * dyj;
+                            buf.dS[row_s + j] = buf.dS[row_s + j] + qi * dyj;
+                        }
+                        buf.dq[hoff + i] = dqu;
+                        dq_dot_q = dq_dot_q + dqu * qi;
+                    }
+                    // L2-norm backward for q
+                    let inv_qr: f32 = 1.0 / buf.layers[l].q_r[h_base + h];
+                    for i in 0..HD {
+                        buf.dq[hoff + i] = (buf.dq[hoff + i] - buf.layers[l].q_unit[hoff + i] * dq_dot_q) * inv_qr;
+                    }
+
+                    // 2. From S_cur[i,j] = dec * S_prev[i,j] + bet * k_unit[i] * err[j]
+                    //    and err[j] = v[j] - sum_i S_prev[i,j] * k_unit[i]
+                    var d_dec: f32 = 0.0;
+                    var d_bet: f32 = 0.0;
+                    for j in 0..HD {
+                        var d_err_j: f32 = 0.0;
+                        for i in 0..HD {
+                            let ds_ij: f32 = buf.dS[soff + i * HD + j];
+                            d_err_j = d_err_j + ds_ij * buf.layers[l].k_unit[hoff + i];
+                        }
+                        d_err_j = d_err_j * bet;
+                        buf.dv[hoff + j] = d_err_j;
+                    }
+
+                    var dk_dot_k: f32 = 0.0;
+                    for i in 0..HD {
+                        let ki: f32 = buf.layers[l].k_unit[hoff + i];
+                        let row_s: i64 = soff + i * HD;
+                        let row_h: i64 = hist_off + i * HD;
+                        var dk1: f32 = 0.0;
+                        var dk2: f32 = 0.0;
+                        for j in 0..HD {
+                            let ds_ij: f32 = buf.dS[row_s + j];
+                            let sp_ij: f32 = buf.layers[l].S_prev_hist[row_h + j];
+                            let er_j: f32 = buf.layers[l].err[hoff + j];
+                            let dv_j: f32 = buf.dv[hoff + j];
+                            d_dec = d_dec + ds_ij * sp_ij;
+                            d_bet = d_bet + ds_ij * ki * er_j;
+                            dk1 = dk1 + ds_ij * er_j;
+                            dk2 = dk2 - sp_ij * dv_j;
+                            // Propagate dS <- dS_prev = dec * dS - k_unit * dv^T
+                            buf.dS[row_s + j] = dec * ds_ij - ki * dv_j;
+                        }
+                        let dku: f32 = bet * dk1 + dk2;
+                        buf.dk[hoff + i] = dku;
+                        dk_dot_k = dk_dot_k + dku * ki;
+                    }
+                    // L2-norm backward for k
+                    let inv_kr: f32 = 1.0 / buf.layers[l].k_r[h_base + h];
+                    for i in 0..HD {
+                        buf.dk[hoff + i] = (buf.dk[hoff + i] - buf.layers[l].k_unit[hoff + i] * dk_dot_k) * inv_kr;
+                    }
+
+                    // Sigmoid backward for decay & beta
+                    buf.da_logit[h_base + h] = d_dec * dec * (1.0 - dec);
+                    buf.db_logit[h_base + h] = d_bet * bet * (1.0 - bet);
+                    g.layers[l].b_decay[h] = g.layers[l].b_decay[h] + buf.da_logit[h_base + h];
+                    g.layers[l].b_beta[h] = g.layers[l].b_beta[h] + buf.db_logit[h_base + h];
+                }
+                t = t - 1;
+            }
+        } else {
+            // --- Sliding-Window RoPE Attention Backward ---
+            let ctx_len: i64 = buf.layers[l].kv_ctx_len;
+            for h in 0..H {
+                for t in 0..T {
+                    let q_off: i64 = t * D + h * HD;
+                    let pos_all: i64 = ctx_len + t;
+                    var win_lo: i64 = pos_all - W + 1;
+                    if win_lo < 0 {
+                        win_lo = 0;
+                    }
+                    let p_off: i64 = (h * T + t) * att_stride;
+
+                    var dot_dp: f32 = 0.0;
+                    var s: i64 = win_lo;
+                    while s <= pos_all {
+                        let pv: f32 = buf.layers[l].att_probs[p_off + s];
+                        var dpv: f32 = 0.0;
+                        if s < ctx_len {
+                            let v_off: i64 = s * D + h * HD;
+                            for i in 0..HD {
+                                dpv = dpv + buf.dmix[q_off + i] * buf.layers[l].kv_v_ctx[v_off + i];
+                            }
+                        } else {
+                            let s_t: i64 = s - ctx_len;
+                            let v_off: i64 = s_t * D + h * HD;
+                            for i in 0..HD {
+                                dpv = dpv + buf.dmix[q_off + i] * buf.layers[l].v[v_off + i];
+                                buf.dv[v_off + i] = buf.dv[v_off + i] + pv * buf.dmix[q_off + i];
+                            }
+                        }
+                        buf.dp_row[s] = dpv;
+                        dot_dp = dot_dp + pv * dpv;
+                        s = s + 1;
+                    }
+
+                    s = win_lo;
+                    while s <= pos_all {
+                        let pv: f32 = buf.layers[l].att_probs[p_off + s];
+                        let ds: f32 = pv * (buf.dp_row[s] - dot_dp) * inv_sqrt_hd;
+                        if s < ctx_len {
+                            let k_off: i64 = s * D + h * HD;
+                            for i in 0..HD {
+                                buf.dq[q_off + i] = buf.dq[q_off + i] + ds * buf.layers[l].kv_k_ctx[k_off + i];
+                            }
+                        } else {
+                            let s_t: i64 = s - ctx_len;
+                            let k_off: i64 = s_t * D + h * HD;
+                            for i in 0..HD {
+                                buf.dq[q_off + i] = buf.dq[q_off + i] + ds * buf.layers[l].k[k_off + i];
+                                buf.dk[k_off + i] = buf.dk[k_off + i] + ds * buf.layers[l].q[q_off + i];
+                            }
+                        }
+                        s = s + 1;
+                    }
+                }
+            }
+            // Inverse analytical RoPE on dq and dk
+            for t in 0..T {
+                let abs_pos: i64 = start_pos + t;
+                inf_rope_apply_pos(buf.dq, t * D, abs_pos, m.rope_inv_freq, H, HD, -1.0);
+                inf_rope_apply_pos(buf.dk, t * D, abs_pos, m.rope_inv_freq, H, HD, -1.0);
+            }
+        }
+
+        // Backprop through Q, K, V (and decay/beta for Delta-Rule layers) into xn1
+        for i in 0..(T * D) {
+            buf.dxn[i] = 0.0;
+        }
+        inf_mm_nt_add(buf.dq, m.layers[l].wq, buf.dxn, T, D, D);
+        inf_mm_tn_add(buf.layers[l].xn1, buf.dq, g.layers[l].wq, T, D, D);
+        inf_mm_nt_add(buf.dk, m.layers[l].wk, buf.dxn, T, D, D);
+        inf_mm_tn_add(buf.layers[l].xn1, buf.dk, g.layers[l].wk, T, D, D);
+        inf_mm_nt_add(buf.dv, m.layers[l].wv, buf.dxn, T, D, D);
+        inf_mm_tn_add(buf.layers[l].xn1, buf.dv, g.layers[l].wv, T, D, D);
+
+        if m.layers[l].kind == 0 {
+            inf_mm_nt_add(buf.da_logit, m.layers[l].w_decay, buf.dxn, T, D, H);
+            inf_mm_tn_add(buf.layers[l].xn1, buf.da_logit, g.layers[l].w_decay, T, D, H);
+            inf_mm_nt_add(buf.db_logit, m.layers[l].w_beta, buf.dxn, T, D, H);
+            inf_mm_tn_add(buf.layers[l].xn1, buf.db_logit, g.layers[l].w_beta, T, D, H);
+        }
+
+        // Residual around mixer: dx = dx_next + rmsnorm_bwd(dxn)
+        for i in 0..(T * D) {
+            buf.dx[i] = buf.dx_next[i];
+        }
+        inf_rmsnorm_bwd(buf.layers[l].x_in, m.layers[l].rms_mix, buf.layers[l].inv_rms1, buf.dxn, buf.dx, g.layers[l].rms_mix, T, D);
+
+        l = l - 1;
+    }
+
+    // Backprop into token embeddings wte
+    for t in 0..T {
+        let id: i64 = seq[tok_off + t];
+        let w_off: i64 = id * D;
+        let dx_off: i64 = t * D;
+        for d in 0..D {
+            g.wte[w_off + d] = g.wte[w_off + d] + buf.dx[dx_off + d];
+        }
+    }
+}
+
+fn inf_backward_ce(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, var buf: InfBuf, var g: InfGrads, loss_scale: f32) {
+    let V: i64 = m.cfg.V;
+    for t in 0..T {
+        let l_off: i64 = t * V;
+        var mx: f32 = buf.logits[l_off];
+        for v in 1..V {
+            if buf.logits[l_off + v] > mx {
+                mx = buf.logits[l_off + v];
+            }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            let ev: f64 = exp((buf.logits[l_off + v] - mx) * 1.0);
+            buf.dlogits[l_off + v] = ev;
+            sm = sm + ev;
+        }
+        let inv_sm: f32 = 1.0 / sm;
+        for v in 0..V {
+            buf.dlogits[l_off + v] = buf.dlogits[l_off + v] * inv_sm * loss_scale;
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        buf.dlogits[l_off + tgt] = buf.dlogits[l_off + tgt] - loss_scale;
+    }
+    inf_backward_from_dlogits(m, seq, tok_off, T, buf, g);
+}
+
+// Completion-only masked cross-entropy backward: ignores prompt tokens t < mask_start,
+// concentrates 100% of gradient signal on reasoning/copying/binding/code completion tokens,
+// and returns the mean CE loss over active completion tokens.
+fn inf_backward_ce_masked(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, mask_start: i64, var buf: InfBuf, var g: InfGrads, batch_scale: f32) -> f64 {
+    let V: i64 = m.cfg.V;
+    var active: i64 = T - mask_start;
+    if active < 1 { active = 1; }
+    let lscale: f32 = batch_scale / (active * 1.0);
+    var loss_sum: f64 = 0.0;
+    for t in 0..T {
+        let l_off: i64 = t * V;
+        if t < mask_start {
+            for v in 0..V {
+                buf.dlogits[l_off + v] = 0.0;
+            }
+        } else {
+            var mx: f32 = buf.logits[l_off];
+            for v in 1..V {
+                if buf.logits[l_off + v] > mx {
+                    mx = buf.logits[l_off + v];
+                }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..V {
+                let ev: f64 = exp((buf.logits[l_off + v] - mx) * 1.0);
+                buf.dlogits[l_off + v] = ev;
+                sm = sm + ev;
+            }
+            let tgt: i64 = seq[tgt_off + t];
+            let p_tgt: f64 = (buf.dlogits[l_off + tgt] * 1.0) / sm;
+            if p_tgt > 1e-12 {
+                loss_sum = loss_sum - ln(p_tgt);
+            } else {
+                loss_sum = loss_sum + 27.631;
+            }
+            let inv_sm: f32 = 1.0 / sm;
+            for v in 0..V {
+                buf.dlogits[l_off + v] = buf.dlogits[l_off + v] * inv_sm * lscale;
+            }
+            buf.dlogits[l_off + tgt] = buf.dlogits[l_off + tgt] - lscale;
+        }
+    }
+    inf_backward_from_dlogits(m, seq, tok_off, T, buf, g);
+    return loss_sum / (active * 1.0);
+}
+
+// =========================================================================
+// AdamW Optimizer
+// =========================================================================
+
+fn inf_adamw_init(c: InfConfig) -> InfAdamW {
+    return InfAdamW {
+        step: 0,
+        m: inf_alloc_grads(c),
+        v: inf_alloc_grads(c)
+    };
+}
+
+fn inf_sq_norm(var a: Array<f32>) -> f64 {
+    var s: f64 = 0.0;
+    let n: i64 = len(a);
+    for i in 0..n {
+        let v: f64 = a[i] * 1.0;
+        s = s + v * v;
+    }
+    return s;
+}
+
+fn inf_adamw_arr(var w: Array<f32>, var g: Array<f32>, var m: Array<f32>, var v: Array<f32>, scale: f32, lr: f32, step_lr: f32, inv_sqrt_bc2: f32, wd: f32) {
+    let b1: f32 = 0.9;
+    let b2: f32 = 0.95;
+    let eps: f32 = 0.00000001;
+    let decay: f32 = 1.0 - lr * wd;
+    let n: i64 = len(w);
+    for i in 0..n {
+        let gv: f32 = g[i] * scale;
+        let mi: f32 = b1 * m[i] + (1.0 - b1) * gv;
+        let vi: f32 = b2 * v[i] + (1.0 - b2) * gv * gv;
+        m[i] = mi;
+        v[i] = vi;
+        w[i] = w[i] * decay - step_lr * mi / (sqrt(vi) * inv_sqrt_bc2 + eps);
+    }
+}
+
+fn inf_adamw_step(var opt: InfAdamW, var mdl: InfModel, var g: InfGrads, lr: f32, wd: f32, clip_norm: f32) -> f32 {
+    opt.step = opt.step + 1;
+    var sq: f64 = inf_sq_norm(g.wte) + inf_sq_norm(g.rms_final);
+    for l in 0..mdl.cfg.L {
+        sq = sq + inf_sq_norm(g.layers[l].rms_mix);
+        sq = sq + inf_sq_norm(g.layers[l].wq) + inf_sq_norm(g.layers[l].wk) + inf_sq_norm(g.layers[l].wv) + inf_sq_norm(g.layers[l].wo);
+        if mdl.layers[l].kind == 0 {
+            sq = sq + inf_sq_norm(g.layers[l].w_decay) + inf_sq_norm(g.layers[l].b_decay);
+            sq = sq + inf_sq_norm(g.layers[l].w_beta) + inf_sq_norm(g.layers[l].b_beta);
+        }
+        sq = sq + inf_sq_norm(g.layers[l].rms_ffn);
+        sq = sq + inf_sq_norm(g.layers[l].w1) + inf_sq_norm(g.layers[l].w3) + inf_sq_norm(g.layers[l].w2);
+    }
+    let gnorm: f32 = sqrt(sq);
+    var scale: f32 = 1.0;
+    if clip_norm > 0.0 && gnorm > clip_norm {
+        scale = clip_norm / gnorm;
+    }
+    let bc1: f32 = 1.0 - pow(0.9, opt.step * 1.0);
+    let bc2: f32 = 1.0 - pow(0.95, opt.step * 1.0);
+    let step_lr: f32 = lr / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+
+    inf_adamw_arr(mdl.wte, g.wte, opt.m.wte, opt.v.wte, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    inf_adamw_arr(mdl.rms_final, g.rms_final, opt.m.rms_final, opt.v.rms_final, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+    for l in 0..mdl.cfg.L {
+        inf_adamw_arr(mdl.layers[l].rms_mix, g.layers[l].rms_mix, opt.m.layers[l].rms_mix, opt.v.layers[l].rms_mix, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        inf_adamw_arr(mdl.layers[l].wq, g.layers[l].wq, opt.m.layers[l].wq, opt.v.layers[l].wq, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(mdl.layers[l].wk, g.layers[l].wk, opt.m.layers[l].wk, opt.v.layers[l].wk, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(mdl.layers[l].wv, g.layers[l].wv, opt.m.layers[l].wv, opt.v.layers[l].wv, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(mdl.layers[l].wo, g.layers[l].wo, opt.m.layers[l].wo, opt.v.layers[l].wo, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        if mdl.layers[l].kind == 0 {
+            inf_adamw_arr(mdl.layers[l].w_decay, g.layers[l].w_decay, opt.m.layers[l].w_decay, opt.v.layers[l].w_decay, scale, lr, step_lr, inv_sqrt_bc2, wd);
+            inf_adamw_arr(mdl.layers[l].b_decay, g.layers[l].b_decay, opt.m.layers[l].b_decay, opt.v.layers[l].b_decay, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+            inf_adamw_arr(mdl.layers[l].w_beta, g.layers[l].w_beta, opt.m.layers[l].w_beta, opt.v.layers[l].w_beta, scale, lr, step_lr, inv_sqrt_bc2, wd);
+            inf_adamw_arr(mdl.layers[l].b_beta, g.layers[l].b_beta, opt.m.layers[l].b_beta, opt.v.layers[l].b_beta, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        }
+        inf_adamw_arr(mdl.layers[l].rms_ffn, g.layers[l].rms_ffn, opt.m.layers[l].rms_ffn, opt.v.layers[l].rms_ffn, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        inf_adamw_arr(mdl.layers[l].w1, g.layers[l].w1, opt.m.layers[l].w1, opt.v.layers[l].w1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(mdl.layers[l].w3, g.layers[l].w3, opt.m.layers[l].w3, opt.v.layers[l].w3, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(mdl.layers[l].w2, g.layers[l].w2, opt.m.layers[l].w2, opt.v.layers[l].w2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    }
+    return gnorm;
+}
+
+// =========================================================================
+// System Metrics Helper (Linux /proc/self/status VmHWM)
+// =========================================================================
+
+fn inf_read_vmhwm_mb() -> f64 {
+    let st: string = read_file("/proc/self/status");
+    let n: i64 = len(st);
+    var i: i64 = 0;
+    var np: Array<i64> = zeros_i64(1);
+    while i < n {
+        var j: i64 = i;
+        while j < n && ord_at(st, j) != 10 {
+            j = j + 1;
+        }
+        let line: string = substring(st, i, j - i);
+        if len(line) > 6 && substring(line, 0, 6) == "VmHWM:" {
+            var p: i64 = 6;
+            while p < len(line) && (ord_at(line, p) == 32 || ord_at(line, p) == 9) {
+                p = p + 1;
+            }
+            let kb: i64 = inf_parse_int_at(line, p, np);
+            return (kb * 1.0) / 1024.0;
+        }
+        i = j + 1;
+    }
+    return 0.0;
+}
