@@ -1,0 +1,873 @@
+// pandora/pandora_v10.cor — Pandora v10: Quantum Field Cordon
+// Complex-Amplitude Matrix Product Operator (MPO) Tensor Network Weights
+// with configurable bond dimension chi in {2, 4, 8, 16}, phase-interference contraction,
+// unitary/spectral norm stabilization, exact complex backprop, and cold-process .pad10 format.
+// 100% pure Cordon (.cor). Depends on pandora/pandora_v9.cor for shared I/O & eval helpers.
+
+// =========================================================================
+// 1. 3-Site Complex-Amplitude MPO Core Representation
+// =========================================================================
+// Maps R^(i0*i1*i2) -> R^(p0*p1*p2) via complex tensor network:
+//   C0: [p0, i0, chi]       (complex: c0_re, c0_im)
+//   C1: [chi, p1, i1, chi]  (complex: c1_re, c1_im)
+//   C2: [chi, p2, i2]       (complex: c2_re, c2_im)
+// Contraction computes complex amplitude psi_out = (C2 o C1 o C0) |x>,
+// with real-valued quadrature measurement y = Re(psi_out).
+
+struct Pv10Mpo {
+    i0: i64, i1: i64, i2: i64,
+    p0: i64, p1: i64, p2: i64,
+    chi: i64,
+    c0_re: Array<f32>, c0_im: Array<f32>,
+    c1_re: Array<f32>, c1_im: Array<f32>,
+    c2_re: Array<f32>, c2_im: Array<f32>,
+}
+
+fn pv10_mpo_scalar_count(i0: i64, i1: i64, i2: i64, p0: i64, p1: i64, p2: i64, chi: i64) -> i64 {
+    return 2 * (p0 * i0 * chi + chi * p1 * i1 * chi + chi * p2 * i2);
+}
+
+fn pv10_mpo_zeros(i0: i64, i1: i64, i2: i64, p0: i64, p1: i64, p2: i64, chi: i64) -> Pv10Mpo {
+    return Pv10Mpo {
+        i0: i0, i1: i1, i2: i2,
+        p0: p0, p1: p1, p2: p2,
+        chi: chi,
+        c0_re: zeros_f32(p0 * i0 * chi), c0_im: zeros_f32(p0 * i0 * chi),
+        c1_re: zeros_f32(chi * p1 * i1 * chi), c1_im: zeros_f32(chi * p1 * i1 * chi),
+        c2_re: zeros_f32(chi * p2 * i2), c2_im: zeros_f32(chi * p2 * i2)
+    };
+}
+
+// Spectral/Frobenius norm stabilization preserving all relative complex phases
+fn pv10_mpo_stabilize_core(var re: Array<f32>, var im: Array<f32>, max_norm: f64) {
+    let n: i64 = len(re);
+    var s2: f64 = 0.0;
+    for i in 0..n {
+        let r: f64 = re[i] * 1.0;
+        let m: f64 = im[i] * 1.0;
+        s2 = s2 + r * r + m * m;
+    }
+    let nrm: f64 = sqrt(s2);
+    if nrm > max_norm && nrm > 1e-12 {
+        let sc: f64 = max_norm / nrm;
+        for i in 0..n {
+            re[i] = (re[i] * 1.0) * sc;
+            im[i] = (im[i] * 1.0) * sc;
+        }
+    }
+}
+
+fn pv10_mpo_stabilize(var mpo: Pv10Mpo) {
+    // Bound each site's complex Frobenius norm so multi-site contraction stays unitary-stable
+    let b0: f64 = sqrt((mpo.p0 * mpo.chi) * 1.0) * 1.2;
+    let b1: f64 = sqrt((mpo.p1 * mpo.chi) * 1.0) * 1.2;
+    let b2: f64 = sqrt((mpo.p2 * 1) * 1.0) * 1.2;
+    pv10_mpo_stabilize_core(mpo.c0_re, mpo.c0_im, b0);
+    pv10_mpo_stabilize_core(mpo.c1_re, mpo.c1_im, b1);
+    pv10_mpo_stabilize_core(mpo.c2_re, mpo.c2_im, b2);
+}
+
+fn pv10_mpo_init(i0: i64, i1: i64, i2: i64, p0: i64, p1: i64, p2: i64, chi: i64, scale_mult: f64, var rng: PvRng) -> Pv10Mpo {
+    var mpo: Pv10Mpo = pv10_mpo_zeros(i0, i1, i2, p0, p1, p2, chi);
+    // Variance-calibrated complex initialization:
+    // Var(y) ~ (i0*i1*i2 * chi^2) * (2*s0^2)*(2*s1^2)*(2*s2^2) / 2 ~ scale_mult^2
+    let s0: f64 = 1.0 / sqrt((2 * i0 * chi) * 1.0);
+    let s1: f64 = 1.0 / sqrt((2 * i1 * chi) * 1.0);
+    let s2: f64 = scale_mult / sqrt((2 * i2) * 1.0);
+    for k in 0..len(mpo.c0_re) {
+        mpo.c0_re[k] = pv_rng_normal(rng, s0);
+        mpo.c0_im[k] = pv_rng_normal(rng, s0);
+    }
+    for k in 0..len(mpo.c1_re) {
+        mpo.c1_re[k] = pv_rng_normal(rng, s1);
+        mpo.c1_im[k] = pv_rng_normal(rng, s1);
+    }
+    for k in 0..len(mpo.c2_re) {
+        mpo.c2_re[k] = pv_rng_normal(rng, s2);
+        mpo.c2_im[k] = pv_rng_normal(rng, s2);
+    }
+    pv10_mpo_stabilize(mpo);
+    return mpo;
+}
+
+// Direct complex tensor-network contraction for sequence X[T, D_in] -> Y[T, D_out]
+// Saves intermediate T1, T2 if save_inter == true (for exact backprop).
+struct Pv10MpoInter {
+    t1_re: Array<f32>, t1_im: Array<f32>,
+    t2_re: Array<f32>, t2_im: Array<f32>,
+}
+
+fn pv10_mpo_alloc_inter(var mpo: Pv10Mpo, T: i64) -> Pv10MpoInter {
+    let n1: i64 = T * mpo.p0 * mpo.i1 * mpo.i2 * mpo.chi;
+    let n2: i64 = T * mpo.p0 * mpo.p1 * mpo.i2 * mpo.chi;
+    return Pv10MpoInter {
+        t1_re: zeros_f32(n1), t1_im: zeros_f32(n1),
+        t2_re: zeros_f32(n2), t2_im: zeros_f32(n2)
+    };
+}
+
+fn pv10_mpo_fwd(var X: Array<f32>, var mpo: Pv10Mpo, T: i64, var inter: Pv10MpoInter, var Y: Array<f32>) {
+    let i0: i64 = mpo.i0; let i1: i64 = mpo.i1; let i2: i64 = mpo.i2;
+    let p0: i64 = mpo.p0; let p1: i64 = mpo.p1; let p2: i64 = mpo.p2;
+    let chi: i64 = mpo.chi;
+    let Din: i64 = i0 * i1 * i2;
+    let Dout: i64 = p0 * p1 * p2;
+    let s1_stride: i64 = p0 * i1 * i2 * chi;
+    let s2_stride: i64 = p0 * p1 * i2 * chi;
+
+    for t in 0..T {
+        let xb: i64 = t * Din;
+        let yb: i64 = t * Dout;
+        let t1b: i64 = t * s1_stride;
+        let t2b: i64 = t * s2_stride;
+
+        // Site 0: T1[p0, i1, i2, a1] = sum_{i0} C0[p0, i0, a1] * X[i0, i1, i2]
+        for q0 in 0..p0 {
+            for j1 in 0..i1 {
+                for j2 in 0..i2 {
+                    let out_base: i64 = t1b + ((q0 * i1 + j1) * i2 + j2) * chi;
+                    for a1 in 0..chi {
+                        var ar: f64 = 0.0;
+                        var ai: f64 = 0.0;
+                        for j0 in 0..i0 {
+                            let xv: f64 = X[xb + (j0 * i1 + j1) * i2 + j2] * 1.0;
+                            let cidx: i64 = (q0 * i0 + j0) * chi + a1;
+                            ar = ar + (mpo.c0_re[cidx] * 1.0) * xv;
+                            ai = ai + (mpo.c0_im[cidx] * 1.0) * xv;
+                        }
+                        inter.t1_re[out_base + a1] = ar;
+                        inter.t1_im[out_base + a1] = ai;
+                    }
+                }
+            }
+        }
+
+        // Site 1: T2[p0, p1, i2, a2] = sum_{a1, i1} C1[a1, p1, i1, a2] * T1[p0, i1, i2, a1]
+        for q0 in 0..p0 {
+            for q1 in 0..p1 {
+                for j2 in 0..i2 {
+                    let out_base: i64 = t2b + ((q0 * p1 + q1) * i2 + j2) * chi;
+                    for a2 in 0..chi {
+                        var ar: f64 = 0.0;
+                        var ai: f64 = 0.0;
+                        for j1 in 0..i1 {
+                            let t1_idx_b: i64 = t1b + ((q0 * i1 + j1) * i2 + j2) * chi;
+                            for a1 in 0..chi {
+                                let tr: f64 = inter.t1_re[t1_idx_b + a1] * 1.0;
+                                let ti: f64 = inter.t1_im[t1_idx_b + a1] * 1.0;
+                                let cidx: i64 = ((a1 * p1 + q1) * i1 + j1) * chi + a2;
+                                let cr: f64 = mpo.c1_re[cidx] * 1.0;
+                                let ci: f64 = mpo.c1_im[cidx] * 1.0;
+                                ar = ar + cr * tr - ci * ti;
+                                ai = ai + cr * ti + ci * tr;
+                            }
+                        }
+                        inter.t2_re[out_base + a2] = ar;
+                        inter.t2_im[out_base + a2] = ai;
+                    }
+                }
+            }
+        }
+
+        // Site 2 + Real Quadrature Measurement:
+        // Y[p0, p1, p2] = Re( sum_{a2, i2} C2[a2, p2, i2] * T2[p0, p1, i2, a2] )
+        for q0 in 0..p0 {
+            for q1 in 0..p1 {
+                for q2 in 0..p2 {
+                    var ar: f64 = 0.0;
+                    for j2 in 0..i2 {
+                        let t2_idx_b: i64 = t2b + ((q0 * p1 + q1) * i2 + j2) * chi;
+                        for a2 in 0..chi {
+                            let tr: f64 = inter.t2_re[t2_idx_b + a2] * 1.0;
+                            let ti: f64 = inter.t2_im[t2_idx_b + a2] * 1.0;
+                            let cidx: i64 = (a2 * p2 + q2) * i2 + j2;
+                            let cr: f64 = mpo.c2_re[cidx] * 1.0;
+                            let ci: f64 = mpo.c2_im[cidx] * 1.0;
+                            ar = ar + cr * tr - ci * ti;
+                        }
+                    }
+                    Y[yb + (q0 * p1 + q1) * p2 + q2] = ar;
+                }
+            }
+        }
+    }
+}
+
+// Exact analytical backward pass through the 3-site complex MPO contraction
+fn pv10_mpo_bwd(var X: Array<f32>, var mpo: Pv10Mpo, var inter: Pv10MpoInter, var dY: Array<f32>, T: i64, var dX: Array<f32>, var gmpo: Pv10Mpo) {
+    let i0: i64 = mpo.i0; let i1: i64 = mpo.i1; let i2: i64 = mpo.i2;
+    let p0: i64 = mpo.p0; let p1: i64 = mpo.p1; let p2: i64 = mpo.p2;
+    let chi: i64 = mpo.chi;
+    let Din: i64 = i0 * i1 * i2;
+    let Dout: i64 = p0 * p1 * p2;
+    let s1_stride: i64 = p0 * i1 * i2 * chi;
+    let s2_stride: i64 = p0 * p1 * i2 * chi;
+
+    var dt2_re: Array<f32> = zeros_f32(s2_stride);
+    var dt2_im: Array<f32> = zeros_f32(s2_stride);
+    var dt1_re: Array<f32> = zeros_f32(s1_stride);
+    var dt1_im: Array<f32> = zeros_f32(s1_stride);
+
+    for t in 0..T {
+        let xb: i64 = t * Din;
+        let yb: i64 = t * Dout;
+        let t1b: i64 = t * s1_stride;
+        let t2b: i64 = t * s2_stride;
+
+        for k in 0..s2_stride { dt2_re[k] = 0.0; dt2_im[k] = 0.0; }
+        for k in 0..s1_stride { dt1_re[k] = 0.0; dt1_im[k] = 0.0; }
+
+        // Site 2 backward (gi == 0 because measurement is Re(psi_out))
+        for q0 in 0..p0 {
+            for q1 in 0..p1 {
+                for q2 in 0..p2 {
+                    let gr: f64 = dY[yb + (q0 * p1 + q1) * p2 + q2] * 1.0;
+                    if gr != 0.0 {
+                        for j2 in 0..i2 {
+                            let t2_off: i64 = ((q0 * p1 + q1) * i2 + j2) * chi;
+                            for a2 in 0..chi {
+                                let tr: f64 = inter.t2_re[t2b + t2_off + a2] * 1.0;
+                                let ti: f64 = inter.t2_im[t2b + t2_off + a2] * 1.0;
+                                let cidx: i64 = (a2 * p2 + q2) * i2 + j2;
+                                let cr: f64 = mpo.c2_re[cidx] * 1.0;
+                                let ci: f64 = mpo.c2_im[cidx] * 1.0;
+                                // d/d(cr) = gr * tr, d/d(ci) = -gr * ti
+                                gmpo.c2_re[cidx] = (gmpo.c2_re[cidx] * 1.0) + gr * tr;
+                                gmpo.c2_im[cidx] = (gmpo.c2_im[cidx] * 1.0) - gr * ti;
+                                // d/d(tr) = gr * cr, d/d(ti) = -gr * ci
+                                dt2_re[t2_off + a2] = (dt2_re[t2_off + a2] * 1.0) + gr * cr;
+                                dt2_im[t2_off + a2] = (dt2_im[t2_off + a2] * 1.0) - gr * ci;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Site 1 backward
+        for q0 in 0..p0 {
+            for q1 in 0..p1 {
+                for j2 in 0..i2 {
+                    let t2_off: i64 = ((q0 * p1 + q1) * i2 + j2) * chi;
+                    for a2 in 0..chi {
+                        let gr: f64 = dt2_re[t2_off + a2] * 1.0;
+                        let gi: f64 = dt2_im[t2_off + a2] * 1.0;
+                        if gr != 0.0 || gi != 0.0 {
+                            for j1 in 0..i1 {
+                                let t1_off: i64 = ((q0 * i1 + j1) * i2 + j2) * chi;
+                                for a1 in 0..chi {
+                                    let tr: f64 = inter.t1_re[t1b + t1_off + a1] * 1.0;
+                                    let ti: f64 = inter.t1_im[t1b + t1_off + a1] * 1.0;
+                                    let cidx: i64 = ((a1 * p1 + q1) * i1 + j1) * chi + a2;
+                                    let cr: f64 = mpo.c1_re[cidx] * 1.0;
+                                    let ci: f64 = mpo.c1_im[cidx] * 1.0;
+                                    // out = (cr*tr - ci*ti) + i*(cr*ti + ci*tr)
+                                    gmpo.c1_re[cidx] = (gmpo.c1_re[cidx] * 1.0) + gr * tr + gi * ti;
+                                    gmpo.c1_im[cidx] = (gmpo.c1_im[cidx] * 1.0) - gr * ti + gi * tr;
+                                    dt1_re[t1_off + a1] = (dt1_re[t1_off + a1] * 1.0) + gr * cr + gi * ci;
+                                    dt1_im[t1_off + a1] = (dt1_im[t1_off + a1] * 1.0) - gr * ci + gi * cr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Site 0 backward
+        for q0 in 0..p0 {
+            for j1 in 0..i1 {
+                for j2 in 0..i2 {
+                    let t1_off: i64 = ((q0 * i1 + j1) * i2 + j2) * chi;
+                    for a1 in 0..chi {
+                        let gr: f64 = dt1_re[t1_off + a1] * 1.0;
+                        let gi: f64 = dt1_im[t1_off + a1] * 1.0;
+                        if gr != 0.0 || gi != 0.0 {
+                            for j0 in 0..i0 {
+                                let xidx: i64 = xb + (j0 * i1 + j1) * i2 + j2;
+                                let xv: f64 = X[xidx] * 1.0;
+                                let cidx: i64 = (q0 * i0 + j0) * chi + a1;
+                                gmpo.c0_re[cidx] = (gmpo.c0_re[cidx] * 1.0) + gr * xv;
+                                gmpo.c0_im[cidx] = (gmpo.c0_im[cidx] * 1.0) + gi * xv;
+                                dX[xidx] = (dX[xidx] * 1.0) + gr * (mpo.c0_re[cidx] * 1.0) + gi * (mpo.c0_im[cidx] * 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Reference explicit complex-MPO contraction into Re(M)[D_out, D_in]
+// Used ONLY in proof suite to verify exact contraction parity (max_abs_diff < 1e-5).
+fn pv10_mpo_materialize_re(var mpo: Pv10Mpo) -> Array<f32> {
+    let i0: i64 = mpo.i0; let i1: i64 = mpo.i1; let i2: i64 = mpo.i2;
+    let p0: i64 = mpo.p0; let p1: i64 = mpo.p1; let p2: i64 = mpo.p2;
+    let chi: i64 = mpo.chi;
+    let Din: i64 = i0 * i1 * i2;
+    let Dout: i64 = p0 * p1 * p2;
+    var M: Array<f32> = zeros_f32(Dout * Din);
+    for q0 in 0..p0 {
+        for q1 in 0..p1 {
+            for q2 in 0..p2 {
+                let row: i64 = (q0 * p1 + q1) * p2 + q2;
+                for j0 in 0..i0 {
+                    for j1 in 0..i1 {
+                        for j2 in 0..i2 {
+                            let col: i64 = (j0 * i1 + j1) * i2 + j2;
+                            var sum_r: f64 = 0.0;
+                            for a1 in 0..chi {
+                                let idx0: i64 = (q0 * i0 + j0) * chi + a1;
+                                let r0: f64 = mpo.c0_re[idx0] * 1.0;
+                                let m0: f64 = mpo.c0_im[idx0] * 1.0;
+                                for a2 in 0..chi {
+                                    let idx1: i64 = ((a1 * p1 + q1) * i1 + j1) * chi + a2;
+                                    let r1: f64 = mpo.c1_re[idx1] * 1.0;
+                                    let m1: f64 = mpo.c1_im[idx1] * 1.0;
+                                    let p01_r: f64 = r0 * r1 - m0 * m1;
+                                    let p01_i: f64 = r0 * m1 + m0 * r1;
+                                    let idx2: i64 = (a2 * p2 + q2) * i2 + j2;
+                                    let r2: f64 = mpo.c2_re[idx2] * 1.0;
+                                    let m2: f64 = mpo.c2_im[idx2] * 1.0;
+                                    sum_r = sum_r + (p01_r * r2 - p01_i * m2);
+                                }
+                            }
+                            M[row * Din + col] = sum_r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return M;
+}
+
+fn pv10_mpo_adam_step(var mpo: Pv10Mpo, var g: Pv10Mpo, var m: Pv10Mpo, var v: Pv10Mpo, lr: f64, step: i64, wd: f64) {
+    pv_adam_step(mpo.c0_re, g.c0_re, m.c0_re, v.c0_re, lr, step, wd);
+    pv_adam_step(mpo.c0_im, g.c0_im, m.c0_im, v.c0_im, lr, step, wd);
+    pv_adam_step(mpo.c1_re, g.c1_re, m.c1_re, v.c1_re, lr, step, wd);
+    pv_adam_step(mpo.c1_im, g.c1_im, m.c1_im, v.c1_im, lr, step, wd);
+    pv_adam_step(mpo.c2_re, g.c2_re, m.c2_re, v.c2_re, lr, step, wd);
+    pv_adam_step(mpo.c2_im, g.c2_im, m.c2_im, v.c2_im, lr, step, wd);
+    pv10_mpo_stabilize(mpo);
+}
+
+// =========================================================================
+// 2. Pandora v10 Full Complex-MPO Transformer Architecture (.pad10)
+// =========================================================================
+// Default geometry: D = 128 = 4 * 4 * 8, D_ff = 256 = 4 * 8 * 8, L = 4, H = 4, V = 256
+// Bond dimension chi in {2, 4, 8, 16}.
+
+struct Pv10Layer {
+    rms1: Array<f32>,
+    wq: Pv10Mpo,
+    wk: Pv10Mpo,
+    wv: Pv10Mpo,
+    wo: Pv10Mpo,
+    rms2: Array<f32>,
+    w1: Pv10Mpo,
+    w3: Pv10Mpo,
+    w2: Pv10Mpo,
+}
+
+struct Pv10Model {
+    V: i64,
+    L: i64,
+    D: i64,
+    H: i64,
+    D_ff: i64,
+    chi: i64,
+    wte: Array<f32>,
+    layers: Array<Pv10Layer>,
+    rms_f: Array<f32>,
+}
+
+struct Pv10Loaded {
+    ok: bool,
+    file_bytes: i64,
+    mdl: Pv10Model,
+}
+
+fn pv10_logical_param_count(V: i64, L: i64, D: i64, D_ff: i64) -> i64 {
+    return V * D + L * (2 * D + 4 * D * D + 3 * D * D_ff) + D;
+}
+
+fn pv10_phys_scalar_count(V: i64, L: i64, D: i64, D_ff: i64, chi: i64) -> i64 {
+    // D = 4*4*8 = 128, D_ff = 4*8*8 = 256
+    let m_dd: i64 = pv10_mpo_scalar_count(4, 4, 8, 4, 4, 8, chi);
+    let m_df: i64 = pv10_mpo_scalar_count(4, 4, 8, 4, 8, 8, chi);
+    let m_fd: i64 = pv10_mpo_scalar_count(4, 8, 8, 4, 4, 8, chi);
+    return V * D + L * (2 * D + 4 * m_dd + 2 * m_df + m_fd) + D;
+}
+
+// Strict end-to-end byte accounting for .pad10:
+//   Header: 36 bytes ("PAD0" + ver=10 + V,L,D,H,D_ff,chi,reserved)
+//   All physical scalars (wte, norms, complex MPO cores Re+Im): fp16 (2 bytes each)
+//   Trailing 64-bit FNV-1a checksum: 8 bytes
+fn pv10_expected_bytes(V: i64, L: i64, D: i64, D_ff: i64, chi: i64) -> i64 {
+    return 36 + pv10_phys_scalar_count(V, L, D, D_ff, chi) * 2 + 8;
+}
+
+fn pv10_init(V: i64, L: i64, H: i64, chi: i64, seed: i64) -> Pv10Model {
+    let D: i64 = 128;
+    let D_ff: i64 = 256;
+    var rng: PvRng = pv_rng_new(seed);
+    var wte: Array<f32> = zeros_f32(V * D);
+    for i in 0..(V * D) { wte[i] = pv_rng_normal(rng, 0.04); }
+    var layers: Array<Pv10Layer> = [];
+    let res_sc: f64 = 1.0 / sqrt(2.0 * (L * 1.0));
+    for _l in 0..L {
+        var rms1: Array<f32> = zeros_f32(D);
+        var rms2: Array<f32> = zeros_f32(D);
+        for d in 0..D { rms1[d] = 1.0; rms2[d] = 1.0; }
+        push(layers, Pv10Layer {
+            rms1: rms1,
+            wq: pv10_mpo_init(4, 4, 8, 4, 4, 8, chi, 1.0, rng),
+            wk: pv10_mpo_init(4, 4, 8, 4, 4, 8, chi, 1.0, rng),
+            wv: pv10_mpo_init(4, 4, 8, 4, 4, 8, chi, 1.0, rng),
+            wo: pv10_mpo_init(4, 4, 8, 4, 4, 8, chi, res_sc, rng),
+            rms2: rms2,
+            w1: pv10_mpo_init(4, 4, 8, 4, 8, 8, chi, 1.0, rng),
+            w3: pv10_mpo_init(4, 4, 8, 4, 8, 8, chi, 1.0, rng),
+            w2: pv10_mpo_init(4, 8, 8, 4, 4, 8, chi, res_sc, rng)
+        });
+    }
+    var rms_f: Array<f32> = zeros_f32(D);
+    for d in 0..D { rms_f[d] = 1.0; }
+    return Pv10Model { V: V, L: L, D: D, H: H, D_ff: D_ff, chi: chi, wte: wte, layers: layers, rms_f: rms_f };
+}
+
+fn pv10_put_mpo(var b: Array<u8>, pos: i64, var mpo: Pv10Mpo) -> i64 {
+    var p: i64 = pos;
+    p = pv_put_f16_arr(b, p, mpo.c0_re);
+    p = pv_put_f16_arr(b, p, mpo.c0_im);
+    p = pv_put_f16_arr(b, p, mpo.c1_re);
+    p = pv_put_f16_arr(b, p, mpo.c1_im);
+    p = pv_put_f16_arr(b, p, mpo.c2_re);
+    p = pv_put_f16_arr(b, p, mpo.c2_im);
+    return p;
+}
+
+fn pv10_get_mpo(var b: Array<u8>, pos: i64, var mpo: Pv10Mpo) -> i64 {
+    var p: i64 = pos;
+    p = pv_get_f16_arr(b, p, mpo.c0_re);
+    p = pv_get_f16_arr(b, p, mpo.c0_im);
+    p = pv_get_f16_arr(b, p, mpo.c1_re);
+    p = pv_get_f16_arr(b, p, mpo.c1_im);
+    p = pv_get_f16_arr(b, p, mpo.c2_re);
+    p = pv_get_f16_arr(b, p, mpo.c2_im);
+    return p;
+}
+
+fn pv10_save_pad10(var m: Pv10Model, path: string) -> i64 {
+    let total: i64 = pv10_expected_bytes(m.V, m.L, m.D, m.D_ff, m.chi);
+    var b: Array<u8> = zeros_u8(total);
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 48; // "PAD0" (Pandora v10)
+    pv_put_i32(b, 4, 10);
+    pv_put_i32(b, 8, m.V);
+    pv_put_i32(b, 12, m.L);
+    pv_put_i32(b, 16, m.D);
+    pv_put_i32(b, 20, m.H);
+    pv_put_i32(b, 24, m.D_ff);
+    pv_put_i32(b, 28, m.chi);
+    pv_put_i32(b, 32, 0);
+    var pos: i64 = 36;
+    pos = pv_put_f16_arr(b, pos, m.wte);
+    for l in 0..m.L {
+        pos = pv_put_f16_arr(b, pos, m.layers[l].rms1);
+        pos = pv10_put_mpo(b, pos, m.layers[l].wq);
+        pos = pv10_put_mpo(b, pos, m.layers[l].wk);
+        pos = pv10_put_mpo(b, pos, m.layers[l].wv);
+        pos = pv10_put_mpo(b, pos, m.layers[l].wo);
+        pos = pv_put_f16_arr(b, pos, m.layers[l].rms2);
+        pos = pv10_put_mpo(b, pos, m.layers[l].w1);
+        pos = pv10_put_mpo(b, pos, m.layers[l].w3);
+        pos = pv10_put_mpo(b, pos, m.layers[l].w2);
+    }
+    pos = pv_put_f16_arr(b, pos, m.rms_f);
+    let ck: i64 = pv_fnv1a(b, pos);
+    pv_put_i64(b, pos, ck);
+    pos = pos + 8;
+    if pos != total { return -1; }
+    if !write_bytes(path, b) { return -1; }
+    return pos;
+}
+
+// Cold-process .pad10 loader: NEVER allocates dense [D,D] or [D,D_ff] matrices!
+fn pv10_load_pad10(path: string) -> Pv10Loaded {
+    var b: Array<u8> = read_bytes(path);
+    let nb: i64 = len(b);
+    var dummy: Pv10Model = pv10_init(4, 1, 4, 2, 1);
+    if nb < 44 { return Pv10Loaded { ok: false, file_bytes: nb, mdl: dummy }; }
+    if b[0] != 80 || b[1] != 65 || b[2] != 68 || b[3] != 48 {
+        return Pv10Loaded { ok: false, file_bytes: nb, mdl: dummy };
+    }
+    let stored_ck: i64 = pv_get_i64(b, nb - 8);
+    let calc_ck: i64 = pv_fnv1a(b, nb - 8);
+    if stored_ck != calc_ck {
+        return Pv10Loaded { ok: false, file_bytes: nb, mdl: dummy };
+    }
+    let V: i64 = pv_get_i32(b, 8);
+    let L: i64 = pv_get_i32(b, 12);
+    let D: i64 = pv_get_i32(b, 16);
+    let H: i64 = pv_get_i32(b, 20);
+    let D_ff: i64 = pv_get_i32(b, 24);
+    let chi: i64 = pv_get_i32(b, 28);
+    let expected: i64 = pv10_expected_bytes(V, L, D, D_ff, chi);
+    if nb != expected { return Pv10Loaded { ok: false, file_bytes: nb, mdl: dummy }; }
+    var m: Pv10Model = pv10_init(V, L, H, chi, 1);
+    var pos: i64 = 36;
+    pos = pv_get_f16_arr(b, pos, m.wte);
+    for l in 0..L {
+        pos = pv_get_f16_arr(b, pos, m.layers[l].rms1);
+        pos = pv10_get_mpo(b, pos, m.layers[l].wq);
+        pos = pv10_get_mpo(b, pos, m.layers[l].wk);
+        pos = pv10_get_mpo(b, pos, m.layers[l].wv);
+        pos = pv10_get_mpo(b, pos, m.layers[l].wo);
+        pos = pv_get_f16_arr(b, pos, m.layers[l].rms2);
+        pos = pv10_get_mpo(b, pos, m.layers[l].w1);
+        pos = pv10_get_mpo(b, pos, m.layers[l].w3);
+        pos = pv10_get_mpo(b, pos, m.layers[l].w2);
+    }
+    pos = pv_get_f16_arr(b, pos, m.rms_f);
+    return Pv10Loaded { ok: true, file_bytes: nb, mdl: m };
+}
+
+fn pv10_forward_logits(var m: Pv10Model, var ids: Array<i64>, T: i64) -> Array<f32> {
+    let D: i64 = m.D;
+    let D_ff: i64 = m.D_ff;
+    let V: i64 = m.V;
+    var h: Array<f32> = zeros_f32(T * D);
+    for t in 0..T {
+        let eb: i64 = ids[t] * D;
+        let hb: i64 = t * D;
+        for d in 0..D {
+            let ang: f64 = (t * 1.0) / pow(1000.0, ((d / 2) * 2.0) / (D * 1.0));
+            var pe: f64 = 0.0;
+            if (d % 2) == 0 { pe = 0.1 * sin(ang); } else { pe = 0.1 * cos(ang); }
+            h[hb + d] = (m.wte[eb + d] * 1.0) + pe;
+        }
+    }
+    var u: Array<f32> = zeros_f32(T * D);
+    var ir: Array<f32> = zeros_f32(T);
+    var Q: Array<f32> = zeros_f32(T * D);
+    var K: Array<f32> = zeros_f32(T * D);
+    var Vm: Array<f32> = zeros_f32(T * D);
+    var O: Array<f32> = zeros_f32(T * D);
+    var ao: Array<f32> = zeros_f32(T * D);
+    var probs: Array<f32> = zeros_f32(m.H * T * T);
+    var a1: Array<f32> = zeros_f32(T * D_ff);
+    var a3: Array<f32> = zeros_f32(T * D_ff);
+    var sw: Array<f32> = zeros_f32(T * D_ff);
+    var fo: Array<f32> = zeros_f32(T * D);
+    var inter_dd: Pv10MpoInter = pv10_mpo_alloc_inter(m.layers[0].wq, T);
+    var inter_df: Pv10MpoInter = pv10_mpo_alloc_inter(m.layers[0].w1, T);
+    var inter_fd: Pv10MpoInter = pv10_mpo_alloc_inter(m.layers[0].w2, T);
+
+    for l in 0..m.L {
+        pv_rmsnorm_seq_fwd(h, m.layers[l].rms1, T, D, u, ir);
+        pv10_mpo_fwd(u, m.layers[l].wq, T, inter_dd, Q);
+        pv10_mpo_fwd(u, m.layers[l].wk, T, inter_dd, K);
+        pv10_mpo_fwd(u, m.layers[l].wv, T, inter_dd, Vm);
+        pv_attn_fwd(Q, K, Vm, T, D, m.H, probs, O);
+        pv10_mpo_fwd(O, m.layers[l].wo, T, inter_dd, ao);
+        for i in 0..(T * D) { h[i] = (h[i] * 1.0) + (ao[i] * 1.0); }
+
+        pv_rmsnorm_seq_fwd(h, m.layers[l].rms2, T, D, u, ir);
+        pv10_mpo_fwd(u, m.layers[l].w1, T, inter_df, a1);
+        pv10_mpo_fwd(u, m.layers[l].w3, T, inter_df, a3);
+        for i in 0..(T * D_ff) {
+            let x1: f64 = a1[i] * 1.0;
+            let sig: f64 = 1.0 / (1.0 + exp(0.0 - x1));
+            sw[i] = (x1 * sig) * (a3[i] * 1.0);
+        }
+        pv10_mpo_fwd(sw, m.layers[l].w2, T, inter_fd, fo);
+        for i in 0..(T * D) { h[i] = (h[i] * 1.0) + (fo[i] * 1.0); }
+    }
+    pv_rmsnorm_seq_fwd(h, m.rms_f, T, D, u, ir);
+    var logits: Array<f32> = zeros_f32(T * V);
+    pv_linear_fwd(u, m.wte, T, D, V, logits);
+    return logits;
+}
+
+fn pv10_make_zero_layer(chi: i64, D: i64) -> Pv10Layer {
+    return Pv10Layer {
+        rms1: zeros_f32(D),
+        wq: pv10_mpo_zeros(4, 4, 8, 4, 4, 8, chi),
+        wk: pv10_mpo_zeros(4, 4, 8, 4, 4, 8, chi),
+        wv: pv10_mpo_zeros(4, 4, 8, 4, 4, 8, chi),
+        wo: pv10_mpo_zeros(4, 4, 8, 4, 4, 8, chi),
+        rms2: zeros_f32(D),
+        w1: pv10_mpo_zeros(4, 4, 8, 4, 8, 8, chi),
+        w3: pv10_mpo_zeros(4, 4, 8, 4, 8, 8, chi),
+        w2: pv10_mpo_zeros(4, 8, 8, 4, 4, 8, chi)
+    };
+}
+
+// Born-compressed training of Pandora v10 directly in Complex-Amplitude MPO space
+fn pv10_train(var m: Pv10Model, var chunks: Array<Array<i64>>, steps: i64, lr: f64, seed: i64) -> f64 {
+    let L: i64 = m.L;
+    let D: i64 = m.D;
+    let D_ff: i64 = m.D_ff;
+    let V: i64 = m.V;
+    let H: i64 = m.H;
+    let chi: i64 = m.chi;
+    let nc: i64 = len(chunks);
+    let T: i64 = len(chunks[0]) - 1;
+    var rng: PvRng = pv_rng_new(seed);
+
+    var gwte: Array<f32> = zeros_f32(V * D);
+    var mwte: Array<f32> = zeros_f32(V * D);
+    var vwte: Array<f32> = zeros_f32(V * D);
+    var grmsf: Array<f32> = zeros_f32(D);
+    var mrmsf: Array<f32> = zeros_f32(D);
+    var vrmsf: Array<f32> = zeros_f32(D);
+
+    var glayers: Array<Pv10Layer> = [];
+    var mlayers: Array<Pv10Layer> = [];
+    var vlayers: Array<Pv10Layer> = [];
+    for _l in 0..L {
+        push(glayers, pv10_make_zero_layer(chi, D));
+        push(mlayers, pv10_make_zero_layer(chi, D));
+        push(vlayers, pv10_make_zero_layer(chi, D));
+    }
+
+    var h_in: Array<Array<f32>> = [];
+    var h_mid: Array<Array<f32>> = [];
+    var u1_s: Array<Array<f32>> = [];
+    var ir1_s: Array<Array<f32>> = [];
+    var Q_s: Array<Array<f32>> = [];
+    var K_s: Array<Array<f32>> = [];
+    var V_s: Array<Array<f32>> = [];
+    var P_s: Array<Array<f32>> = [];
+    var O_s: Array<Array<f32>> = [];
+    var u2_s: Array<Array<f32>> = [];
+    var ir2_s: Array<Array<f32>> = [];
+    var a1_s: Array<Array<f32>> = [];
+    var a3_s: Array<Array<f32>> = [];
+    var sw_s: Array<Array<f32>> = [];
+
+    var iq_s: Array<Pv10MpoInter> = [];
+    var ik_s: Array<Pv10MpoInter> = [];
+    var iv_s: Array<Pv10MpoInter> = [];
+    var io_s: Array<Pv10MpoInter> = [];
+    var i1_s: Array<Pv10MpoInter> = [];
+    var i3_s: Array<Pv10MpoInter> = [];
+    var i2_s: Array<Pv10MpoInter> = [];
+
+    for l in 0..L {
+        push(h_in, zeros_f32(T * D));
+        push(h_mid, zeros_f32(T * D));
+        push(u1_s, zeros_f32(T * D));
+        push(ir1_s, zeros_f32(T));
+        push(Q_s, zeros_f32(T * D));
+        push(K_s, zeros_f32(T * D));
+        push(V_s, zeros_f32(T * D));
+        push(P_s, zeros_f32(H * T * T));
+        push(O_s, zeros_f32(T * D));
+        push(u2_s, zeros_f32(T * D));
+        push(ir2_s, zeros_f32(T));
+        push(a1_s, zeros_f32(T * D_ff));
+        push(a3_s, zeros_f32(T * D_ff));
+        push(sw_s, zeros_f32(T * D_ff));
+        push(iq_s, pv10_mpo_alloc_inter(m.layers[l].wq, T));
+        push(ik_s, pv10_mpo_alloc_inter(m.layers[l].wk, T));
+        push(iv_s, pv10_mpo_alloc_inter(m.layers[l].wv, T));
+        push(io_s, pv10_mpo_alloc_inter(m.layers[l].wo, T));
+        push(i1_s, pv10_mpo_alloc_inter(m.layers[l].w1, T));
+        push(i3_s, pv10_mpo_alloc_inter(m.layers[l].w3, T));
+        push(i2_s, pv10_mpo_alloc_inter(m.layers[l].w2, T));
+    }
+
+    var h_final: Array<f32> = zeros_f32(T * D);
+    var u_final: Array<f32> = zeros_f32(T * D);
+    var ir_final: Array<f32> = zeros_f32(T);
+    var logits: Array<f32> = zeros_f32(T * V);
+    var dlogits: Array<f32> = zeros_f32(T * V);
+    var targets: Array<i64> = zeros_i64(T);
+    var last_loss: f64 = 0.0;
+
+    for st in 1..(steps + 1) {
+        let ci: i64 = pv_rng_next(rng) % nc;
+        var seq: Array<i64> = chunks[ci];
+        for t in 0..T { targets[t] = seq[t + 1]; }
+
+        for t in 0..T {
+            let eb: i64 = seq[t] * D;
+            let hb: i64 = t * D;
+            for d in 0..D {
+                let ang: f64 = (t * 1.0) / pow(1000.0, ((d / 2) * 2.0) / (D * 1.0));
+                var pe: f64 = 0.0;
+                if (d % 2) == 0 { pe = 0.1 * sin(ang); } else { pe = 0.1 * cos(ang); }
+                h_in[0][hb + d] = (m.wte[eb + d] * 1.0) + pe;
+            }
+        }
+
+        for l in 0..L {
+            pv_rmsnorm_seq_fwd(h_in[l], m.layers[l].rms1, T, D, u1_s[l], ir1_s[l]);
+            pv10_mpo_fwd(u1_s[l], m.layers[l].wq, T, iq_s[l], Q_s[l]);
+            pv10_mpo_fwd(u1_s[l], m.layers[l].wk, T, ik_s[l], K_s[l]);
+            pv10_mpo_fwd(u1_s[l], m.layers[l].wv, T, iv_s[l], V_s[l]);
+            pv_attn_fwd(Q_s[l], K_s[l], V_s[l], T, D, H, P_s[l], O_s[l]);
+            var ao: Array<f32> = zeros_f32(T * D);
+            pv10_mpo_fwd(O_s[l], m.layers[l].wo, T, io_s[l], ao);
+            for i in 0..(T * D) { h_mid[l][i] = (h_in[l][i] * 1.0) + (ao[i] * 1.0); }
+
+            pv_rmsnorm_seq_fwd(h_mid[l], m.layers[l].rms2, T, D, u2_s[l], ir2_s[l]);
+            pv10_mpo_fwd(u2_s[l], m.layers[l].w1, T, i1_s[l], a1_s[l]);
+            pv10_mpo_fwd(u2_s[l], m.layers[l].w3, T, i3_s[l], a3_s[l]);
+            for i in 0..(T * D_ff) {
+                let x1: f64 = a1_s[l][i] * 1.0;
+                let sig: f64 = 1.0 / (1.0 + exp(0.0 - x1));
+                sw_s[l][i] = (x1 * sig) * (a3_s[l][i] * 1.0);
+            }
+            var fo: Array<f32> = zeros_f32(T * D);
+            pv10_mpo_fwd(sw_s[l], m.layers[l].w2, T, i2_s[l], fo);
+            if l + 1 < L {
+                for i in 0..(T * D) { h_in[l + 1][i] = (h_mid[l][i] * 1.0) + (fo[i] * 1.0); }
+            } else {
+                for i in 0..(T * D) { h_final[i] = (h_mid[l][i] * 1.0) + (fo[i] * 1.0); }
+            }
+        }
+
+        pv_rmsnorm_seq_fwd(h_final, m.rms_f, T, D, u_final, ir_final);
+        pv_linear_fwd(u_final, m.wte, T, D, V, logits);
+        last_loss = pv_ce_loss_bwd(logits, targets, T, V, dlogits);
+
+        // Backward
+        var du_f: Array<f32> = zeros_f32(T * D);
+        pv_linear_bwd(u_final, m.wte, dlogits, T, D, V, du_f, gwte);
+        var dh: Array<f32> = zeros_f32(T * D);
+        pv_rmsnorm_seq_bwd(h_final, m.rms_f, ir_final, du_f, T, D, dh, grmsf);
+
+        var l_idx: i64 = L - 1;
+        while l_idx >= 0 {
+            var dsw: Array<f32> = zeros_f32(T * D_ff);
+            pv10_mpo_bwd(sw_s[l_idx], m.layers[l_idx].w2, i2_s[l_idx], dh, T, dsw, glayers[l_idx].w2);
+            var da1: Array<f32> = zeros_f32(T * D_ff);
+            var da3: Array<f32> = zeros_f32(T * D_ff);
+            for i in 0..(T * D_ff) {
+                let x1: f64 = a1_s[l_idx][i] * 1.0;
+                let x3: f64 = a3_s[l_idx][i] * 1.0;
+                let sig: f64 = 1.0 / (1.0 + exp(0.0 - x1));
+                let silu: f64 = x1 * sig;
+                let dsilu: f64 = sig * (1.0 + x1 * (1.0 - sig));
+                let gsw: f64 = dsw[i] * 1.0;
+                da1[i] = gsw * x3 * dsilu;
+                da3[i] = gsw * silu;
+            }
+            var du2: Array<f32> = zeros_f32(T * D);
+            pv10_mpo_bwd(u2_s[l_idx], m.layers[l_idx].w1, i1_s[l_idx], da1, T, du2, glayers[l_idx].w1);
+            pv10_mpo_bwd(u2_s[l_idx], m.layers[l_idx].w3, i3_s[l_idx], da3, T, du2, glayers[l_idx].w3);
+            pv_rmsnorm_seq_bwd(h_mid[l_idx], m.layers[l_idx].rms2, ir2_s[l_idx], du2, T, D, dh, glayers[l_idx].rms2);
+
+            var dO: Array<f32> = zeros_f32(T * D);
+            pv10_mpo_bwd(O_s[l_idx], m.layers[l_idx].wo, io_s[l_idx], dh, T, dO, glayers[l_idx].wo);
+            var dQ: Array<f32> = zeros_f32(T * D);
+            var dK: Array<f32> = zeros_f32(T * D);
+            var dV: Array<f32> = zeros_f32(T * D);
+            pv_attn_bwd(Q_s[l_idx], K_s[l_idx], V_s[l_idx], P_s[l_idx], dO, T, D, H, dQ, dK, dV);
+            var du1: Array<f32> = zeros_f32(T * D);
+            pv10_mpo_bwd(u1_s[l_idx], m.layers[l_idx].wq, iq_s[l_idx], dQ, T, du1, glayers[l_idx].wq);
+            pv10_mpo_bwd(u1_s[l_idx], m.layers[l_idx].wk, ik_s[l_idx], dK, T, du1, glayers[l_idx].wk);
+            pv10_mpo_bwd(u1_s[l_idx], m.layers[l_idx].wv, iv_s[l_idx], dV, T, du1, glayers[l_idx].wv);
+            pv_rmsnorm_seq_bwd(h_in[l_idx], m.layers[l_idx].rms1, ir1_s[l_idx], du1, T, D, dh, glayers[l_idx].rms1);
+            l_idx = l_idx - 1;
+        }
+
+        for t in 0..T {
+            let eb: i64 = seq[t] * D;
+            let hb: i64 = t * D;
+            for d in 0..D {
+                gwte[eb + d] = (gwte[eb + d] * 1.0) + (dh[hb + d] * 1.0);
+            }
+        }
+
+        let prog: f64 = (st * 1.0) / (steps * 1.0);
+        let lr_cur: f64 = lr * (0.1 + 0.45 * (1.0 + cos(3.141592653589793 * prog)));
+        pv_adam_step(m.wte, gwte, mwte, vwte, lr_cur, st, 0.01);
+        pv_adam_step(m.rms_f, grmsf, mrmsf, vrmsf, lr_cur, st, 0.0);
+        for l in 0..L {
+            pv_adam_step(m.layers[l].rms1, glayers[l].rms1, mlayers[l].rms1, vlayers[l].rms1, lr_cur, st, 0.0);
+            pv10_mpo_adam_step(m.layers[l].wq, glayers[l].wq, mlayers[l].wq, vlayers[l].wq, lr_cur, st, 0.005);
+            pv10_mpo_adam_step(m.layers[l].wk, glayers[l].wk, mlayers[l].wk, vlayers[l].wk, lr_cur, st, 0.005);
+            pv10_mpo_adam_step(m.layers[l].wv, glayers[l].wv, mlayers[l].wv, vlayers[l].wv, lr_cur, st, 0.005);
+            pv10_mpo_adam_step(m.layers[l].wo, glayers[l].wo, mlayers[l].wo, vlayers[l].wo, lr_cur, st, 0.005);
+            pv_adam_step(m.layers[l].rms2, glayers[l].rms2, mlayers[l].rms2, vlayers[l].rms2, lr_cur, st, 0.0);
+            pv10_mpo_adam_step(m.layers[l].w1, glayers[l].w1, mlayers[l].w1, vlayers[l].w1, lr_cur, st, 0.005);
+            pv10_mpo_adam_step(m.layers[l].w3, glayers[l].w3, mlayers[l].w3, vlayers[l].w3, lr_cur, st, 0.005);
+            pv10_mpo_adam_step(m.layers[l].w2, glayers[l].w2, mlayers[l].w2, vlayers[l].w2, lr_cur, st, 0.005);
+        }
+    }
+    return last_loss;
+}
+
+fn pv10_eval(var m: Pv10Model, heldout_path: string) -> PvEvalResult {
+    let txt: string = read_file(heldout_path);
+    var hb: Array<i64> = pv_str_to_bytes(txt);
+    let T: i64 = 48;
+    let n_win: i64 = 32;
+    var nll_sum: f64 = 0.0;
+    let t0: i64 = now_ms();
+    for w in 0..n_win {
+        let off: i64 = w * T;
+        var inp: Array<i64> = zeros_i64(T);
+        var tgt: Array<i64> = zeros_i64(T);
+        for k in 0..T {
+            inp[k] = hb[off + k];
+            tgt[k] = hb[off + k + 1];
+        }
+        var logits: Array<f32> = pv10_forward_logits(m, inp, T);
+        nll_sum = nll_sum + pv_nll_from_logits(logits, tgt, 0, T, m.V);
+    }
+    let dt_ms: i64 = now_ms() - t0;
+    let tok_s: f64 = ((n_win * T) * 1000.0) / ((dt_ms + 1) * 1.0);
+    let held_nll: f64 = nll_sum / (n_win * 1.0);
+
+    var probes: Array<PvProbe> = pv_build_probes(1);
+    var cat_ok: Array<i64> = zeros_i64(4);
+    var cat_tot: Array<i64> = zeros_i64(4);
+    var uf_ok: i64 = 0;
+    var uf_tot: i64 = 0;
+    var tot_ok: i64 = 0;
+    var p_nll_sum: f64 = 0.0;
+    for i in 0..len(probes) {
+        let pr: PvProbe = probes[i];
+        let full: string = pr.prompt + pr.answer;
+        let plen: i64 = len(pr.prompt);
+        let alen: i64 = len(pr.answer);
+        let flen: i64 = len(full);
+        var inp: Array<i64> = zeros_i64(flen - 1);
+        var tgt: Array<i64> = zeros_i64(flen - 1);
+        for k in 0..(flen - 1) {
+            inp[k] = ord_at(full, k) & 255;
+            tgt[k] = ord_at(full, k + 1) & 255;
+        }
+        var logits: Array<f32> = pv10_forward_logits(m, inp, flen - 1);
+        p_nll_sum = p_nll_sum + pv_nll_from_logits(logits, tgt, plen - 1, flen - 1, m.V);
+        var exact: bool = true;
+        for a_i in 0..alen {
+            let pred: i64 = pv_argmax_at(logits, plen - 1 + a_i, m.V);
+            if pred != tgt[plen - 1 + a_i] { exact = false; }
+        }
+        cat_tot[pr.cat] = cat_tot[pr.cat] + 1;
+        if exact { cat_ok[pr.cat] = cat_ok[pr.cat] + 1; tot_ok = tot_ok + 1; }
+        if pr.is_unseen_family == 1 {
+            uf_tot = uf_tot + 1;
+            if exact { uf_ok = uf_ok + 1; }
+        }
+    }
+    return PvEvalResult {
+        heldout_nll: held_nll,
+        tok_per_s: tok_s,
+        arith_acc: (cat_ok[0] * 100.0) / (cat_tot[0] * 1.0),
+        cor_acc: (cat_ok[1] * 100.0) / (cat_tot[1] * 1.0),
+        logic_acc: (cat_ok[2] * 100.0) / (cat_tot[2] * 1.0),
+        recall_acc: (cat_ok[3] * 100.0) / (cat_tot[3] * 1.0),
+        unseen_fam_acc: (uf_ok * 100.0) / (uf_tot * 1.0),
+        overall_probe_acc: (tot_ok * 100.0) / (len(probes) * 1.0),
+        overall_probe_nll: p_nll_sum / (len(probes) * 1.0),
+        vmhwm_mb: pv_read_vmhwm_mb()
+    };
+}
