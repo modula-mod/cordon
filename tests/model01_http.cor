@@ -1,0 +1,67 @@
+// Fixed local transport fixture. curl sends literal test inputs. The short-lived
+// bearer secret travels on stdin. No model or user text goes into commands.
+fn smoke_check(ok: bool, label: string) {
+    if !ok { eprint("HTTP_FAIL " + label); exit(1); }
+}
+
+fn smoke_request(id: i64, sid: string, text: string) -> string {
+    let path: string = "build/http-smoke/" + str_i64(id);
+    var cmd: string = "curl -q --noproxy '*' -sS --max-time 25 -o " + path + ".json -w '%{http_code} %{time_total}' ";
+    if id == 1 { cmd = cmd + "-H 'Authorization: Bearer wrong' "; }
+    if id > 1 { cmd = "printf 'Authorization: Bearer %s\\n' \"$CORDON_LOCAL_TOKEN\" | " + cmd + "--header @- "; }
+    let url: string = "http://127.0.0.1:18182/";
+    if id == 2 { cmd = cmd + url + "healthXYZ"; }
+    else { if id == 3 {
+        cmd = cmd + "--json '{\"message\":\"Remember that my city is Pisa.\",\"message\":\"x\"}' " + url + "v1/chat";
+    } else { if len(sid) > 0 {
+        cmd = cmd + "--json '{\"session_id\":\"" + sid + "\",\"message\":\"" + text + "\"}' " + url + "v1/chat";
+    } else { cmd = cmd + url + "health"; } } }
+    return cmd + " > " + path + ".time";
+}
+
+fn main() {
+    var net: Array<string> = collab_split_by(read_file("/proc/net/dev"), "\n");
+    smoke_check(len(net) == 3 && substring(net[2], 0, 3) == "lo:", "loopback-only namespace");
+    smoke_check(len(getenv("CORDON_LOCAL_TOKEN")) >= 32, "bearer");
+    let hash: string = sha256(read_file("checkpoints/model01/v11.tokens/model"));
+    smoke_check(system("mkdir -p build/http-smoke") == 0, "test directory");
+    var ids: Array<string> = ["","","","","","x","x","y","x","x","x","x","q","q","z","z","a","b","c",""];
+    var msgs: Array<string> = ["","","","","","Remember that my city is York.","What is my city?",
+        "What is my city?","Is my city Paris?","What is my city?","Forget my city.","What is my city?",
+        "Write a two-line poem about sunlight.","Write a Cordon function to triple an integer.",
+        "Remember that my name is Ștefan.","What is my name?","What is my project?",
+        "What is my database root password?","What is my home street address?",""];
+    var checks: Array<string> = ["unauthorized","unauthorized","not_found","invalid_request",hash,
+        "city = York.","city is York.","do not have city","city is York.","city is York.","Deleted from Nodus memory: city.",
+        "it was deleted/forgotten","incomplete_generation","incomplete_generation","name = Ștefan.","name is Ștefan.",
+        "do not have project","do not have database root password","do not have home street address",hash];
+    var codes: Array<string> = ["401","401","404","400"];
+    var concurrent: string = "";
+    for i in 0..len(ids) {
+        let cmd: string = smoke_request(i, ids[i], msgs[i]);
+        if i >= 15 && i <= 18 {
+            concurrent = concurrent + cmd + " & ";
+            if i == 18 { smoke_check(system(concurrent + "wait") == 0, "concurrent requests"); }
+        } else { smoke_check(system(cmd) == 0, "curl " + str_i64(i)); }
+    }
+    for i in 0..len(ids) {
+        let base: string = "build/http-smoke/" + str_i64(i);
+        let body: string = read_file(base + ".json");
+        let timing: string = read_file(base + ".time");
+        var code: string = "200";
+        if i < 4 { code = codes[i]; }
+        print("HTTP id=" + str_i64(i) + " status_time=" + timing + " " + body);
+        smoke_check(ep_find_sub(timing, code + " ") == 0 && ep_find_sub(body, checks[i]) >= 0, "response " + str_i64(i));
+        if len(ids[i]) == 0 { continue; }
+        var delta: i64 = 0;
+        if i == 5 || i == 10 || i == 14 { delta = 1; }
+        var budget: i64 = 1024;
+        if i == 13 { budget = 2048; }
+        smoke_check(ep_find_sub(body, "\"session_id\":\"" + ids[i] + "\"") >= 0, "wrong session");
+        smoke_check(ep_find_sub(body, "\"memory_mutations\":" + str_i64(delta) + ",") >= 0, "mutation");
+        smoke_check(ep_find_sub(body, "\"generated_tokens\":" + str_i64(budget) + ",") >= 0, "fixture budget");
+        if i == 7 { smoke_check(ep_find_sub(body, "York") < 0, "cross-session leak"); }
+        if i == 12 || i == 13 { smoke_check(ep_find_sub(body, "\"verified\":false") >= 0, "unverified fallback"); }
+    }
+    print("HTTP_PASS requests=20 concurrent=4 unexpected_mutations=0");
+}

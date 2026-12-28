@@ -1,0 +1,204 @@
+// Local Cordon One qualification server. Native net_listen binds all interfaces,
+// so refuse to open a socket outside a loopback-only network namespace.
+fn m01_local_namespace() -> bool {
+    var lines: Array<string> = collab_split_by(read_file("/proc/net/dev"), "\n");
+    return len(lines) == 3 && nodus_starts_with(lines[2], "lo:");
+}
+
+fn m01_skip_space(s: string, var off: Array<i64>) {
+    while off[0] < len(s) && ep_is_ws(ord_at(s, off[0])) { off[0] = off[0] + 1; }
+}
+
+// The local contract accepts direct UTF-8 and simple JSON escapes.
+// A partial body, duplicate field or unsupported escape must not reach Nodus.
+fn m01_json_string(s: string, var off: Array<i64>) -> string {
+    m01_skip_space(s, off);
+    if off[0] >= len(s) || s[off[0]] != 34 { return ""; }
+    off[0] = off[0] + 1;
+    var parts: Array<string> = [];
+    while off[0] < len(s) {
+        var c: i64 = ord_at(s, off[0]) & 255;
+        off[0] = off[0] + 1;
+        if c == 34 { return join(parts, ""); }
+        if c < 32 { return ""; }
+        if c == 92 {
+            if off[0] >= len(s) { return ""; }
+            c = ord_at(s, off[0]);
+            off[0] = off[0] + 1;
+            if c == 110 { c = 10; }
+            else { if c == 114 { c = 13; }
+            else { if c == 116 { c = 9; }
+            else { if c != 34 && c != 92 && c != 47 { return ""; } } } }
+        }
+        push(parts, chr(c));
+    }
+    return "";
+}
+
+fn m01_valid_text(s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        i = i + 1;
+        if c < 32 && c != 9 && c != 10 && c != 13 { return false; }
+        if c < 128 { continue; }
+        if c < 194 || c > 244 { return false; }
+        var n: i64 = 1;
+        if c >= 224 { n = 2; }
+        if c >= 240 { n = 3; }
+        if i + n > len(s) { return false; }
+        let b: i64 = ord_at(s, i) & 255;
+        if (c == 224 && b < 160) || (c == 237 && b > 159) || (c == 240 && b < 144) || (c == 244 && b > 143) { return false; }
+        for j in 0..n {
+            let d: i64 = ord_at(s, i + j) & 255;
+            if d < 128 || d >= 192 { return false; }
+        }
+        i = i + n;
+    }
+    return true;
+}
+
+fn m01_parse_chat(body: string, var fields: Array<string>) -> bool {
+    if len(body) > 16384 || !m01_valid_text(body) { return false; }
+    var off: Array<i64> = [0];
+    m01_skip_space(body, off);
+    if off[0] >= len(body) || body[off[0]] != 123 { return false; }
+    off[0] = off[0] + 1;
+    for k in 0..2 {
+        let name: string = m01_json_string(body, off);
+        if name != "message" && name != "session_id" { return false; }
+        m01_skip_space(body, off);
+        if off[0] >= len(body) || body[off[0]] != 58 { return false; }
+        off[0] = off[0] + 1;
+        let s: string = m01_json_string(body, off);
+        if len(ep_trim_raw(s)) == 0 { return false; }
+        if name == "session_id" {
+            if len(s) > 64 { return false; }
+            for j in 0..len(s) {
+                let c: i64 = ord_at(s, j) & 255;
+                if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false; }
+            }
+            fields[0] = s;
+        } else {
+            if len(s) > 4096 { return false; }
+            fields[1] = s;
+        }
+        m01_skip_space(body, off);
+        var end: i64 = 44;
+        if k == 1 { end = 125; }
+        if off[0] >= len(body) || body[off[0]] != end { return false; }
+        off[0] = off[0] + 1;
+    }
+    m01_skip_space(body, off);
+    return off[0] == len(body) && len(fields[0]) > 0 && len(fields[1]) > 0;
+}
+
+fn m01_api_request(fd: i64, var net: M01Net, var names: Array<string>, var sessions: Array<NodusStore>, auth: string) {
+    let req: string = net_read(fd, 32768);
+    let crlf: string = chr(13) + chr(10);
+    let p: i64 = ep_find_sub(req, crlf + crlf);
+    let bad: string = "{\"error\":\"invalid_request\"}";
+    if p <= 0 || p > 8192 { http_send_json(fd, "400 Bad Request", bad); return; }
+    var lines: Array<string> = collab_split_by(substring(req, 0, p), crlf);
+    if len(lines) < 2 { http_send_json(fd, "400 Bad Request", bad); return; }
+    let body: string = substring(req, p + 4, len(req) - p - 4);
+    var authorized: bool = false;
+    var length: bool = false;
+    var json: bool = false;
+    for i in 1..len(lines) {
+        let split: i64 = ep_find_sub(lines[i], ":");
+        if split <= 0 { http_send_json(fd, "400 Bad Request", bad); return; }
+        let key: string = exec_to_lower(ep_trim_raw(substring(lines[i], 0, split)));
+        let val: string = ep_trim_raw(substring(lines[i], split + 1, len(lines[i]) - split - 1));
+        if key == "authorization" {
+            if authorized || val != "Bearer " + auth { http_send_json(fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}"); return; }
+            authorized = true;
+        }
+        if key == "content-length" {
+            if length || val != str_i64(len(body)) { http_send_json(fd, "400 Bad Request", bad); return; }
+            length = true;
+        }
+        if key == "content-type" {
+            if json || exec_to_lower(val) != "application/json" { http_send_json(fd, "415 Unsupported Media Type", bad); return; }
+            json = true;
+        }
+        if key == "transfer-encoding" { http_send_json(fd, "400 Bad Request", bad); return; }
+    }
+    if !authorized { http_send_json(fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}"); return; }
+    if lines[0] == "GET /health HTTP/1.1" && len(body) == 0 {
+        http_send_json(fd, "200 OK", "{\"status\":\"ok\",\"version\":\"cordon-one-model-01-local.1\",\"checkpoint_sha256\":\""
+            + net.sha + "\",\"checkpoint_bytes\":" + str_i64(net.bytes) + ",\"peak_rss_mib\":" + str_f64(inf_read_vmhwm_mb()) + "}");
+        return;
+    }
+    if lines[0] != "POST /v1/chat HTTP/1.1" { http_send_json(fd, "404 Not Found", "{\"error\":\"not_found\"}"); return; }
+    var fields: Array<string> = ["", ""];
+    if !length || !json || !m01_parse_chat(body, fields) { http_send_json(fd, "400 Bad Request", bad); return; }
+    let sid: string = fields[0];
+    let msg: string = fields[1];
+    var index: i64 = -1;
+    for i in 0..len(names) { if names[i] == sid { index = i; } }
+    if index < 0 {
+        if len(names) >= 32 { http_send_json(fd, "429 Too Many Requests", "{\"error\":\"session_limit\"}"); return; }
+        index = len(names);
+        push(names, sid);
+        push(sessions, nodus_new());
+    }
+    let start: i64 = now_ms();
+    let before: i64 = sessions[index].epoch;
+    var stop: Array<i64> = [0,0,0];
+    let raw: string = m01_prediction(net, "User: " + msg + "\nAssistant: ", one_is_code_prompt(ep_trim_lower(msg)), stop);
+    // Commit the state only after validation. The session table is owned by one event loop.
+    var next: NodusStore = sessions[index];
+    var result: OneTurnResult = m01_assist(next, msg, raw);
+    if len(next.recs) > 128 {
+        http_send_json(fd, "429 Too Many Requests", "{\"error\":\"record_limit\"}");
+        return;
+    }
+    if result.route == "one_core" {
+        result.reply = rc5_final_answer(result.reply, false);
+        if len(result.reply) == 0 || !m01_valid_text(result.reply) || stop[0] == 0 {
+            result.reply = "I cannot verify that.";
+            result.route = "incomplete_generation";
+        }
+    }
+    if !m01_valid_text(result.reply) { http_send_json(fd, "500 Internal Server Error", "{\"error\":\"invalid_output\"}"); return; }
+    sessions[index] = next;
+    var verified: string = "false";
+    if result.verified { verified = "true"; }
+    let out: string = "{\"session_id\":\"" + sid + "\",\"reply\":\"" + json_escape(result.reply)
+        + "\",\"route\":\"" + result.route + "\",\"verified\":" + verified
+        + ",\"memory_mutations\":" + str_i64(next.epoch - before) + ",\"generated_tokens\":" + str_i64(stop[2])
+        + ",\"latency_ms\":" + str_i64(now_ms() - start) + ",\"peak_rss_mib\":" + str_f64(inf_read_vmhwm_mb()) + "}";
+    http_send_json(fd, "200 OK", out);
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) == 3, "local-only <checkpoint tag> <port> <request limit>");
+    m01_require(m01_local_namespace(), "requires loopback-only network namespace");
+    let auth: string = getenv("CORDON_LOCAL_TOKEN");
+    m01_require(len(auth) >= 32 && len(auth) <= 128, "missing or invalid local bearer token");
+    let port: i64 = to_i64(a[1]);
+    let limit: i64 = to_i64(a[2]);
+    m01_require(port >= 1024 && port <= 65535 && limit > 0 && limit <= 1000, "bounded local test only");
+    var net: M01Net = m01_load(a[0]);
+    let path: string = "../cordon-model-01-evidence/" + a[0];
+    var report: string = path + ".metrics.log";
+    if !file_exists(report) { report = path + ".first.metrics.log"; }
+    let logtext: string = read_file(report);
+    m01_require(cds_contains(logtext, "COLD tag=" + a[0] + " sha256=" + net.sha + " ")
+        && cds_contains(logtext, "COLD_PASS tag=" + a[0] + " "), "missing matching cold verification");
+    var names: Array<string> = [];
+    var sessions: Array<NodusStore> = [];
+    let listener: i64 = net_listen(port);
+    m01_require(listener >= 0, "bind failed");
+    eprint("LOCAL_ONLY_READY sha256=" + net.sha);
+    for i in 0..limit {
+        let fd: i64 = net_accept(listener);
+        if fd < 0 { break; }
+        m01_api_request(fd, net, names, sessions, auth);
+        net_close(fd);
+    }
+    net_close(listener);
+    eprint("LOCAL_STOPPED peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+}
