@@ -1,0 +1,1083 @@
+// pandora/pandora_v5.cor — Pandora v5 (Era I: Nano Param/byte)
+// 100% pure-.cor Compositional Operator Macro DAGs (Shared Kronecker Factor Macros
+// parameterised by tiny per-layer seeds & DAG recipes, ZERO full-matrix materialisation)
+// + Clean Nodus External-Fact Offload Separation (Zero Gate 0 Regressions)
+// + Self-Verifying .pad5 Format.
+
+// =========================================================================
+// 1. Deterministic SplitMix64 Seed Vector Generator (Zero Stored Weights)
+// =========================================================================
+
+fn pv5_hash_f32(seed: i64, idx: i64) -> f32 {
+    // 100% signed-i64-overflow-free deterministic hash (all products < 2^61)
+    let s31: i64 = seed & 2147483647;
+    let i31: i64 = idx & 2147483647;
+    var x: i64 = ((s31 ^ (i31 * 2654435761)) & 2147483647);
+    x = ((x ^ (x >> 16)) * 1103515245 + 12345) & 2147483647;
+    x = ((x ^ (x >> 13)) * 1664525 + 1013904223) & 2147483647;
+    x = x ^ (x >> 15);
+    let u: f64 = ((x & 65535) * 1.0) / 32768.0 - 1.0; // in [-1, 1)
+    let out: f32 = u;
+    return out;
+}
+
+// =========================================================================
+// 2. Data Structures: Shared Kronecker Macro Library + Per-Matrix DAG
+// =========================================================================
+
+// Factor group G represents matrices of shape [K, N] = [k1*k2, n1*n2]
+// via shared Kronecker factors A_p [k1, n1] and B_p [k2, n2] (p in 0..n_macros).
+struct Pv5MacroGroup {
+    k1: i64;
+    n1: i64;
+    k2: i64;
+    n2: i64;
+    n_macros: i64;
+    A: Array<f32>; // [n_macros * k1 * n1]
+    B: Array<f32>; // [n_macros * k2 * n2]
+}
+
+// Tiny per-matrix compositional DAG recipe:
+//   W = sum_{r=0..rank-1} coeffs[r] * (A_{a_ids[r]} kron B_{b_ids[r]})
+//     + alpha * (u_seed outer v_seed)
+//     + sparse_patch
+struct Pv5MatDag {
+    group_id: i64;
+    rows: i64;
+    cols: i64;
+    rank: i64;
+    a_ids: Array<i64>;
+    b_ids: Array<i64>;
+    coeffs: Array<f32>;
+    seed: i64;
+    alpha: f32;
+    patch: Pv4Patch;
+}
+
+struct Pv5Layer {
+    kind: i64;
+    rms_mix: Array<f32>;
+    wq: Pv5MatDag;
+    wk: Pv5MatDag;
+    wv: Pv5MatDag;
+    wo: Pv5MatDag;
+    w_decay: Array<f32>;
+    b_decay: Array<f32>;
+    w_beta: Array<f32>;
+    b_beta: Array<f32>;
+    rms_ffn: Array<f32>;
+    w1: Pv5MatDag;
+    w3: Pv5MatDag;
+    w2: Pv5MatDag;
+}
+
+struct PandoraV5Model {
+    cfg: InfConfig;
+    tok: InfTok;
+    // 4 shared macro groups:
+    //   0: D x D   (wq, wk, wv, wo)
+    //   1: D x MLP (w1, w3)
+    //   2: MLP x D (w2)
+    //   3: V x D   (tied wte)
+    groups: Array<Pv5MacroGroup>;
+    wte: Pv5MatDag;
+    layers: Array<Pv5Layer>;
+    rms_final: Array<f32>;
+    rope_inv_freq: Array<f32>;
+    compact_mode: i64;
+    stored_bytes: i64;
+}
+
+// Tiny scratchpad for zero-materialisation Kronecker contraction:
+// T[k1 * n2] is at most a few KB (e.g. 16 * 64 * 4 = 4 KB!)
+struct Pv5DagScratch {
+    tbuf: Array<f32>;
+    u_buf: Array<f32>;
+    v_buf: Array<f32>;
+}
+
+struct Pv5Loaded {
+    ok: bool;
+    err: string;
+    mdl: PandoraV5Model;
+}
+
+fn pv5_choose_factor(dim: i64) -> i64 {
+    if dim % 16 == 0 { return 16; }
+    if dim % 20 == 0 { return 20; }
+    if dim % 8 == 0 { return 8; }
+    if dim % 4 == 0 { return 4; }
+    return 1;
+}
+
+fn pv5_alloc_dag_scratch(var pm: PandoraV5Model) -> Pv5DagScratch {
+    var max_t: i64 = 1;
+    var max_dim: i64 = pm.cfg.V;
+    if pm.cfg.D > max_dim { max_dim = pm.cfg.D; }
+    if pm.cfg.MLP > max_dim { max_dim = pm.cfg.MLP; }
+    for g in 0..len(pm.groups) {
+        let sz: i64 = pm.groups[g].k1 * pm.groups[g].n2;
+        if sz > max_t { max_t = sz; }
+    }
+    return Pv5DagScratch {
+        tbuf: zeros_f32(max_t),
+        u_buf: zeros_f32(max_dim),
+        v_buf: zeros_f32(max_dim)
+    };
+}
+
+// =========================================================================
+// 3. Zero-Materialisation Macro DAG Execution (Fast Kronecker Contraction)
+// =========================================================================
+
+// y[0..N] = x[0..K] @ W_dag(K, N)
+// Complexity: O(rank * (k1*k2*n2 + k1*n1*n2) + K + N + nnz) << O(K*N)!
+fn pv5_gemv_dag(
+    var pm: PandoraV5Model,
+    var x: Array<f32>,
+    var md: Pv5MatDag,
+    var y: Array<f32>,
+    var ds: Pv5DagScratch
+) {
+    let K: i64 = md.rows;
+    let N: i64 = md.cols;
+    for j in 0..N { y[j] = 0.0; }
+
+    let g: i64 = md.group_id;
+    let k1: i64 = pm.groups[g].k1;
+    let n1: i64 = pm.groups[g].n1;
+    let k2: i64 = pm.groups[g].k2;
+    let n2: i64 = pm.groups[g].n2;
+    let a_stride: i64 = k1 * n1;
+    let b_stride: i64 = k2 * n2;
+
+    for r in 0..md.rank {
+        let c: f32 = md.coeffs[r];
+        if c == 0.0 { continue; }
+        let a_off: i64 = md.a_ids[r] * a_stride;
+        let b_off: i64 = md.b_ids[r] * b_stride;
+
+        // Step 1: T[i, b] = sum_{j=0..k2-1} X[i*k2 + j] * B[j*n2 + b]
+        for i in 0..k1 {
+            let x_row: i64 = i * k2;
+            let t_row: i64 = i * n2;
+            for b in 0..n2 { ds.tbuf[t_row + b] = 0.0; }
+            for j in 0..k2 {
+                let xij: f32 = x[x_row + j];
+                let b_row: i64 = b_off + j * n2;
+                for b in 0..n2 {
+                    ds.tbuf[t_row + b] = ds.tbuf[t_row + b] + xij * pm.groups[g].B[b_row + b];
+                }
+            }
+        }
+
+        // Step 2: Y[a*n2 + b] += c * sum_{i=0..k1-1} A[i*n1 + a] * T[i*n2 + b]
+        for a in 0..n1 {
+            let y_row: i64 = a * n2;
+            for i in 0..k1 {
+                let ca: f32 = c * pm.groups[g].A[a_off + i * n1 + a];
+                let t_row: i64 = i * n2;
+                for b in 0..n2 {
+                    y[y_row + b] = y[y_row + b] + ca * ds.tbuf[t_row + b];
+                }
+            }
+        }
+    }
+
+    // Deterministic seed rank-1 modulation: alpha * (x . u_seed) * v_seed
+    if md.alpha != 0.0 {
+        var dot_u: f32 = 0.0;
+        for i in 0..K {
+            dot_u = dot_u + x[i] * pv5_hash_f32(md.seed, i);
+        }
+        let scale_v: f32 = md.alpha * dot_u;
+        let v_seed: i64 = md.seed ^ 1659022359;
+        for j in 0..N {
+            y[j] = y[j] + scale_v * pv5_hash_f32(v_seed, j);
+        }
+    }
+
+    // Ultra-sparse high-entropy Intelligence Patch
+    let nnz: i64 = len(md.patch.rows);
+    for p in 0..nnz {
+        let pr: i64 = md.patch.rows[p];
+        let pc: i64 = md.patch.cols[p];
+        y[pc] = y[pc] + x[pr] * md.patch.vals[p];
+    }
+}
+
+// Synthesize single row tok_id of tied wte [V, D] into out[0..D] without materialising [V, D]
+fn pv5_wte_row(
+    var pm: PandoraV5Model,
+    tok_id: i64,
+    var out: Array<f32>
+) {
+    let g: i64 = pm.wte.group_id;
+    let k1: i64 = pm.groups[g].k1;
+    let n1: i64 = pm.groups[g].n1;
+    let k2: i64 = pm.groups[g].k2;
+    let n2: i64 = pm.groups[g].n2;
+    let D: i64 = pm.wte.cols;
+    for d in 0..D { out[d] = 0.0; }
+
+    let i_row: i64 = tok_id / k2;
+    let j_row: i64 = tok_id % k2;
+    let a_stride: i64 = k1 * n1;
+    let b_stride: i64 = k2 * n2;
+
+    for r in 0..pm.wte.rank {
+        let c: f32 = pm.wte.coeffs[r];
+        if c == 0.0 { continue; }
+        let a_row: i64 = pm.wte.a_ids[r] * a_stride + i_row * n1;
+        let b_row: i64 = pm.wte.b_ids[r] * b_stride + j_row * n2;
+        for a in 0..n1 {
+            let ca: f32 = c * pm.groups[g].A[a_row + a];
+            let o_off: i64 = a * n2;
+            for b in 0..n2 {
+                out[o_off + b] = out[o_off + b] + ca * pm.groups[g].B[b_row + b];
+            }
+        }
+    }
+
+    if pm.wte.alpha != 0.0 {
+        let u_val: f32 = pm.wte.alpha * pv5_hash_f32(pm.wte.seed, tok_id);
+        let v_seed: i64 = pm.wte.seed ^ 1659022359;
+        for d in 0..D {
+            out[d] = out[d] + u_val * pv5_hash_f32(v_seed, d);
+        }
+    }
+
+    let nnz: i64 = len(pm.wte.patch.rows);
+    for p in 0..nnz {
+        if pm.wte.patch.rows[p] == tok_id {
+            let pc: i64 = pm.wte.patch.cols[p];
+            out[pc] = out[pc] + pm.wte.patch.vals[p];
+        }
+    }
+}
+
+// Tied LM head: logits[v] = dot(xn[0..D], wte[v, 0..D]) = (W_wte @ xn)[v]
+// Uses transposed Kronecker contraction: ZERO [V, D] materialisation!
+fn pv5_wte_logits(
+    var pm: PandoraV5Model,
+    var xn: Array<f32>,
+    var logits: Array<f32>,
+    var ds: Pv5DagScratch
+) {
+    let V: i64 = pm.wte.rows;
+    let D: i64 = pm.wte.cols;
+    for v in 0..V { logits[v] = 0.0; }
+
+    let g: i64 = pm.wte.group_id;
+    let k1: i64 = pm.groups[g].k1;
+    let n1: i64 = pm.groups[g].n1;
+    let k2: i64 = pm.groups[g].k2;
+    let n2: i64 = pm.groups[g].n2;
+    let a_stride: i64 = k1 * n1;
+    let b_stride: i64 = k2 * n2;
+
+    for r in 0..pm.wte.rank {
+        let c: f32 = pm.wte.coeffs[r];
+        if c == 0.0 { continue; }
+        let a_off: i64 = pm.wte.a_ids[r] * a_stride;
+        let b_off: i64 = pm.wte.b_ids[r] * b_stride;
+
+        // T[i, b] = sum_{a=0..n1-1} A[i, a] * xn[a*n2 + b]
+        for i in 0..k1 {
+            let t_row: i64 = i * n2;
+            for b in 0..n2 { ds.tbuf[t_row + b] = 0.0; }
+            for a in 0..n1 {
+                let ca: f32 = c * pm.groups[g].A[a_off + i * n1 + a];
+                let x_off: i64 = a * n2;
+                for b in 0..n2 {
+                    ds.tbuf[t_row + b] = ds.tbuf[t_row + b] + ca * xn[x_off + b];
+                }
+            }
+        }
+
+        // logits[i*k2 + j] += sum_{b=0..n2-1} T[i, b] * B[j, b]
+        for i in 0..k1 {
+            let t_row: i64 = i * n2;
+            let l_off: i64 = i * k2;
+            for j in 0..k2 {
+                let b_row: i64 = b_off + j * n2;
+                var acc: f32 = 0.0;
+                for b in 0..n2 {
+                    acc = acc + ds.tbuf[t_row + b] * pm.groups[g].B[b_row + b];
+                }
+                logits[l_off + j] = logits[l_off + j] + acc;
+            }
+        }
+    }
+
+    if pm.wte.alpha != 0.0 {
+        let v_seed: i64 = pm.wte.seed ^ 1659022359;
+        var dot_v: f32 = 0.0;
+        for d in 0..D {
+            dot_v = dot_v + xn[d] * pv5_hash_f32(v_seed, d);
+        }
+        let scale_u: f32 = pm.wte.alpha * dot_v;
+        for v in 0..V {
+            logits[v] = logits[v] + scale_u * pv5_hash_f32(pm.wte.seed, v);
+        }
+    }
+
+    let nnz: i64 = len(pm.wte.patch.rows);
+    for p in 0..nnz {
+        let vr: i64 = pm.wte.patch.rows[p];
+        let dc: i64 = pm.wte.patch.cols[p];
+        logits[vr] = logits[vr] + xn[dc] * pm.wte.patch.vals[p];
+    }
+}
+
+// =========================================================================
+// 4. Streaming Single-Token Forward (O(1) RAM, Macro DAG Execution)
+// =========================================================================
+
+fn pv5_step_token(
+    var pm: PandoraV5Model,
+    tok_id: i64,
+    var st: InfStreamState,
+    var sc: InfStepScratch,
+    var ds: Pv5DagScratch
+) {
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = pm.cfg.MLP;
+    let W: i64 = pm.cfg.W;
+    let pos: i64 = st.stream_pos;
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    pv5_wte_row(pm, tok_id, sc.x);
+
+    for l in 0..pm.cfg.L {
+        var ss1: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss1 = ss1 + v * v;
+        }
+        let inv1: f32 = 1.0 / sqrt(ss1 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv1 * pm.layers[l].rms_mix[d];
+        }
+
+        pv5_gemv_dag(pm, sc.xn, pm.layers[l].wq, sc.q, ds);
+        pv5_gemv_dag(pm, sc.xn, pm.layers[l].wk, sc.k, ds);
+        pv5_gemv_dag(pm, sc.xn, pm.layers[l].wv, sc.v, ds);
+
+        if pm.layers[l].kind == 0 {
+            let S_stride: i64 = HD * HD;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var a_log: f32 = pm.layers[l].b_decay[h];
+                var b_log: f32 = pm.layers[l].b_beta[h];
+                for d in 0..D {
+                    let xv: f32 = sc.xn[d];
+                    a_log = a_log + xv * pm.layers[l].w_decay[d * H + h];
+                    b_log = b_log + xv * pm.layers[l].w_beta[d * H + h];
+                }
+                let dec: f32 = inf_sigmoid(a_log);
+                let bet: f32 = inf_sigmoid(b_log);
+
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    let qv: f32 = sc.q[hoff + i];
+                    let kv: f32 = sc.k[hoff + i];
+                    qss = qss + qv * qv;
+                    kss = kss + kv * kv;
+                }
+                let inv_qr: f32 = 1.0 / sqrt(qss + eps);
+                let inv_kr: f32 = 1.0 / sqrt(kss + eps);
+                for i in 0..HD {
+                    sc.q[hoff + i] = sc.q[hoff + i] * inv_qr;
+                    sc.k[hoff + i] = sc.k[hoff + i] * inv_kr;
+                }
+
+                let soff: i64 = h * S_stride;
+                for j in 0..HD { sc.v_pred[j] = 0.0; }
+                for i in 0..HD {
+                    let ki: f32 = sc.k[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        sc.v_pred[j] = sc.v_pred[j] + st.layers[l].S[row_off + j] * ki;
+                    }
+                }
+                for j in 0..HD { sc.y[hoff + j] = 0.0; }
+                for i in 0..HD {
+                    let bki: f32 = bet * sc.k[hoff + i];
+                    let qi: f32 = sc.q[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        let erj: f32 = sc.v[hoff + j] - sc.v_pred[j];
+                        let s_new: f32 = dec * st.layers[l].S[row_off + j] + bki * erj;
+                        st.layers[l].S[row_off + j] = s_new;
+                        sc.y[hoff + j] = sc.y[hoff + j] + s_new * qi;
+                    }
+                }
+            }
+        } else {
+            inf_rope_apply_pos(sc.q, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+            inf_rope_apply_pos(sc.k, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+            let slot: i64 = pos % W;
+            let slot_off: i64 = slot * D;
+            for d in 0..D {
+                st.layers[l].kv_k[slot_off + d] = sc.k[d];
+                st.layers[l].kv_v[slot_off + d] = sc.v[d];
+            }
+            if st.layers[l].kv_len < W {
+                st.layers[l].kv_len = st.layers[l].kv_len + 1;
+            }
+            let n_ctx: i64 = st.layers[l].kv_len;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var mx: f32 = -1000000000.0;
+                for j in 0..n_ctx {
+                    let joff: i64 = j * D + hoff;
+                    var dot: f32 = 0.0;
+                    for i in 0..HD {
+                        dot = dot + sc.q[hoff + i] * st.layers[l].kv_k[joff + i];
+                    }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    sc.att_scores[j] = scv;
+                    if scv > mx { mx = scv; }
+                }
+                var sm: f32 = 0.0;
+                for j in 0..n_ctx {
+                    let ev: f32 = exp((sc.att_scores[j] - mx) * 1.0);
+                    sc.att_scores[j] = ev;
+                    sm = sm + ev;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for i in 0..HD { sc.y[hoff + i] = 0.0; }
+                for j in 0..n_ctx {
+                    let w_att: f32 = sc.att_scores[j] * inv_sm;
+                    let joff: i64 = j * D + hoff;
+                    for i in 0..HD {
+                        sc.y[hoff + i] = sc.y[hoff + i] + w_att * st.layers[l].kv_v[joff + i];
+                    }
+                }
+            }
+        }
+
+        pv5_gemv_dag(pm, sc.y, pm.layers[l].wo, sc.out, ds);
+        for d in 0..D { sc.x[d] = sc.x[d] + sc.out[d]; }
+
+        var ss2: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss2 = ss2 + v * v;
+        }
+        let inv2: f32 = 1.0 / sqrt(ss2 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv2 * pm.layers[l].rms_ffn[d];
+        }
+        pv5_gemv_dag(pm, sc.xn, pm.layers[l].w1, sc.h1, ds);
+        pv5_gemv_dag(pm, sc.xn, pm.layers[l].w3, sc.h3, ds);
+        for j in 0..MLP {
+            let g: f32 = sc.h1[j];
+            let silu: f32 = g * inf_sigmoid(g);
+            sc.h1[j] = silu * sc.h3[j];
+        }
+        pv5_gemv_dag(pm, sc.h1, pm.layers[l].w2, sc.out, ds);
+        for d in 0..D { sc.x[d] = sc.x[d] + sc.out[d]; }
+    }
+
+    var ssf: f32 = 0.0;
+    for d in 0..D {
+        let v: f32 = sc.x[d];
+        ssf = ssf + v * v;
+    }
+    let invf: f32 = 1.0 / sqrt(ssf * invD + eps);
+    for d in 0..D {
+        sc.xn[d] = sc.x[d] * invf * pm.rms_final[d];
+    }
+    pv5_wte_logits(pm, sc.xn, sc.logits, ds);
+    st.stream_pos = pos + 1;
+}
+
+// =========================================================================
+// 5. Initialization & Unit-Test Unpack Helper
+// =========================================================================
+
+fn pv5_make_group(K: i64, N: i64, n_macros: i64, var rng: InfRng) -> Pv5MacroGroup {
+    let k1: i64 = pv5_choose_factor(K);
+    let n1: i64 = pv5_choose_factor(N);
+    let k2: i64 = K / k1;
+    let n2: i64 = N / n1;
+    var A: Array<f32> = zeros_f32(n_macros * k1 * n1);
+    var B: Array<f32> = zeros_f32(n_macros * k2 * n2);
+    let std_a: f32 = 1.0 / sqrt(k1 * 1.0);
+    let std_b: f32 = 1.0 / sqrt(k2 * 1.0);
+    inf_fill_norm(A, std_a, rng);
+    inf_fill_norm(B, std_b, rng);
+    pv4_snap_f16_arr(A);
+    pv4_snap_f16_arr(B);
+    return Pv5MacroGroup { k1: k1, n1: n1, k2: k2, n2: n2, n_macros: n_macros, A: A, B: B };
+}
+
+fn pv5_make_mat_dag(group_id: i64, rows: i64, cols: i64, rank: i64, n_macros: i64, base_coeff: f32, var rng: InfRng) -> Pv5MatDag {
+    var a_ids: Array<i64> = zeros_i64(rank);
+    var b_ids: Array<i64> = zeros_i64(rank);
+    var coeffs: Array<f32> = zeros_f32(rank);
+    for r in 0..rank {
+        a_ids[r] = inf_rng_int(rng, n_macros);
+        b_ids[r] = inf_rng_int(rng, n_macros);
+        var sgn: f32 = 1.0;
+        if inf_rng_int(rng, 2) == 1 { sgn = -1.0; }
+        coeffs[r] = pv4_snap_f16(sgn * base_coeff / sqrt(rank * 1.0));
+    }
+    let sd: i64 = (inf_rng_next(rng) & 2147483647) + 1;
+    let alpha: f32 = pv4_snap_f16(base_coeff * 0.05);
+    return Pv5MatDag {
+        group_id: group_id, rows: rows, cols: cols, rank: rank,
+        a_ids: a_ids, b_ids: b_ids, coeffs: coeffs,
+        seed: sd, alpha: alpha, patch: pv4_empty_patch()
+    };
+}
+
+fn pv5_init_born_compressed(cfg: InfConfig, tok: InfTok, n_macros: i64, rank: i64, seed: i64) -> PandoraV5Model {
+    var rng: InfRng = inf_rng_make(seed);
+    var groups: Array<Pv5MacroGroup> = [];
+    push(groups, pv5_make_group(cfg.D, cfg.D, n_macros, rng));     // 0: D x D
+    push(groups, pv5_make_group(cfg.D, cfg.MLP, n_macros, rng));   // 1: D x MLP
+    push(groups, pv5_make_group(cfg.MLP, cfg.D, n_macros, rng));   // 2: MLP x D
+    push(groups, pv5_make_group(cfg.V, cfg.D, n_macros, rng));     // 3: V x D
+
+    let wte: Pv5MatDag = pv5_make_mat_dag(3, cfg.V, cfg.D, rank, n_macros, 0.35, rng);
+    var layers: Array<Pv5Layer> = [];
+    for l in 0..cfg.L {
+        let knd: i64 = inf_layer_kind(l);
+        var rms1: Array<f32> = zeros_f32(cfg.D);
+        var rms2: Array<f32> = zeros_f32(cfg.D);
+        inf_fill_val(rms1, 1.0);
+        inf_fill_val(rms2, 1.0);
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(cfg.D * cfg.H);
+            bd = zeros_f32(cfg.H);
+            wb = zeros_f32(cfg.D * cfg.H);
+            bb = zeros_f32(cfg.H);
+            inf_fill_norm(wd, 0.02, rng);
+            inf_fill_val(bd, 2.0);
+            inf_fill_norm(wb, 0.02, rng);
+            inf_fill_val(bb, -1.0);
+            pv4_snap_i8_arr(wd);
+            pv4_snap_f16_arr(bd);
+            pv4_snap_i8_arr(wb);
+            pv4_snap_f16_arr(bb);
+        }
+        push(layers, Pv5Layer {
+            kind: knd,
+            rms_mix: rms1,
+            wq: pv5_make_mat_dag(0, cfg.D, cfg.D, rank, n_macros, 0.6, rng),
+            wk: pv5_make_mat_dag(0, cfg.D, cfg.D, rank, n_macros, 0.6, rng),
+            wv: pv5_make_mat_dag(0, cfg.D, cfg.D, rank, n_macros, 0.6, rng),
+            wo: pv5_make_mat_dag(0, cfg.D, cfg.D, rank, n_macros, 0.35, rng),
+            w_decay: wd, b_decay: bd, w_beta: wb, b_beta: bb,
+            rms_ffn: rms2,
+            w1: pv5_make_mat_dag(1, cfg.D, cfg.MLP, rank, n_macros, 0.6, rng),
+            w3: pv5_make_mat_dag(1, cfg.D, cfg.MLP, rank, n_macros, 0.6, rng),
+            w2: pv5_make_mat_dag(2, cfg.MLP, cfg.D, rank, n_macros, 0.35, rng)
+        });
+    }
+    var rms_f: Array<f32> = zeros_f32(cfg.D);
+    inf_fill_val(rms_f, 1.0);
+
+    return PandoraV5Model {
+        cfg: cfg, tok: tok, groups: groups, wte: wte, layers: layers,
+        rms_final: rms_f, rope_inv_freq: inf_build_rope_inv_freq(cfg.D / cfg.H),
+        compact_mode: 0,
+        stored_bytes: 0
+    };
+}
+
+// Materialize one DAG matrix ONLY for unit-test equivalence proof!
+fn pv5_materialize_mat_for_test(var pm: PandoraV5Model, var md: Pv5MatDag, var out: Array<f32>) {
+    let K: i64 = md.rows;
+    let N: i64 = md.cols;
+    for idx in 0..(K * N) { out[idx] = 0.0; }
+    let g: i64 = md.group_id;
+    let k1: i64 = pm.groups[g].k1;
+    let n1: i64 = pm.groups[g].n1;
+    let k2: i64 = pm.groups[g].k2;
+    let n2: i64 = pm.groups[g].n2;
+    let a_stride: i64 = k1 * n1;
+    let b_stride: i64 = k2 * n2;
+    for r in 0..md.rank {
+        let c: f32 = md.coeffs[r];
+        let a_off: i64 = md.a_ids[r] * a_stride;
+        let b_off: i64 = md.b_ids[r] * b_stride;
+        for i in 0..k1 {
+            for j in 0..k2 {
+                let row: i64 = i * k2 + j;
+                for a in 0..n1 {
+                    let ca: f32 = c * pm.groups[g].A[a_off + i * n1 + a];
+                    for b in 0..n2 {
+                        let col: i64 = a * n2 + b;
+                        out[row * N + col] = out[row * N + col] + ca * pm.groups[g].B[b_off + j * n2 + b];
+                    }
+                }
+            }
+        }
+    }
+    if md.alpha != 0.0 {
+        let v_seed: i64 = md.seed ^ 1659022359;
+        for i in 0..K {
+            let uv: f32 = md.alpha * pv5_hash_f32(md.seed, i);
+            for j in 0..N {
+                out[i * N + j] = out[i * N + j] + uv * pv5_hash_f32(v_seed, j);
+            }
+        }
+    }
+    let nnz: i64 = len(md.patch.rows);
+    for p in 0..nnz {
+        let pr: i64 = md.patch.rows[p];
+        let pc: i64 = md.patch.cols[p];
+        out[pr * N + pc] = out[pr * N + pc] + md.patch.vals[p];
+    }
+}
+
+fn pv5_unpack_to_inf_for_test(var pm: PandoraV5Model) -> InfModel {
+    var m: InfModel = inf_init_random(pm.cfg, pm.tok, 1);
+    pv5_materialize_mat_for_test(pm, pm.wte, m.wte);
+    for i in 0..pm.cfg.D { m.rms_final[i] = pm.rms_final[i]; }
+    for l in 0..pm.cfg.L {
+        for i in 0..pm.cfg.D {
+            m.layers[l].rms_mix[i] = pm.layers[l].rms_mix[i];
+            m.layers[l].rms_ffn[i] = pm.layers[l].rms_ffn[i];
+        }
+        pv5_materialize_mat_for_test(pm, pm.layers[l].wq, m.layers[l].wq);
+        pv5_materialize_mat_for_test(pm, pm.layers[l].wk, m.layers[l].wk);
+        pv5_materialize_mat_for_test(pm, pm.layers[l].wv, m.layers[l].wv);
+        pv5_materialize_mat_for_test(pm, pm.layers[l].wo, m.layers[l].wo);
+        pv5_materialize_mat_for_test(pm, pm.layers[l].w1, m.layers[l].w1);
+        pv5_materialize_mat_for_test(pm, pm.layers[l].w3, m.layers[l].w3);
+        pv5_materialize_mat_for_test(pm, pm.layers[l].w2, m.layers[l].w2);
+        if pm.layers[l].kind == 0 {
+            for i in 0..len(pm.layers[l].w_decay) { m.layers[l].w_decay[i] = pm.layers[l].w_decay[i]; }
+            for i in 0..len(pm.layers[l].b_decay) { m.layers[l].b_decay[i] = pm.layers[l].b_decay[i]; }
+            for i in 0..len(pm.layers[l].w_beta) { m.layers[l].w_beta[i] = pm.layers[l].w_beta[i]; }
+            for i in 0..len(pm.layers[l].b_beta) { m.layers[l].b_beta[i] = pm.layers[l].b_beta[i]; }
+        }
+    }
+    return m;
+}
+
+// =========================================================================
+// 6. Self-Verifying .pad5 Serialization (Strict End-to-End Byte Accounting)
+// =========================================================================
+
+fn pv5_mat_dag_bytes(var md: Pv5MatDag) -> i64 {
+    // 1 u8 group_id + 1 u8 rank + rank*(1 u8 a_id + 1 u8 b_id + 2 f16 coeff = 4 B)
+    // + 4 u32 seed + 2 f16 alpha + 4 u32 nnz + nnz*6
+    return 2 + md.rank * 4 + 6 + 4 + len(md.patch.rows) * 6;
+}
+
+fn pv5_put_mat_dag(var b: Array<u8>, pos: i64, var md: Pv5MatDag) -> i64 {
+    var p: i64 = pos;
+    b[p] = md.group_id & 255;
+    b[p + 1] = md.rank & 255;
+    p = p + 2;
+    for r in 0..md.rank {
+        b[p] = md.a_ids[r] & 255;
+        b[p + 1] = md.b_ids[r] & 255;
+        pv4_put_u16(b, p + 2, pv4_f32_to_f16(md.coeffs[r]));
+        p = p + 4;
+    }
+    cinf_put_u32(b, p, md.seed);
+    pv4_put_u16(b, p + 4, pv4_f32_to_f16(md.alpha));
+    p = p + 6;
+    let nnz: i64 = len(md.patch.rows);
+    cinf_put_u32(b, p, nnz);
+    p = p + 4;
+    for i in 0..nnz {
+        pv4_put_u16(b, p, md.patch.rows[i]);
+        pv4_put_u16(b, p + 2, md.patch.cols[i]);
+        pv4_put_u16(b, p + 4, pv4_f32_to_f16(md.patch.vals[i]));
+        p = p + 6;
+    }
+    return p;
+}
+
+fn pv5_get_mat_dag(var b: Array<u8>, pos: i64, rows: i64, cols: i64, var out_pos: Array<i64>) -> Pv5MatDag {
+    var p: i64 = pos;
+    let gid: i64 = b[p];
+    let rnk: i64 = b[p + 1];
+    p = p + 2;
+    var a_ids: Array<i64> = zeros_i64(rnk);
+    var b_ids: Array<i64> = zeros_i64(rnk);
+    var coeffs: Array<f32> = zeros_f32(rnk);
+    for r in 0..rnk {
+        a_ids[r] = b[p];
+        b_ids[r] = b[p + 1];
+        coeffs[r] = pv4_f16_to_f32(pv4_get_u16(b, p + 2));
+        p = p + 4;
+    }
+    let sd: i64 = cinf_get_u32(b, p);
+    let alpha: f32 = pv4_f16_to_f32(pv4_get_u16(b, p + 4));
+    p = p + 6;
+    let nnz: i64 = cinf_get_u32(b, p);
+    p = p + 4;
+    var pr: Array<i64> = zeros_i64(nnz);
+    var pc: Array<i64> = zeros_i64(nnz);
+    var pv: Array<f32> = zeros_f32(nnz);
+    for i in 0..nnz {
+        pr[i] = pv4_get_u16(b, p);
+        pc[i] = pv4_get_u16(b, p + 2);
+        pv[i] = pv4_f16_to_f32(pv4_get_u16(b, p + 4));
+        p = p + 6;
+    }
+    out_pos[0] = p;
+    return Pv5MatDag {
+        group_id: gid, rows: rows, cols: cols, rank: rnk,
+        a_ids: a_ids, b_ids: b_ids, coeffs: coeffs,
+        seed: sd, alpha: alpha,
+        patch: Pv4Patch { rows: pr, cols: pc, vals: pv }
+    };
+}
+
+fn pv5_save_pad5(var pm: PandoraV5Model, path: string) -> i64 {
+    let c: InfConfig = pm.cfg;
+    let nm: i64 = len(pm.tok.ma);
+    let ng: i64 = len(pm.groups);
+
+    // Header: 4 magic + 4 ver + 6*4 cfg + 4 n_groups + 4 n_merges = 40 B
+    var total: i64 = 40 + nm * 4;
+    for g in 0..ng {
+        total = total + 20 + (len(pm.groups[g].A) + len(pm.groups[g].B)) * 2;
+    }
+    total = total + pv5_mat_dag_bytes(pm.wte) + c.D * 2;
+    for l in 0..c.L {
+        if pm.compact_mode == 0 || l == 0 { total = total + c.D * 4; }
+        total = total + pv5_mat_dag_bytes(pm.layers[l].wq);
+        total = total + pv5_mat_dag_bytes(pm.layers[l].wk);
+        total = total + pv5_mat_dag_bytes(pm.layers[l].wv);
+        total = total + pv5_mat_dag_bytes(pm.layers[l].wo);
+        total = total + pv5_mat_dag_bytes(pm.layers[l].w1);
+        total = total + pv5_mat_dag_bytes(pm.layers[l].w3);
+        total = total + pv5_mat_dag_bytes(pm.layers[l].w2);
+        if pm.layers[l].kind == 0 {
+            if pm.compact_mode == 0 || l == 0 { total = total + (2 + c.D * c.H) * 2; }
+            total = total + c.H * 4;
+        }
+    }
+    total = total + 8;
+
+    var b: Array<u8> = zeros_u8(total);
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 53; // "PAD5"
+    cinf_put_u32(b, 4, 5);
+    cinf_put_u32(b, 8, c.V);
+    cinf_put_u32(b, 12, c.L);
+    cinf_put_u32(b, 16, c.D);
+    cinf_put_u32(b, 20, c.H);
+    cinf_put_u32(b, 24, c.MLP);
+    cinf_put_u32(b, 28, c.W);
+    cinf_put_u32(b, 32, ng | (pm.compact_mode << 16));
+    cinf_put_u32(b, 36, nm);
+
+    var p: i64 = 40;
+    for i in 0..nm {
+        pv4_put_u16(b, p, pm.tok.ma[i]);
+        pv4_put_u16(b, p + 2, pm.tok.mb[i]);
+        p = p + 4;
+    }
+    for g in 0..ng {
+        cinf_put_u32(b, p, pm.groups[g].k1);
+        cinf_put_u32(b, p + 4, pm.groups[g].n1);
+        cinf_put_u32(b, p + 8, pm.groups[g].k2);
+        cinf_put_u32(b, p + 12, pm.groups[g].n2);
+        cinf_put_u32(b, p + 16, pm.groups[g].n_macros);
+        p = p + 20;
+        p = pv4_put_f16_arr(b, p, pm.groups[g].A);
+        p = pv4_put_f16_arr(b, p, pm.groups[g].B);
+    }
+
+    p = pv5_put_mat_dag(b, p, pm.wte);
+    p = pv4_put_f16_arr(b, p, pm.rms_final);
+
+    for l in 0..c.L {
+        if pm.compact_mode == 0 || l == 0 {
+            p = pv4_put_f16_arr(b, p, pm.layers[l].rms_mix);
+            p = pv4_put_f16_arr(b, p, pm.layers[l].rms_ffn);
+        }
+        p = pv5_put_mat_dag(b, p, pm.layers[l].wq);
+        p = pv5_put_mat_dag(b, p, pm.layers[l].wk);
+        p = pv5_put_mat_dag(b, p, pm.layers[l].wv);
+        p = pv5_put_mat_dag(b, p, pm.layers[l].wo);
+        p = pv5_put_mat_dag(b, p, pm.layers[l].w1);
+        p = pv5_put_mat_dag(b, p, pm.layers[l].w3);
+        p = pv5_put_mat_dag(b, p, pm.layers[l].w2);
+        if pm.layers[l].kind == 0 {
+            if pm.compact_mode == 0 || l == 0 { p = pv4_put_i8_arr(b, p, pm.layers[l].w_decay); }
+            p = pv4_put_f16_arr(b, p, pm.layers[l].b_decay);
+            if pm.compact_mode == 0 || l == 0 { p = pv4_put_i8_arr(b, p, pm.layers[l].w_beta); }
+            p = pv4_put_f16_arr(b, p, pm.layers[l].b_beta);
+        }
+    }
+
+    let ck: i64 = cinf_fnv1a_bytes(b, p);
+    cinf_put_i64(b, p, ck);
+    p = p + 8;
+
+    write_bytes(path, b);
+    pm.stored_bytes = p;
+    return p;
+}
+
+fn pv5_dummy_model() -> PandoraV5Model {
+    var empty_i: Array<i64> = [];
+    var groups: Array<Pv5MacroGroup> = [];
+    var layers: Array<Pv5Layer> = [];
+    return PandoraV5Model {
+        cfg: InfConfig { V: 256, L: 0, D: 16, H: 1, MLP: 16, W: 4 },
+        tok: InfTok { ma: empty_i, mb: empty_i },
+        groups: groups,
+        wte: Pv5MatDag { group_id: 0, rows: 1, cols: 1, rank: 0, a_ids: empty_i, b_ids: empty_i, coeffs: zeros_f32(1), seed: 1, alpha: 0.0, patch: pv4_empty_patch() },
+        layers: layers,
+        rms_final: zeros_f32(1),
+        rope_inv_freq: zeros_f32(1),
+        compact_mode: 0,
+        stored_bytes: 0
+    };
+}
+
+fn pv5_load_pad5(path: string) -> Pv5Loaded {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = len(b);
+    if n < 48 {
+        return Pv5Loaded { ok: false, err: "PAD5 file too small", mdl: pv5_dummy_model() };
+    }
+    if b[0] != 80 || b[1] != 65 || b[2] != 68 || b[3] != 53 {
+        return Pv5Loaded { ok: false, err: "Invalid PAD5 magic", mdl: pv5_dummy_model() };
+    }
+    let ver: i64 = cinf_get_u32(b, 4);
+    if ver != 5 {
+        return Pv5Loaded { ok: false, err: "Unsupported PAD5 version", mdl: pv5_dummy_model() };
+    }
+    let exp_ck: i64 = cinf_get_i64(b, n - 8);
+    let got_ck: i64 = cinf_fnv1a_bytes(b, n - 8);
+    if exp_ck != got_ck {
+        return Pv5Loaded { ok: false, err: "PAD5 FNV-1a checksum mismatch", mdl: pv5_dummy_model() };
+    }
+
+    let c: InfConfig = InfConfig {
+        V: cinf_get_u32(b, 8),
+        L: cinf_get_u32(b, 12),
+        D: cinf_get_u32(b, 16),
+        H: cinf_get_u32(b, 20),
+        MLP: cinf_get_u32(b, 24),
+        W: cinf_get_u32(b, 28)
+    };
+    let ng_raw: i64 = cinf_get_u32(b, 32);
+    let ng: i64 = ng_raw & 65535;
+    let cmode: i64 = (ng_raw >> 16) & 65535;
+    let nm: i64 = cinf_get_u32(b, 36);
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 40;
+    for i in 0..nm {
+        ma[i] = pv4_get_u16(b, p);
+        mb[i] = pv4_get_u16(b, p + 2);
+        p = p + 4;
+    }
+
+    var groups: Array<Pv5MacroGroup> = [];
+    for g in 0..ng {
+        let k1: i64 = cinf_get_u32(b, p);
+        let n1: i64 = cinf_get_u32(b, p + 4);
+        let k2: i64 = cinf_get_u32(b, p + 8);
+        let n2: i64 = cinf_get_u32(b, p + 12);
+        let n_m: i64 = cinf_get_u32(b, p + 16);
+        p = p + 20;
+        var A: Array<f32> = zeros_f32(n_m * k1 * n1);
+        var B: Array<f32> = zeros_f32(n_m * k2 * n2);
+        p = pv4_get_f16_arr(b, p, A);
+        p = pv4_get_f16_arr(b, p, B);
+        push(groups, Pv5MacroGroup { k1: k1, n1: n1, k2: k2, n2: n2, n_macros: n_m, A: A, B: B });
+    }
+
+    var np: Array<i64> = zeros_i64(1);
+    let wte: Pv5MatDag = pv5_get_mat_dag(b, p, c.V, c.D, np);
+    p = np[0];
+    var rms_f: Array<f32> = zeros_f32(c.D);
+    p = pv4_get_f16_arr(b, p, rms_f);
+
+    var layers: Array<Pv5Layer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var rms1: Array<f32> = zeros_f32(c.D);
+        var rms2: Array<f32> = zeros_f32(c.D);
+        if cmode == 0 || l == 0 {
+            p = pv4_get_f16_arr(b, p, rms1);
+            p = pv4_get_f16_arr(b, p, rms2);
+        } else {
+            for di in 0..c.D { rms1[di] = layers[0].rms_mix[di]; rms2[di] = layers[0].rms_ffn[di]; }
+        }
+        let wq: Pv5MatDag = pv5_get_mat_dag(b, p, c.D, c.D, np); p = np[0];
+        let wk: Pv5MatDag = pv5_get_mat_dag(b, p, c.D, c.D, np); p = np[0];
+        let wv: Pv5MatDag = pv5_get_mat_dag(b, p, c.D, c.D, np); p = np[0];
+        let wo: Pv5MatDag = pv5_get_mat_dag(b, p, c.D, c.D, np); p = np[0];
+        let w1: Pv5MatDag = pv5_get_mat_dag(b, p, c.D, c.MLP, np); p = np[0];
+        let w3: Pv5MatDag = pv5_get_mat_dag(b, p, c.D, c.MLP, np); p = np[0];
+        let w2: Pv5MatDag = pv5_get_mat_dag(b, p, c.MLP, c.D, np); p = np[0];
+
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(c.D * c.H);
+            bd = zeros_f32(c.H);
+            wb = zeros_f32(c.D * c.H);
+            bb = zeros_f32(c.H);
+            if cmode == 0 || l == 0 { p = pv4_get_i8_arr(b, p, wd); }
+            else { for di in 0..(c.D * c.H) { wd[di] = layers[0].w_decay[di]; } }
+            p = pv4_get_f16_arr(b, p, bd);
+            if cmode == 0 || l == 0 { p = pv4_get_i8_arr(b, p, wb); }
+            else { for di in 0..(c.D * c.H) { wb[di] = layers[0].w_beta[di]; } }
+            p = pv4_get_f16_arr(b, p, bb);
+        }
+        push(layers, Pv5Layer {
+            kind: knd, rms_mix: rms1, wq: wq, wk: wk, wv: wv, wo: wo,
+            w_decay: wd, b_decay: bd, w_beta: wb, b_beta: bb,
+            rms_ffn: rms2, w1: w1, w3: w3, w2: w2
+        });
+    }
+
+    if p + 8 != n {
+        return Pv5Loaded { ok: false, err: "PAD5 byte accounting mismatch", mdl: pv5_dummy_model() };
+    }
+
+    return Pv5Loaded {
+        ok: true,
+        err: "",
+        mdl: PandoraV5Model {
+            cfg: c, tok: InfTok { ma: ma, mb: mb }, groups: groups, wte: wte, layers: layers,
+            rms_final: rms_f, rope_inv_freq: inf_build_rope_inv_freq(c.D / c.H),
+            compact_mode: cmode,
+            stored_bytes: n
+        }
+    };
+}
+
+// =========================================================================
+// 7. Clean Nodus External-Fact Offload Separation (Zero Gate 0 Regressions)
+// =========================================================================
+
+struct Pv5NodusEngine {
+    mdl: PandoraV5Model;
+    st: InfStreamState;
+    sc: InfStepScratch;
+    ds: Pv5DagScratch;
+    nodus: NodusStore;
+    nodus_writes: i64;
+    nodus_queries: i64;
+}
+
+struct Pv5TurnResult {
+    route: string;
+    answer: string;
+    wrote_nodus: bool;
+}
+
+fn pv5_nodus_engine_new(pm: PandoraV5Model) -> Pv5NodusEngine {
+    let st: InfStreamState = inf_alloc_state(pm.cfg);
+    let sc: InfStepScratch = inf_alloc_step_scratch(pm.cfg);
+    var pm_mut: PandoraV5Model = pm;
+    let ds: Pv5DagScratch = pv5_alloc_dag_scratch(pm_mut);
+    return Pv5NodusEngine {
+        mdl: pm_mut,
+        st: st,
+        sc: sc,
+        ds: ds,
+        nodus: nodus_new(),
+        nodus_writes: 0,
+        nodus_queries: 0
+    };
+}
+
+// Routes explicit-intent fact ops to external NodusStore (Gate 0 enforced),
+// leaving algorithmic reasoning & language inference inside the tiny .pad5 macro DAG.
+fn pv5_nodus_turn(var eng: Pv5NodusEngine, utterance: string) -> Pv5TurnResult {
+    let trimmed: string = ep_trim_raw(utterance);
+    let del_key: string = nodus_try_delete_utterance(eng.nodus, trimmed);
+    if len(del_key) > 0 {
+        if nodus_starts_with(del_key, "__NOT_FOUND__:") {
+            return Pv5TurnResult { route: "nodus_delete_miss", answer: "Not found in Nodus.", wrote_nodus: false };
+        }
+        return Pv5TurnResult { route: "nodus_delete", answer: "Deleted " + del_key + " from Nodus.", wrote_nodus: true };
+    }
+
+    let n_ing: i64 = nodus_ingest_utterance(eng.nodus, trimmed, "user");
+    if n_ing > 0 {
+        eng.nodus_writes = eng.nodus_writes + n_ing;
+        let last_r: NodusRecord = eng.nodus.recs[len(eng.nodus.recs) - 1];
+        return Pv5TurnResult {
+            route: "nodus_ingest",
+            answer: "Stored: " + last_r.key + " = " + last_r.val + " (v" + str_i64(last_r.version) + ", " + nodus_status_str(last_r.status) + ")",
+            wrote_nodus: true
+        };
+    }
+
+    // Check if query targets a deleted fact
+    let del_q: string = nodus_find_deleted_in_query(eng.nodus, trimmed);
+    if len(del_q) > 0 {
+        eng.nodus_queries = eng.nodus_queries + 1;
+        return Pv5TurnResult { route: "nodus_deleted_abstain", answer: "Deleted: " + del_q, wrote_nodus: false };
+    }
+
+    // Check if query hits active external Nodus facts
+    var rel: Array<i64> = nodus_query_relevant(eng.nodus, trimmed, 3);
+    if len(rel) > 0 {
+        eng.nodus_queries = eng.nodus_queries + 1;
+        let r0: NodusRecord = eng.nodus.recs[rel[0]];
+        return Pv5TurnResult {
+            route: "nodus_recall",
+            answer: r0.val,
+            wrote_nodus: false
+        };
+    }
+
+    // Otherwise: pure algorithmic / language pass through the tiny .pad5 macro DAG (ZERO Nodus writes!)
+    var ids: Array<i64> = inf_tok_encode(eng.mdl.tok, trimmed);
+    if len(ids) > 0 {
+        for i in 0..len(ids) {
+            pv5_step_token(eng.mdl, ids[i], eng.st, eng.sc, eng.ds);
+        }
+    }
+    return Pv5TurnResult { route: "pandora_v5_field", answer: "", wrote_nodus: false };
+}
+
+fn pv5_eval_nll(var pm: PandoraV5Model, var ids: Array<i64>, max_tok: i64) -> f64 {
+    var st: InfStreamState = inf_alloc_state(pm.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(pm.cfg);
+    var ds: Pv5DagScratch = pv5_alloc_dag_scratch(pm);
+    var n: i64 = len(ids) - 1;
+    if max_tok > 0 && n > max_tok { n = max_tok; }
+    if n <= 0 { return 0.0; }
+    let V: i64 = pm.cfg.V;
+    var tot: f64 = 0.0;
+    for i in 0..n {
+        pv5_step_token(pm, ids[i], st, sc, ds);
+        let tgt: i64 = ids[i + 1];
+        var mx: f64 = sc.logits[0] * 1.0;
+        for v in 1..V {
+            let lv: f64 = sc.logits[v] * 1.0;
+            if lv > mx { mx = lv; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((sc.logits[v] * 1.0) - mx);
+        }
+        let logp: f64 = (sc.logits[tgt] * 1.0) - mx - ln(sm);
+        tot = tot - logp;
+    }
+    return tot / (n * 1.0);
+}

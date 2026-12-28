@@ -1,0 +1,1200 @@
+// pandora/pandora_v4.cor — Pandora v4 (Era I: Nano Param/byte)
+// 100% pure-.cor Hierarchical Fourier / SIREN Implicit Weight Field
+//   W(l, m, r, c) = f_theta(phi(l, m, r, c)) + DeltaW_sparse(l, m, r, c)
+// Cache-tiled on-the-fly synthesis (ZERO full-matrix materialisation in RAM)
+// + Ultra-Sparse High-Entropy Intelligence Patches + Self-Verifying .pad4 Format.
+
+// =========================================================================
+// 1. Compact Binary & IEEE-754 fp16 Helpers (self-contained)
+// =========================================================================
+
+fn pv4_put_u16(var b: Array<u8>, pos: i64, v: i64) {
+    b[pos] = v & 255;
+    b[pos + 1] = (v >> 8) & 255;
+}
+
+fn pv4_get_u16(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    return b0 | (b1 << 8);
+}
+
+fn pv4_f32_to_f16(x: f32) -> i64 {
+    if x == 0.0 { return 0; }
+    let d: f64 = x * 1.0;
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let exp64: i64 = (bits >> 52) & 2047;
+    let mant64: i64 = bits & 4503599627370495;
+    if exp64 == 0 { return sign << 15; }
+    var exp16: i64 = exp64 - 1023 + 15;
+    if exp16 <= 0 {
+        if exp16 < -10 { return sign << 15; }
+        let full_m: i64 = mant64 | 4503599627370496;
+        let shift: i64 = 42 + (1 - exp16);
+        let m16: i64 = (full_m + (1 << (shift - 1))) >> shift;
+        return (sign << 15) | (m16 & 1023);
+    }
+    if exp16 >= 31 {
+        return (sign << 15) | (30 << 10) | 1023;
+    }
+    var m16: i64 = (mant64 + 2199023255552) >> 42;
+    if m16 >= 1024 {
+        m16 = 0;
+        exp16 = exp16 + 1;
+        if exp16 >= 31 {
+            return (sign << 15) | (30 << 10) | 1023;
+        }
+    }
+    return (sign << 15) | (exp16 << 10) | (m16 & 1023);
+}
+
+fn pv4_f16_to_f32(h: i64) -> f32 {
+    let sign: i64 = (h >> 15) & 1;
+    let exp16: i64 = (h >> 10) & 31;
+    let mant16: i64 = h & 1023;
+    if exp16 == 0 {
+        if mant16 == 0 { return 0.0; }
+        var val: f64 = (mant16 * 1.0) / 16777216.0;
+        if sign == 1 { val = 0.0 - val; }
+        let out_s: f32 = val;
+        return out_s;
+    }
+    let exp64: i64 = exp16 - 15 + 1023;
+    let bits: i64 = (sign << 63) | (exp64 << 52) | (mant16 << 42);
+    let d: f64 = bits_f64(bits);
+    let out: f32 = d;
+    return out;
+}
+
+fn pv4_snap_f16(x: f32) -> f32 {
+    return pv4_f16_to_f32(pv4_f32_to_f16(x));
+}
+
+fn pv4_snap_f16_arr(var a: Array<f32>) {
+    for i in 0..len(a) {
+        a[i] = pv4_f16_to_f32(pv4_f32_to_f16(a[i]));
+    }
+}
+
+fn pv4_put_f16_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    var p: i64 = pos;
+    for i in 0..len(a) {
+        pv4_put_u16(b, p, pv4_f32_to_f16(a[i]));
+        p = p + 2;
+    }
+    return p;
+}
+
+fn pv4_get_f16_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    var p: i64 = pos;
+    for i in 0..len(a) {
+        a[i] = pv4_f16_to_f32(pv4_get_u16(b, p));
+        p = p + 2;
+    }
+    return p;
+}
+
+fn pv4_round_i8_f32(x: f32) -> i64 {
+    var v: f64 = x * 1.0;
+    if v >= 127.0 { return 127; }
+    if v <= -127.0 { return -127; }
+    if v >= 0.0 { return to_i64(str_i64(v + 0.5)); }
+    return 0 - to_i64(str_i64((0.0 - v) + 0.5));
+}
+
+fn pv4_put_i8_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    var mx: f32 = 0.0;
+    for i in 0..len(a) {
+        var av: f32 = a[i];
+        if av < 0.0 { av = 0.0 - av; }
+        if av > mx { mx = av; }
+    }
+    let scale: f32 = pv4_snap_f16(mx / 127.0);
+    pv4_put_u16(b, pos, pv4_f32_to_f16(scale));
+    var p: i64 = pos + 2;
+    if scale == 0.0 {
+        for i in 0..len(a) { b[p] = 0; p = p + 1; }
+        return p;
+    }
+    let inv_s: f32 = 1.0 / scale;
+    for i in 0..len(a) {
+        var q: i64 = pv4_round_i8_f32(a[i] * inv_s);
+        if q < 0 { q = q + 256; }
+        b[p] = q & 255;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pv4_get_i8_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let scale: f32 = pv4_f16_to_f32(pv4_get_u16(b, pos));
+    var p: i64 = pos + 2;
+    for i in 0..len(a) {
+        var q: i64 = b[p];
+        if q >= 128 { q = q - 256; }
+        a[i] = (q * 1.0) * scale;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pv4_snap_i8_arr(var a: Array<f32>) {
+    var mx: f32 = 0.0;
+    for i in 0..len(a) {
+        var av: f32 = a[i];
+        if av < 0.0 { av = 0.0 - av; }
+        if av > mx { mx = av; }
+    }
+    let scale: f32 = pv4_snap_f16(mx / 127.0);
+    if scale == 0.0 {
+        for i in 0..len(a) { a[i] = 0.0; }
+        return;
+    }
+    let inv_s: f32 = 1.0 / scale;
+    for i in 0..len(a) {
+        let q: i64 = pv4_round_i8_f32(a[i] * inv_s);
+        a[i] = (q * 1.0) * scale;
+    }
+}
+
+// =========================================================================
+// 2. Data Structures: Implicit SIREN Field + Sparse Intelligence Patches
+// =========================================================================
+
+struct Pv4FieldConfig {
+    n_freq: i64;   // Fourier frequencies per axis (sin, cos -> 2*n_freq per axis)
+    hidden: i64;   // SIREN hidden width H_siren
+    c_cond: i64;   // Per-matrix conditioning code length
+    tile_r: i64;   // Cache tile rows (e.g. 16)
+    tile_c: i64;   // Cache tile cols (e.g. 16)
+    omega0: f32;   // SIREN frequency multiplier
+}
+
+struct Pv4Patch {
+    rows: Array<i64>;
+    cols: Array<i64>;
+    vals: Array<f32>;
+}
+
+struct Pv4MatSpec {
+    rows: i64;
+    cols: i64;
+    cond: Array<f32>; // [c_cond]
+    scale: f32;
+    patch: Pv4Patch;
+}
+
+struct Pv4Layer {
+    kind: i64;
+    rms_mix: Array<f32>;
+    wq: Pv4MatSpec;
+    wk: Pv4MatSpec;
+    wv: Pv4MatSpec;
+    wo: Pv4MatSpec;
+    w_decay: Array<f32>;
+    b_decay: Array<f32>;
+    w_beta: Array<f32>;
+    b_beta: Array<f32>;
+    rms_ffn: Array<f32>;
+    w1: Pv4MatSpec;
+    w3: Pv4MatSpec;
+    w2: Pv4MatSpec;
+}
+
+struct PandoraV4Model {
+    cfg: InfConfig;
+    tok: InfTok;
+    fcfg: Pv4FieldConfig;
+    // Shared hierarchical Fourier/SIREN implicit field weights:
+    //   h1(r, c) = sin(omega0 * (W1_r @ phi_r(r) + W1_c @ phi_c(c) + W1_z @ z_{l,m} + b1))
+    //   W(r, c)  = scale_{l,m} * (w2_f . h1(r, c) + b2_f) + patch(r, c)
+    w1_r: Array<f32>; // [2*n_freq * hidden]
+    w1_c: Array<f32>; // [2*n_freq * hidden]
+    w1_z: Array<f32>; // [c_cond * hidden]
+    b1: Array<f32>;   // [hidden]
+    w2_f: Array<f32>; // [hidden]
+    b2_f: f32;
+    wte: Pv4MatSpec;
+    layers: Array<Pv4Layer>;
+    rms_final: Array<f32>;
+    rope_inv_freq: Array<f32>;
+    compact_mode: i64;
+    stored_bytes: i64;
+}
+
+// Tiny L1-cache-resident scratchpad for tile-by-tile synthesis (ZERO full-matrix allocation!)
+struct Pv4TileScratch {
+    tile: Array<f32>;   // [tile_r * tile_c] (e.g. 16*16*4 = 1 KB!)
+    ar: Array<f32>;     // [tile_r * hidden]
+    ac: Array<f32>;     // [tile_c * hidden]
+    phi_r: Array<f32>;  // [tile_r * 2 * n_freq]
+    phi_c: Array<f32>;  // [tile_c * 2 * n_freq]
+    z_bias: Array<f32>; // [hidden]
+    freqs: Array<f64>;  // [n_freq]
+}
+
+struct Pv4Loaded {
+    ok: bool;
+    err: string;
+    mdl: PandoraV4Model;
+}
+
+fn pv4_empty_patch() -> Pv4Patch {
+    var r: Array<i64> = [];
+    var c: Array<i64> = [];
+    var v: Array<f32> = [];
+    return Pv4Patch { rows: r, cols: c, vals: v };
+}
+
+fn pv4_patch_add(var p: Pv4Patch, r: i64, c: i64, v: f32) {
+    push(p.rows, r);
+    push(p.cols, c);
+    push(p.vals, pv4_snap_f16(v));
+}
+
+fn pv4_alloc_tile_scratch(fc: Pv4FieldConfig) -> Pv4TileScratch {
+    let nf2: i64 = 2 * fc.n_freq;
+    var freqs: Array<f64> = [];
+    var f_val: f64 = 1.0;
+    for i in 0..fc.n_freq {
+        push(freqs, f_val * 3.141592653589793);
+        f_val = f_val * 2.0;
+    }
+    return Pv4TileScratch {
+        tile: zeros_f32(fc.tile_r * fc.tile_c),
+        ar: zeros_f32(fc.tile_r * fc.hidden),
+        ac: zeros_f32(fc.tile_c * fc.hidden),
+        phi_r: zeros_f32(fc.tile_r * nf2),
+        phi_c: zeros_f32(fc.tile_c * nf2),
+        z_bias: zeros_f32(fc.hidden),
+        freqs: freqs
+    };
+}
+
+// =========================================================================
+// 3. Cache-Tiled On-the-Fly Synthesis (ZERO Full-Matrix Materialisation)
+// =========================================================================
+
+fn pv4_compute_z_bias(var pm: PandoraV4Model, var ms: Pv4MatSpec, var ts: Pv4TileScratch) {
+    let H: i64 = pm.fcfg.hidden;
+    let C: i64 = pm.fcfg.c_cond;
+    for h in 0..H {
+        var acc: f32 = pm.b1[h];
+        for ci in 0..C {
+            acc = acc + ms.cond[ci] * pm.w1_z[ci * H + h];
+        }
+        ts.z_bias[h] = acc;
+    }
+}
+
+fn pv4_precompute_row_block(
+    var pm: PandoraV4Model,
+    var ts: Pv4TileScratch,
+    r0: i64,
+    r_cnt: i64,
+    total_rows: i64
+) {
+    let F: i64 = pm.fcfg.n_freq;
+    let nf2: i64 = 2 * F;
+    let H: i64 = pm.fcfg.hidden;
+    let inv_r: f64 = 2.0 / (total_rows * 1.0);
+    for dr in 0..r_cnt {
+        let u: f64 = ((r0 + dr) * 1.0 + 0.5) * inv_r - 1.0;
+        let po: i64 = dr * nf2;
+        for fi in 0..F {
+            let ang: f64 = ts.freqs[fi] * u;
+            let s: f32 = sin(ang);
+            let c: f32 = cos(ang);
+            ts.phi_r[po + 2 * fi] = s;
+            ts.phi_r[po + 2 * fi + 1] = c;
+        }
+        let ao: i64 = dr * H;
+        for h in 0..H {
+            var acc: f32 = ts.z_bias[h];
+            for fi in 0..nf2 {
+                acc = acc + ts.phi_r[po + fi] * pm.w1_r[fi * H + h];
+            }
+            ts.ar[ao + h] = acc;
+        }
+    }
+}
+
+fn pv4_precompute_col_block(
+    var pm: PandoraV4Model,
+    var ts: Pv4TileScratch,
+    c0: i64,
+    c_cnt: i64,
+    total_cols: i64
+) {
+    let F: i64 = pm.fcfg.n_freq;
+    let nf2: i64 = 2 * F;
+    let H: i64 = pm.fcfg.hidden;
+    let inv_c: f64 = 2.0 / (total_cols * 1.0);
+    for dc in 0..c_cnt {
+        let v: f64 = ((c0 + dc) * 1.0 + 0.5) * inv_c - 1.0;
+        let po: i64 = dc * nf2;
+        for fi in 0..F {
+            let ang: f64 = ts.freqs[fi] * v;
+            let s: f32 = sin(ang);
+            let c: f32 = cos(ang);
+            ts.phi_c[po + 2 * fi] = s;
+            ts.phi_c[po + 2 * fi + 1] = c;
+        }
+        let ao: i64 = dc * H;
+        for h in 0..H {
+            var acc: f32 = 0.0;
+            for fi in 0..nf2 {
+                acc = acc + ts.phi_c[po + fi] * pm.w1_c[fi * H + h];
+            }
+            ts.ac[ao + h] = acc;
+        }
+    }
+}
+
+// Synthesize a single [r_cnt x c_cnt] weight tile directly into L1-resident ts.tile
+fn pv4_synth_tile_in_cache(
+    var pm: PandoraV4Model,
+    scale: f32,
+    var ts: Pv4TileScratch,
+    r_cnt: i64,
+    c_cnt: i64
+) {
+    let H: i64 = pm.fcfg.hidden;
+    let om: f64 = pm.fcfg.omega0 * 1.0;
+    let b2: f32 = pm.b2_f;
+    let TC: i64 = pm.fcfg.tile_c;
+    for dr in 0..r_cnt {
+        let aro: i64 = dr * H;
+        let toff: i64 = dr * TC;
+        for dc in 0..c_cnt {
+            let aco: i64 = dc * H;
+            var sum: f32 = b2;
+            for h in 0..H {
+                let pre: f64 = om * ((ts.ar[aro + h] + ts.ac[aco + h]) * 1.0);
+                let act: f32 = sin(pre);
+                sum = sum + pm.w2_f[h] * act;
+            }
+            ts.tile[toff + dc] = scale * sum;
+        }
+    }
+}
+
+// Tiled GEMV: y[0..N] = x[0..K] @ W[K, N] + sparse Intelligence Patch
+// NEVER allocates W[K, N]! Only uses ts.tile[TR * TC] (1 KB).
+fn pv4_gemv_tiled(
+    var pm: PandoraV4Model,
+    var x: Array<f32>,
+    var ms: Pv4MatSpec,
+    var y: Array<f32>,
+    var ts: Pv4TileScratch
+) {
+    let K: i64 = ms.rows;
+    let N: i64 = ms.cols;
+    let TR: i64 = pm.fcfg.tile_r;
+    let TC: i64 = pm.fcfg.tile_c;
+    for j in 0..N { y[j] = 0.0; }
+
+    pv4_compute_z_bias(pm, ms, ts);
+
+    var r0: i64 = 0;
+    while r0 < K {
+        var r_cnt: i64 = TR;
+        if r0 + r_cnt > K { r_cnt = K - r0; }
+        pv4_precompute_row_block(pm, ts, r0, r_cnt, K);
+
+        var c0: i64 = 0;
+        while c0 < N {
+            var c_cnt: i64 = TC;
+            if c0 + c_cnt > N { c_cnt = N - c0; }
+            pv4_precompute_col_block(pm, ts, c0, c_cnt, N);
+            pv4_synth_tile_in_cache(pm, ms.scale, ts, r_cnt, c_cnt);
+
+            for dr in 0..r_cnt {
+                let xv: f32 = x[r0 + dr];
+                let toff: i64 = dr * TC;
+                for dc in 0..c_cnt {
+                    y[c0 + dc] = y[c0 + dc] + xv * ts.tile[toff + dc];
+                }
+            }
+            c0 = c0 + TC;
+        }
+        r0 = r0 + TR;
+    }
+
+    // Apply ultra-sparse high-entropy Intelligence Patch
+    let nnz: i64 = len(ms.patch.rows);
+    for p in 0..nnz {
+        let pr: i64 = ms.patch.rows[p];
+        let pc: i64 = ms.patch.cols[p];
+        y[pc] = y[pc] + x[pr] * ms.patch.vals[p];
+    }
+}
+
+// Synthesize single row tok_id of tied wte [V, D] into out[0..D]
+fn pv4_wte_row(
+    var pm: PandoraV4Model,
+    tok_id: i64,
+    var out: Array<f32>,
+    var ts: Pv4TileScratch
+) {
+    let V: i64 = pm.wte.rows;
+    let D: i64 = pm.wte.cols;
+    let TC: i64 = pm.fcfg.tile_c;
+    pv4_compute_z_bias(pm, pm.wte, ts);
+    pv4_precompute_row_block(pm, ts, tok_id, 1, V);
+
+    var c0: i64 = 0;
+    while c0 < D {
+        var c_cnt: i64 = TC;
+        if c0 + c_cnt > D { c_cnt = D - c0; }
+        pv4_precompute_col_block(pm, ts, c0, c_cnt, D);
+        pv4_synth_tile_in_cache(pm, pm.wte.scale, ts, 1, c_cnt);
+        for dc in 0..c_cnt {
+            out[c0 + dc] = ts.tile[dc];
+        }
+        c0 = c0 + TC;
+    }
+
+    let nnz: i64 = len(pm.wte.patch.rows);
+    for p in 0..nnz {
+        if pm.wte.patch.rows[p] == tok_id {
+            let pc: i64 = pm.wte.patch.cols[p];
+            out[pc] = out[pc] + pm.wte.patch.vals[p];
+        }
+    }
+}
+
+// Tied LM head: logits[v] = dot(xn[0..D], wte[v, 0..D]) using tiled synthesis
+fn pv4_wte_logits(
+    var pm: PandoraV4Model,
+    var xn: Array<f32>,
+    var logits: Array<f32>,
+    var ts: Pv4TileScratch
+) {
+    let V: i64 = pm.wte.rows;
+    let D: i64 = pm.wte.cols;
+    let TR: i64 = pm.fcfg.tile_r;
+    let TC: i64 = pm.fcfg.tile_c;
+    for v in 0..V { logits[v] = 0.0; }
+
+    pv4_compute_z_bias(pm, pm.wte, ts);
+
+    var r0: i64 = 0;
+    while r0 < V {
+        var r_cnt: i64 = TR;
+        if r0 + r_cnt > V { r_cnt = V - r0; }
+        pv4_precompute_row_block(pm, ts, r0, r_cnt, V);
+
+        var c0: i64 = 0;
+        while c0 < D {
+            var c_cnt: i64 = TC;
+            if c0 + c_cnt > D { c_cnt = D - c0; }
+            pv4_precompute_col_block(pm, ts, c0, c_cnt, D);
+            pv4_synth_tile_in_cache(pm, pm.wte.scale, ts, r_cnt, c_cnt);
+
+            for dr in 0..r_cnt {
+                let toff: i64 = dr * TC;
+                var acc: f32 = 0.0;
+                for dc in 0..c_cnt {
+                    acc = acc + xn[c0 + dc] * ts.tile[toff + dc];
+                }
+                logits[r0 + dr] = logits[r0 + dr] + acc;
+            }
+            c0 = c0 + TC;
+        }
+        r0 = r0 + TR;
+    }
+
+    let nnz: i64 = len(pm.wte.patch.rows);
+    for p in 0..nnz {
+        let vr: i64 = pm.wte.patch.rows[p];
+        let dc: i64 = pm.wte.patch.cols[p];
+        logits[vr] = logits[vr] + xn[dc] * pm.wte.patch.vals[p];
+    }
+}
+
+// =========================================================================
+// 4. Streaming Single-Token Compressed-Domain Forward (O(1) RAM)
+// =========================================================================
+
+fn pv4_step_token(
+    var pm: PandoraV4Model,
+    tok_id: i64,
+    var st: InfStreamState,
+    var sc: InfStepScratch,
+    var ts: Pv4TileScratch
+) {
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = pm.cfg.MLP;
+    let W: i64 = pm.cfg.W;
+    let pos: i64 = st.stream_pos;
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    pv4_wte_row(pm, tok_id, sc.x, ts);
+
+    for l in 0..pm.cfg.L {
+        // Pre-RMSNorm 1
+        var ss1: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss1 = ss1 + v * v;
+        }
+        let inv1: f32 = 1.0 / sqrt(ss1 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv1 * pm.layers[l].rms_mix[d];
+        }
+
+        pv4_gemv_tiled(pm, sc.xn, pm.layers[l].wq, sc.q, ts);
+        pv4_gemv_tiled(pm, sc.xn, pm.layers[l].wk, sc.k, ts);
+        pv4_gemv_tiled(pm, sc.xn, pm.layers[l].wv, sc.v, ts);
+
+        if pm.layers[l].kind == 0 {
+            let S_stride: i64 = HD * HD;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var a_log: f32 = pm.layers[l].b_decay[h];
+                var b_log: f32 = pm.layers[l].b_beta[h];
+                for d in 0..D {
+                    let xv: f32 = sc.xn[d];
+                    a_log = a_log + xv * pm.layers[l].w_decay[d * H + h];
+                    b_log = b_log + xv * pm.layers[l].w_beta[d * H + h];
+                }
+                let dec: f32 = inf_sigmoid(a_log);
+                let bet: f32 = inf_sigmoid(b_log);
+
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    let qv: f32 = sc.q[hoff + i];
+                    let kv: f32 = sc.k[hoff + i];
+                    qss = qss + qv * qv;
+                    kss = kss + kv * kv;
+                }
+                let inv_qr: f32 = 1.0 / sqrt(qss + eps);
+                let inv_kr: f32 = 1.0 / sqrt(kss + eps);
+                for i in 0..HD {
+                    sc.q[hoff + i] = sc.q[hoff + i] * inv_qr;
+                    sc.k[hoff + i] = sc.k[hoff + i] * inv_kr;
+                }
+
+                let soff: i64 = h * S_stride;
+                for j in 0..HD { sc.v_pred[j] = 0.0; }
+                for i in 0..HD {
+                    let ki: f32 = sc.k[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        sc.v_pred[j] = sc.v_pred[j] + st.layers[l].S[row_off + j] * ki;
+                    }
+                }
+                for j in 0..HD { sc.y[hoff + j] = 0.0; }
+                for i in 0..HD {
+                    let bki: f32 = bet * sc.k[hoff + i];
+                    let qi: f32 = sc.q[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        let erj: f32 = sc.v[hoff + j] - sc.v_pred[j];
+                        let s_new: f32 = dec * st.layers[l].S[row_off + j] + bki * erj;
+                        st.layers[l].S[row_off + j] = s_new;
+                        sc.y[hoff + j] = sc.y[hoff + j] + s_new * qi;
+                    }
+                }
+            }
+        } else {
+            inf_rope_apply_pos(sc.q, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+            inf_rope_apply_pos(sc.k, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+
+            let slot: i64 = pos % W;
+            let slot_off: i64 = slot * D;
+            for d in 0..D {
+                st.layers[l].kv_k[slot_off + d] = sc.k[d];
+                st.layers[l].kv_v[slot_off + d] = sc.v[d];
+            }
+            if st.layers[l].kv_len < W {
+                st.layers[l].kv_len = st.layers[l].kv_len + 1;
+            }
+            let n_ctx: i64 = st.layers[l].kv_len;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var mx: f32 = -1000000000.0;
+                for j in 0..n_ctx {
+                    let joff: i64 = j * D + hoff;
+                    var dot: f32 = 0.0;
+                    for i in 0..HD {
+                        dot = dot + sc.q[hoff + i] * st.layers[l].kv_k[joff + i];
+                    }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    sc.att_scores[j] = scv;
+                    if scv > mx { mx = scv; }
+                }
+                var sm: f32 = 0.0;
+                for j in 0..n_ctx {
+                    let ev: f32 = exp((sc.att_scores[j] - mx) * 1.0);
+                    sc.att_scores[j] = ev;
+                    sm = sm + ev;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for i in 0..HD { sc.y[hoff + i] = 0.0; }
+                for j in 0..n_ctx {
+                    let w_att: f32 = sc.att_scores[j] * inv_sm;
+                    let joff: i64 = j * D + hoff;
+                    for i in 0..HD {
+                        sc.y[hoff + i] = sc.y[hoff + i] + w_att * st.layers[l].kv_v[joff + i];
+                    }
+                }
+            }
+        }
+
+        // Output projection + residual
+        pv4_gemv_tiled(pm, sc.y, pm.layers[l].wo, sc.out, ts);
+        for d in 0..D { sc.x[d] = sc.x[d] + sc.out[d]; }
+
+        // Pre-RMSNorm 2 + SwiGLU FFN
+        var ss2: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss2 = ss2 + v * v;
+        }
+        let inv2: f32 = 1.0 / sqrt(ss2 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv2 * pm.layers[l].rms_ffn[d];
+        }
+        pv4_gemv_tiled(pm, sc.xn, pm.layers[l].w1, sc.h1, ts);
+        pv4_gemv_tiled(pm, sc.xn, pm.layers[l].w3, sc.h3, ts);
+        for j in 0..MLP {
+            let g: f32 = sc.h1[j];
+            let silu: f32 = g * inf_sigmoid(g);
+            sc.h1[j] = silu * sc.h3[j];
+        }
+        pv4_gemv_tiled(pm, sc.h1, pm.layers[l].w2, sc.out, ts);
+        for d in 0..D { sc.x[d] = sc.x[d] + sc.out[d]; }
+    }
+
+    // Final RMSNorm + tied LM head
+    var ssf: f32 = 0.0;
+    for d in 0..D {
+        let v: f32 = sc.x[d];
+        ssf = ssf + v * v;
+    }
+    let invf: f32 = 1.0 / sqrt(ssf * invD + eps);
+    for d in 0..D {
+        sc.xn[d] = sc.x[d] * invf * pm.rms_final[d];
+    }
+    pv4_wte_logits(pm, sc.xn, sc.logits, ts);
+    st.stream_pos = pos + 1;
+}
+
+// =========================================================================
+// 5. Initialization & Unpack (Unpack ONLY for Unit-Test Equivalence Proof)
+// =========================================================================
+
+fn pv4_make_mat_spec(rows: i64, cols: i64, c_cond: i64, scale: f32, var rng: InfRng) -> Pv4MatSpec {
+    var cond: Array<f32> = zeros_f32(c_cond);
+    inf_fill_norm(cond, 0.5, rng);
+    pv4_snap_f16_arr(cond);
+    return Pv4MatSpec {
+        rows: rows,
+        cols: cols,
+        cond: cond,
+        scale: pv4_snap_f16(scale),
+        patch: pv4_empty_patch()
+    };
+}
+
+fn pv4_init_born_compressed(cfg: InfConfig, tok: InfTok, fc: Pv4FieldConfig, seed: i64) -> PandoraV4Model {
+    var rng: InfRng = inf_rng_make(seed);
+    let nf2: i64 = 2 * fc.n_freq;
+    let H: i64 = fc.hidden;
+    let C: i64 = fc.c_cond;
+
+    var w1_r: Array<f32> = zeros_f32(nf2 * H);
+    var w1_c: Array<f32> = zeros_f32(nf2 * H);
+    var w1_z: Array<f32> = zeros_f32(C * H);
+    var b1: Array<f32> = zeros_f32(H);
+    var w2_f: Array<f32> = zeros_f32(H);
+
+    let std1: f32 = 1.0 / sqrt((nf2 * 2 + C) * 1.0);
+    inf_fill_norm(w1_r, std1, rng);
+    inf_fill_norm(w1_c, std1, rng);
+    inf_fill_norm(w1_z, std1, rng);
+    inf_fill_norm(b1, 0.1, rng);
+    inf_fill_norm(w2_f, 1.0 / sqrt(H * 1.0), rng);
+    pv4_snap_f16_arr(w1_r);
+    pv4_snap_f16_arr(w1_c);
+    pv4_snap_f16_arr(w1_z);
+    pv4_snap_f16_arr(b1);
+    pv4_snap_f16_arr(w2_f);
+
+    let s_std: f32 = 1.0 / sqrt(cfg.D * 1.0);
+    var wte: Pv4MatSpec = pv4_make_mat_spec(cfg.V, cfg.D, C, 0.04, rng);
+
+    var layers: Array<Pv4Layer> = [];
+    for l in 0..cfg.L {
+        let knd: i64 = inf_layer_kind(l);
+        var rms1: Array<f32> = zeros_f32(cfg.D);
+        var rms2: Array<f32> = zeros_f32(cfg.D);
+        inf_fill_val(rms1, 1.0);
+        inf_fill_val(rms2, 1.0);
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(cfg.D * cfg.H);
+            bd = zeros_f32(cfg.H);
+            wb = zeros_f32(cfg.D * cfg.H);
+            bb = zeros_f32(cfg.H);
+            inf_fill_norm(wd, 0.02, rng);
+            inf_fill_val(bd, 2.0);
+            inf_fill_norm(wb, 0.02, rng);
+            inf_fill_val(bb, -1.0);
+            pv4_snap_i8_arr(wd);
+            pv4_snap_f16_arr(bd);
+            pv4_snap_i8_arr(wb);
+            pv4_snap_f16_arr(bb);
+        }
+        push(layers, Pv4Layer {
+            kind: knd,
+            rms_mix: rms1,
+            wq: pv4_make_mat_spec(cfg.D, cfg.D, C, s_std, rng),
+            wk: pv4_make_mat_spec(cfg.D, cfg.D, C, s_std, rng),
+            wv: pv4_make_mat_spec(cfg.D, cfg.D, C, s_std, rng),
+            wo: pv4_make_mat_spec(cfg.D, cfg.D, C, s_std * 0.5, rng),
+            w_decay: wd,
+            b_decay: bd,
+            w_beta: wb,
+            b_beta: bb,
+            rms_ffn: rms2,
+            w1: pv4_make_mat_spec(cfg.D, cfg.MLP, C, s_std, rng),
+            w3: pv4_make_mat_spec(cfg.D, cfg.MLP, C, s_std, rng),
+            w2: pv4_make_mat_spec(cfg.MLP, cfg.D, C, 0.5 / sqrt(cfg.MLP * 1.0), rng)
+        });
+    }
+    var rms_f: Array<f32> = zeros_f32(cfg.D);
+    inf_fill_val(rms_f, 1.0);
+
+    return PandoraV4Model {
+        cfg: cfg,
+        tok: tok,
+        fcfg: fc,
+        w1_r: w1_r,
+        w1_c: w1_c,
+        w1_z: w1_z,
+        b1: b1,
+        w2_f: w2_f,
+        b2_f: 0.0,
+        wte: wte,
+        layers: layers,
+        rms_final: rms_f,
+        rope_inv_freq: inf_build_rope_inv_freq(cfg.D / cfg.H),
+        compact_mode: 0,
+        stored_bytes: 0
+    };
+}
+
+// Materialize one matrix ONLY for unit-test equivalence proof (never used in inference!)
+fn pv4_materialize_mat_for_test(var pm: PandoraV4Model, var ms: Pv4MatSpec, var out: Array<f32>, var ts: Pv4TileScratch) {
+    let K: i64 = ms.rows;
+    let N: i64 = ms.cols;
+    let TR: i64 = pm.fcfg.tile_r;
+    let TC: i64 = pm.fcfg.tile_c;
+    pv4_compute_z_bias(pm, ms, ts);
+    var r0: i64 = 0;
+    while r0 < K {
+        var r_cnt: i64 = TR;
+        if r0 + r_cnt > K { r_cnt = K - r0; }
+        pv4_precompute_row_block(pm, ts, r0, r_cnt, K);
+        var c0: i64 = 0;
+        while c0 < N {
+            var c_cnt: i64 = TC;
+            if c0 + c_cnt > N { c_cnt = N - c0; }
+            pv4_precompute_col_block(pm, ts, c0, c_cnt, N);
+            pv4_synth_tile_in_cache(pm, ms.scale, ts, r_cnt, c_cnt);
+            for dr in 0..r_cnt {
+                let toff: i64 = dr * TC;
+                let row_o: i64 = (r0 + dr) * N + c0;
+                for dc in 0..c_cnt {
+                    out[row_o + dc] = ts.tile[toff + dc];
+                }
+            }
+            c0 = c0 + TC;
+        }
+        r0 = r0 + TR;
+    }
+    let nnz: i64 = len(ms.patch.rows);
+    for p in 0..nnz {
+        let pr: i64 = ms.patch.rows[p];
+        let pc: i64 = ms.patch.cols[p];
+        out[pr * N + pc] = out[pr * N + pc] + ms.patch.vals[p];
+    }
+}
+
+fn pv4_unpack_to_inf_for_test(var pm: PandoraV4Model) -> InfModel {
+    var ts: Pv4TileScratch = pv4_alloc_tile_scratch(pm.fcfg);
+    var m: InfModel = inf_init_random(pm.cfg, pm.tok, 1);
+    pv4_materialize_mat_for_test(pm, pm.wte, m.wte, ts);
+    for i in 0..pm.cfg.D { m.rms_final[i] = pm.rms_final[i]; }
+    for l in 0..pm.cfg.L {
+        for i in 0..pm.cfg.D {
+            m.layers[l].rms_mix[i] = pm.layers[l].rms_mix[i];
+            m.layers[l].rms_ffn[i] = pm.layers[l].rms_ffn[i];
+        }
+        pv4_materialize_mat_for_test(pm, pm.layers[l].wq, m.layers[l].wq, ts);
+        pv4_materialize_mat_for_test(pm, pm.layers[l].wk, m.layers[l].wk, ts);
+        pv4_materialize_mat_for_test(pm, pm.layers[l].wv, m.layers[l].wv, ts);
+        pv4_materialize_mat_for_test(pm, pm.layers[l].wo, m.layers[l].wo, ts);
+        pv4_materialize_mat_for_test(pm, pm.layers[l].w1, m.layers[l].w1, ts);
+        pv4_materialize_mat_for_test(pm, pm.layers[l].w3, m.layers[l].w3, ts);
+        pv4_materialize_mat_for_test(pm, pm.layers[l].w2, m.layers[l].w2, ts);
+        if pm.layers[l].kind == 0 {
+            for i in 0..len(pm.layers[l].w_decay) { m.layers[l].w_decay[i] = pm.layers[l].w_decay[i]; }
+            for i in 0..len(pm.layers[l].b_decay) { m.layers[l].b_decay[i] = pm.layers[l].b_decay[i]; }
+            for i in 0..len(pm.layers[l].w_beta) { m.layers[l].w_beta[i] = pm.layers[l].w_beta[i]; }
+            for i in 0..len(pm.layers[l].b_beta) { m.layers[l].b_beta[i] = pm.layers[l].b_beta[i]; }
+        }
+    }
+    return m;
+}
+
+// =========================================================================
+// 6. Self-Verifying .pad4 Serialization (Strict End-to-End Byte Accounting)
+// =========================================================================
+
+fn pv4_mat_spec_bytes(var ms: Pv4MatSpec) -> i64 {
+    // cond[c_cond] (fp16) + scale (fp16) + nnz (u32) + nnz * (u16 row, u16 col, fp16 val = 6 B)
+    return len(ms.cond) * 2 + 2 + 4 + len(ms.patch.rows) * 6;
+}
+
+fn pv4_put_mat_spec(var b: Array<u8>, pos: i64, var ms: Pv4MatSpec) -> i64 {
+    var p: i64 = pv4_put_f16_arr(b, pos, ms.cond);
+    pv4_put_u16(b, p, pv4_f32_to_f16(ms.scale));
+    p = p + 2;
+    let nnz: i64 = len(ms.patch.rows);
+    cinf_put_u32(b, p, nnz);
+    p = p + 4;
+    for i in 0..nnz {
+        pv4_put_u16(b, p, ms.patch.rows[i]);
+        pv4_put_u16(b, p + 2, ms.patch.cols[i]);
+        pv4_put_u16(b, p + 4, pv4_f32_to_f16(ms.patch.vals[i]));
+        p = p + 6;
+    }
+    return p;
+}
+
+fn pv4_get_mat_spec(var b: Array<u8>, pos: i64, rows: i64, cols: i64, c_cond: i64, var out_pos: Array<i64>) -> Pv4MatSpec {
+    var cond: Array<f32> = zeros_f32(c_cond);
+    var p: i64 = pv4_get_f16_arr(b, pos, cond);
+    let scale: f32 = pv4_f16_to_f32(pv4_get_u16(b, p));
+    p = p + 2;
+    let nnz: i64 = cinf_get_u32(b, p);
+    p = p + 4;
+    var pr: Array<i64> = zeros_i64(nnz);
+    var pc: Array<i64> = zeros_i64(nnz);
+    var pv: Array<f32> = zeros_f32(nnz);
+    for i in 0..nnz {
+        pr[i] = pv4_get_u16(b, p);
+        pc[i] = pv4_get_u16(b, p + 2);
+        pv[i] = pv4_f16_to_f32(pv4_get_u16(b, p + 4));
+        p = p + 6;
+    }
+    out_pos[0] = p;
+    return Pv4MatSpec {
+        rows: rows,
+        cols: cols,
+        cond: cond,
+        scale: scale,
+        patch: Pv4Patch { rows: pr, cols: pc, vals: pv }
+    };
+}
+
+fn pv4_count_total_patches(var pm: PandoraV4Model) -> i64 {
+    var tot: i64 = len(pm.wte.patch.rows);
+    for l in 0..pm.cfg.L {
+        tot = tot + len(pm.layers[l].wq.patch.rows)
+            + len(pm.layers[l].wk.patch.rows)
+            + len(pm.layers[l].wv.patch.rows)
+            + len(pm.layers[l].wo.patch.rows)
+            + len(pm.layers[l].w1.patch.rows)
+            + len(pm.layers[l].w3.patch.rows)
+            + len(pm.layers[l].w2.patch.rows);
+    }
+    return tot;
+}
+
+fn pv4_save_pad4(var pm: PandoraV4Model, path: string) -> i64 {
+    let c: InfConfig = pm.cfg;
+    let fc: Pv4FieldConfig = pm.fcfg;
+    let nm: i64 = len(pm.tok.ma);
+
+    // Header: 4 magic + 4 ver + 6*4 cfg + 6*4 fcfg (incl omega0 u16 + pad) + 4 n_merges = 60 B
+    var total: i64 = 60 + nm * 4;
+    // Shared SIREN field weights (fp16)
+    total = total + (len(pm.w1_r) + len(pm.w1_c) + len(pm.w1_z) + len(pm.b1) + len(pm.w2_f) + 1) * 2;
+    // wte + rms_final
+    total = total + pv4_mat_spec_bytes(pm.wte) + c.D * 2;
+    for l in 0..c.L {
+        if pm.compact_mode == 0 || l == 0 { total = total + c.D * 4; }
+        total = total + pv4_mat_spec_bytes(pm.layers[l].wq);
+        total = total + pv4_mat_spec_bytes(pm.layers[l].wk);
+        total = total + pv4_mat_spec_bytes(pm.layers[l].wv);
+        total = total + pv4_mat_spec_bytes(pm.layers[l].wo);
+        total = total + pv4_mat_spec_bytes(pm.layers[l].w1);
+        total = total + pv4_mat_spec_bytes(pm.layers[l].w3);
+        total = total + pv4_mat_spec_bytes(pm.layers[l].w2);
+        if pm.layers[l].kind == 0 {
+            if pm.compact_mode == 0 || l == 0 { total = total + (2 + c.D * c.H) * 2; }
+            total = total + c.H * 4;
+        }
+    }
+    total = total + 8; // trailing 64-bit FNV-1a checksum
+
+    var b: Array<u8> = zeros_u8(total);
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 52; // "PAD4"
+    cinf_put_u32(b, 4, 4);
+    cinf_put_u32(b, 8, c.V);
+    cinf_put_u32(b, 12, c.L);
+    cinf_put_u32(b, 16, c.D);
+    cinf_put_u32(b, 20, c.H);
+    cinf_put_u32(b, 24, c.MLP);
+    cinf_put_u32(b, 28, c.W);
+    cinf_put_u32(b, 32, fc.n_freq);
+    cinf_put_u32(b, 36, fc.hidden);
+    cinf_put_u32(b, 40, fc.c_cond);
+    cinf_put_u32(b, 44, fc.tile_r);
+    cinf_put_u32(b, 48, fc.tile_c);
+    pv4_put_u16(b, 52, pv4_f32_to_f16(fc.omega0));
+    pv4_put_u16(b, 54, pm.compact_mode);
+    cinf_put_u32(b, 56, nm);
+
+    var p: i64 = 60;
+    for i in 0..nm {
+        pv4_put_u16(b, p, pm.tok.ma[i]);
+        pv4_put_u16(b, p + 2, pm.tok.mb[i]);
+        p = p + 4;
+    }
+
+    p = pv4_put_f16_arr(b, p, pm.w1_r);
+    p = pv4_put_f16_arr(b, p, pm.w1_c);
+    p = pv4_put_f16_arr(b, p, pm.w1_z);
+    p = pv4_put_f16_arr(b, p, pm.b1);
+    p = pv4_put_f16_arr(b, p, pm.w2_f);
+    pv4_put_u16(b, p, pv4_f32_to_f16(pm.b2_f));
+    p = p + 2;
+
+    p = pv4_put_mat_spec(b, p, pm.wte);
+    p = pv4_put_f16_arr(b, p, pm.rms_final);
+
+    for l in 0..c.L {
+        if pm.compact_mode == 0 || l == 0 {
+            p = pv4_put_f16_arr(b, p, pm.layers[l].rms_mix);
+            p = pv4_put_f16_arr(b, p, pm.layers[l].rms_ffn);
+        }
+        p = pv4_put_mat_spec(b, p, pm.layers[l].wq);
+        p = pv4_put_mat_spec(b, p, pm.layers[l].wk);
+        p = pv4_put_mat_spec(b, p, pm.layers[l].wv);
+        p = pv4_put_mat_spec(b, p, pm.layers[l].wo);
+        p = pv4_put_mat_spec(b, p, pm.layers[l].w1);
+        p = pv4_put_mat_spec(b, p, pm.layers[l].w3);
+        p = pv4_put_mat_spec(b, p, pm.layers[l].w2);
+        if pm.layers[l].kind == 0 {
+            if pm.compact_mode == 0 || l == 0 { p = pv4_put_i8_arr(b, p, pm.layers[l].w_decay); }
+            p = pv4_put_f16_arr(b, p, pm.layers[l].b_decay);
+            if pm.compact_mode == 0 || l == 0 { p = pv4_put_i8_arr(b, p, pm.layers[l].w_beta); }
+            p = pv4_put_f16_arr(b, p, pm.layers[l].b_beta);
+        }
+    }
+
+    let ck: i64 = cinf_fnv1a_bytes(b, p);
+    cinf_put_i64(b, p, ck);
+    p = p + 8;
+
+    write_bytes(path, b);
+    pm.stored_bytes = p;
+    return p;
+}
+
+fn pv4_dummy_model() -> PandoraV4Model {
+    var empty_i: Array<i64> = [];
+    let cfg: InfConfig = InfConfig { V: 256, L: 0, D: 16, H: 1, MLP: 16, W: 4 };
+    let fc: Pv4FieldConfig = Pv4FieldConfig { n_freq: 2, hidden: 4, c_cond: 2, tile_r: 4, tile_c: 4, omega0: 1.0 };
+    var layers: Array<Pv4Layer> = [];
+    return PandoraV4Model {
+        cfg: cfg,
+        tok: InfTok { ma: empty_i, mb: empty_i },
+        fcfg: fc,
+        w1_r: zeros_f32(1), w1_c: zeros_f32(1), w1_z: zeros_f32(1), b1: zeros_f32(1),
+        w2_f: zeros_f32(1), b2_f: 0.0,
+        wte: Pv4MatSpec { rows: 1, cols: 1, cond: zeros_f32(1), scale: 1.0, patch: pv4_empty_patch() },
+        layers: layers,
+        rms_final: zeros_f32(1),
+        rope_inv_freq: zeros_f32(1),
+        compact_mode: 0,
+        stored_bytes: 0
+    };
+}
+
+fn pv4_load_pad4(path: string) -> Pv4Loaded {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = len(b);
+    if n < 68 {
+        return Pv4Loaded { ok: false, err: "PAD4 file too small", mdl: pv4_dummy_model() };
+    }
+    if b[0] != 80 || b[1] != 65 || b[2] != 68 || b[3] != 52 {
+        return Pv4Loaded { ok: false, err: "Invalid PAD4 magic", mdl: pv4_dummy_model() };
+    }
+    let ver: i64 = cinf_get_u32(b, 4);
+    if ver != 4 {
+        return Pv4Loaded { ok: false, err: "Unsupported PAD4 version", mdl: pv4_dummy_model() };
+    }
+    let exp_ck: i64 = cinf_get_i64(b, n - 8);
+    let got_ck: i64 = cinf_fnv1a_bytes(b, n - 8);
+    if exp_ck != got_ck {
+        return Pv4Loaded { ok: false, err: "PAD4 FNV-1a checksum mismatch (corrupted or tampered)", mdl: pv4_dummy_model() };
+    }
+
+    let c: InfConfig = InfConfig {
+        V: cinf_get_u32(b, 8),
+        L: cinf_get_u32(b, 12),
+        D: cinf_get_u32(b, 16),
+        H: cinf_get_u32(b, 20),
+        MLP: cinf_get_u32(b, 24),
+        W: cinf_get_u32(b, 28)
+    };
+    let fc: Pv4FieldConfig = Pv4FieldConfig {
+        n_freq: cinf_get_u32(b, 32),
+        hidden: cinf_get_u32(b, 36),
+        c_cond: cinf_get_u32(b, 40),
+        tile_r: cinf_get_u32(b, 44),
+        tile_c: cinf_get_u32(b, 48),
+        omega0: pv4_f16_to_f32(pv4_get_u16(b, 52))
+    };
+    let cmode: i64 = pv4_get_u16(b, 54);
+    let nm: i64 = cinf_get_u32(b, 56);
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 60;
+    for i in 0..nm {
+        ma[i] = pv4_get_u16(b, p);
+        mb[i] = pv4_get_u16(b, p + 2);
+        p = p + 4;
+    }
+
+    let nf2: i64 = 2 * fc.n_freq;
+    var w1_r: Array<f32> = zeros_f32(nf2 * fc.hidden);
+    var w1_c: Array<f32> = zeros_f32(nf2 * fc.hidden);
+    var w1_z: Array<f32> = zeros_f32(fc.c_cond * fc.hidden);
+    var b1: Array<f32> = zeros_f32(fc.hidden);
+    var w2_f: Array<f32> = zeros_f32(fc.hidden);
+
+    p = pv4_get_f16_arr(b, p, w1_r);
+    p = pv4_get_f16_arr(b, p, w1_c);
+    p = pv4_get_f16_arr(b, p, w1_z);
+    p = pv4_get_f16_arr(b, p, b1);
+    p = pv4_get_f16_arr(b, p, w2_f);
+    let b2_f: f32 = pv4_f16_to_f32(pv4_get_u16(b, p));
+    p = p + 2;
+
+    var np: Array<i64> = zeros_i64(1);
+    let wte: Pv4MatSpec = pv4_get_mat_spec(b, p, c.V, c.D, fc.c_cond, np);
+    p = np[0];
+    var rms_f: Array<f32> = zeros_f32(c.D);
+    p = pv4_get_f16_arr(b, p, rms_f);
+
+    var layers: Array<Pv4Layer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var rms1: Array<f32> = zeros_f32(c.D);
+        var rms2: Array<f32> = zeros_f32(c.D);
+        if cmode == 0 || l == 0 {
+            p = pv4_get_f16_arr(b, p, rms1);
+            p = pv4_get_f16_arr(b, p, rms2);
+        } else {
+            for di in 0..c.D { rms1[di] = layers[0].rms_mix[di]; rms2[di] = layers[0].rms_ffn[di]; }
+        }
+        let wq: Pv4MatSpec = pv4_get_mat_spec(b, p, c.D, c.D, fc.c_cond, np); p = np[0];
+        let wk: Pv4MatSpec = pv4_get_mat_spec(b, p, c.D, c.D, fc.c_cond, np); p = np[0];
+        let wv: Pv4MatSpec = pv4_get_mat_spec(b, p, c.D, c.D, fc.c_cond, np); p = np[0];
+        let wo: Pv4MatSpec = pv4_get_mat_spec(b, p, c.D, c.D, fc.c_cond, np); p = np[0];
+        let w1: Pv4MatSpec = pv4_get_mat_spec(b, p, c.D, c.MLP, fc.c_cond, np); p = np[0];
+        let w3: Pv4MatSpec = pv4_get_mat_spec(b, p, c.D, c.MLP, fc.c_cond, np); p = np[0];
+        let w2: Pv4MatSpec = pv4_get_mat_spec(b, p, c.MLP, c.D, fc.c_cond, np); p = np[0];
+
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(c.D * c.H);
+            bd = zeros_f32(c.H);
+            wb = zeros_f32(c.D * c.H);
+            bb = zeros_f32(c.H);
+            if cmode == 0 || l == 0 { p = pv4_get_i8_arr(b, p, wd); }
+            else { for di in 0..(c.D * c.H) { wd[di] = layers[0].w_decay[di]; } }
+            p = pv4_get_f16_arr(b, p, bd);
+            if cmode == 0 || l == 0 { p = pv4_get_i8_arr(b, p, wb); }
+            else { for di in 0..(c.D * c.H) { wb[di] = layers[0].w_beta[di]; } }
+            p = pv4_get_f16_arr(b, p, bb);
+        }
+        push(layers, Pv4Layer {
+            kind: knd, rms_mix: rms1, wq: wq, wk: wk, wv: wv, wo: wo,
+            w_decay: wd, b_decay: bd, w_beta: wb, b_beta: bb,
+            rms_ffn: rms2, w1: w1, w3: w3, w2: w2
+        });
+    }
+
+    if p + 8 != n {
+        return Pv4Loaded { ok: false, err: "PAD4 byte accounting mismatch", mdl: pv4_dummy_model() };
+    }
+
+    return Pv4Loaded {
+        ok: true,
+        err: "",
+        mdl: PandoraV4Model {
+            cfg: c,
+            tok: InfTok { ma: ma, mb: mb },
+            fcfg: fc,
+            w1_r: w1_r, w1_c: w1_c, w1_z: w1_z, b1: b1, w2_f: w2_f, b2_f: b2_f,
+            wte: wte,
+            layers: layers,
+            rms_final: rms_f,
+            rope_inv_freq: inf_build_rope_inv_freq(c.D / c.H),
+            compact_mode: cmode,
+            stored_bytes: n
+        }
+    };
+}
+
+// =========================================================================
+// 7. Held-out NLL Evaluation (Compressed-Domain Streaming)
+// =========================================================================
+
+fn pv4_eval_nll(var pm: PandoraV4Model, var ids: Array<i64>, max_tok: i64) -> f64 {
+    var st: InfStreamState = inf_alloc_state(pm.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(pm.cfg);
+    var ts: Pv4TileScratch = pv4_alloc_tile_scratch(pm.fcfg);
+    var n: i64 = len(ids) - 1;
+    if max_tok > 0 && n > max_tok { n = max_tok; }
+    if n <= 0 { return 0.0; }
+    let V: i64 = pm.cfg.V;
+    var tot: f64 = 0.0;
+    for i in 0..n {
+        pv4_step_token(pm, ids[i], st, sc, ts);
+        let tgt: i64 = ids[i + 1];
+        var mx: f64 = sc.logits[0] * 1.0;
+        for v in 1..V {
+            let lv: f64 = sc.logits[v] * 1.0;
+            if lv > mx { mx = lv; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((sc.logits[v] * 1.0) - mx);
+        }
+        let logp: f64 = (sc.logits[tgt] * 1.0) - mx - ln(sm);
+        tot = tot - logp;
+    }
+    return tot / (n * 1.0);
+}
