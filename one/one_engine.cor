@@ -80,6 +80,7 @@ struct OneEngine {
     version: string;
     max_gen_tokens: i64;
     stop_on_nl: bool;
+    last_stop_kind: i64;
 }
 
 fn one_engine_load(core_path: string, binder_path: string, exec_path: string) -> OneEngine {
@@ -109,9 +110,10 @@ fn one_engine_load(core_path: string, binder_path: string, exec_path: string) ->
         core_sha: c_sha,
         binder_sha: b_sha,
         exec_sha: e_sha,
-        version: "cordon-one-rc3",
+        version: "cordon-one-rc4",
         max_gen_tokens: 1024,
-        stop_on_nl: false
+        stop_on_nl: false,
+        last_stop_kind: 0
     };
 }
 
@@ -363,10 +365,11 @@ fn one_neural_only_turn(var eng: OneEngine, user_msg: string, max_tokens: i64) -
     }
     let prompt: string = "User: " + trimmed + "\nAssistant:";
     var st_turn: InfStreamState = inf_alloc_state(eng.core.cfg);
-    var hit_stop: Array<i64> = [0];
+    var hit_stop: Array<i64> = [0, 0];
     var stp: string = "";
     if ep_find_sub(low, "cordon function") >= 0 { stp = "}\n"; }
     let gen: string = one_greedy_gen(eng.core, st_turn, eng.core_sc, prompt, tok_lim, stp, eng.stop_on_nl, hit_stop);
+    eng.last_stop_kind = hit_stop[1];
     let reply: string = one_strip_assistant_prefix(gen);
     let dt: i64 = now_ms() - t0;
     return OneTurnResult {
@@ -525,6 +528,21 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
                 raw_gen: abs_msg
             };
         }
+        let unk_subj: string = nodus_extract_unknown_mem_subject(eng.nodus, trimmed);
+        if len(unk_subj) > 0 {
+            let abs_u: string = "I do not have " + unk_subj + " stored in Nodus memory.";
+            let dt_u: i64 = now_ms() - t0;
+            return OneTurnResult {
+                reply: abs_u,
+                route: "one_nodus_abstain",
+                verified: true,
+                sources: "nodus_absent",
+                latency_ms: dt_u,
+                ram_mb: inf_read_vmhwm_mb(),
+                exec_code: "",
+                raw_gen: abs_u
+            };
+        }
     }
 
     // Step 3A: Arithmetic / numeric comparison -> Pointer-resolve [MEM] if needed -> One-Exec + AKI + Sandboxed .cor
@@ -615,12 +633,13 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     }
 
     var st_turn: InfStreamState = inf_alloc_state(eng.core.cfg);
-    var hit_stop: Array<i64> = [0];
+    var hit_stop: Array<i64> = [0, 0];
     var tok_lim: i64 = eng.max_gen_tokens;
     if tok_lim == 1024 && one_is_code_prompt(low) { tok_lim = 2048; }
     var stp: string = "";
     if ep_find_sub(low, "cordon function") >= 0 { stp = "}\n"; }
     let gen: string = one_greedy_gen(eng.core, st_turn, eng.core_sc, prompt, tok_lim, stp, eng.stop_on_nl, hit_stop);
+    eng.last_stop_kind = hit_stop[1];
     let reply: string = one_strip_assistant_prefix(gen);
 
     // AKI + Identifier Checker grounding verification for Nodus-backed turns
@@ -657,11 +676,21 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
                 verified = true;
                 route_out = "one_core_nodus_aki";
             } else {
-                let prev: string = nodus_get_prev_val(eng.nodus, r0.key);
-                if r0.version > 1 && len(prev) > 0 {
-                    final_reply = "According to Nodus memory (" + r0.source + ", v" + str_i64(r0.version) + "), " + r0.key + " was updated from " + prev + " to " + r0.val + ".";
+                let is_multi_q: bool = (len(rel_idxs) >= 2) && (ep_find_sub(low, "about ") >= 0 || ep_find_sub(low, "everything") >= 0 || ep_find_sub(low, "details") >= 0 || ep_find_sub(low, "remember") >= 0 || ep_find_sub(low, " and ") >= 0);
+                if is_multi_q {
+                    var parts_m: Array<string> = [];
+                    for mi in 0..len(rel_idxs) {
+                        let rm: NodusRecord = eng.nodus.recs[rel_idxs[mi]];
+                        push(parts_m, rm.key + " = " + rm.val + " (v" + str_i64(rm.version) + ")");
+                    }
+                    final_reply = "According to Nodus memory: " + join(parts_m, "; ") + ".";
                 } else {
-                    final_reply = "According to Nodus memory (" + r0.source + ", v" + str_i64(r0.version) + "), " + r0.key + " is " + r0.val + ".";
+                    let prev: string = nodus_get_prev_val(eng.nodus, r0.key);
+                    if r0.version > 1 && len(prev) > 0 {
+                        final_reply = "According to Nodus memory (" + r0.source + ", v" + str_i64(r0.version) + "), " + r0.key + " was updated from " + prev + " to " + r0.val + ".";
+                    } else {
+                        final_reply = "According to Nodus memory (" + r0.source + ", v" + str_i64(r0.version) + "), " + r0.key + " is " + r0.val + ".";
+                    }
                 }
                 verified = true;
                 route_out = "one_pointer_nodus_aki";

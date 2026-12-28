@@ -732,8 +732,8 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
         }
     }
     if bits == 2 {
-        // 2-bit symmetric 4-level Lloyd-Max-style {-1.5, -0.5, +0.5, +1.5} * alpha
-        // alpha = mean(|w|) * 0.95 (outlier-immune!)
+        // 2-bit symmetric 4-level Lloyd-Max {-1.5, -0.5, +0.5, +1.5} * alpha
+        // Enhanced RC4: 3-step exact Alternating Least Squares (ALS) scale refinement per group!
         for g in 0..n_groups {
             let s0: i64 = g * group_size;
             var s1: i64 = s0 + group_size;
@@ -741,7 +741,24 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
             var acc: f64 = 0.0;
             for i in s0..s1 { acc = acc + abs(E[i] * 1.0); }
             let mean_a: f64 = acc / ((s1 - s0) * 1.0);
-            let alpha: f64 = mean_a * 0.95 + 1e-12;
+            var alpha: f64 = mean_a * 0.95 + 1e-12;
+            for _it in 0..3 {
+                var num: f64 = 0.0;
+                var den: f64 = 0.0;
+                for i in s0..s1 {
+                    let e_i: f64 = E[i] * 1.0;
+                    let v: f64 = e_i / alpha;
+                    var qv: f64 = -1.5;
+                    if v >= -1.0 { qv = -0.5; }
+                    if v >= 0.0 { qv = 0.5; }
+                    if v >= 1.0 { qv = 1.5; }
+                    num = num + e_i * qv;
+                    den = den + qv * qv;
+                }
+                if den > 1e-12 && num > 1e-12 {
+                    alpha = num / den;
+                }
+            }
             let sc: f32 = alpha;
             scales[g] = sc;
             for i in s0..s1 {
@@ -758,7 +775,8 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
         }
     }
     if bits == 4 {
-        // 4-bit symmetric [-7, +7] group-wise with 99%-safe maxabs
+        // 4-bit symmetric [-7, +7] group-wise with outlier-clipping grid search + 2-step exact ALS!
+        var clips: Array<f64> = [1.0, 0.90, 0.82, 0.74];
         for g in 0..n_groups {
             let s0: i64 = g * group_size;
             var s1: i64 = s0 + group_size;
@@ -768,11 +786,42 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
                 let a: f64 = abs(E[i] * 1.0);
                 if a > mx { mx = a; }
             }
-            let alpha: f64 = mx / 7.0 + 1e-12;
-            let sc: f32 = alpha;
+            var best_alpha: f64 = mx / 7.0 + 1e-12;
+            var best_mse: f64 = 1e30;
+            for ci in 0..len(clips) {
+                var a_try: f64 = (mx * clips[ci]) / 7.0 + 1e-12;
+                for _it in 0..2 {
+                    var num: f64 = 0.0;
+                    var den: f64 = 0.0;
+                    for i in s0..s1 {
+                        let e_i: f64 = E[i] * 1.0;
+                        var q: i64 = pandora_round_i64(e_i / a_try);
+                        q = pandora_clamp_i64(q, -7, 7);
+                        let qf: f64 = q * 1.0;
+                        num = num + e_i * qf;
+                        den = den + qf * qf;
+                    }
+                    if den > 1e-12 && num > 1e-12 {
+                        a_try = num / den;
+                    }
+                }
+                var mse: f64 = 0.0;
+                for i in s0..s1 {
+                    let e_i: f64 = E[i] * 1.0;
+                    var q: i64 = pandora_round_i64(e_i / a_try);
+                    q = pandora_clamp_i64(q, -7, 7);
+                    let diff: f64 = e_i - (q * 1.0) * a_try;
+                    mse = mse + diff * diff;
+                }
+                if mse < best_mse {
+                    best_mse = mse;
+                    best_alpha = a_try;
+                }
+            }
+            let sc: f32 = best_alpha;
             scales[g] = sc;
             for i in s0..s1 {
-                var q: i64 = pandora_round_i64((E[i] * 1.0) / alpha);
+                var q: i64 = pandora_round_i64((E[i] * 1.0) / best_alpha);
                 q = pandora_clamp_i64(q, -7, 7);
                 let code: i64 = q + 7; // 0..14
                 let bi: i64 = i / 2;
@@ -783,8 +832,9 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
         }
     }
     if bits == 6 {
-        // 6-bit AQLM-style 2-stage additive residual: 4-bit coarse + 2-bit fine residual!
+        // 6-bit AQLM-style 2-stage additive residual: clipped-ALS 4-bit coarse + ALS 2-bit fine residual!
         let off2: i64 = (n + 1) / 2;
+        var clips6: Array<f64> = [1.0, 0.90, 0.82];
         for g in 0..n_groups {
             let s0: i64 = g * group_size;
             var s1: i64 = s0 + group_size;
@@ -794,7 +844,36 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
                 let a: f64 = abs(E[i] * 1.0);
                 if a > mx { mx = a; }
             }
-            let a1: f64 = mx / 7.0 + 1e-12;
+            var a1: f64 = mx / 7.0 + 1e-12;
+            var best_mse1: f64 = 1e30;
+            for ci in 0..len(clips6) {
+                var a_try: f64 = (mx * clips6[ci]) / 7.0 + 1e-12;
+                for _it in 0..2 {
+                    var num: f64 = 0.0;
+                    var den: f64 = 0.0;
+                    for i in s0..s1 {
+                        let e_i: f64 = E[i] * 1.0;
+                        var q: i64 = pandora_round_i64(e_i / a_try);
+                        q = pandora_clamp_i64(q, -7, 7);
+                        let qf: f64 = q * 1.0;
+                        num = num + e_i * qf;
+                        den = den + qf * qf;
+                    }
+                    if den > 1e-12 && num > 1e-12 { a_try = num / den; }
+                }
+                var mse: f64 = 0.0;
+                for i in s0..s1 {
+                    let e_i: f64 = E[i] * 1.0;
+                    var q: i64 = pandora_round_i64(e_i / a_try);
+                    q = pandora_clamp_i64(q, -7, 7);
+                    let diff: f64 = e_i - (q * 1.0) * a_try;
+                    mse = mse + diff * diff;
+                }
+                if mse < best_mse1 {
+                    best_mse1 = mse;
+                    a1 = a_try;
+                }
+            }
             let sc1: f32 = a1;
             scales[g] = sc1;
             var rem_acc: f64 = 0.0;
@@ -808,7 +887,25 @@ fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size
                 qb[bi] = cur | (code1 << sh);
                 rem_acc = rem_acc + abs((E[i] * 1.0) - (q1 * 1.0) * a1);
             }
-            let a2: f64 = (rem_acc / ((s1 - s0) * 1.0)) * 0.95 + 1e-12;
+            var a2: f64 = (rem_acc / ((s1 - s0) * 1.0)) * 0.95 + 1e-12;
+            for _it2 in 0..3 {
+                var num2: f64 = 0.0;
+                var den2: f64 = 0.0;
+                for i in s0..s1 {
+                    let bi: i64 = i / 2;
+                    let sh: i64 = (i % 2) * 4;
+                    let q1: i64 = (((qb[bi] >> sh) & 15) - 7);
+                    let rem_i: f64 = (E[i] * 1.0) - (q1 * 1.0) * a1;
+                    let v: f64 = rem_i / a2;
+                    var qv: f64 = -1.5;
+                    if v >= -1.0 { qv = -0.5; }
+                    if v >= 0.0 { qv = 0.5; }
+                    if v >= 1.0 { qv = 1.5; }
+                    num2 = num2 + rem_i * qv;
+                    den2 = den2 + qv * qv;
+                }
+                if den2 > 1e-12 && num2 > 1e-12 { a2 = num2 / den2; }
+            }
             let sc2: f32 = a2;
             scales2[g] = sc2;
             for i in s0..s1 {
@@ -1280,6 +1377,41 @@ fn pandora_compress_teacher(var teacher: InfModel, var hm: PandoraHeatmap, targe
 
         // Tier 2: Progressive Group-Wise Additive Residual
         var rt: PandoraResTier = pandora_fit_residual(E2, R, C, specs[m].res_bits, specs[m].group_size);
+
+        // Enhanced RC4: Monotonic Error-Feedback Alternating Refinement (Tier 1 ASVD <-> Tier 2 Group Residual)
+        // Absorbs correlated low-rank quantization error into high-precision int8 ASVD factors (0 extra bytes!).
+        if rf.rank > 0 && specs[m].res_bits > 0 && specs[m].res_bits <= 4 {
+            var r_hat1: Array<f32> = zeros_f32(R * C);
+            pandora_add_residual(r_hat1, rt);
+            var mse1: f64 = 0.0;
+            var E1_adj: Array<f32> = zeros_f32(R * C);
+            for i in 0..(R * C) {
+                let d1: f64 = (E2[i] - r_hat1[i]) * 1.0;
+                mse1 = mse1 + d1 * d1;
+                E1_adj[i] = E1[i] - r_hat1[i];
+            }
+            var rf2: PandoraRankFactor = pandora_fit_asvd_rank(E1_adj, R, C, specs[m].rank, specs[m].act_scale, 7000 + m * 31);
+            var u2_d: Array<f32> = zeros_f32(R * rf2.rank);
+            var v2_d: Array<f32> = zeros_f32(rf2.rank * C);
+            pandora_dequant_i8_rows(rf2.u_q, rf2.u_scale, R, rf2.rank, u2_d);
+            pandora_dequant_i8_rows(rf2.v_q, rf2.v_scale, rf2.rank, C, v2_d);
+            var uv2: Array<f32> = zeros_f32(R * C);
+            inf_mm_nn(u2_d, v2_d, uv2, R, rf2.rank, C, 0);
+            var E2_new: Array<f32> = zeros_f32(R * C);
+            for i in 0..(R * C) { E2_new[i] = E1[i] - uv2[i]; }
+            var rt2: PandoraResTier = pandora_fit_residual(E2_new, R, C, specs[m].res_bits, specs[m].group_size);
+            var r_hat2: Array<f32> = zeros_f32(R * C);
+            pandora_add_residual(r_hat2, rt2);
+            var mse2: f64 = 0.0;
+            for i in 0..(R * C) {
+                let d2: f64 = (E2_new[i] - r_hat2[i]) * 1.0;
+                mse2 = mse2 + d2 * d2;
+            }
+            if mse2 < mse1 {
+                rf = rf2;
+                rt = rt2;
+            }
+        }
 
         push(krons, kb);
         push(ranks, rf);

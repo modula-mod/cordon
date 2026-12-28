@@ -1,0 +1,558 @@
+
+fn rc4_build_calibration_probes(books_text: string, var probes: Array<string>, var axes: Array<i64>) {
+    var rng: InfRng = inf_rng_make(91001);
+    for i in 0..4 {
+        let ex: OneExample = one_make_exec_ex(rng, i % 4, 2);
+        push(probes, ex.prompt + ex.completion);
+        push(axes, 0);
+    }
+    for i in 0..4 {
+        let ex: OneExample = one_make_binder_ex(rng, i % 2, 2);
+        push(probes, ex.prompt + ex.completion);
+        push(axes, 1);
+    }
+    let blen: i64 = len(books_text);
+    for i in 0..4 {
+        var off: i64 = 1000 + i * 25000;
+        if off + 240 > blen { off = 0; }
+        push(probes, substring(books_text, off, 240));
+        push(axes, 2);
+    }
+    push(probes, "User: Remember that my server port = 8080.\nAssistant: Stored in Nodus memory: my server port = 8080.\n"); push(axes, 3);
+    push(probes, "User: What is the capital of France?\nAssistant: The capital of France is Paris.\n"); push(axes, 3);
+    push(probes, "User: What is the capital of Romania?\nAssistant: The capital of Romania is Bucharest.\n"); push(axes, 3);
+    push(probes, "User: How many bits are in a byte?\nAssistant: There are 8 bits in a byte.\n"); push(axes, 3);
+}
+
+fn rc4_build_core_distill_pool(var tok: InfTok, books_text: string) -> Array<PandoraDistillItem> {
+    var items: Array<PandoraDistillItem> = [];
+    var core_exs: Array<OneExample> = one_build_core_pool(92001, 60);
+    for i in 0..len(core_exs) {
+        let p: OneTokPack = one_tokenize_ex(tok, core_exs[i].prompt, core_exs[i].completion, 90);
+        if p.valid {
+            push(items, PandoraDistillItem { ids: p.ids, mask_start: p.mask_start, teacher_id: 0 });
+        }
+    }
+    let blen: i64 = len(books_text);
+    for i in 0..80 {
+        var off: i64 = 500 + i * 18000;
+        if off + 280 > blen { off = (i * 1337) % (blen - 300); }
+        var ids: Array<i64> = inf_tok_encode(tok, substring(books_text, off, 280));
+        if len(ids) >= 24 {
+            var cut: Array<i64> = [];
+            var lim: i64 = len(ids);
+            if lim > 65 { lim = 65; }
+            for k in 0..lim { push(cut, ids[k]); }
+            push(items, PandoraDistillItem { ids: cut, mask_start: 0, teacher_id: 0 });
+        }
+    }
+    return items;
+}
+
+fn rc4_eval_fluency_and_agree(
+    var mdl: InfModel,
+    var teacher: InfModel,
+    var ids: Array<i64>,
+    n_tok: i64,
+    var out_agree: Array<f64>,
+    var out_tok_s: Array<f64>
+) -> f64 {
+    let V: i64 = mdl.cfg.V;
+    var st_m: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc_m: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var st_t: InfStreamState = inf_alloc_state(teacher.cfg);
+    var sc_t: InfStepScratch = inf_alloc_step_scratch(teacher.cfg);
+    var lim: i64 = n_tok;
+    if lim > len(ids) - 1 { lim = len(ids) - 1; }
+    var loss_sum: f64 = 0.0;
+    var agree_ok: i64 = 0;
+    let t0: i64 = now_ms();
+    for t in 0..lim {
+        let cur: i64 = ids[t];
+        let tgt: i64 = ids[t + 1];
+        inf_step_token(mdl, cur, st_m, sc_m);
+        inf_step_token(teacher, cur, st_t, sc_t);
+        var mx: f32 = sc_m.logits[0];
+        var best_m: i64 = 0;
+        var best_t: i64 = 0;
+        var mx_t: f32 = sc_t.logits[0];
+        for v in 1..V {
+            if sc_m.logits[v] > mx { mx = sc_m.logits[v]; best_m = v; }
+            if sc_t.logits[v] > mx_t { mx_t = sc_t.logits[v]; best_t = v; }
+        }
+        if best_m == best_t { agree_ok = agree_ok + 1; }
+        var sm: f64 = 0.0;
+        for v in 0..V { sm = sm + exp((sc_m.logits[v] - mx) * 1.0); }
+        let p: f64 = exp((sc_m.logits[tgt] - mx) * 1.0) / sm;
+        loss_sum = loss_sum - ln(p);
+    }
+    let dt: i64 = now_ms() - t0;
+    out_agree[0] = (agree_ok * 1.0) / (lim * 1.0);
+    out_tok_s[0] = (lim * 1000.0) / ((dt + 1) * 1.0);
+    return loss_sum / (lim * 1.0);
+}
+
+// one/one_rc4_train.cor — Pure-.cor RC3 Neural Core Trainer (Pandora Train on library.cds),
+// Pandora Adaptive 4MB/2MB Compressor + 10K int8 Stream Check, and Live Stats Profiler.
+// Strictly excludes Lantern, Cedar/Maple, Stress Point v1.0, and Stress Point v2.0.
+
+fn rc4_eval_heldout_nll(var mdl: InfModel, var held_ids: Array<i64>) -> f64 {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 64);
+    var n_tok: i64 = 0;
+    var loss_sum: f64 = 0.0;
+    var off: i64 = 0;
+    while off + 65 < len(held_ids) {
+        let l: f64 = inf_forward_chunk(mdl, held_ids, off, off + 1, 1, 64, st, buf);
+        loss_sum = loss_sum + l * 64.0;
+        n_tok = n_tok + 64;
+        off = off + 64;
+    }
+    if n_tok == 0 { return 99.0; }
+    return loss_sum / (n_tok * 1.0);
+}
+
+// Train Cordon One RC3 Core using Pandora Train (factored optimizer, 1.61 MB state) on library.cds
+// + carried-state English books fluency anchor + clean bucket-2 answer-masked instruction fine-tuning.
+fn rc4_cmd_train_core(
+    base_path: string,
+    cds_path: string,
+    books_path: string,
+    out_path: string,
+    steps_s1: i64,
+    steps_s2: i64,
+    lr_s1: f64,
+    lr_s2: f64
+) {
+    let wall0: i64 = now_ms();
+    let cpu0: f64 = cds_proc_cpu_sec();
+
+    var ld: InfLoaded = inf_load_cinf(base_path);
+    if !ld.ok { eprint("Failed to load base: " + base_path); exit(1); }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+
+    var ar: CdsArchive = cds_open_archive(cds_path, "");
+    if !ar.ok { eprint("Failed to open library.cds: " + ar.err); exit(1); }
+    let nb: i64 = len(ar.blocks);
+
+    var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(books_path));
+    let n_books: i64 = len(books_ids);
+    var held_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/eval/heldout.txt"));
+
+    let B: i64 = 8;
+    let T_cds: i64 = 96;
+    let T_cap: i64 = 192;
+    let wd: f32 = 0.01;
+    let min_lr: f64 = 0.00004;
+
+    var exs: Array<OneExample> = one_build_core_pool(202633, 2400);
+    var pool: Array<OneTokPack> = one_tokenize_pool_eos(mdl.tok, exs, T_cap);
+    let n_pool: i64 = len(pool);
+
+    var opt: PandoraFactorOpt = pandora_fopt_init(c, 16);
+    let opt_mb: f64 = (opt.state_bytes * 1.0) / 1048576.0;
+    let n_params: i64 = inf_param_count(c);
+    print("RC4_TRAIN_CORE_START base=" + base_path + " out=" + out_path
+        + " params=" + str_i64(n_params)
+        + " opt_MB=" + str_f64(opt_mb)
+        + " cds_blocks=" + str_i64(nb)
+        + " pool=" + str_i64(n_pool)
+        + " s1=" + str_i64(steps_s1) + " s2=" + str_i64(steps_s2));
+
+    let init_nll: f64 = rc4_eval_heldout_nll(mdl, held_ids);
+    print("RC4_INIT heldout_nll=" + str_f64(init_nll));
+
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var sts: Array<InfStreamState> = [];
+    var book_sts: Array<InfStreamState> = [];
+    var book_cur: Array<i64> = [0, 350000];
+    var w_losses: Array<f32> = zeros_f32(B);
+    for w in 0..B {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T_cap));
+        push(sts, inf_alloc_state(c));
+    }
+    for bi in 0..2 {
+        push(book_sts, inf_alloc_state(c));
+    }
+
+    var rng: InfRng = inf_rng_make(202612283);
+    var dom_loss_ema: Array<f64> = [3.5, 5.2, 4.2, 5.2, 4.8];
+    var total_tokens: i64 = 0;
+    let inv_B: f32 = 1.0 / (B * 1.0);
+    var mask_ref: Array<i64> = [0];
+
+    let total_steps: i64 = steps_s1 + steps_s2;
+
+    for step in 1..(total_steps + 1) {
+        let in_s1: bool = (step <= steps_s1);
+        var lr_cur: f64 = lr_s1;
+        if in_s1 {
+            if step <= 40 {
+                lr_cur = lr_s1 * (step * 1.0) / 40.0;
+            } else {
+                let prog: f64 = ((step - 40) * 1.0) / ((steps_s1 - 40 + 1) * 1.0);
+                lr_cur = min_lr + 0.5 * (lr_s1 - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+            }
+        } else {
+            let s2_step: i64 = step - steps_s1;
+            if s2_step <= 30 {
+                lr_cur = lr_s2 * (s2_step * 1.0) / 30.0;
+            } else {
+                let prog: f64 = ((s2_step - 30) * 1.0) / ((steps_s2 - 30 + 1) * 1.0);
+                lr_cur = min_lr + 0.5 * (lr_s2 - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+            }
+        }
+
+        // Advance carried-state books cursors (workers 0 and 1)
+        var bpos: Array<i64> = [book_cur[0], book_cur[1]];
+        for bi in 0..2 {
+            book_cur[bi] = book_cur[bi] + T_cds;
+            if book_cur[bi] + T_cds + 2 >= n_books {
+                book_cur[bi] = bi * 310000;
+                inf_reset_state(book_sts[bi]);
+            }
+        }
+
+        // Prepare batch sequences for workers 2..5 on main thread (safe archive I/O!)
+        var w_seqs: Array<Array<i64>> = [];
+        var w_masks: Array<i64> = [];
+        var w_doms: Array<i64> = [];
+        for _w in 0..2 {
+            var empty_seq: Array<i64> = []; push(w_seqs, empty_seq);
+            push(w_masks, 0);
+            push(w_doms, 0);
+        }
+
+        let n_cds_workers: i64 = 4;
+        var cds_end: i64 = 6;
+        if !in_s1 { cds_end = 5; } // Stage 1: 2 books + 4 cds + 2 EOS-pool; Stage 2: 2 books + 3 cds + 3 EOS-pool
+
+        for w in 2..B {
+            if w < cds_end {
+                // Stratified loss-weighted block sampling from library.cds
+                var wsum: f64 = 0.0;
+                for d in 0..5 { wsum = wsum + dom_loss_ema[d] * dom_loss_ema[d]; }
+                let ru: f64 = inf_rng_uniform(rng) * wsum;
+                var acc_w: f64 = 0.0;
+                var target_dom: i64 = 0;
+                for d in 0..5 {
+                    acc_w = acc_w + dom_loss_ema[d] * dom_loss_ema[d];
+                    if acc_w >= ru { target_dom = d; break; }
+                }
+                var chosen_bid: i64 = inf_rng_int(rng, nb);
+                for _t in 0..16 {
+                    let cand: i64 = inf_rng_int(rng, nb);
+                    if ar.blocks[cand].domain_id == target_dom { chosen_bid = cand; break; }
+                }
+                var blk: CdsDecodedBlock = cds_decode_block(ar, chosen_bid);
+                var win: Array<i64> = cds_sample_window_from_block(blk, T_cds, rng, mask_ref);
+                if len(win) < 8 {
+                    let pk_fb: OneTokPack = pool[inf_rng_int(rng, n_pool)];
+                    push(w_seqs, pk_fb.ids);
+                    push(w_masks, pk_fb.mask_start);
+                    push(w_doms, 0);
+                } else {
+                    push(w_seqs, win);
+                    push(w_masks, mask_ref[0]);
+                    push(w_doms, ar.blocks[chosen_bid].domain_id);
+                }
+            } else {
+                let pk: OneTokPack = pool[inf_rng_int(rng, n_pool)];
+                push(w_seqs, pk.ids);
+                push(w_masks, pk.mask_start);
+                push(w_doms, -1);
+            }
+        }
+
+        // Count tokens processed this step
+        total_tokens = total_tokens + 2 * T_cds;
+        for w in 2..B {
+            total_tokens = total_tokens + (len(w_seqs[w]) - 1);
+        }
+
+        parallel for w in 0..B {
+            inf_zero_grads(wgrads[w]);
+            if w < 2 {
+                let lval: f64 = inf_forward_chunk(mdl, books_ids, bpos[w], bpos[w] + 1, 1, T_cds, book_sts[w], bufs[w]);
+                inf_backward_ce(mdl, books_ids, bpos[w], bpos[w] + 1, T_cds, bufs[w], wgrads[w], inv_B / (T_cds * 1.0));
+                w_losses[w] = lval;
+            } else {
+                inf_reset_state(sts[w]);
+                let seq: Array<i64> = w_seqs[w];
+                let T_w: i64 = len(seq) - 1;
+                let ms_w: i64 = w_masks[w];
+                let _u: f64 = inf_forward_chunk(mdl, seq, 0, 1, 0, T_w, sts[w], bufs[w]);
+                let lval: f64 = inf_backward_ce_masked(mdl, seq, 0, 1, T_w, ms_w, bufs[w], wgrads[w], inv_B);
+                w_losses[w] = lval;
+            }
+        }
+
+        inf_zero_grads(g_acc);
+        var book_l: f64 = 0.0;
+        var cds_l: f64 = 0.0;
+        var n_cds_w: i64 = 0;
+        var chat_l: f64 = 0.0;
+        var n_chat_w: i64 = 0;
+        for w in 0..B {
+            inf_add_grads(g_acc, wgrads[w]);
+            if w < 2 {
+                book_l = book_l + w_losses[w];
+            } else {
+                if w_doms[w] >= 0 && w_doms[w] < 5 {
+                    let d: i64 = w_doms[w];
+                    dom_loss_ema[d] = 0.9 * dom_loss_ema[d] + 0.1 * (w_losses[w] * 1.0);
+                    cds_l = cds_l + w_losses[w];
+                    n_cds_w = n_cds_w + 1;
+                } else {
+                    chat_l = chat_l + w_losses[w];
+                    n_chat_w = n_chat_w + 1;
+                }
+            }
+        }
+        book_l = book_l / 2.0;
+        if n_cds_w > 0 { cds_l = cds_l / (n_cds_w * 1.0); }
+        if n_chat_w > 0 { chat_l = chat_l / (n_chat_w * 1.0); }
+
+        pandora_fopt_step(opt, mdl, g_acc, lr_cur, wd, 1.0);
+
+        if step == 1 || (step % 200) == 0 || step == steps_s1 || step == total_steps {
+            let wall_s: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+            let cpu_s: f64 = cds_proc_cpu_sec() - cpu0;
+            let tok_s: f64 = (total_tokens * 1.0) / (wall_s + 0.001);
+            var stg: string = "S1";
+            if !in_s1 { stg = "S2"; }
+            print("rc4[" + stg + "] step=" + str_i64(step) + "/" + str_i64(total_steps)
+                + " books=" + str_f64(book_l) + " cds=" + str_f64(cds_l) + " chat=" + str_f64(chat_l)
+                + " lr=" + str_f64(lr_cur) + " toks=" + str_i64(total_tokens)
+                + " tok/s=" + str_f64(tok_s) + " wall_s=" + str_f64(wall_s) + " cpu_s=" + str_f64(cpu_s));
+        }
+        if step == steps_s1 || step == total_steps {
+            let hnll: f64 = rc4_eval_heldout_nll(mdl, held_ids);
+            print("RC4_CHECKPOINT step=" + str_i64(step) + " heldout_nll=" + str_f64(hnll) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+            one_val_core(mdl, step);
+        }
+    }
+
+    var empty_st: InfStreamState = inf_alloc_state(c);
+    var empty_mem: InfEpisodicMem = ep_alloc(16);
+    if !inf_save_cinf(mdl, empty_st, 0, empty_mem, 0, out_path) {
+        eprint("Failed to save " + out_path);
+        exit(1);
+    }
+    let wall_tot: f64 = ((now_ms() - wall0) * 1.0) / 1000.0;
+    let cpu_tot: f64 = cds_proc_cpu_sec() - cpu0;
+    print("RC4_TRAIN_CORE_DONE saved=" + out_path
+        + " total_tokens=" + str_i64(total_tokens)
+        + " wall_s=" + str_f64(wall_tot)
+        + " cpu_s=" + str_f64(cpu_tot)
+        + " cpu_h=" + str_f64(cpu_tot / 3600.0)
+        + " opt_MB=" + str_f64(opt_mb)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// Pandora Adaptive compression of frozen RC3 Core (4MB and 2MB) + 10K int8 streaming-state check
+fn rc4_cmd_compress(core_path: string, exec_path: string, binder_path: string, out_dir: string, prefix: string) {
+    print("=== RC3 PANDORA ADAPTIVE COMPRESSION (4MB & 2MB + 10K INT8 STREAM CHECK) ===");
+    var t_core: InfModel = inf_load_cinf(core_path).mdl;
+    var t_exec: InfModel = inf_load_cinf(exec_path).mdl;
+    var t_binder: InfModel = inf_load_cinf(binder_path).mdl;
+    let books_text: string = read_file("datasets/prepared/english-books.txt");
+    var held_ids: Array<i64> = inf_tok_encode(t_core.tok, read_file("datasets/eval/heldout.txt"));
+
+    var probes: Array<string> = [];
+    var axes: Array<i64> = [];
+    rc4_build_calibration_probes(books_text, probes, axes);
+    var hm_core: PandoraHeatmap = pandora_build_heatmap(t_core, probes, axes);
+    var core_pool: Array<PandoraDistillItem> = rc4_build_core_distill_pool(t_core.tok, books_text);
+    print("HEATMAP_RC3 total_imp=" + str_f64(hm_core.total_imp) + " core_pool=" + str_i64(len(core_pool)));
+
+    var budgets: Array<i64> = [4194304, 2097152];
+    var names: Array<string> = ["4mb", "2mb"];
+    var lrs: Array<f32> = [0.008, 0.008];
+    let steps: i64 = 90;
+
+    for bi in 0..len(budgets) {
+        let tb: i64 = budgets[bi];
+        let tag: string = names[bi];
+        let t0: i64 = now_ms();
+        var pm: PandoraModel = pandora_compress_teacher(t_core, hm_core, tb, 6144);
+        let _lc: f64 = pandora_native_train(pm, t_core, t_exec, t_binder, core_pool, steps, lrs[bi], 9300 + bi);
+        let padp_path: string = out_dir + "/cordon_one_rc4_pandora_" + tag + ".padp";
+        let cinf_path: string = out_dir + "/cordon_one_rc4_pandora_" + tag + ".cinf";
+        let padp_bytes: i64 = pandora_save_padp(pm, padp_path);
+
+        var rec_mdl: InfModel = pandora_reconstruct_inf_model(pm, 3);
+        var st_e: InfStreamState = inf_alloc_state(rec_mdl.cfg);
+        var mem_e: InfEpisodicMem = ep_alloc(16);
+        let _sc: bool = inf_save_cinf(rec_mdl, st_e, 0, mem_e, 0, cinf_path);
+
+        var agree_arr: Array<f64> = [0.0];
+        var toks_arr: Array<f64> = [0.0];
+        let nll: f64 = rc4_eval_fluency_and_agree(rec_mdl, t_core, held_ids, 2048, agree_arr, toks_arr);
+        let full_nll: f64 = rc4_eval_heldout_nll(rec_mdl, held_ids);
+        let fac10: i64 = 0;
+        let bind20: i64 = 0;
+        let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+        let params: i64 = inf_param_count(rec_mdl.cfg);
+        let ppb: f64 = (params * 1.0) / (padp_bytes * 1.0);
+        let bpp: f64 = (padp_bytes * 8.0) / (params * 1.0);
+        print("PANDORA_RC3[" + tag + "] padp_bytes=" + str_i64(padp_bytes)
+            + " params=" + str_i64(params)
+            + " params_per_byte=" + str_f64(ppb)
+            + " bits_per_param=" + str_f64(bpp)
+            + " heldout_nll_2k=" + str_f64(nll)
+            + " heldout_nll_full=" + str_f64(full_nll)
+            + " top1_agree=" + str_f64(agree_arr[0] * 100.0) + "%"
+            + " fac10=" + str_i64(fac10) + "/10"
+            + " bind20=" + str_i64(bind20) + "/20"
+            + " tok_s=" + str_f64(toks_arr[0])
+            + " wall_s=" + str_f64(dt_s)
+            + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+    }
+
+    // 10K-token streaming-state int8 compression check on frozen RC3 core
+    let c: InfConfig = t_core.cfg;
+    var books_ids: Array<i64> = inf_tok_encode(t_core.tok, books_text);
+    var st_raw: InfStreamState = inf_alloc_state(c);
+    var sc_raw: InfStepScratch = inf_alloc_step_scratch(c);
+    for i in 0..10000 {
+        inf_step_token(t_core, books_ids[i % len(books_ids)], st_raw, sc_raw);
+    }
+    var cs8: PandoraCompressedStream = pandora_compress_stream_state(st_raw, c, 8);
+    var st8: InfStreamState = pandora_decompress_stream_state(cs8, c);
+    let drift8: f64 = pandora_state_rel_drift(st_raw, st8, c);
+    // Measure next-256-token NLL drift after 10K stream
+    var st_r2: InfStreamState = inf_clone_state(st_raw);
+    var st_82: InfStreamState = inf_clone_state(st8);
+    var buf1: InfBuf = inf_alloc_buf(c, 64);
+    let l_raw: f64 = inf_forward_chunk(t_core, held_ids, 0, 1, 1, 64, st_r2, buf1);
+    let l_int8: f64 = inf_forward_chunk(t_core, held_ids, 0, 1, 1, 64, st_82, buf1);
+    let raw_state_bytes: i64 = cs8.raw_bytes;
+    let cmp_state_bytes: i64 = cs8.compressed_bytes;
+    print("RC4_STREAM_10K_INT8 raw_bytes=" + str_i64(raw_state_bytes)
+        + " int8_bytes=" + str_i64(cmp_state_bytes)
+        + " ratio=" + str_f64((raw_state_bytes * 1.0) / (cmp_state_bytes * 1.0)) + "x"
+        + " raw_bytes_per_tok=" + str_f64((raw_state_bytes * 1.0) / 10000.0)
+        + " int8_bytes_per_tok=" + str_f64((cmp_state_bytes * 1.0) / 10000.0)
+        + " frob_drift=" + str_f64(drift8)
+        + " nll_raw=" + str_f64(l_raw) + " nll_int8=" + str_f64(l_int8)
+        + " nll_drift=" + str_f64(l_int8 - l_raw));
+}
+
+// Live profiler for any checkpoint: exact params, bytes, params/byte, bits/param, prefill & decode tok/s, heldout NLL
+fn rc4_cmd_profile(label: string, ckpt_path: string, stored_bytes: i64) {
+    var ld: InfLoaded = inf_load_cinf(ckpt_path);
+    if !ld.ok { eprint("Failed to load " + ckpt_path); exit(1); }
+    var mdl: InfModel = ld.mdl;
+    let c: InfConfig = mdl.cfg;
+    let params: i64 = inf_param_count(c);
+    var sb: i64 = stored_bytes;
+    if sb <= 0 { sb = len(read_file(ckpt_path)); }
+    let fp32_bytes: i64 = params * 4;
+    let ppb: f64 = (params * 1.0) / (sb * 1.0);
+    let bpp: f64 = (sb * 8.0) / (params * 1.0);
+    let ratio: f64 = (fp32_bytes * 1.0) / (sb * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/eval/heldout.txt"));
+    let hnll: f64 = rc4_eval_heldout_nll(mdl, held_ids);
+
+    // Measure prefill tok/s (256 tokens)
+    var st_p: InfStreamState = inf_alloc_state(c);
+    var sc_p: InfStepScratch = inf_alloc_step_scratch(c);
+    let t_pf0: i64 = now_ms();
+    for i in 0..256 {
+        inf_step_token(mdl, held_ids[i % len(held_ids)], st_p, sc_p);
+    }
+    let dt_pf: i64 = now_ms() - t_pf0;
+    let pf_toks: f64 = (256.0 * 1000.0) / ((dt_pf + 1) * 1.0);
+
+    // Measure autoregressive decode tok/s (256 greedy tokens)
+    var cur: i64 = held_ids[256 % len(held_ids)];
+    let V: i64 = c.V;
+    let t_dc0: i64 = now_ms();
+    for _step in 0..256 {
+        inf_step_token(mdl, cur, st_p, sc_p);
+        var best_v: i64 = 0;
+        var best_s: f32 = sc_p.logits[0];
+        for v in 1..V {
+            if sc_p.logits[v] > best_s { best_s = sc_p.logits[v]; best_v = v; }
+        }
+        cur = best_v;
+    }
+    let dt_dc: i64 = now_ms() - t_dc0;
+    let dc_toks: f64 = (256.0 * 1000.0) / ((dt_dc + 1) * 1.0);
+
+    print("PROFILE[" + label + "] V=" + str_i64(c.V) + " L=" + str_i64(c.L) + " D=" + str_i64(c.D) + " H=" + str_i64(c.H) + " MLP=" + str_i64(c.MLP) + " W=" + str_i64(c.W)
+        + " params=" + str_i64(params)
+        + " stored_bytes=" + str_i64(sb)
+        + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp)
+        + " compress_vs_fp32=" + str_f64(ratio) + "x"
+        + " prefill_tok_s=" + str_f64(pf_toks)
+        + " decode_tok_s=" + str_f64(dc_toks)
+        + " heldout_nll=" + str_f64(hnll)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: cordon-one-rc4-train <train-core|train-binder|compress|profile>");
+        return;
+    }
+    let cmd: string = a[0];
+    if cmd == "train-core" {
+        var base_p: string = "/workspace/cordon-one-rc3/runs/cordon_one_rc3_core.cinf";
+        var cds_p: string = "/workspace/cordon-dataset-01/runs/cds/library.cds";
+        var books_p: string = "datasets/prepared/english-books.txt";
+        var out_p: string = "runs/cordon_one_rc4_core.cinf";
+        var s1: i64 = 1200;
+        var s2: i64 = 900;
+        var lr1: f64 = 0.00075;
+        var lr2: f64 = 0.00040;
+        if len(a) >= 2 { s1 = to_i64(a[1]); }
+        if len(a) >= 3 { s2 = to_i64(a[2]); }
+        if len(a) >= 4 { out_p = a[3]; }
+        if len(a) >= 5 { base_p = a[4]; }
+        rc4_cmd_train_core(base_p, cds_p, books_p, out_p, s1, s2, lr1, lr2);
+        return;
+    }
+    if cmd == "train-binder" {
+        var steps: i64 = 600;
+        var lr: f64 = 0.0008;
+        var out_p: string = "runs/cordon_one_rc4_binder.cinf";
+        var base_b: string = "/workspace/cordon-one-rc3/runs/cordon_one_rc3_binder.cinf";
+        if len(a) >= 2 { steps = to_i64(a[1]); }
+        if len(a) >= 3 { lr = to_f64(a[2]); }
+        if len(a) >= 4 { out_p = a[3]; }
+        one_train_specialist("binder", base_b, out_p, steps, lr, 202649);
+        return;
+    }
+    if cmd == "compress" {
+        var core_p: string = "runs/cordon_one_rc4_core.cinf";
+        var exec_p: string = "/workspace/cordon-one-rc3/runs/cordon_one_rc3_exec.cinf";
+        var bind_p: string = "/workspace/cordon-one-rc3/runs/cordon_one_rc3_binder.cinf";
+        var out_d: string = "runs";
+        var prefix: string = "cordon_one_rc4";
+        if len(a) >= 2 { core_p = a[1]; }
+        if len(a) >= 3 { exec_p = a[2]; }
+        if len(a) >= 4 { bind_p = a[3]; }
+        if len(a) >= 5 { out_d = a[4]; }
+        if len(a) >= 6 { prefix = a[5]; }
+        rc4_cmd_compress(core_p, exec_p, bind_p, out_d, prefix);
+        return;
+    }
+    if cmd == "profile" {
+        if len(a) < 3 { eprint("Usage: profile <label> <ckpt_path> [stored_bytes]"); exit(1); }
+        var sb: i64 = 0;
+        if len(a) >= 4 { sb = to_i64(a[3]); }
+        rc4_cmd_profile(a[1], a[2], sb);
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}
