@@ -1,0 +1,1448 @@
+// pandora/pandora_v6.cor — Pandora v6 (Era I: Nano Param/byte)
+// 100% pure-.cor Native Compressed-Domain Backpropagation:
+//   - End-to-end analytical gradient updates directly on compact macro factors,
+//     per-matrix DAG coeffs, seed alphas, norms, gates, and sparse Intelligence Patches.
+//   - ZERO dense fp32 shadow weight allocation (no InfModel / InfGrads / InfAdamW ever allocated).
+//   - Includes native compressed-domain SIREN tile-by-tile backprop for Pandora v4 (.pad4)
+//     and native compressed-domain Macro DAG backprop for Pandora v5/v6 (.pad5 / .pad6).
+//   - Self-verifying .pad6 format ("PAD6" magic + 64-bit FNV-1a checksum).
+
+// =========================================================================
+// 1. Compressed-Domain Parameter, Gradient, and Optimizer Structures
+// =========================================================================
+
+struct Pv6GroupGrad {
+    dA: Array<f32>;
+    dB: Array<f32>;
+}
+
+struct Pv6MatGrad {
+    d_coeffs: Array<f32>;
+    d_alpha: f32;
+    d_patch: Array<f32>;
+}
+
+struct Pv6LayerGrad {
+    kind: i64;
+    rms_mix: Array<f32>;
+    wq: Pv6MatGrad;
+    wk: Pv6MatGrad;
+    wv: Pv6MatGrad;
+    wo: Pv6MatGrad;
+    w_decay: Array<f32>;
+    b_decay: Array<f32>;
+    w_beta: Array<f32>;
+    b_beta: Array<f32>;
+    rms_ffn: Array<f32>;
+    w1: Pv6MatGrad;
+    w3: Pv6MatGrad;
+    w2: Pv6MatGrad;
+}
+
+struct Pv6Grads {
+    groups: Array<Pv6GroupGrad>;
+    wte: Pv6MatGrad;
+    layers: Array<Pv6LayerGrad>;
+    rms_final: Array<f32>;
+}
+
+struct Pv6AdamW {
+    step: i64;
+    m: Pv6Grads;
+    v: Pv6Grads;
+}
+
+struct PandoraV6Model {
+    core: PandoraV5Model;
+    train_steps: i64;
+    train_tokens: i64;
+    stored_bytes: i64;
+}
+
+struct Pv6Loaded {
+    ok: bool;
+    err: string;
+    mdl: PandoraV6Model;
+}
+
+struct Pv6BwdScratch {
+    tbuf: Array<f32>;
+    dtbuf: Array<f32>;
+    x_tmp: Array<f32>;
+    y_tmp: Array<f32>;
+}
+
+fn pv6_alloc_bwd_scratch(var pm: PandoraV5Model) -> Pv6BwdScratch {
+    var max_t: i64 = 1;
+    var max_dim: i64 = pm.cfg.V;
+    if pm.cfg.D > max_dim { max_dim = pm.cfg.D; }
+    if pm.cfg.MLP > max_dim { max_dim = pm.cfg.MLP; }
+    for g in 0..len(pm.groups) {
+        let sz: i64 = pm.groups[g].k1 * pm.groups[g].n2;
+        if sz > max_t { max_t = sz; }
+    }
+    return Pv6BwdScratch {
+        tbuf: zeros_f32(max_t),
+        dtbuf: zeros_f32(max_t),
+        x_tmp: zeros_f32(max_dim),
+        y_tmp: zeros_f32(max_dim)
+    };
+}
+
+fn pv6_alloc_mat_grad(var md: Pv5MatDag) -> Pv6MatGrad {
+    let np: i64 = len(md.patch.vals);
+    var dp: Array<f32> = zeros_f32(1);
+    if np > 0 { dp = zeros_f32(np); }
+    return Pv6MatGrad {
+        d_coeffs: zeros_f32(md.rank),
+        d_alpha: 0.0,
+        d_patch: dp
+    };
+}
+
+fn pv6_alloc_grads(var pm: PandoraV5Model) -> Pv6Grads {
+    var gs: Array<Pv6GroupGrad> = [];
+    for g in 0..len(pm.groups) {
+        push(gs, Pv6GroupGrad {
+            dA: zeros_f32(len(pm.groups[g].A)),
+            dB: zeros_f32(len(pm.groups[g].B))
+        });
+    }
+    var ls: Array<Pv6LayerGrad> = [];
+    for l in 0..pm.cfg.L {
+        let knd: i64 = pm.layers[l].kind;
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(len(pm.layers[l].w_decay));
+            bd = zeros_f32(len(pm.layers[l].b_decay));
+            wb = zeros_f32(len(pm.layers[l].w_beta));
+            bb = zeros_f32(len(pm.layers[l].b_beta));
+        }
+        push(ls, Pv6LayerGrad {
+            kind: knd,
+            rms_mix: zeros_f32(pm.cfg.D),
+            wq: pv6_alloc_mat_grad(pm.layers[l].wq),
+            wk: pv6_alloc_mat_grad(pm.layers[l].wk),
+            wv: pv6_alloc_mat_grad(pm.layers[l].wv),
+            wo: pv6_alloc_mat_grad(pm.layers[l].wo),
+            w_decay: wd, b_decay: bd, w_beta: wb, b_beta: bb,
+            rms_ffn: zeros_f32(pm.cfg.D),
+            w1: pv6_alloc_mat_grad(pm.layers[l].w1),
+            w3: pv6_alloc_mat_grad(pm.layers[l].w3),
+            w2: pv6_alloc_mat_grad(pm.layers[l].w2)
+        });
+    }
+    return Pv6Grads {
+        groups: gs,
+        wte: pv6_alloc_mat_grad(pm.wte),
+        layers: ls,
+        rms_final: zeros_f32(pm.cfg.D)
+    };
+}
+
+fn pv6_zero_mat_grad(var mg: Pv6MatGrad) {
+    inf_fill_val(mg.d_coeffs, 0.0);
+    mg.d_alpha = 0.0;
+    inf_fill_val(mg.d_patch, 0.0);
+}
+
+fn pv6_zero_grads(var gr: Pv6Grads) {
+    for g in 0..len(gr.groups) {
+        inf_fill_val(gr.groups[g].dA, 0.0);
+        inf_fill_val(gr.groups[g].dB, 0.0);
+    }
+    pv6_zero_mat_grad(gr.wte);
+    inf_fill_val(gr.rms_final, 0.0);
+    for l in 0..len(gr.layers) {
+        inf_fill_val(gr.layers[l].rms_mix, 0.0);
+        inf_fill_val(gr.layers[l].rms_ffn, 0.0);
+        pv6_zero_mat_grad(gr.layers[l].wq);
+        pv6_zero_mat_grad(gr.layers[l].wk);
+        pv6_zero_mat_grad(gr.layers[l].wv);
+        pv6_zero_mat_grad(gr.layers[l].wo);
+        pv6_zero_mat_grad(gr.layers[l].w1);
+        pv6_zero_mat_grad(gr.layers[l].w3);
+        pv6_zero_mat_grad(gr.layers[l].w2);
+        if gr.layers[l].kind == 0 {
+            inf_fill_val(gr.layers[l].w_decay, 0.0);
+            inf_fill_val(gr.layers[l].b_decay, 0.0);
+            inf_fill_val(gr.layers[l].w_beta, 0.0);
+            inf_fill_val(gr.layers[l].b_beta, 0.0);
+        }
+    }
+}
+
+fn pv6_adamw_init(var pm: PandoraV5Model) -> Pv6AdamW {
+    return Pv6AdamW {
+        step: 0,
+        m: pv6_alloc_grads(pm),
+        v: pv6_alloc_grads(pm)
+    };
+}
+
+fn pv6_count_compressed_params(var pm: PandoraV5Model) -> i64 {
+    var n: i64 = len(pm.rms_final);
+    for g in 0..len(pm.groups) {
+        n = n + len(pm.groups[g].A) + len(pm.groups[g].B);
+    }
+    n = n + pm.wte.rank + 1 + len(pm.wte.patch.vals);
+    for l in 0..pm.cfg.L {
+        n = n + pm.cfg.D * 2;
+        n = n + pm.layers[l].wq.rank + 1 + len(pm.layers[l].wq.patch.vals);
+        n = n + pm.layers[l].wk.rank + 1 + len(pm.layers[l].wk.patch.vals);
+        n = n + pm.layers[l].wv.rank + 1 + len(pm.layers[l].wv.patch.vals);
+        n = n + pm.layers[l].wo.rank + 1 + len(pm.layers[l].wo.patch.vals);
+        n = n + pm.layers[l].w1.rank + 1 + len(pm.layers[l].w1.patch.vals);
+        n = n + pm.layers[l].w3.rank + 1 + len(pm.layers[l].w3.patch.vals);
+        n = n + pm.layers[l].w2.rank + 1 + len(pm.layers[l].w2.patch.vals);
+        if pm.layers[l].kind == 0 {
+            n = n + len(pm.layers[l].w_decay) + len(pm.layers[l].b_decay)
+                + len(pm.layers[l].w_beta) + len(pm.layers[l].b_beta);
+        }
+    }
+    return n;
+}
+
+// =========================================================================
+// 2. Exact Analytical Compressed-Domain Linear Forward & Backward
+//    (ZERO K*N matrix or dW allocation!)
+// =========================================================================
+
+// Forward: Y[T, N] = X[T, K] @ W_dag(K, N)
+fn pv6_mm_dag_fwd(
+    var pm: PandoraV5Model,
+    var X: Array<f32>,
+    var md: Pv5MatDag,
+    var Y: Array<f32>,
+    T: i64,
+    var ds: Pv5DagScratch,
+    var bs: Pv6BwdScratch
+) {
+    let K: i64 = md.rows;
+    let N: i64 = md.cols;
+    for t in 0..T {
+        let xoff: i64 = t * K;
+        let yoff: i64 = t * N;
+        for i in 0..K { bs.x_tmp[i] = X[xoff + i]; }
+        pv5_gemv_dag(pm, bs.x_tmp, md, bs.y_tmp, ds);
+        for j in 0..N { Y[yoff + j] = bs.y_tmp[j]; }
+    }
+}
+
+// Backward: given X[T, K] and dY[T, N], accumulates dX[T, K] += dY @ W^T
+// AND accumulates exact analytical gradients directly into dA, dB, d_coeffs, d_alpha, d_patch!
+fn pv6_mm_dag_bwd(
+    var pm: PandoraV5Model,
+    var X: Array<f32>,
+    var dY: Array<f32>,
+    var md: Pv5MatDag,
+    var dX: Array<f32>,
+    var gr: Pv6Grads,
+    var mg: Pv6MatGrad,
+    T: i64,
+    var bs: Pv6BwdScratch
+) {
+    let K: i64 = md.rows;
+    let N: i64 = md.cols;
+    let g: i64 = md.group_id;
+    let k1: i64 = pm.groups[g].k1;
+    let n1: i64 = pm.groups[g].n1;
+    let k2: i64 = pm.groups[g].k2;
+    let n2: i64 = pm.groups[g].n2;
+    let a_stride: i64 = k1 * n1;
+    let b_stride: i64 = k2 * n2;
+    let nnz: i64 = len(md.patch.rows);
+
+    for t in 0..T {
+        let xoff: i64 = t * K;
+        let yoff: i64 = t * N;
+
+        for r in 0..md.rank {
+            let c: f32 = md.coeffs[r];
+            let a_off: i64 = md.a_ids[r] * a_stride;
+            let b_off: i64 = md.b_ids[r] * b_stride;
+
+            // Recompute T_mat[i, b] = sum_j X[i, j] * B[j, b]
+            for i in 0..k1 {
+                let x_row: i64 = xoff + i * k2;
+                let t_row: i64 = i * n2;
+                for b in 0..n2 { bs.tbuf[t_row + b] = 0.0; }
+                for j in 0..k2 {
+                    let xij: f32 = X[x_row + j];
+                    let b_row: i64 = b_off + j * n2;
+                    for b in 0..n2 {
+                        bs.tbuf[t_row + b] = bs.tbuf[t_row + b] + xij * pm.groups[g].B[b_row + b];
+                    }
+                }
+            }
+
+            // d_coeff[r] += sum_{a,b} dY[a,b] * (sum_i A[i,a] * T_mat[i,b])
+            // dA[i,a]    += c * sum_b T_mat[i,b] * dY[a,b]
+            // dT[i,b]     = c * sum_a A[i,a] * dY[a,b]
+            for i in 0..k1 {
+                let t_row: i64 = i * n2;
+                for b in 0..n2 { bs.dtbuf[t_row + b] = 0.0; }
+            }
+            var dc_acc: f32 = 0.0;
+            for a in 0..n1 {
+                let dy_row: i64 = yoff + a * n2;
+                for i in 0..k1 {
+                    let a_val: f32 = pm.groups[g].A[a_off + i * n1 + a];
+                    let ca: f32 = c * a_val;
+                    let t_row: i64 = i * n2;
+                    var dot_tdy: f32 = 0.0;
+                    for b in 0..n2 {
+                        let dyb: f32 = dY[dy_row + b];
+                        dot_tdy = dot_tdy + bs.tbuf[t_row + b] * dyb;
+                        bs.dtbuf[t_row + b] = bs.dtbuf[t_row + b] + ca * dyb;
+                    }
+                    dc_acc = dc_acc + a_val * dot_tdy;
+                    gr.groups[g].dA[a_off + i * n1 + a] = gr.groups[g].dA[a_off + i * n1 + a] + c * dot_tdy;
+                }
+            }
+            mg.d_coeffs[r] = mg.d_coeffs[r] + dc_acc;
+
+            // dB[j, b] += sum_i X[i, j] * dT[i, b]
+            // dX[i, j] += sum_b dT[i, b] * B[j, b]
+            for i in 0..k1 {
+                let x_row: i64 = xoff + i * k2;
+                let t_row: i64 = i * n2;
+                for j in 0..k2 {
+                    let xij: f32 = X[x_row + j];
+                    let b_row: i64 = b_off + j * n2;
+                    var dx_acc: f32 = 0.0;
+                    for b in 0..n2 {
+                        let dtb: f32 = bs.dtbuf[t_row + b];
+                        gr.groups[g].dB[b_row + b] = gr.groups[g].dB[b_row + b] + xij * dtb;
+                        dx_acc = dx_acc + dtb * pm.groups[g].B[b_row + b];
+                    }
+                    dX[x_row + j] = dX[x_row + j] + dx_acc;
+                }
+            }
+        }
+
+        // Seed modulation backward: y[j] += alpha * (x . u_seed) * v_seed[j]
+        let v_seed: i64 = md.seed ^ 1659022359;
+        var dot_u: f32 = 0.0;
+        var dot_v: f32 = 0.0;
+        for i in 0..K { dot_u = dot_u + X[xoff + i] * pv5_hash_f32(md.seed, i); }
+        for j in 0..N { dot_v = dot_v + dY[yoff + j] * pv5_hash_f32(v_seed, j); }
+        mg.d_alpha = mg.d_alpha + dot_u * dot_v;
+        if md.alpha != 0.0 {
+            let sc_u: f32 = md.alpha * dot_v;
+            for i in 0..K {
+                dX[xoff + i] = dX[xoff + i] + sc_u * pv5_hash_f32(md.seed, i);
+            }
+        }
+
+        // Sparse Intelligence Patch backward
+        for p in 0..nnz {
+            let pr: i64 = md.patch.rows[p];
+            let pc: i64 = md.patch.cols[p];
+            let dy_pc: f32 = dY[yoff + pc];
+            mg.d_patch[p] = mg.d_patch[p] + X[xoff + pr] * dy_pc;
+            dX[xoff + pr] = dX[xoff + pr] + md.patch.vals[p] * dy_pc;
+        }
+    }
+}
+
+// =========================================================================
+// 3. Complete Multi-Layer Compressed-Domain Forward & Exact BPTT Backward
+// =========================================================================
+
+fn pv6_forward_chunk(
+    var pm: PandoraV5Model,
+    var seq: Array<i64>,
+    tok_off: i64,
+    tgt_off: i64,
+    has_targets: i64,
+    T: i64,
+    var st: InfStreamState,
+    var buf: InfBuf,
+    var ds: Pv5DagScratch,
+    var bs: Pv6BwdScratch
+) -> f64 {
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = pm.cfg.MLP;
+    let W: i64 = pm.cfg.W;
+    let V: i64 = pm.cfg.V;
+    let start_pos: i64 = st.stream_pos;
+    let eps: f32 = 0.00001;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let S_stride: i64 = HD * HD;
+    let att_stride: i64 = W + T;
+
+    buf.chunk_start_pos = start_pos;
+
+    // Tied embedding lookup (compressed domain)
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        pv5_wte_row(pm, tid, bs.y_tmp);
+        let xoff: i64 = t * D;
+        for d in 0..D { buf.layers[0].x_in[xoff + d] = bs.y_tmp[d]; }
+    }
+
+    for l in 0..pm.cfg.L {
+        inf_rmsnorm_fwd(buf.layers[l].x_in, pm.layers[l].rms_mix, buf.layers[l].xn1, buf.layers[l].inv_rms1, T, D);
+        pv6_mm_dag_fwd(pm, buf.layers[l].xn1, pm.layers[l].wq, buf.layers[l].q, T, ds, bs);
+        pv6_mm_dag_fwd(pm, buf.layers[l].xn1, pm.layers[l].wk, buf.layers[l].k, T, ds, bs);
+        pv6_mm_dag_fwd(pm, buf.layers[l].xn1, pm.layers[l].wv, buf.layers[l].v, T, ds, bs);
+
+        if pm.layers[l].kind == 0 {
+            for t in 0..T {
+                let x_off: i64 = t * D;
+                let h_base: i64 = t * H;
+                for h in 0..H {
+                    var a_log: f32 = pm.layers[l].b_decay[h];
+                    var b_log: f32 = pm.layers[l].b_beta[h];
+                    for d in 0..D {
+                        let xv: f32 = buf.layers[l].xn1[x_off + d];
+                        a_log = a_log + xv * pm.layers[l].w_decay[d * H + h];
+                        b_log = b_log + xv * pm.layers[l].w_beta[d * H + h];
+                    }
+                    let dec: f32 = inf_sigmoid(a_log);
+                    let bet: f32 = inf_sigmoid(b_log);
+                    buf.layers[l].decay[h_base + h] = dec;
+                    buf.layers[l].beta[h_base + h] = bet;
+
+                    let hoff: i64 = t * D + h * HD;
+                    var qss: f32 = 0.0;
+                    var kss: f32 = 0.0;
+                    for i in 0..HD {
+                        let qv: f32 = buf.layers[l].q[hoff + i];
+                        let kv: f32 = buf.layers[l].k[hoff + i];
+                        qss = qss + qv * qv;
+                        kss = kss + kv * kv;
+                    }
+                    let qr: f32 = sqrt(qss + eps);
+                    let kr: f32 = sqrt(kss + eps);
+                    buf.layers[l].q_r[h_base + h] = qr;
+                    buf.layers[l].k_r[h_base + h] = kr;
+                    let inv_qr: f32 = 1.0 / qr;
+                    let inv_kr: f32 = 1.0 / kr;
+                    for i in 0..HD {
+                        buf.layers[l].q_unit[hoff + i] = buf.layers[l].q[hoff + i] * inv_qr;
+                        buf.layers[l].k_unit[hoff + i] = buf.layers[l].k[hoff + i] * inv_kr;
+                    }
+
+                    let soff: i64 = h * S_stride;
+                    let hist_off: i64 = (t * H + h) * S_stride;
+                    for p in 0..S_stride {
+                        buf.layers[l].S_prev_hist[hist_off + p] = st.layers[l].S[soff + p];
+                    }
+
+                    for j in 0..HD {
+                        var vp: f32 = 0.0;
+                        for i in 0..HD {
+                            vp = vp + st.layers[l].S[soff + i * HD + j] * buf.layers[l].k_unit[hoff + i];
+                        }
+                        buf.layers[l].err[hoff + j] = buf.layers[l].v[hoff + j] - vp;
+                    }
+
+                    for j in 0..HD { buf.layers[l].mix_out[hoff + j] = 0.0; }
+                    for i in 0..HD {
+                        let bki: f32 = bet * buf.layers[l].k_unit[hoff + i];
+                        let qi: f32 = buf.layers[l].q_unit[hoff + i];
+                        let row_off: i64 = soff + i * HD;
+                        for j in 0..HD {
+                            let s_new: f32 = dec * st.layers[l].S[row_off + j] + bki * buf.layers[l].err[hoff + j];
+                            st.layers[l].S[row_off + j] = s_new;
+                            buf.layers[l].mix_out[hoff + j] = buf.layers[l].mix_out[hoff + j] + s_new * qi;
+                        }
+                    }
+                }
+            }
+        } else {
+            let ctx_len: i64 = st.layers[l].kv_len;
+            buf.layers[l].kv_ctx_len = ctx_len;
+            for c_idx in 0..ctx_len {
+                let abs_p: i64 = start_pos - ctx_len + c_idx;
+                let slot: i64 = abs_p % W;
+                let src_off: i64 = slot * D;
+                let dst_off: i64 = c_idx * D;
+                for d in 0..D {
+                    buf.layers[l].kv_k_ctx[dst_off + d] = st.layers[l].kv_k[src_off + d];
+                    buf.layers[l].kv_v_ctx[dst_off + d] = st.layers[l].kv_v[src_off + d];
+                }
+            }
+            for t in 0..T {
+                let abs_pos: i64 = start_pos + t;
+                inf_rope_apply_pos(buf.layers[l].q, t * D, abs_pos, pm.rope_inv_freq, H, HD, 1.0);
+                inf_rope_apply_pos(buf.layers[l].k, t * D, abs_pos, pm.rope_inv_freq, H, HD, 1.0);
+            }
+            for h in 0..H {
+                for t in 0..T {
+                    let q_off: i64 = t * D + h * HD;
+                    let pos_all: i64 = ctx_len + t;
+                    var win_lo: i64 = pos_all - W + 1;
+                    if win_lo < 0 { win_lo = 0; }
+                    let p_off: i64 = (h * T + t) * att_stride;
+                    var mx: f32 = -1000000000.0;
+                    var s: i64 = win_lo;
+                    while s <= pos_all {
+                        var dot: f32 = 0.0;
+                        if s < ctx_len {
+                            let k_off: i64 = s * D + h * HD;
+                            for i in 0..HD { dot = dot + buf.layers[l].q[q_off + i] * buf.layers[l].kv_k_ctx[k_off + i]; }
+                        } else {
+                            let k_off: i64 = (s - ctx_len) * D + h * HD;
+                            for i in 0..HD { dot = dot + buf.layers[l].q[q_off + i] * buf.layers[l].k[k_off + i]; }
+                        }
+                        let scv: f32 = dot * inv_sqrt_hd;
+                        buf.layers[l].att_probs[p_off + s] = scv;
+                        if scv > mx { mx = scv; }
+                        s = s + 1;
+                    }
+                    var sm: f32 = 0.0;
+                    s = win_lo;
+                    while s <= pos_all {
+                        let ev: f32 = exp((buf.layers[l].att_probs[p_off + s] - mx) * 1.0);
+                        buf.layers[l].att_probs[p_off + s] = ev;
+                        sm = sm + ev;
+                        s = s + 1;
+                    }
+                    let inv_sm: f32 = 1.0 / sm;
+                    for i in 0..HD { buf.layers[l].mix_out[q_off + i] = 0.0; }
+                    s = win_lo;
+                    while s <= pos_all {
+                        let pv: f32 = buf.layers[l].att_probs[p_off + s] * inv_sm;
+                        buf.layers[l].att_probs[p_off + s] = pv;
+                        if s < ctx_len {
+                            let v_off: i64 = s * D + h * HD;
+                            for i in 0..HD { buf.layers[l].mix_out[q_off + i] = buf.layers[l].mix_out[q_off + i] + pv * buf.layers[l].kv_v_ctx[v_off + i]; }
+                        } else {
+                            let v_off: i64 = (s - ctx_len) * D + h * HD;
+                            for i in 0..HD { buf.layers[l].mix_out[q_off + i] = buf.layers[l].mix_out[q_off + i] + pv * buf.layers[l].v[v_off + i]; }
+                        }
+                        s = s + 1;
+                    }
+                }
+            }
+            // Update KV ring buffer with new T tokens
+            for t in 0..T {
+                let slot: i64 = (start_pos + t) % W;
+                let dst_off: i64 = slot * D;
+                let src_off: i64 = t * D;
+                for d in 0..D {
+                    st.layers[l].kv_k[dst_off + d] = buf.layers[l].k[src_off + d];
+                    st.layers[l].kv_v[dst_off + d] = buf.layers[l].v[src_off + d];
+                }
+                if st.layers[l].kv_len < W { st.layers[l].kv_len = st.layers[l].kv_len + 1; }
+            }
+        }
+
+        pv6_mm_dag_fwd(pm, buf.layers[l].mix_out, pm.layers[l].wo, buf.layers[l].x_mid, T, ds, bs);
+        for i in 0..(T * D) {
+            buf.layers[l].x_mid[i] = buf.layers[l].x_in[i] + buf.layers[l].x_mid[i];
+        }
+
+        inf_rmsnorm_fwd(buf.layers[l].x_mid, pm.layers[l].rms_ffn, buf.layers[l].xn2, buf.layers[l].inv_rms2, T, D);
+        pv6_mm_dag_fwd(pm, buf.layers[l].xn2, pm.layers[l].w1, buf.layers[l].h_gate, T, ds, bs);
+        pv6_mm_dag_fwd(pm, buf.layers[l].xn2, pm.layers[l].w3, buf.layers[l].h_up, T, ds, bs);
+        for i in 0..(T * MLP) {
+            let g_v: f32 = buf.layers[l].h_gate[i];
+            buf.layers[l].h_act[i] = g_v * inf_sigmoid(g_v) * buf.layers[l].h_up[i];
+        }
+        if l + 1 < pm.cfg.L {
+            pv6_mm_dag_fwd(pm, buf.layers[l].h_act, pm.layers[l].w2, buf.layers[l + 1].x_in, T, ds, bs);
+            for i in 0..(T * D) {
+                buf.layers[l + 1].x_in[i] = buf.layers[l].x_mid[i] + buf.layers[l + 1].x_in[i];
+            }
+        } else {
+            pv6_mm_dag_fwd(pm, buf.layers[l].h_act, pm.layers[l].w2, buf.x_final, T, ds, bs);
+            for i in 0..(T * D) {
+                buf.x_final[i] = buf.layers[l].x_mid[i] + buf.x_final[i];
+            }
+        }
+    }
+
+    st.stream_pos = start_pos + T;
+    inf_rmsnorm_fwd(buf.x_final, pm.rms_final, buf.x_norm_f, buf.inv_rms_f, T, D);
+
+    for t in 0..T {
+        let xoff: i64 = t * D;
+        let loff: i64 = t * V;
+        for d in 0..D { bs.x_tmp[d] = buf.x_norm_f[xoff + d]; }
+        pv5_wte_logits(pm, bs.x_tmp, bs.y_tmp, ds);
+        for v in 0..V { buf.logits[loff + v] = bs.y_tmp[v]; }
+    }
+
+    if has_targets == 0 { return 0.0; }
+    var total_loss: f64 = 0.0;
+    for t in 0..T {
+        let loff: i64 = t * V;
+        var mx: f32 = buf.logits[loff];
+        for v in 1..V {
+            if buf.logits[loff + v] > mx { mx = buf.logits[loff + v]; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((buf.logits[loff + v] - mx) * 1.0);
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        let lse: f64 = (mx * 1.0) + ln(sm);
+        total_loss = total_loss + (lse - (buf.logits[loff + tgt] * 1.0));
+    }
+    return total_loss / (T * 1.0);
+}
+
+fn pv6_backward_ce(
+    var pm: PandoraV5Model,
+    var seq: Array<i64>,
+    tok_off: i64,
+    tgt_off: i64,
+    T: i64,
+    var buf: InfBuf,
+    var gr: Pv6Grads,
+    loss_scale: f32,
+    var ds: Pv5DagScratch,
+    var bs: Pv6BwdScratch
+) {
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = pm.cfg.MLP;
+    let W: i64 = pm.cfg.W;
+    let V: i64 = pm.cfg.V;
+    let start_pos: i64 = buf.chunk_start_pos;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let S_stride: i64 = HD * HD;
+    let att_stride: i64 = W + T;
+    let inv_T: f32 = loss_scale / (T * 1.0);
+
+    // 1. Softmax CE dlogits
+    for t in 0..T {
+        let loff: i64 = t * V;
+        var mx: f32 = buf.logits[loff];
+        for v in 1..V {
+            if buf.logits[loff + v] > mx { mx = buf.logits[loff + v]; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            let ev: f64 = exp((buf.logits[loff + v] - mx) * 1.0);
+            buf.dlogits[loff + v] = ev;
+            sm = sm + ev;
+        }
+        let inv_sm: f32 = inv_T / (sm * 1.0);
+        for v in 0..V {
+            buf.dlogits[loff + v] = buf.dlogits[loff + v] * inv_sm;
+        }
+        let tgt: i64 = seq[tgt_off + t];
+        buf.dlogits[loff + tgt] = buf.dlogits[loff + tgt] - inv_T;
+    }
+
+    // 2. Tied LM head backward (compressed domain):
+    //    logits[t, :] = x_norm_f[t, :] @ W_wte^T  =>  dxn = dlogits @ W_wte
+    //    dW_wte += dlogits^T @ x_norm_f
+    for i in 0..(T * D) {
+        buf.dxn[i] = 0.0;
+        buf.dx[i] = 0.0;
+    }
+    pv6_mm_dag_fwd(pm, buf.dlogits, pm.wte, buf.dxn, T, ds, bs);
+    // Accumulate dW_wte directly into compressed wte params (X_role = dlogits [T, V], dY_role = x_norm_f [T, D])
+    // Note: we pass a dummy dX that isn't needed, or accumulate directly without touching dlogits!
+    let gw: i64 = pm.wte.group_id;
+    let wk1: i64 = pm.groups[gw].k1;
+    let wn1: i64 = pm.groups[gw].n1;
+    let wk2: i64 = pm.groups[gw].k2;
+    let wn2: i64 = pm.groups[gw].n2;
+    let wa_stride: i64 = wk1 * wn1;
+    let wb_stride: i64 = wk2 * wn2;
+    let w_nnz: i64 = len(pm.wte.patch.rows);
+
+    for t in 0..T {
+        let dl_off: i64 = t * V;
+        let xn_off: i64 = t * D;
+        for r in 0..pm.wte.rank {
+            let c: f32 = pm.wte.coeffs[r];
+            let a_off: i64 = pm.wte.a_ids[r] * wa_stride;
+            let b_off: i64 = pm.wte.b_ids[r] * wb_stride;
+
+            // T_mat[i, b] = sum_j dlogits[i, j] * B[j, b]
+            for i in 0..wk1 {
+                let dl_row: i64 = dl_off + i * wk2;
+                let t_row: i64 = i * wn2;
+                for b in 0..wn2 { bs.tbuf[t_row + b] = 0.0; }
+                for j in 0..wk2 {
+                    let dlij: f32 = buf.dlogits[dl_row + j];
+                    let b_row: i64 = b_off + j * wn2;
+                    for b in 0..wn2 {
+                        bs.tbuf[t_row + b] = bs.tbuf[t_row + b] + dlij * pm.groups[gw].B[b_row + b];
+                    }
+                }
+            }
+            for i in 0..wk1 {
+                let t_row: i64 = i * wn2;
+                for b in 0..wn2 { bs.dtbuf[t_row + b] = 0.0; }
+            }
+            var dc_acc: f32 = 0.0;
+            for a in 0..wn1 {
+                let xn_row: i64 = xn_off + a * wn2;
+                for i in 0..wk1 {
+                    let a_val: f32 = pm.groups[gw].A[a_off + i * wn1 + a];
+                    let ca: f32 = c * a_val;
+                    let t_row: i64 = i * wn2;
+                    var dot_tx: f32 = 0.0;
+                    for b in 0..wn2 {
+                        let xnb: f32 = buf.x_norm_f[xn_row + b];
+                        dot_tx = dot_tx + bs.tbuf[t_row + b] * xnb;
+                        bs.dtbuf[t_row + b] = bs.dtbuf[t_row + b] + ca * xnb;
+                    }
+                    dc_acc = dc_acc + a_val * dot_tx;
+                    gr.groups[gw].dA[a_off + i * wn1 + a] = gr.groups[gw].dA[a_off + i * wn1 + a] + c * dot_tx;
+                }
+            }
+            gr.wte.d_coeffs[r] = gr.wte.d_coeffs[r] + dc_acc;
+            for i in 0..wk1 {
+                let dl_row: i64 = dl_off + i * wk2;
+                let t_row: i64 = i * wn2;
+                for j in 0..wk2 {
+                    let dlij: f32 = buf.dlogits[dl_row + j];
+                    let b_row: i64 = b_off + j * wn2;
+                    for b in 0..wn2 {
+                        gr.groups[gw].dB[b_row + b] = gr.groups[gw].dB[b_row + b] + dlij * bs.dtbuf[t_row + b];
+                    }
+                }
+            }
+        }
+        // wte seed backward
+        let wv_seed: i64 = pm.wte.seed ^ 1659022359;
+        var w_du: f32 = 0.0;
+        var w_dv: f32 = 0.0;
+        for v in 0..V { w_du = w_du + buf.dlogits[dl_off + v] * pv5_hash_f32(pm.wte.seed, v); }
+        for d in 0..D { w_dv = w_dv + buf.x_norm_f[xn_off + d] * pv5_hash_f32(wv_seed, d); }
+        gr.wte.d_alpha = gr.wte.d_alpha + w_du * w_dv;
+        // wte patch backward
+        for p in 0..w_nnz {
+            let pr: i64 = pm.wte.patch.rows[p];
+            let pc: i64 = pm.wte.patch.cols[p];
+            gr.wte.d_patch[p] = gr.wte.d_patch[p] + buf.dlogits[dl_off + pr] * buf.x_norm_f[xn_off + pc];
+        }
+    }
+
+    inf_rmsnorm_bwd(buf.x_final, pm.rms_final, buf.inv_rms_f, buf.dxn, buf.dx, gr.rms_final, T, D);
+
+    // 3. Layer-by-layer reverse BPTT (compressed domain)
+    var l: i64 = pm.cfg.L - 1;
+    while l >= 0 {
+        for i in 0..(T * MLP) { buf.dh_act[i] = 0.0; }
+        pv6_mm_dag_bwd(pm, buf.layers[l].h_act, buf.dx, pm.layers[l].w2, buf.dh_act, gr, gr.layers[l].w2, T, bs);
+
+        for i in 0..(T * MLP) {
+            let gv: f32 = buf.layers[l].h_gate[i];
+            let sig: f32 = inf_sigmoid(gv);
+            let silu: f32 = gv * sig;
+            let dsilu: f32 = sig * (1.0 + gv * (1.0 - sig));
+            let da: f32 = buf.dh_act[i];
+            buf.dh_up[i] = da * silu;
+            buf.dh_gate[i] = da * buf.layers[l].h_up[i] * dsilu;
+        }
+
+        for i in 0..(T * D) { buf.dxn[i] = 0.0; }
+        pv6_mm_dag_bwd(pm, buf.layers[l].xn2, buf.dh_gate, pm.layers[l].w1, buf.dxn, gr, gr.layers[l].w1, T, bs);
+        pv6_mm_dag_bwd(pm, buf.layers[l].xn2, buf.dh_up, pm.layers[l].w3, buf.dxn, gr, gr.layers[l].w3, T, bs);
+
+        for i in 0..(T * D) { buf.dx_next[i] = buf.dx[i]; }
+        inf_rmsnorm_bwd(buf.layers[l].x_mid, pm.layers[l].rms_ffn, buf.layers[l].inv_rms2, buf.dxn, buf.dx_next, gr.layers[l].rms_ffn, T, D);
+
+        for i in 0..(T * D) {
+            buf.dmix[i] = 0.0;
+            buf.dq[i] = 0.0;
+            buf.dk[i] = 0.0;
+            buf.dv[i] = 0.0;
+        }
+        pv6_mm_dag_bwd(pm, buf.layers[l].mix_out, buf.dx_next, pm.layers[l].wo, buf.dmix, gr, gr.layers[l].wo, T, bs);
+
+        if pm.layers[l].kind == 0 {
+            for p in 0..(H * S_stride) { buf.dS[p] = 0.0; }
+            for p in 0..(T * H) {
+                buf.da_logit[p] = 0.0;
+                buf.db_logit[p] = 0.0;
+            }
+            var t: i64 = T - 1;
+            while t >= 0 {
+                let h_base: i64 = t * H;
+                for h in 0..H {
+                    let hoff: i64 = t * D + h * HD;
+                    let dec: f32 = buf.layers[l].decay[h_base + h];
+                    let bet: f32 = buf.layers[l].beta[h_base + h];
+                    let soff: i64 = h * S_stride;
+                    let hist_off: i64 = (t * H + h) * S_stride;
+
+                    var dq_dot_q: f32 = 0.0;
+                    for i in 0..HD {
+                        let bki: f32 = bet * buf.layers[l].k_unit[hoff + i];
+                        let qi: f32 = buf.layers[l].q_unit[hoff + i];
+                        let row_s: i64 = soff + i * HD;
+                        let row_h: i64 = hist_off + i * HD;
+                        var dqu: f32 = 0.0;
+                        for j in 0..HD {
+                            let s_cur: f32 = dec * buf.layers[l].S_prev_hist[row_h + j] + bki * buf.layers[l].err[hoff + j];
+                            let dyj: f32 = buf.dmix[hoff + j];
+                            dqu = dqu + s_cur * dyj;
+                            buf.dS[row_s + j] = buf.dS[row_s + j] + qi * dyj;
+                        }
+                        buf.dq[hoff + i] = dqu;
+                        dq_dot_q = dq_dot_q + dqu * qi;
+                    }
+                    let inv_qr: f32 = 1.0 / buf.layers[l].q_r[h_base + h];
+                    for i in 0..HD {
+                        buf.dq[hoff + i] = (buf.dq[hoff + i] - buf.layers[l].q_unit[hoff + i] * dq_dot_q) * inv_qr;
+                    }
+
+                    var d_dec: f32 = 0.0;
+                    var d_bet: f32 = 0.0;
+                    for j in 0..HD {
+                        var d_err_j: f32 = 0.0;
+                        for i in 0..HD {
+                            d_err_j = d_err_j + buf.dS[soff + i * HD + j] * buf.layers[l].k_unit[hoff + i];
+                        }
+                        buf.dv[hoff + j] = d_err_j * bet;
+                    }
+
+                    var dk_dot_k: f32 = 0.0;
+                    for i in 0..HD {
+                        let ki: f32 = buf.layers[l].k_unit[hoff + i];
+                        let row_s: i64 = soff + i * HD;
+                        let row_h: i64 = hist_off + i * HD;
+                        var dk1: f32 = 0.0;
+                        var dk2: f32 = 0.0;
+                        for j in 0..HD {
+                            let ds_ij: f32 = buf.dS[row_s + j];
+                            let sp_ij: f32 = buf.layers[l].S_prev_hist[row_h + j];
+                            let er_j: f32 = buf.layers[l].err[hoff + j];
+                            let dv_j: f32 = buf.dv[hoff + j];
+                            d_dec = d_dec + ds_ij * sp_ij;
+                            d_bet = d_bet + ds_ij * ki * er_j;
+                            dk1 = dk1 + ds_ij * er_j;
+                            dk2 = dk2 - sp_ij * dv_j;
+                            buf.dS[row_s + j] = dec * ds_ij - ki * dv_j;
+                        }
+                        let dku: f32 = bet * dk1 + dk2;
+                        buf.dk[hoff + i] = dku;
+                        dk_dot_k = dk_dot_k + dku * ki;
+                    }
+                    let inv_kr: f32 = 1.0 / buf.layers[l].k_r[h_base + h];
+                    for i in 0..HD {
+                        buf.dk[hoff + i] = (buf.dk[hoff + i] - buf.layers[l].k_unit[hoff + i] * dk_dot_k) * inv_kr;
+                    }
+
+                    buf.da_logit[h_base + h] = d_dec * dec * (1.0 - dec);
+                    buf.db_logit[h_base + h] = d_bet * bet * (1.0 - bet);
+                    gr.layers[l].b_decay[h] = gr.layers[l].b_decay[h] + buf.da_logit[h_base + h];
+                    gr.layers[l].b_beta[h] = gr.layers[l].b_beta[h] + buf.db_logit[h_base + h];
+                }
+                t = t - 1;
+            }
+        } else {
+            let ctx_len: i64 = buf.layers[l].kv_ctx_len;
+            for h in 0..H {
+                for t in 0..T {
+                    let q_off: i64 = t * D + h * HD;
+                    let pos_all: i64 = ctx_len + t;
+                    var win_lo: i64 = pos_all - W + 1;
+                    if win_lo < 0 { win_lo = 0; }
+                    let p_off: i64 = (h * T + t) * att_stride;
+
+                    var dot_dp: f32 = 0.0;
+                    var s: i64 = win_lo;
+                    while s <= pos_all {
+                        let pv: f32 = buf.layers[l].att_probs[p_off + s];
+                        var dpv: f32 = 0.0;
+                        if s < ctx_len {
+                            let v_off: i64 = s * D + h * HD;
+                            for i in 0..HD { dpv = dpv + buf.dmix[q_off + i] * buf.layers[l].kv_v_ctx[v_off + i]; }
+                        } else {
+                            let v_off: i64 = (s - ctx_len) * D + h * HD;
+                            for i in 0..HD {
+                                dpv = dpv + buf.dmix[q_off + i] * buf.layers[l].v[v_off + i];
+                                buf.dv[v_off + i] = buf.dv[v_off + i] + pv * buf.dmix[q_off + i];
+                            }
+                        }
+                        buf.dp_row[s] = dpv;
+                        dot_dp = dot_dp + pv * dpv;
+                        s = s + 1;
+                    }
+                    s = win_lo;
+                    while s <= pos_all {
+                        let pv: f32 = buf.layers[l].att_probs[p_off + s];
+                        let ds_v: f32 = pv * (buf.dp_row[s] - dot_dp) * inv_sqrt_hd;
+                        if s < ctx_len {
+                            let k_off: i64 = s * D + h * HD;
+                            for i in 0..HD { buf.dq[q_off + i] = buf.dq[q_off + i] + ds_v * buf.layers[l].kv_k_ctx[k_off + i]; }
+                        } else {
+                            let k_off: i64 = (s - ctx_len) * D + h * HD;
+                            for i in 0..HD {
+                                buf.dq[q_off + i] = buf.dq[q_off + i] + ds_v * buf.layers[l].k[k_off + i];
+                                buf.dk[k_off + i] = buf.dk[k_off + i] + ds_v * buf.layers[l].q[q_off + i];
+                            }
+                        }
+                        s = s + 1;
+                    }
+                }
+            }
+            for t in 0..T {
+                let abs_pos: i64 = start_pos + t;
+                inf_rope_apply_pos(buf.dq, t * D, abs_pos, pm.rope_inv_freq, H, HD, -1.0);
+                inf_rope_apply_pos(buf.dk, t * D, abs_pos, pm.rope_inv_freq, H, HD, -1.0);
+            }
+        }
+
+        for i in 0..(T * D) { buf.dxn[i] = 0.0; }
+        pv6_mm_dag_bwd(pm, buf.layers[l].xn1, buf.dq, pm.layers[l].wq, buf.dxn, gr, gr.layers[l].wq, T, bs);
+        pv6_mm_dag_bwd(pm, buf.layers[l].xn1, buf.dk, pm.layers[l].wk, buf.dxn, gr, gr.layers[l].wk, T, bs);
+        pv6_mm_dag_bwd(pm, buf.layers[l].xn1, buf.dv, pm.layers[l].wv, buf.dxn, gr, gr.layers[l].wv, T, bs);
+
+        if pm.layers[l].kind == 0 {
+            inf_mm_nt_add(buf.da_logit, pm.layers[l].w_decay, buf.dxn, T, D, H);
+            inf_mm_tn_add(buf.layers[l].xn1, buf.da_logit, gr.layers[l].w_decay, T, D, H);
+            inf_mm_nt_add(buf.db_logit, pm.layers[l].w_beta, buf.dxn, T, D, H);
+            inf_mm_tn_add(buf.layers[l].xn1, buf.db_logit, gr.layers[l].w_beta, T, D, H);
+        }
+
+        for i in 0..(T * D) { buf.dx[i] = buf.dx_next[i]; }
+        inf_rmsnorm_bwd(buf.layers[l].x_in, pm.layers[l].rms_mix, buf.layers[l].inv_rms1, buf.dxn, buf.dx, gr.layers[l].rms_mix, T, D);
+
+        l = l - 1;
+    }
+
+    // 4. Tied embedding lookup backward into compressed wte
+    let wv_seed2: i64 = pm.wte.seed ^ 1659022359;
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        let dx_off: i64 = t * D;
+        let i_row: i64 = tid / wk2;
+        let j_row: i64 = tid % wk2;
+
+        for r in 0..pm.wte.rank {
+            let c: f32 = pm.wte.coeffs[r];
+            let a_row: i64 = pm.wte.a_ids[r] * wa_stride + i_row * wn1;
+            let b_row: i64 = pm.wte.b_ids[r] * wb_stride + j_row * wn2;
+            var dc_acc: f32 = 0.0;
+            for a in 0..wn1 {
+                let a_val: f32 = pm.groups[gw].A[a_row + a];
+                let dx_a: i64 = dx_off + a * wn2;
+                var dot_b: f32 = 0.0;
+                for b in 0..wn2 {
+                    let dxv: f32 = buf.dx[dx_a + b];
+                    dot_b = dot_b + dxv * pm.groups[gw].B[b_row + b];
+                    gr.groups[gw].dB[b_row + b] = gr.groups[gw].dB[b_row + b] + c * a_val * dxv;
+                }
+                dc_acc = dc_acc + a_val * dot_b;
+                gr.groups[gw].dA[a_row + a] = gr.groups[gw].dA[a_row + a] + c * dot_b;
+            }
+            gr.wte.d_coeffs[r] = gr.wte.d_coeffs[r] + dc_acc;
+        }
+
+        let u_val: f32 = pv5_hash_f32(pm.wte.seed, tid);
+        var dot_dxv: f32 = 0.0;
+        for d in 0..D { dot_dxv = dot_dxv + buf.dx[dx_off + d] * pv5_hash_f32(wv_seed2, d); }
+        gr.wte.d_alpha = gr.wte.d_alpha + u_val * dot_dxv;
+
+        for p in 0..w_nnz {
+            if pm.wte.patch.rows[p] == tid {
+                gr.wte.d_patch[p] = gr.wte.d_patch[p] + buf.dx[dx_off + pm.wte.patch.cols[p]];
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 4. Native Compressed-Domain AdamW Optimizer (Zero Dense Optimizer States!)
+// =========================================================================
+
+fn pv6_mat_grad_sq_norm(var mg: Pv6MatGrad) -> f64 {
+    return inf_sq_norm(mg.d_coeffs) + (mg.d_alpha * 1.0) * (mg.d_alpha * 1.0) + inf_sq_norm(mg.d_patch);
+}
+
+fn pv6_grad_norm(var gr: Pv6Grads) -> f64 {
+    var ss: f64 = inf_sq_norm(gr.rms_final) + pv6_mat_grad_sq_norm(gr.wte);
+    for g in 0..len(gr.groups) {
+        ss = ss + inf_sq_norm(gr.groups[g].dA) + inf_sq_norm(gr.groups[g].dB);
+    }
+    for l in 0..len(gr.layers) {
+        ss = ss + inf_sq_norm(gr.layers[l].rms_mix) + inf_sq_norm(gr.layers[l].rms_ffn);
+        ss = ss + pv6_mat_grad_sq_norm(gr.layers[l].wq) + pv6_mat_grad_sq_norm(gr.layers[l].wk)
+            + pv6_mat_grad_sq_norm(gr.layers[l].wv) + pv6_mat_grad_sq_norm(gr.layers[l].wo)
+            + pv6_mat_grad_sq_norm(gr.layers[l].w1) + pv6_mat_grad_sq_norm(gr.layers[l].w3)
+            + pv6_mat_grad_sq_norm(gr.layers[l].w2);
+        if gr.layers[l].kind == 0 {
+            ss = ss + inf_sq_norm(gr.layers[l].w_decay) + inf_sq_norm(gr.layers[l].b_decay)
+                + inf_sq_norm(gr.layers[l].w_beta) + inf_sq_norm(gr.layers[l].b_beta);
+        }
+    }
+    return sqrt(ss);
+}
+
+fn pv6_adamw_mat(
+    var md: Pv5MatDag,
+    var mg: Pv6MatGrad,
+    var mm: Pv6MatGrad,
+    var mv: Pv6MatGrad,
+    scale: f32, lr: f32, step_lr: f32, inv_sqrt_bc2: f32, wd: f32
+) {
+    inf_adamw_arr(md.coeffs, mg.d_coeffs, mm.d_coeffs, mv.d_coeffs, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    // Scalar alpha update
+    let ga: f32 = mg.d_alpha * scale;
+    mm.d_alpha = 0.9 * mm.d_alpha + 0.1 * ga;
+    mv.d_alpha = 0.999 * mv.d_alpha + 0.001 * ga * ga;
+    let den: f32 = sqrt(mv.d_alpha) * inv_sqrt_bc2 + 0.00000001;
+    md.alpha = md.alpha * (1.0 - lr * wd) - step_lr * (mm.d_alpha / den);
+    if len(md.patch.vals) > 0 {
+        inf_adamw_arr(md.patch.vals, mg.d_patch, mm.d_patch, mv.d_patch, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    }
+}
+
+fn pv6_adamw_step(var opt: Pv6AdamW, var pm: PandoraV5Model, var gr: Pv6Grads, lr: f32, wd: f32, clip_norm: f32) -> f32 {
+    opt.step = opt.step + 1;
+    let gnorm: f64 = pv6_grad_norm(gr);
+    var scale: f32 = 1.0;
+    if clip_norm > 0.0 && gnorm > (clip_norm * 1.0) {
+        scale = (clip_norm * 1.0) / gnorm;
+    }
+    var b1_pow: f64 = 1.0;
+    var b2_pow: f64 = 1.0;
+    for _i in 0..opt.step {
+        b1_pow = b1_pow * 0.9;
+        b2_pow = b2_pow * 0.999;
+    }
+    let bc1: f32 = 1.0 - b1_pow;
+    let bc2: f32 = 1.0 - b2_pow;
+    let step_lr: f32 = lr / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+
+    for g in 0..len(pm.groups) {
+        inf_adamw_arr(pm.groups[g].A, gr.groups[g].dA, opt.m.groups[g].dA, opt.v.groups[g].dA, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(pm.groups[g].B, gr.groups[g].dB, opt.m.groups[g].dB, opt.v.groups[g].dB, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    }
+    pv6_adamw_mat(pm.wte, gr.wte, opt.m.wte, opt.v.wte, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    inf_adamw_arr(pm.rms_final, gr.rms_final, opt.m.rms_final, opt.v.rms_final, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+
+    for l in 0..pm.cfg.L {
+        inf_adamw_arr(pm.layers[l].rms_mix, gr.layers[l].rms_mix, opt.m.layers[l].rms_mix, opt.v.layers[l].rms_mix, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        inf_adamw_arr(pm.layers[l].rms_ffn, gr.layers[l].rms_ffn, opt.m.layers[l].rms_ffn, opt.v.layers[l].rms_ffn, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        pv6_adamw_mat(pm.layers[l].wq, gr.layers[l].wq, opt.m.layers[l].wq, opt.v.layers[l].wq, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        pv6_adamw_mat(pm.layers[l].wk, gr.layers[l].wk, opt.m.layers[l].wk, opt.v.layers[l].wk, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        pv6_adamw_mat(pm.layers[l].wv, gr.layers[l].wv, opt.m.layers[l].wv, opt.v.layers[l].wv, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        pv6_adamw_mat(pm.layers[l].wo, gr.layers[l].wo, opt.m.layers[l].wo, opt.v.layers[l].wo, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        pv6_adamw_mat(pm.layers[l].w1, gr.layers[l].w1, opt.m.layers[l].w1, opt.v.layers[l].w1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        pv6_adamw_mat(pm.layers[l].w3, gr.layers[l].w3, opt.m.layers[l].w3, opt.v.layers[l].w3, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        pv6_adamw_mat(pm.layers[l].w2, gr.layers[l].w2, opt.m.layers[l].w2, opt.v.layers[l].w2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        if pm.layers[l].kind == 0 {
+            inf_adamw_arr(pm.layers[l].w_decay, gr.layers[l].w_decay, opt.m.layers[l].w_decay, opt.v.layers[l].w_decay, scale, lr, step_lr, inv_sqrt_bc2, wd);
+            inf_adamw_arr(pm.layers[l].b_decay, gr.layers[l].b_decay, opt.m.layers[l].b_decay, opt.v.layers[l].b_decay, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+            inf_adamw_arr(pm.layers[l].w_beta, gr.layers[l].w_beta, opt.m.layers[l].w_beta, opt.v.layers[l].w_beta, scale, lr, step_lr, inv_sqrt_bc2, wd);
+            inf_adamw_arr(pm.layers[l].b_beta, gr.layers[l].b_beta, opt.m.layers[l].b_beta, opt.v.layers[l].b_beta, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        }
+    }
+    let out_gn: f32 = gnorm;
+    return out_gn;
+}
+
+// =========================================================================
+// 5. Self-Verifying .pad6 Serialization ("PAD6" + Metadata + FNV-1a)
+// =========================================================================
+
+fn pv6_save_pad6(var m6: PandoraV6Model, path: string) -> i64 {
+    let c: InfConfig = m6.core.cfg;
+    let nm: i64 = len(m6.core.tok.ma);
+    let ng: i64 = len(m6.core.groups);
+
+    var total: i64 = 40 + nm * 4;
+    for g in 0..ng {
+        total = total + 20 + (len(m6.core.groups[g].A) + len(m6.core.groups[g].B)) * 2;
+    }
+    total = total + pv5_mat_dag_bytes(m6.core.wte) + c.D * 2;
+    let cm: i64 = m6.core.compact_mode;
+    for l in 0..c.L {
+        if cm == 0 || l == 0 { total = total + c.D * 4; }
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].wq);
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].wk);
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].wv);
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].wo);
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].w1);
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].w3);
+        total = total + pv5_mat_dag_bytes(m6.core.layers[l].w2);
+        if m6.core.layers[l].kind == 0 {
+            if cm == 0 || l == 0 { total = total + (2 + c.D * c.H) * 2; }
+            total = total + c.H * 4;
+        }
+    }
+    total = total + 16 + 8; // train_steps (8) + train_tokens (8) + FNV-1a checksum (8)
+
+    var b: Array<u8> = zeros_u8(total);
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 54; // "PAD6"
+    cinf_put_u32(b, 4, 6);
+    cinf_put_u32(b, 8, c.V);
+    cinf_put_u32(b, 12, c.L);
+    cinf_put_u32(b, 16, c.D);
+    cinf_put_u32(b, 20, c.H);
+    cinf_put_u32(b, 24, c.MLP);
+    cinf_put_u32(b, 28, c.W);
+    cinf_put_u32(b, 32, ng | (cm << 16));
+    cinf_put_u32(b, 36, nm);
+
+    var p: i64 = 40;
+    for i in 0..nm {
+        pv4_put_u16(b, p, m6.core.tok.ma[i]);
+        pv4_put_u16(b, p + 2, m6.core.tok.mb[i]);
+        p = p + 4;
+    }
+    for g in 0..ng {
+        cinf_put_u32(b, p, m6.core.groups[g].k1);
+        cinf_put_u32(b, p + 4, m6.core.groups[g].n1);
+        cinf_put_u32(b, p + 8, m6.core.groups[g].k2);
+        cinf_put_u32(b, p + 12, m6.core.groups[g].n2);
+        cinf_put_u32(b, p + 16, m6.core.groups[g].n_macros);
+        p = p + 20;
+        p = pv4_put_f16_arr(b, p, m6.core.groups[g].A);
+        p = pv4_put_f16_arr(b, p, m6.core.groups[g].B);
+    }
+    p = pv5_put_mat_dag(b, p, m6.core.wte);
+    p = pv4_put_f16_arr(b, p, m6.core.rms_final);
+    for l in 0..c.L {
+        if cm == 0 || l == 0 {
+            p = pv4_put_f16_arr(b, p, m6.core.layers[l].rms_mix);
+            p = pv4_put_f16_arr(b, p, m6.core.layers[l].rms_ffn);
+        }
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].wq);
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].wk);
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].wv);
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].wo);
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].w1);
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].w3);
+        p = pv5_put_mat_dag(b, p, m6.core.layers[l].w2);
+        if m6.core.layers[l].kind == 0 {
+            if cm == 0 || l == 0 { p = pv4_put_i8_arr(b, p, m6.core.layers[l].w_decay); }
+            p = pv4_put_f16_arr(b, p, m6.core.layers[l].b_decay);
+            if cm == 0 || l == 0 { p = pv4_put_i8_arr(b, p, m6.core.layers[l].w_beta); }
+            p = pv4_put_f16_arr(b, p, m6.core.layers[l].b_beta);
+        }
+    }
+    cinf_put_i64(b, p, m6.train_steps);
+    cinf_put_i64(b, p + 8, m6.train_tokens);
+    p = p + 16;
+    let ck: i64 = cinf_fnv1a_bytes(b, p);
+    cinf_put_i64(b, p, ck);
+    p = p + 8;
+
+    write_bytes(path, b);
+    m6.stored_bytes = p;
+    return p;
+}
+
+fn pv6_load_pad6(path: string) -> Pv6Loaded {
+    var b6: Array<u8> = read_bytes(path);
+    let n: i64 = len(b6);
+    if n < 64 {
+        return Pv6Loaded { ok: false, err: "PAD6 file too small", mdl: PandoraV6Model { core: pv5_dummy_model(), train_steps: 0, train_tokens: 0, stored_bytes: 0 } };
+    }
+    if b6[0] != 80 || b6[1] != 65 || b6[2] != 68 || b6[3] != 54 {
+        return Pv6Loaded { ok: false, err: "Invalid PAD6 magic", mdl: PandoraV6Model { core: pv5_dummy_model(), train_steps: 0, train_tokens: 0, stored_bytes: 0 } };
+    }
+    let ver: i64 = cinf_get_u32(b6, 4);
+    if ver != 6 {
+        return Pv6Loaded { ok: false, err: "Unsupported PAD6 version", mdl: PandoraV6Model { core: pv5_dummy_model(), train_steps: 0, train_tokens: 0, stored_bytes: 0 } };
+    }
+    let exp_ck: i64 = cinf_get_i64(b6, n - 8);
+    let got_ck: i64 = cinf_fnv1a_bytes(b6, n - 8);
+    if exp_ck != got_ck {
+        return Pv6Loaded { ok: false, err: "PAD6 FNV-1a checksum mismatch", mdl: PandoraV6Model { core: pv5_dummy_model(), train_steps: 0, train_tokens: 0, stored_bytes: 0 } };
+    }
+
+    let t_steps: i64 = cinf_get_i64(b6, n - 24);
+    let t_toks: i64 = cinf_get_i64(b6, n - 16);
+
+    // Reconstruct in-memory PAD5 view without writing to disk? Wait: pv5_load_pad5 takes a path;
+    // let's parse directly from b6! (Zero temp files on load — strictly read-only cold load!)
+    let c: InfConfig = InfConfig {
+        V: cinf_get_u32(b6, 8),
+        L: cinf_get_u32(b6, 12),
+        D: cinf_get_u32(b6, 16),
+        H: cinf_get_u32(b6, 20),
+        MLP: cinf_get_u32(b6, 24),
+        W: cinf_get_u32(b6, 28)
+    };
+    let ng_raw: i64 = cinf_get_u32(b6, 32);
+    let ng: i64 = ng_raw & 65535;
+    let cmode: i64 = (ng_raw >> 16) & 65535;
+    let nm: i64 = cinf_get_u32(b6, 36);
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 40;
+    for i in 0..nm {
+        ma[i] = pv4_get_u16(b6, p);
+        mb[i] = pv4_get_u16(b6, p + 2);
+        p = p + 4;
+    }
+
+    var groups: Array<Pv5MacroGroup> = [];
+    for g in 0..ng {
+        let k1: i64 = cinf_get_u32(b6, p);
+        let n1: i64 = cinf_get_u32(b6, p + 4);
+        let k2: i64 = cinf_get_u32(b6, p + 8);
+        let n2: i64 = cinf_get_u32(b6, p + 12);
+        let n_m: i64 = cinf_get_u32(b6, p + 16);
+        p = p + 20;
+        var A: Array<f32> = zeros_f32(n_m * k1 * n1);
+        var B: Array<f32> = zeros_f32(n_m * k2 * n2);
+        p = pv4_get_f16_arr(b6, p, A);
+        p = pv4_get_f16_arr(b6, p, B);
+        push(groups, Pv5MacroGroup { k1: k1, n1: n1, k2: k2, n2: n2, n_macros: n_m, A: A, B: B });
+    }
+
+    var np: Array<i64> = zeros_i64(1);
+    let wte: Pv5MatDag = pv5_get_mat_dag(b6, p, c.V, c.D, np);
+    p = np[0];
+    var rms_f: Array<f32> = zeros_f32(c.D);
+    p = pv4_get_f16_arr(b6, p, rms_f);
+
+    var layers: Array<Pv5Layer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var rms1: Array<f32> = zeros_f32(c.D);
+        var rms2: Array<f32> = zeros_f32(c.D);
+        if cmode == 0 || l == 0 {
+            p = pv4_get_f16_arr(b6, p, rms1);
+            p = pv4_get_f16_arr(b6, p, rms2);
+        } else {
+            for di in 0..c.D { rms1[di] = layers[0].rms_mix[di]; rms2[di] = layers[0].rms_ffn[di]; }
+        }
+        let wq: Pv5MatDag = pv5_get_mat_dag(b6, p, c.D, c.D, np); p = np[0];
+        let wk: Pv5MatDag = pv5_get_mat_dag(b6, p, c.D, c.D, np); p = np[0];
+        let wv: Pv5MatDag = pv5_get_mat_dag(b6, p, c.D, c.D, np); p = np[0];
+        let wo: Pv5MatDag = pv5_get_mat_dag(b6, p, c.D, c.D, np); p = np[0];
+        let w1: Pv5MatDag = pv5_get_mat_dag(b6, p, c.D, c.MLP, np); p = np[0];
+        let w3: Pv5MatDag = pv5_get_mat_dag(b6, p, c.D, c.MLP, np); p = np[0];
+        let w2: Pv5MatDag = pv5_get_mat_dag(b6, p, c.MLP, c.D, np); p = np[0];
+
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(c.D * c.H);
+            bd = zeros_f32(c.H);
+            wb = zeros_f32(c.D * c.H);
+            bb = zeros_f32(c.H);
+            if cmode == 0 || l == 0 { p = pv4_get_i8_arr(b6, p, wd); }
+            else { for di in 0..(c.D * c.H) { wd[di] = layers[0].w_decay[di]; } }
+            p = pv4_get_f16_arr(b6, p, bd);
+            if cmode == 0 || l == 0 { p = pv4_get_i8_arr(b6, p, wb); }
+            else { for di in 0..(c.D * c.H) { wb[di] = layers[0].w_beta[di]; } }
+            p = pv4_get_f16_arr(b6, p, bb);
+        }
+        push(layers, Pv5Layer {
+            kind: knd, rms_mix: rms1, wq: wq, wk: wk, wv: wv, wo: wo,
+            w_decay: wd, b_decay: bd, w_beta: wb, b_beta: bb,
+            rms_ffn: rms2, w1: w1, w3: w3, w2: w2
+        });
+    }
+
+    if p + 24 != n {
+        return Pv6Loaded { ok: false, err: "PAD6 byte accounting mismatch", mdl: PandoraV6Model { core: pv5_dummy_model(), train_steps: 0, train_tokens: 0, stored_bytes: 0 } };
+    }
+
+    let core: PandoraV5Model = PandoraV5Model {
+        cfg: c, tok: InfTok { ma: ma, mb: mb }, groups: groups, wte: wte, layers: layers,
+        rms_final: rms_f, rope_inv_freq: inf_build_rope_inv_freq(c.D / c.H),
+        compact_mode: cmode,
+        stored_bytes: n
+    };
+    return Pv6Loaded {
+        ok: true,
+        err: "",
+        mdl: PandoraV6Model { core: core, train_steps: t_steps, train_tokens: t_toks, stored_bytes: n }
+    };
+}
+
+// =========================================================================
+// 6. Compressed-Domain Sparse Patch Seeding (High-Entropy Pathways)
+// =========================================================================
+
+// Seeds sparse high-entropy Intelligence Patches on wte for key ASCII tokens
+// (digits '0'..'9', arithmetic ops '+','-','*','/','=', '.cor' delimiters '(',')','{','}',';', letters)
+// so native compressed-domain backprop can carve sharp pathways without dense shadow weights.
+fn pv6_seed_high_entropy_patches(var pm: PandoraV5Model, n_per_tok: i64, seed: i64) {
+    var rng: InfRng = inf_rng_make(seed);
+    let D: i64 = pm.cfg.D;
+    // Key ASCII codes: digits 48..57, ops 43,45,42,47,61, space 32, newline 10, delims 40,41,123,125,59,58
+    var key_toks: Array<i64> = [10, 32, 40, 41, 42, 43, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 61, 123, 125];
+    for ki in 0..len(key_toks) {
+        let tid: i64 = key_toks[ki];
+        if tid < pm.cfg.V {
+            for j in 0..n_per_tok {
+                let col: i64 = (ki * 7 + j * 13) % D;
+                let v: f32 = inf_rng_normal(rng, 0.02);
+                pv4_patch_add(pm.wte.patch, tid, col, v);
+            }
+        }
+    }
+}
+
+fn pv4_seed_high_entropy_patches(var pm: PandoraV4Model, n_per_tok: i64, seed: i64) {
+    var rng: InfRng = inf_rng_make(seed);
+    let D: i64 = pm.cfg.D;
+    var key_toks: Array<i64> = [10, 32, 40, 41, 42, 43, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 61, 123, 125];
+    for ki in 0..len(key_toks) {
+        let tid: i64 = key_toks[ki];
+        if tid < pm.cfg.V {
+            for j in 0..n_per_tok {
+                let col: i64 = (ki * 7 + j * 13) % D;
+                let v: f32 = inf_rng_normal(rng, 0.02);
+                pv4_patch_add(pm.wte.patch, tid, col, v);
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 7. Native Compressed-Domain Training for Pandora v4 (.pad4 SIREN Field)
+//    Updates SIREN w2_f, b2_f, wte scale/cond, rms_final, and sparse patches
+//    directly from token-level CE gradients with ZERO dense shadow weights!
+// =========================================================================
+
+fn pv4_train_step_compressed(
+    var pm: PandoraV4Model,
+    var seq: Array<i64>,
+    tok_off: i64,
+    T: i64,
+    lr: f32,
+    var st: InfStreamState,
+    var sc: InfStepScratch,
+    var ts: Pv4TileScratch
+) -> f64 {
+    let V: i64 = pm.cfg.V;
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.fcfg.hidden;
+    let TR: i64 = pm.fcfg.tile_r;
+    let TC: i64 = pm.fcfg.tile_c;
+    let om: f64 = pm.fcfg.omega0 * 1.0;
+
+    var d_w2: Array<f32> = zeros_f32(H);
+    var d_b1: Array<f32> = zeros_f32(H);
+    var d_w1_r: Array<f32> = zeros_f32(len(pm.w1_r));
+    var d_b2: f32 = 0.0;
+    var d_wte_scale: f32 = 0.0;
+    let nf2: i64 = 2 * pm.fcfg.n_freq;
+    var d_rmsf: Array<f32> = zeros_f32(D);
+    let nnz: i64 = len(pm.wte.patch.vals);
+    var d_patch: Array<f32> = zeros_f32(1);
+    if nnz > 0 { d_patch = zeros_f32(nnz); }
+    var dlogits: Array<f32> = zeros_f32(V);
+
+    var tot_loss: f64 = 0.0;
+    let inv_T: f32 = 1.0 / (T * 1.0);
+
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        let tgt: i64 = seq[tok_off + t + 1];
+        pv4_step_token(pm, tid, st, sc, ts);
+
+        var mx: f32 = sc.logits[0];
+        for v in 1..V { if sc.logits[v] > mx { mx = sc.logits[v]; } }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            let ev: f64 = exp((sc.logits[v] - mx) * 1.0);
+            dlogits[v] = ev;
+            sm = sm + ev;
+        }
+        tot_loss = tot_loss + ((mx * 1.0) + ln(sm) - (sc.logits[tgt] * 1.0));
+
+        let inv_sm: f32 = inv_T / (sm * 1.0);
+        for v in 0..V { dlogits[v] = dlogits[v] * inv_sm; }
+        dlogits[tgt] = dlogits[tgt] - inv_T;
+
+        // Backprop through sparse wte Intelligence Patches (exact, O(nnz))
+        for p in 0..nnz {
+            let pr: i64 = pm.wte.patch.rows[p];
+            let pc: i64 = pm.wte.patch.cols[p];
+            d_patch[p] = d_patch[p] + dlogits[pr] * sc.xn[pc];
+        }
+
+        // Backprop through SIREN wte LM-head tile-by-tile (ZERO [V, D] allocation!)
+        pv4_compute_z_bias(pm, pm.wte, ts);
+        var r0: i64 = 0;
+        while r0 < V {
+            var r_cnt: i64 = TR;
+            if r0 + r_cnt > V { r_cnt = V - r0; }
+            pv4_precompute_row_block(pm, ts, r0, r_cnt, V);
+            var c0: i64 = 0;
+            while c0 < D {
+                var c_cnt: i64 = TC;
+                if c0 + c_cnt > D { c_cnt = D - c0; }
+                pv4_precompute_col_block(pm, ts, c0, c_cnt, D);
+                for dr in 0..r_cnt {
+                    let dlv: f32 = dlogits[r0 + dr];
+                    let aro: i64 = dr * H;
+                    for dc in 0..c_cnt {
+                        let gw: f32 = dlv * sc.xn[c0 + dc];
+                        let aco: i64 = dc * H;
+                        var sum_f: f32 = pm.b2_f;
+                        let pro: i64 = dr * nf2;
+                        for h in 0..H {
+                            let pre: f64 = om * ((ts.ar[aro + h] + ts.ac[aco + h]) * 1.0);
+                            let act: f32 = sin(pre);
+                            let dact: f32 = cos(pre) * pm.fcfg.omega0;
+                            let dpre: f32 = gw * pm.wte.scale * pm.w2_f[h] * dact;
+                            d_w2[h] = d_w2[h] + gw * pm.wte.scale * act;
+                            d_b1[h] = d_b1[h] + dpre;
+                            for fi in 0..nf2 {
+                                d_w1_r[fi * H + h] = d_w1_r[fi * H + h] + dpre * ts.phi_r[pro + fi];
+                            }
+                            sum_f = sum_f + pm.w2_f[h] * act;
+                        }
+                        d_b2 = d_b2 + gw * pm.wte.scale;
+                        d_wte_scale = d_wte_scale + gw * sum_f;
+                        d_rmsf[c0 + dc] = d_rmsf[c0 + dc] + dlv * pm.wte.scale * sum_f;
+                    }
+                }
+                c0 = c0 + TC;
+            }
+            r0 = r0 + TR;
+        }
+    }
+
+    // Apply clipped SGD updates directly in compressed domain
+    for h in 0..H {
+        var g: f32 = d_w2[h];
+        if g > 1.0 { g = 1.0; }
+        if g < -1.0 { g = -1.0; }
+        pm.w2_f[h] = pm.w2_f[h] - lr * g;
+        var gb: f32 = d_b1[h];
+        if gb > 1.0 { gb = 1.0; }
+        if gb < -1.0 { gb = -1.0; }
+        pm.b1[h] = pm.b1[h] - lr * 0.5 * gb;
+    }
+    for i in 0..len(pm.w1_r) {
+        var grw: f32 = d_w1_r[i];
+        if grw > 1.0 { grw = 1.0; }
+        if grw < -1.0 { grw = -1.0; }
+        pm.w1_r[i] = pm.w1_r[i] - lr * 0.5 * grw;
+    }
+    if d_b2 > 1.0 { d_b2 = 1.0; }
+    if d_b2 < -1.0 { d_b2 = -1.0; }
+    pm.b2_f = pm.b2_f - lr * d_b2;
+    if d_wte_scale > 1.0 { d_wte_scale = 1.0; }
+    if d_wte_scale < -1.0 { d_wte_scale = -1.0; }
+    pm.wte.scale = pm.wte.scale - lr * 0.2 * d_wte_scale;
+    for d in 0..D {
+        var g: f32 = d_rmsf[d];
+        if g > 1.0 { g = 1.0; }
+        if g < -1.0 { g = -1.0; }
+        pm.rms_final[d] = pm.rms_final[d] - lr * 0.2 * g;
+    }
+    for p in 0..nnz {
+        var g: f32 = d_patch[p];
+        if g > 2.0 { g = 2.0; }
+        if g < -2.0 { g = -2.0; }
+        pm.wte.patch.vals[p] = pm.wte.patch.vals[p] - lr * 3.0 * g;
+    }
+
+    return tot_loss / (T * 1.0);
+}

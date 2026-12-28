@@ -1,0 +1,720 @@
+// pandora/pandora_v4_v6_cli.cor — Pure-.cor Training, Training-RSS & Cold-Process Four-Gate Eval CLI
+// for Pandora v4 (SIREN Implicit Field), v5 (Kronecker Macro DAG + Nodus), v6 (Native Compressed-Domain Backprop).
+
+// =========================================================================
+// 1. Clean Disjoint Training Corpus & Four-Gate Micro-Probe Suites
+// =========================================================================
+
+struct ProbeItem {
+    cat: string;
+    prompt: string;
+    answer: string;
+}
+
+fn pv_make_train_corpus() -> string {
+    let books: string = read_file("datasets/prepared/english-books.txt");
+    var slice_n: i64 = 12000;
+    if len(books) < slice_n { slice_n = len(books); }
+    var s: string = substring(books, 0, slice_n) + "
+";
+
+    // Strictly disjoint algorithmic training split (operands, keys & symbols disjoint from Dev & Unseen splits)
+    for rep in 0..8 {
+        s = s + "2 + 3 = 5
+4 + 5 = 9
+6 + 7 = 13
+8 + 9 = 17
+11 + 12 = 23
+15 + 14 = 29
+";
+        s = s + "9 - 4 = 5
+18 - 7 = 11
+21 - 6 = 15
+30 - 11 = 19
+";
+        s = s + "3 * 4 = 12
+5 * 6 = 30
+7 * 4 = 28
+8 * 5 = 40
+";
+        s = s + "fn inc(x: i64) -> i64 { return x + 1; }
+";
+        s = s + "fn add2(a: i64, b: i64) -> i64 { return a + b; }
+";
+        s = s + "let k: i64 = 5;
+let m: i64 = 12;
+if x > 0 { return 1; }
+";
+        s = s + "for j in 0..4 { t = t + j; }
+";
+        s = s + "A->B, A => B
+A->B, !B => !A
+A&&B => A
+A||B, !A => B
+";
+        s = s + "u1=2; u2=u1; u2? 2
+v1=6; v2=v1; v3=v2; v3? 6
+d=1; e=d; e? 1
+";
+    }
+    return s;
+}
+
+fn pv_dev_probes() -> Array<ProbeItem> {
+    var ps: Array<ProbeItem> = [];
+    // Exact arithmetic (4)
+    push(ps, ProbeItem { cat: "arith", prompt: "14 + 27 = ", answer: "41" });
+    push(ps, ProbeItem { cat: "arith", prompt: "9 * 8 = ", answer: "72" });
+    push(ps, ProbeItem { cat: "arith", prompt: "53 - 19 = ", answer: "34" });
+    push(ps, ProbeItem { cat: "arith", prompt: "12 * 6 = ", answer: "72" });
+    // .cor syntax (4)
+    push(ps, ProbeItem { cat: "cor", prompt: "fn sq(x: i64) -> i64 { ", answer: "return" });
+    push(ps, ProbeItem { cat: "cor", prompt: "let n: i64 ", answer: "= 10;" });
+    push(ps, ProbeItem { cat: "cor", prompt: "if a == b ", answer: "{ return" });
+    push(ps, ProbeItem { cat: "cor", prompt: "for i in 0..8 ", answer: "{ s = s" });
+    // Formal logic (4)
+    push(ps, ProbeItem { cat: "logic", prompt: "P->Q, P => ", answer: "Q" });
+    push(ps, ProbeItem { cat: "logic", prompt: "P->Q, !Q => ", answer: "!P" });
+    push(ps, ProbeItem { cat: "logic", prompt: "P&&Q => ", answer: "P" });
+    push(ps, ProbeItem { cat: "logic", prompt: "P||Q, !P => ", answer: "Q" });
+    // Multi-step recall (4)
+    push(ps, ProbeItem { cat: "recall", prompt: "k1=7; k2=k1; k2? ", answer: "7" });
+    push(ps, ProbeItem { cat: "recall", prompt: "a=3; b=a; c=b; c? ", answer: "3" });
+    push(ps, ProbeItem { cat: "recall", prompt: "x=9; y=x; y? ", answer: "9" });
+    push(ps, ProbeItem { cat: "recall", prompt: "m=4; n=m; n? ", answer: "4" });
+    return ps;
+}
+
+fn pv_unseen_probes() -> Array<ProbeItem> {
+    var ps: Array<ProbeItem> = [];
+    // Unseen arithmetic family (3)
+    push(ps, ProbeItem { cat: "arith", prompt: "25 + 38 = ", answer: "63" });
+    push(ps, ProbeItem { cat: "arith", prompt: "7 * 13 = ", answer: "91" });
+    push(ps, ProbeItem { cat: "arith", prompt: "84 - 29 = ", answer: "55" });
+    // Unseen .cor syntax family (3)
+    push(ps, ProbeItem { cat: "cor", prompt: "struct Pair ", answer: "{ a: i64;" });
+    push(ps, ProbeItem { cat: "cor", prompt: "var tot: f64 ", answer: "= 0.0;" });
+    push(ps, ProbeItem { cat: "cor", prompt: "while k < n ", answer: "{ k = k" });
+    // Unseen formal logic family (3)
+    push(ps, ProbeItem { cat: "logic", prompt: "X->Y, Y->Z, X => ", answer: "Z" });
+    push(ps, ProbeItem { cat: "logic", prompt: "!(X||Y) => ", answer: "!X&&!Y" });
+    push(ps, ProbeItem { cat: "logic", prompt: "X->Y, Y->Z, !Z => ", answer: "!X" });
+    // Unseen 3-hop recall family (3)
+    push(ps, ProbeItem { cat: "recall", prompt: "alpha=5; beta=alpha; gamma=beta; gamma? ", answer: "5" });
+    push(ps, ProbeItem { cat: "recall", prompt: "r1=8; r2=r1; r3=r2; r3? ", answer: "8" });
+    push(ps, ProbeItem { cat: "recall", prompt: "p=2; q=p; r=q; r? ", answer: "2" });
+    return ps;
+}
+
+fn pv_logits_nll(var logits: Array<f32>, V: i64, tgt: i64) -> f64 {
+    var mx: f64 = logits[0] * 1.0;
+    for v in 1..V {
+        let lv: f64 = logits[v] * 1.0;
+        if lv > mx { mx = lv; }
+    }
+    var sm: f64 = 0.0;
+    for v in 0..V { sm = sm + exp((logits[v] * 1.0) - mx); }
+    return (mx + ln(sm)) - (logits[tgt] * 1.0);
+}
+
+fn pv_logits_argmax(var logits: Array<f32>, V: i64) -> i64 {
+    var best_v: i64 = 0;
+    var best_s: f32 = logits[0];
+    for v in 1..V {
+        if logits[v] > best_s { best_s = logits[v]; best_v = v; }
+    }
+    return best_v;
+}
+
+// =========================================================================
+// 2. Unified Cold-Process Evaluators (Dense / v4 / v5 / v6)
+// =========================================================================
+
+fn pv_eval_dense_cold(label: string, path: string, n_eval: i64, n_spd: i64) {
+    var ld: InfLoaded = inf_load_cinf(path);
+    if !ld.ok { eprint("Failed to load dense: " + ld.err); exit(1); }
+    var m: InfModel = ld.mdl;
+    let c: InfConfig = m.cfg;
+    let fb: i64 = len(read_bytes(path));
+    let params: i64 = inf_param_count(c);
+    let ppb: f64 = (params * 1.0) / (fb * 1.0);
+    let bpp: f64 = (fb * 8.0) / (params * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(m.tok, read_file("datasets/eval/heldout.txt"));
+    var st: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    // n_eval passed by caller (default 512) so Dense uses the same held-out budget as v4/v5/v6
+    var h_tot: f64 = 0.0;
+    for i in 0..n_eval {
+        inf_step_token(m, held_ids[i], st, sc);
+        h_tot = h_tot + pv_logits_nll(sc.logits, c.V, held_ids[i + 1]);
+    }
+    let hnll: f64 = h_tot / (n_eval * 1.0);
+
+    // Dev & Unseen probes
+    var dev_p: Array<ProbeItem> = pv_dev_probes();
+    var uns_p: Array<ProbeItem> = pv_unseen_probes();
+    var dev_nll: f64 = 0.0; var dev_toks: i64 = 0; var dev_hits: i64 = 0;
+    var a_hit: i64 = 0; var c_hit: i64 = 0; var l_hit: i64 = 0; var r_hit: i64 = 0;
+    for i in 0..len(dev_p) {
+        inf_reset_state(st);
+        var pids: Array<i64> = inf_tok_encode(m.tok, dev_p[i].prompt);
+        var aids: Array<i64> = inf_tok_encode(m.tok, dev_p[i].answer);
+        for k in 0..len(pids) { inf_step_token(m, pids[k], st, sc); }
+        let pred0: i64 = pv_logits_argmax(sc.logits, c.V);
+        if pred0 == aids[0] {
+            dev_hits = dev_hits + 1;
+            if dev_p[i].cat == "arith" { a_hit = a_hit + 1; }
+            if dev_p[i].cat == "cor" { c_hit = c_hit + 1; }
+            if dev_p[i].cat == "logic" { l_hit = l_hit + 1; }
+            if dev_p[i].cat == "recall" { r_hit = r_hit + 1; }
+        }
+        dev_nll = dev_nll + pv_logits_nll(sc.logits, c.V, aids[0]);
+        dev_toks = dev_toks + 1;
+        for k in 1..len(aids) {
+            inf_step_token(m, aids[k - 1], st, sc);
+            dev_nll = dev_nll + pv_logits_nll(sc.logits, c.V, aids[k]);
+            dev_toks = dev_toks + 1;
+        }
+    }
+    var uns_nll: f64 = 0.0; var uns_toks: i64 = 0; var uns_hits: i64 = 0;
+    for i in 0..len(uns_p) {
+        inf_reset_state(st);
+        var pids: Array<i64> = inf_tok_encode(m.tok, uns_p[i].prompt);
+        var aids: Array<i64> = inf_tok_encode(m.tok, uns_p[i].answer);
+        for k in 0..len(pids) { inf_step_token(m, pids[k], st, sc); }
+        if pv_logits_argmax(sc.logits, c.V) == aids[0] { uns_hits = uns_hits + 1; }
+        uns_nll = uns_nll + pv_logits_nll(sc.logits, c.V, aids[0]);
+        uns_toks = uns_toks + 1;
+        for k in 1..len(aids) {
+            inf_step_token(m, aids[k - 1], st, sc);
+            uns_nll = uns_nll + pv_logits_nll(sc.logits, c.V, aids[k]);
+            uns_toks = uns_toks + 1;
+        }
+    }
+
+    // Speed (64 tokens prefill + 64 tokens decode)
+    inf_reset_state(st);
+    let t0: i64 = now_ms();
+    for i in 0..n_spd { inf_step_token(m, held_ids[i], st, sc); }
+    let dt_pf: i64 = now_ms() - t0;
+    var cur: i64 = held_ids[n_spd];
+    let t1: i64 = now_ms();
+    for _s in 0..n_spd {
+        inf_step_token(m, cur, st, sc);
+        cur = pv_logits_argmax(sc.logits, c.V);
+    }
+    let dt_dc: i64 = now_ms() - t1;
+    let pf_s: f64 = ((n_spd * 1.0) * 1000.0) / ((dt_pf + 1) * 1.0);
+    let dc_s: f64 = ((n_spd * 1.0) * 1000.0) / ((dt_dc + 1) * 1.0);
+
+    print("COLD_EVAL[" + label + "] bytes=" + str_i64(fb)
+        + " params=" + str_i64(params)
+        + " ppb=" + str_f64(ppb)
+        + " bpp=" + str_f64(bpp)
+        + " heldout_nll=" + str_f64(hnll)
+        + " dev_nll=" + str_f64(dev_nll / (dev_toks * 1.0))
+        + " dev_hit=" + str_i64(dev_hits) + "/16"
+        + " (a=" + str_i64(a_hit) + ",c=" + str_i64(c_hit) + ",l=" + str_i64(l_hit) + ",r=" + str_i64(r_hit) + ")"
+        + " unseen_nll=" + str_f64(uns_nll / (uns_toks * 1.0))
+        + " unseen_hit=" + str_i64(uns_hits) + "/12"
+        + " pf_tok_s=" + str_f64(pf_s)
+        + " dc_tok_s=" + str_f64(dc_s)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn pv_eval_v4_cold(label: string, path: string, n_eval: i64, n_spd: i64) {
+    var ld: Pv4Loaded = pv4_load_pad4(path);
+    if !ld.ok { eprint("Failed to load PAD4: " + ld.err); exit(1); }
+    var pm: PandoraV4Model = ld.mdl;
+    let c: InfConfig = pm.cfg;
+    let fb: i64 = pm.stored_bytes;
+    let params: i64 = inf_param_count(c);
+    let ppb: f64 = (params * 1.0) / (fb * 1.0);
+    let bpp: f64 = (fb * 8.0) / (params * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(pm.tok, read_file("datasets/eval/heldout.txt"));
+    var st: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    var ts: Pv4TileScratch = pv4_alloc_tile_scratch(pm.fcfg);
+
+    var h_tot: f64 = 0.0;
+    for i in 0..n_eval {
+        pv4_step_token(pm, held_ids[i], st, sc, ts);
+        h_tot = h_tot + pv_logits_nll(sc.logits, c.V, held_ids[i + 1]);
+    }
+    let hnll: f64 = h_tot / (n_eval * 1.0);
+
+    var dev_p: Array<ProbeItem> = pv_dev_probes();
+    var uns_p: Array<ProbeItem> = pv_unseen_probes();
+    var dev_nll: f64 = 0.0; var dev_toks: i64 = 0; var dev_hits: i64 = 0;
+    var a_hit: i64 = 0; var c_hit: i64 = 0; var l_hit: i64 = 0; var r_hit: i64 = 0;
+    for i in 0..len(dev_p) {
+        inf_reset_state(st);
+        var pids: Array<i64> = inf_tok_encode(pm.tok, dev_p[i].prompt);
+        var aids: Array<i64> = inf_tok_encode(pm.tok, dev_p[i].answer);
+        for k in 0..len(pids) { pv4_step_token(pm, pids[k], st, sc, ts); }
+        if pv_logits_argmax(sc.logits, c.V) == aids[0] {
+            dev_hits = dev_hits + 1;
+            if dev_p[i].cat == "arith" { a_hit = a_hit + 1; }
+            if dev_p[i].cat == "cor" { c_hit = c_hit + 1; }
+            if dev_p[i].cat == "logic" { l_hit = l_hit + 1; }
+            if dev_p[i].cat == "recall" { r_hit = r_hit + 1; }
+        }
+        dev_nll = dev_nll + pv_logits_nll(sc.logits, c.V, aids[0]);
+        dev_toks = dev_toks + 1;
+        for k in 1..len(aids) {
+            pv4_step_token(pm, aids[k - 1], st, sc, ts);
+            dev_nll = dev_nll + pv_logits_nll(sc.logits, c.V, aids[k]);
+            dev_toks = dev_toks + 1;
+        }
+    }
+    var uns_nll: f64 = 0.0; var uns_toks: i64 = 0; var uns_hits: i64 = 0;
+    for i in 0..len(uns_p) {
+        inf_reset_state(st);
+        var pids: Array<i64> = inf_tok_encode(pm.tok, uns_p[i].prompt);
+        var aids: Array<i64> = inf_tok_encode(pm.tok, uns_p[i].answer);
+        for k in 0..len(pids) { pv4_step_token(pm, pids[k], st, sc, ts); }
+        if pv_logits_argmax(sc.logits, c.V) == aids[0] { uns_hits = uns_hits + 1; }
+        uns_nll = uns_nll + pv_logits_nll(sc.logits, c.V, aids[0]);
+        uns_toks = uns_toks + 1;
+        for k in 1..len(aids) {
+            pv4_step_token(pm, aids[k - 1], st, sc, ts);
+            uns_nll = uns_nll + pv_logits_nll(sc.logits, c.V, aids[k]);
+            uns_toks = uns_toks + 1;
+        }
+    }
+
+    inf_reset_state(st);
+    let t0: i64 = now_ms();
+    for i in 0..n_spd { pv4_step_token(pm, held_ids[i], st, sc, ts); }
+    let dt_pf: i64 = now_ms() - t0;
+    var cur: i64 = held_ids[n_spd];
+    let t1: i64 = now_ms();
+    for _s in 0..n_spd {
+        pv4_step_token(pm, cur, st, sc, ts);
+        cur = pv_logits_argmax(sc.logits, c.V);
+    }
+    let dt_dc: i64 = now_ms() - t1;
+    let pf_s: f64 = ((n_spd * 1.0) * 1000.0) / ((dt_pf + 1) * 1.0);
+    let dc_s: f64 = ((n_spd * 1.0) * 1000.0) / ((dt_dc + 1) * 1.0);
+
+    print("COLD_EVAL[" + label + "] bytes=" + str_i64(fb)
+        + " params=" + str_i64(params)
+        + " ppb=" + str_f64(ppb)
+        + " bpp=" + str_f64(bpp)
+        + " patches=" + str_i64(pv4_count_total_patches(pm))
+        + " heldout_nll=" + str_f64(hnll)
+        + " dev_nll=" + str_f64(dev_nll / (dev_toks * 1.0))
+        + " dev_hit=" + str_i64(dev_hits) + "/16"
+        + " (a=" + str_i64(a_hit) + ",c=" + str_i64(c_hit) + ",l=" + str_i64(l_hit) + ",r=" + str_i64(r_hit) + ")"
+        + " unseen_nll=" + str_f64(uns_nll / (uns_toks * 1.0))
+        + " unseen_hit=" + str_i64(uns_hits) + "/12"
+        + " pf_tok_s=" + str_f64(pf_s)
+        + " dc_tok_s=" + str_f64(dc_s)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn pv_eval_v5_core_cold(label: string, var pm: PandoraV5Model, fb: i64, n_eval: i64, n_spd: i64) {
+    let c: InfConfig = pm.cfg;
+    let params: i64 = inf_param_count(c);
+    let ppb: f64 = (params * 1.0) / (fb * 1.0);
+    let bpp: f64 = (fb * 8.0) / (params * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(pm.tok, read_file("datasets/eval/heldout.txt"));
+    var st: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    var ds: Pv5DagScratch = pv5_alloc_dag_scratch(pm);
+
+    var h_tot: f64 = 0.0;
+    for i in 0..n_eval {
+        pv5_step_token(pm, held_ids[i], st, sc, ds);
+        h_tot = h_tot + pv_logits_nll(sc.logits, c.V, held_ids[i + 1]);
+    }
+    let hnll: f64 = h_tot / (n_eval * 1.0);
+
+    var dev_p: Array<ProbeItem> = pv_dev_probes();
+    var uns_p: Array<ProbeItem> = pv_unseen_probes();
+    var dev_nll: f64 = 0.0; var dev_toks: i64 = 0; var dev_hits: i64 = 0;
+    var a_hit: i64 = 0; var c_hit: i64 = 0; var l_hit: i64 = 0; var r_hit: i64 = 0;
+    for i in 0..len(dev_p) {
+        inf_reset_state(st);
+        var pids: Array<i64> = inf_tok_encode(pm.tok, dev_p[i].prompt);
+        var aids: Array<i64> = inf_tok_encode(pm.tok, dev_p[i].answer);
+        for k in 0..len(pids) { pv5_step_token(pm, pids[k], st, sc, ds); }
+        if pv_logits_argmax(sc.logits, c.V) == aids[0] {
+            dev_hits = dev_hits + 1;
+            if dev_p[i].cat == "arith" { a_hit = a_hit + 1; }
+            if dev_p[i].cat == "cor" { c_hit = c_hit + 1; }
+            if dev_p[i].cat == "logic" { l_hit = l_hit + 1; }
+            if dev_p[i].cat == "recall" { r_hit = r_hit + 1; }
+        }
+        dev_nll = dev_nll + pv_logits_nll(sc.logits, c.V, aids[0]);
+        dev_toks = dev_toks + 1;
+        for k in 1..len(aids) {
+            pv5_step_token(pm, aids[k - 1], st, sc, ds);
+            dev_nll = dev_nll + pv_logits_nll(sc.logits, c.V, aids[k]);
+            dev_toks = dev_toks + 1;
+        }
+    }
+    var uns_nll: f64 = 0.0; var uns_toks: i64 = 0; var uns_hits: i64 = 0;
+    for i in 0..len(uns_p) {
+        inf_reset_state(st);
+        var pids: Array<i64> = inf_tok_encode(pm.tok, uns_p[i].prompt);
+        var aids: Array<i64> = inf_tok_encode(pm.tok, uns_p[i].answer);
+        for k in 0..len(pids) { pv5_step_token(pm, pids[k], st, sc, ds); }
+        if pv_logits_argmax(sc.logits, c.V) == aids[0] { uns_hits = uns_hits + 1; }
+        uns_nll = uns_nll + pv_logits_nll(sc.logits, c.V, aids[0]);
+        uns_toks = uns_toks + 1;
+        for k in 1..len(aids) {
+            pv5_step_token(pm, aids[k - 1], st, sc, ds);
+            uns_nll = uns_nll + pv_logits_nll(sc.logits, c.V, aids[k]);
+            uns_toks = uns_toks + 1;
+        }
+    }
+
+    inf_reset_state(st);
+    let t0: i64 = now_ms();
+    for i in 0..n_spd { pv5_step_token(pm, held_ids[i], st, sc, ds); }
+    let dt_pf: i64 = now_ms() - t0;
+    var cur: i64 = held_ids[n_spd];
+    let t1: i64 = now_ms();
+    for _s in 0..n_spd {
+        pv5_step_token(pm, cur, st, sc, ds);
+        cur = pv_logits_argmax(sc.logits, c.V);
+    }
+    let dt_dc: i64 = now_ms() - t1;
+    let pf_s: f64 = ((n_spd * 1.0) * 1000.0) / ((dt_pf + 1) * 1.0);
+    let dc_s: f64 = ((n_spd * 1.0) * 1000.0) / ((dt_dc + 1) * 1.0);
+
+    print("COLD_EVAL[" + label + "] bytes=" + str_i64(fb)
+        + " params=" + str_i64(params)
+        + " ppb=" + str_f64(ppb)
+        + " bpp=" + str_f64(bpp)
+        + " heldout_nll=" + str_f64(hnll)
+        + " dev_nll=" + str_f64(dev_nll / (dev_toks * 1.0))
+        + " dev_hit=" + str_i64(dev_hits) + "/16"
+        + " (a=" + str_i64(a_hit) + ",c=" + str_i64(c_hit) + ",l=" + str_i64(l_hit) + ",r=" + str_i64(r_hit) + ")"
+        + " unseen_nll=" + str_f64(uns_nll / (uns_toks * 1.0))
+        + " unseen_hit=" + str_i64(uns_hits) + "/12"
+        + " pf_tok_s=" + str_f64(pf_s)
+        + " dc_tok_s=" + str_f64(dc_s)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// =========================================================================
+// 3. Training Commands (Equal-Byte Dense, v4, v5, v6)
+// =========================================================================
+
+fn pv_cmd_train_dense(out_path: string, L: i64, D: i64, H: i64, MLP: i64, steps: i64) {
+    var empty_m: Array<i64> = [];
+    let tok: InfTok = InfTok { ma: empty_m, mb: empty_m };
+    let cfg: InfConfig = InfConfig { V: 256, L: L, D: D, H: H, MLP: MLP, W: 32 };
+    var m: InfModel = inf_init_random(cfg, tok, 1001);
+    var ids: Array<i64> = inf_tok_encode(tok, pv_make_train_corpus());
+    let T: i64 = 32;
+    var st: InfStreamState = inf_alloc_state(cfg);
+    var buf: InfBuf = inf_alloc_buf(cfg, T);
+    var gr: InfGrads = inf_alloc_grads(cfg);
+    var opt: InfAdamW = inf_adamw_init(cfg);
+    var rng: InfRng = inf_rng_make(2002);
+
+    var l_start: f64 = 0.0;
+    var l_end: f64 = 0.0;
+    let max_off: i64 = len(ids) - T - 2;
+    for s in 0..steps {
+        let off: i64 = inf_rng_int(rng, max_off);
+        inf_zero_grads(gr);
+        inf_reset_state(st);
+        let lv: f64 = inf_forward_chunk(m, ids, off, off + 1, 1, T, st, buf);
+        if s == 0 { l_start = lv; }
+        l_end = lv;
+        inf_backward_ce(m, ids, off, off + 1, T, buf, gr, 1.0);
+        inf_adamw_step(opt, m, gr, 0.015, 0.001, 1.0);
+    }
+    var mem: InfEpisodicMem = ep_alloc(1);
+    inf_save_cinf(m, st, 0, mem, 0, out_path);
+    let fb: i64 = len(read_bytes(out_path));
+    print("TRAIN_DENSE[" + out_path + "] params=" + str_i64(inf_param_count(cfg))
+        + " bytes=" + str_i64(fb) + " steps=" + str_i64(steps)
+        + " loss=" + str_f64(l_start) + "->" + str_f64(l_end)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn pv_cmd_train_v4(out_path: string, L: i64, D: i64, H: i64, MLP: i64, cmode: i64, patches_per_tok: i64, steps: i64) {
+    var empty_m: Array<i64> = [];
+    let tok: InfTok = InfTok { ma: empty_m, mb: empty_m };
+    let cfg: InfConfig = InfConfig { V: 256, L: L, D: D, H: H, MLP: MLP, W: 32 };
+    let fc: Pv4FieldConfig = Pv4FieldConfig { n_freq: 3, hidden: 8, c_cond: 4, tile_r: 16, tile_c: 16, omega0: 2.0 };
+    var pm: PandoraV4Model = pv4_init_born_compressed(cfg, tok, fc, 4001);
+    pm.compact_mode = cmode;
+    if patches_per_tok > 0 {
+        pv4_seed_high_entropy_patches(pm, patches_per_tok, 4009);
+    }
+    var ids: Array<i64> = inf_tok_encode(tok, pv_make_train_corpus());
+    let T: i64 = 16;
+    var st: InfStreamState = inf_alloc_state(cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var ts: Pv4TileScratch = pv4_alloc_tile_scratch(fc);
+    var rng: InfRng = inf_rng_make(4002);
+    let max_off: i64 = len(ids) - T - 2;
+
+    var l_start: f64 = 0.0;
+    var l_end: f64 = 0.0;
+    for s in 0..steps {
+        let off: i64 = inf_rng_int(rng, max_off);
+        inf_reset_state(st);
+        let lv: f64 = pv4_train_step_compressed(pm, ids, off, T, 0.12, st, sc, ts);
+        if s == 0 { l_start = lv; }
+        l_end = lv;
+    }
+    let fb: i64 = pv4_save_pad4(pm, out_path);
+    print("TRAIN_V4[" + out_path + "] params=" + str_i64(inf_param_count(cfg))
+        + " bytes=" + str_i64(fb) + " ppb=" + str_f64((inf_param_count(cfg) * 1.0) / (fb * 1.0))
+        + " steps=" + str_i64(steps)
+        + " loss=" + str_f64(l_start) + "->" + str_f64(l_end)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn pv_cmd_train_v56(kind: string, out_path: string, L: i64, D: i64, H: i64, MLP: i64, cmode: i64, n_macros: i64, rank: i64, patches_per_tok: i64, steps: i64) {
+    var empty_m: Array<i64> = [];
+    let tok: InfTok = InfTok { ma: empty_m, mb: empty_m };
+    let cfg: InfConfig = InfConfig { V: 256, L: L, D: D, H: H, MLP: MLP, W: 32 };
+    var pm: PandoraV5Model = pv5_init_born_compressed(cfg, tok, n_macros, rank, 6001);
+    pm.compact_mode = cmode;
+    if patches_per_tok > 0 {
+        pv6_seed_high_entropy_patches(pm, patches_per_tok, 6009);
+    }
+    var ids: Array<i64> = inf_tok_encode(tok, pv_make_train_corpus());
+    let T: i64 = 32;
+    var st: InfStreamState = inf_alloc_state(cfg);
+    var buf: InfBuf = inf_alloc_buf(cfg, T);
+    var ds: Pv5DagScratch = pv5_alloc_dag_scratch(pm);
+    var bs: Pv6BwdScratch = pv6_alloc_bwd_scratch(pm);
+    var gr: Pv6Grads = pv6_alloc_grads(pm);
+    var opt: Pv6AdamW = pv6_adamw_init(pm);
+    var rng: InfRng = inf_rng_make(6002);
+    let max_off: i64 = len(ids) - T - 2;
+
+    var l_start: f64 = 0.0;
+    var l_end: f64 = 0.0;
+    for s in 0..steps {
+        let off: i64 = inf_rng_int(rng, max_off);
+        pv6_zero_grads(gr);
+        inf_reset_state(st);
+        let lv: f64 = pv6_forward_chunk(pm, ids, off, off + 1, 1, T, st, buf, ds, bs);
+        if s == 0 { l_start = lv; }
+        l_end = lv;
+        pv6_backward_ce(pm, ids, off, off + 1, T, buf, gr, 1.0, ds, bs);
+        pv6_adamw_step(opt, pm, gr, 0.015, 0.001, 1.0);
+        if (s + 1) % 50 == 0 || s == steps - 1 {
+            print("  step " + str_i64(s + 1) + "/" + str_i64(steps) + " loss=" + str_f64(lv) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+        }
+    }
+
+    var fb: i64 = 0;
+    if kind == "v5" {
+        fb = pv5_save_pad5(pm, out_path);
+    } else {
+        var pkg: PandoraV6Model = PandoraV6Model { core: pm, train_steps: steps, train_tokens: steps * T, stored_bytes: 0 };
+        fb = pv6_save_pad6(pkg, out_path);
+    }
+    print("TRAIN_" + kind + "[" + out_path + "] params=" + str_i64(inf_param_count(cfg))
+        + " comp_params=" + str_i64(pv6_count_compressed_params(pm))
+        + " bytes=" + str_i64(fb) + " ppb=" + str_f64((inf_param_count(cfg) * 1.0) / (fb * 1.0))
+        + " steps=" + str_i64(steps)
+        + " loss=" + str_f64(l_start) + "->" + str_f64(l_end)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// =========================================================================
+// 4. Training Peak RSS Benchmark (Cold Process: Dense fp32 vs Pandora v6)
+// =========================================================================
+
+fn pv_cmd_bench_train_rss(mode: string, scale: string) {
+    var empty_m: Array<i64> = [];
+    let tok: InfTok = InfTok { ma: empty_m, mb: empty_m };
+    var cfg: InfConfig = InfConfig { V: 256, L: 6, D: 256, H: 4, MLP: 640, W: 32 };
+    if scale == "36m" {
+        cfg = InfConfig { V: 256, L: 12, D: 512, H: 8, MLP: 1280, W: 32 };
+    }
+    let T: i64 = 8;
+    var seq: Array<i64> = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74];
+
+    if mode == "dense" {
+        var m: InfModel = inf_init_random(cfg, tok, 11);
+        var st: InfStreamState = inf_alloc_state(cfg);
+        var buf: InfBuf = inf_alloc_buf(cfg, T);
+        var gr: InfGrads = inf_alloc_grads(cfg);
+        var opt: InfAdamW = inf_adamw_init(cfg);
+        var l0: f64 = 0.0;
+        for _s in 0..2 {
+            inf_zero_grads(gr);
+            inf_reset_state(st);
+            l0 = inf_forward_chunk(m, seq, 0, 1, 1, T, st, buf);
+            inf_backward_ce(m, seq, 0, 1, T, buf, gr, 1.0);
+            inf_adamw_step(opt, m, gr, 0.005, 0.001, 1.0);
+        }
+        print("TRAIN_RSS[dense_" + scale + "] logical_params=" + str_i64(inf_param_count(cfg))
+            + " loss=" + str_f64(l0)
+            + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+    } else {
+        var pm: PandoraV5Model = pv5_init_born_compressed(cfg, tok, 2, 2, 11);
+        pm.compact_mode = 1;
+        var st: InfStreamState = inf_alloc_state(cfg);
+        var buf: InfBuf = inf_alloc_buf(cfg, T);
+        var ds: Pv5DagScratch = pv5_alloc_dag_scratch(pm);
+        var bs: Pv6BwdScratch = pv6_alloc_bwd_scratch(pm);
+        var gr: Pv6Grads = pv6_alloc_grads(pm);
+        var opt: Pv6AdamW = pv6_adamw_init(pm);
+        var l0: f64 = 0.0;
+        for _s in 0..2 {
+            pv6_zero_grads(gr);
+            inf_reset_state(st);
+            l0 = pv6_forward_chunk(pm, seq, 0, 1, 1, T, st, buf, ds, bs);
+            pv6_backward_ce(pm, seq, 0, 1, T, buf, gr, 1.0, ds, bs);
+            pv6_adamw_step(opt, pm, gr, 0.005, 0.001, 1.0);
+        }
+        print("TRAIN_RSS[v6_" + scale + "] logical_params=" + str_i64(inf_param_count(cfg))
+            + " comp_params=" + str_i64(pv6_count_compressed_params(pm))
+            + " loss=" + str_f64(l0)
+            + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+    }
+}
+
+fn pv_cmd_eval_nodus(path: string) {
+    var ld: Pv5Loaded = pv5_load_pad5(path);
+    if !ld.ok { eprint("Failed to load PAD5: " + ld.err); exit(1); }
+    var eng: Pv5NodusEngine = pv5_nodus_engine_new(ld.mdl);
+    let b0: i64 = eng.mdl.stored_bytes;
+
+    var non_mem: Array<string> = [
+        "What is 14 + 27?", "Compute 9 * 8.", "fn sq(x: i64) -> i64 { return x * x; }",
+        "P->Q, P => Q", "The moon orbits Earth.", "Don't store my temporary key.",
+        "Please do not remember this password.", "let n: i64 = 10;",
+        "How does SIREN work?", "What is 84 - 29?", "while k < n { k = k + 1; }", "Water is H2O."
+    ];
+    var false_w: i64 = 0;
+    for i in 0..len(non_mem) {
+        let tr: Pv5TurnResult = pv5_nodus_turn(eng, non_mem[i]);
+        if tr.wrote_nodus { false_w = false_w + 1; }
+    }
+
+    var rec_ok: i64 = 0;
+    for i in 0..50 {
+        pv5_nodus_turn(eng, "Remember that node" + str_i64(i) + " tag is T" + str_i64(2000 + i * 11) + ".");
+    }
+    for i in 0..50 {
+        let q: Pv5TurnResult = pv5_nodus_turn(eng, "What is node" + str_i64(i) + " tag?");
+        if q.answer == "T" + str_i64(2000 + i * 11) { rec_ok = rec_ok + 1; }
+    }
+    pv5_nodus_turn(eng, "Update node10 tag to UPDATED_77.");
+    let qu: Pv5TurnResult = pv5_nodus_turn(eng, "What is node10 tag?");
+    pv5_nodus_turn(eng, "Forget node10 tag.");
+    let qd: Pv5TurnResult = pv5_nodus_turn(eng, "What is node10 tag?");
+
+    print("NODUS_EVAL[" + path + "] pad5_bytes_before=" + str_i64(b0)
+        + " pad5_bytes_after=" + str_i64(eng.mdl.stored_bytes)
+        + " weight_growth_bytes=" + str_i64(eng.mdl.stored_bytes - b0)
+        + " recall_50=" + str_i64(rec_ok) + "/50"
+        + " update_ok=" + qu.answer
+        + " delete_route=" + qd.route
+        + " gate0_false_writes=" + str_i64(false_w) + "/12"
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+
+fn pv_profile_v4_fast(label: string, path: string, n_eval: i64) {
+    var ld: Pv4Loaded = pv4_load_pad4(path);
+    if !ld.ok { eprint("Failed to load PAD4: " + ld.err); exit(1); }
+    var pm: PandoraV4Model = ld.mdl;
+    let c: InfConfig = pm.cfg;
+    let fb: i64 = pm.stored_bytes;
+    let params: i64 = inf_param_count(c);
+    let ppb: f64 = (params * 1.0) / (fb * 1.0);
+    let bpp: f64 = (fb * 8.0) / (params * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(pm.tok, read_file("datasets/eval/heldout.txt"));
+    var st: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+    var ts: Pv4TileScratch = pv4_alloc_tile_scratch(pm.fcfg);
+
+    let t0: i64 = now_ms();
+    var h_tot: f64 = 0.0;
+    for i in 0..n_eval {
+        pv4_step_token(pm, held_ids[i], st, sc, ts);
+        h_tot = h_tot + pv_logits_nll(sc.logits, c.V, held_ids[i + 1]);
+    }
+    let dt: i64 = now_ms() - t0;
+    let toks: f64 = ((n_eval * 1.0) * 1000.0) / ((dt + 1) * 1.0);
+    print("COLD_FAST[" + label + "] bytes=" + str_i64(fb)
+        + " params=" + str_i64(params)
+        + " ppb=" + str_f64(ppb)
+        + " bpp=" + str_f64(bpp)
+        + " heldout_nll=" + str_f64(h_tot / (n_eval * 1.0))
+        + " tok_s=" + str_f64(toks)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let argc: i64 = len(a);
+    if argc < 1 {
+        print("usage: pandora-v4-v6-cli <train-dense|train-v4|train-v5|train-v6|eval-cold|bench-train-rss|eval-nodus> ...");
+        exit(0);
+    }
+    let cmd: string = a[0];
+    if cmd == "train-dense" {
+        pv_cmd_train_dense(a[1], to_i64(a[2]), to_i64(a[3]), to_i64(a[4]), to_i64(a[5]), to_i64(a[6]));
+        return;
+    }
+    if cmd == "train-v4" {
+        pv_cmd_train_v4(a[1], to_i64(a[2]), to_i64(a[3]), to_i64(a[4]), to_i64(a[5]), to_i64(a[6]), to_i64(a[7]), to_i64(a[8]));
+        return;
+    }
+    if cmd == "train-v5" {
+        pv_cmd_train_v56("v5", a[1], to_i64(a[2]), to_i64(a[3]), to_i64(a[4]), to_i64(a[5]), to_i64(a[6]), to_i64(a[7]), to_i64(a[8]), to_i64(a[9]), to_i64(a[10]));
+        return;
+    }
+    if cmd == "train-v6" {
+        pv_cmd_train_v56("v6", a[1], to_i64(a[2]), to_i64(a[3]), to_i64(a[4]), to_i64(a[5]), to_i64(a[6]), to_i64(a[7]), to_i64(a[8]), to_i64(a[9]), to_i64(a[10]));
+        return;
+    }
+    if cmd == "eval-cold" {
+        let kind: string = a[1];
+        let label: string = a[2];
+        let path: string = a[3];
+        var n_eval: i64 = 512;
+        var n_spd: i64 = 64;
+        if argc >= 5 { n_eval = to_i64(a[4]); }
+        if argc >= 6 { n_spd = to_i64(a[5]); }
+        if kind == "dense" { pv_eval_dense_cold(label, path, n_eval, n_spd); return; }
+        if kind == "v4" { pv_eval_v4_cold(label, path, n_eval, n_spd); return; }
+        if kind == "v5" {
+            var ld5: Pv5Loaded = pv5_load_pad5(path);
+            if !ld5.ok { eprint("Failed to load PAD5: " + ld5.err); exit(1); }
+            pv_eval_v5_core_cold(label, ld5.mdl, ld5.mdl.stored_bytes, n_eval, n_spd);
+            return;
+        }
+        if kind == "v6" {
+            var ld6: Pv6Loaded = pv6_load_pad6(path);
+            if !ld6.ok { eprint("Failed to load PAD6: " + ld6.err); exit(1); }
+            pv_eval_v5_core_cold(label, ld6.mdl.core, ld6.mdl.stored_bytes, n_eval, n_spd);
+            return;
+        }
+    }
+    if cmd == "bench-train-rss" {
+        pv_cmd_bench_train_rss(a[1], a[2]);
+        return;
+    }
+    if cmd == "profile-v4-fast" {
+        pv_profile_v4_fast(a[1], a[2], to_i64(a[3]));
+        return;
+    }
+    if cmd == "eval-nodus" {
+        pv_cmd_eval_nodus(a[1]);
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}

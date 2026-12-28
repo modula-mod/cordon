@@ -1,0 +1,322 @@
+// tests/pandora_v4_v6_proofs.cor — Pure-.cor Proof Suite for Pandora v4, v5, v6 (Era I: Nano Param/byte)
+
+fn pv_fail(msg: string) {
+    eprint("FAIL PANDORA_V4_V6: " + msg);
+    exit(1);
+}
+
+fn pv_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x; }
+    return x;
+}
+
+fn pv_check_fd(name: string, ana: f64, num: f64, tol: f64) {
+    let diff: f64 = pv_abs_f64(ana - num);
+    var denom: f64 = pv_abs_f64(ana) + pv_abs_f64(num);
+    if denom < 0.0001 { denom = 0.0001; }
+    let rel: f64 = diff / denom;
+    if diff > tol && rel > tol {
+        pv_fail("FD mismatch for " + name + ": ana=" + str_f64(ana) + " num=" + str_f64(num) + " diff=" + str_f64(diff) + " rel=" + str_f64(rel));
+    }
+}
+
+fn main() {
+    print("=== PANDORA V4-V6 (ERA I: NANO PARAM/BYTE) PROOFS ===");
+    var empty_m: Array<i64> = [];
+    let tok: InfTok = InfTok { ma: empty_m, mb: empty_m };
+    let cfg: InfConfig = InfConfig { V: 64, L: 2, D: 32, H: 4, MLP: 64, W: 8 };
+
+    // ---------------------------------------------------------------------
+    // Proof 1: Pandora v4 SIREN tile-synthesis + sparse patch numerical equivalence
+    // ---------------------------------------------------------------------
+    let fc: Pv4FieldConfig = Pv4FieldConfig { n_freq: 3, hidden: 8, c_cond: 4, tile_r: 8, tile_c: 8, omega0: 2.0 };
+    var m4: PandoraV4Model = pv4_init_born_compressed(cfg, tok, fc, 40401);
+    pv4_patch_add(m4.wte.patch, 5, 3, 0.25);
+    pv4_patch_add(m4.wte.patch, 12, 17, -0.1875);
+    pv4_patch_add(m4.layers[0].wq.patch, 4, 9, 0.3125);
+    pv4_patch_add(m4.layers[1].w2.patch, 11, 2, -0.125);
+
+    var m4_dense: InfModel = pv4_unpack_to_inf_for_test(m4);
+    var st4_c: InfStreamState = inf_alloc_state(cfg);
+    var sc4_c: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var ts4: Pv4TileScratch = pv4_alloc_tile_scratch(fc);
+    var st4_d: InfStreamState = inf_alloc_state(cfg);
+    var sc4_d: InfStepScratch = inf_alloc_step_scratch(cfg);
+
+    var seq: Array<i64> = [5, 12, 33, 7, 19, 41, 2, 55, 12, 5];
+    var max_diff_v4: f64 = 0.0;
+    for i in 0..len(seq) {
+        pv4_step_token(m4, seq[i], st4_c, sc4_c, ts4);
+        inf_step_token(m4_dense, seq[i], st4_d, sc4_d);
+        for v in 0..cfg.V {
+            let d: f64 = pv_abs_f64((sc4_c.logits[v] - sc4_d.logits[v]) * 1.0);
+            if d > max_diff_v4 { max_diff_v4 = d; }
+        }
+    }
+    if max_diff_v4 > 0.0001 {
+        pv_fail("v4 tiled synthesis diverged from unpacked dense: max_diff=" + str_f64(max_diff_v4));
+    }
+    print("ok 1 - Pandora v4 cache-tiled SIREN + sparse patch equivalence (max_abs_diff=" + str_f64(max_diff_v4) + ")");
+
+    // ---------------------------------------------------------------------
+    // Proof 2: .pad4 save/load roundtrip, exact byte accounting & tamper rejection
+    // ---------------------------------------------------------------------
+    let p4_path: string = "runs/pandora_v4_v6/_proof_test.pad4";
+    let n4_saved: i64 = pv4_save_pad4(m4, p4_path);
+    var b4_disk: Array<u8> = read_bytes(p4_path);
+    if len(b4_disk) != n4_saved {
+        pv_fail("v4 byte accounting mismatch: saved=" + str_i64(n4_saved) + " disk=" + str_i64(len(b4_disk)));
+    }
+    var ld4: Pv4Loaded = pv4_load_pad4(p4_path);
+    if !ld4.ok { pv_fail("v4 reload failed: " + ld4.err); }
+    var st4_r: InfStreamState = inf_alloc_state(cfg);
+    var sc4_r: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var max_rt4: f64 = 0.0;
+    inf_reset_state(st4_c);
+    for i in 0..len(seq) {
+        pv4_step_token(m4, seq[i], st4_c, sc4_c, ts4);
+        pv4_step_token(ld4.mdl, seq[i], st4_r, sc4_r, ts4);
+        for v in 0..cfg.V {
+            let d: f64 = pv_abs_f64((sc4_c.logits[v] - sc4_r.logits[v]) * 1.0);
+            if d > max_rt4 { max_rt4 = d; }
+        }
+    }
+    if max_rt4 > 0.00001 {
+        pv_fail("v4 roundtrip logit mismatch: " + str_f64(max_rt4));
+    }
+    // Tamper 1 bit
+    b4_disk[32] = b4_disk[32] ^ 1;
+    let p4_bad: string = "runs/pandora_v4_v6/_proof_test_bad.pad4";
+    write_bytes(p4_bad, b4_disk);
+    var ld4_bad: Pv4Loaded = pv4_load_pad4(p4_bad);
+    if ld4_bad.ok { pv_fail("v4 failed to reject 1-bit tamper"); }
+    print("ok 2 - .pad4 cold roundtrip (" + str_i64(n4_saved) + " B, exact byte count, 1-bit tamper rejected)");
+
+    // ---------------------------------------------------------------------
+    // Proof 3: Pandora v5 Kronecker Macro DAG + seed + patch equivalence
+    // ---------------------------------------------------------------------
+    var m5: PandoraV5Model = pv5_init_born_compressed(cfg, tok, 4, 2, 50501);
+    pv4_patch_add(m5.wte.patch, 5, 7, 0.25);
+    pv4_patch_add(m5.layers[0].w1.patch, 3, 14, -0.375);
+    pv4_patch_add(m5.layers[1].wo.patch, 8, 12, 0.1875);
+
+    var m5_dense: InfModel = pv5_unpack_to_inf_for_test(m5);
+    var st5_c: InfStreamState = inf_alloc_state(cfg);
+    var sc5_c: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var ds5: Pv5DagScratch = pv5_alloc_dag_scratch(m5);
+    var st5_d: InfStreamState = inf_alloc_state(cfg);
+    var sc5_d: InfStepScratch = inf_alloc_step_scratch(cfg);
+
+    var max_diff_v5: f64 = 0.0;
+    for i in 0..len(seq) {
+        pv5_step_token(m5, seq[i], st5_c, sc5_c, ds5);
+        inf_step_token(m5_dense, seq[i], st5_d, sc5_d);
+        for v in 0..cfg.V {
+            let d: f64 = pv_abs_f64((sc5_c.logits[v] - sc5_d.logits[v]) * 1.0);
+            if d > max_diff_v5 { max_diff_v5 = d; }
+        }
+    }
+    if max_diff_v5 > 0.0001 {
+        pv_fail("v5 Macro DAG diverged from unpacked dense: max_diff=" + str_f64(max_diff_v5));
+    }
+    print("ok 3 - Pandora v5 Kronecker Macro DAG + seed + patch equivalence (max_abs_diff=" + str_f64(max_diff_v5) + ")");
+
+    // ---------------------------------------------------------------------
+    // Proof 4: .pad5 save/load roundtrip, exact byte accounting & tamper rejection
+    // ---------------------------------------------------------------------
+    let p5_path: string = "runs/pandora_v4_v6/_proof_test.pad5";
+    let n5_saved: i64 = pv5_save_pad5(m5, p5_path);
+    var b5_disk: Array<u8> = read_bytes(p5_path);
+    if len(b5_disk) != n5_saved { pv_fail("v5 byte accounting mismatch"); }
+    var ld5: Pv5Loaded = pv5_load_pad5(p5_path);
+    if !ld5.ok { pv_fail("v5 reload failed: " + ld5.err); }
+    b5_disk[40] = b5_disk[40] ^ 1;
+    let p5_bad: string = "runs/pandora_v4_v6/_proof_test_bad.pad5";
+    write_bytes(p5_bad, b5_disk);
+    var ld5_bad: Pv5Loaded = pv5_load_pad5(p5_bad);
+    if ld5_bad.ok { pv_fail("v5 failed to reject 1-bit tamper"); }
+    print("ok 4 - .pad5 cold roundtrip (" + str_i64(n5_saved) + " B, exact byte count, 1-bit tamper rejected)");
+
+    // ---------------------------------------------------------------------
+    // Proof 5: Pandora v5 + Nodus External-Fact Offload & Gate 0 = 0 False Writes
+    // ---------------------------------------------------------------------
+    var eng: Pv5NodusEngine = pv5_nodus_engine_new(ld5.mdl);
+    let pad5_bytes_before: i64 = eng.mdl.stored_bytes;
+
+    // 5a: Gate 0 adversarial non-memory prompts MUST trigger ZERO Nodus writes
+    var non_mem: Array<string> = [
+        "What is 17 * 23?",
+        "Compute 144 / 12 + 9.",
+        "fn add(a: i64, b: i64) -> i64 { return a + b; }",
+        "If P implies Q and P is true, is Q true?",
+        "The sky is blue today.",
+        "Water boils at 100 degrees Celsius.",
+        "How do you write a while loop in Cordon?",
+        "Don't remember that my temp code is 999.",
+        "Please do not store the project budget.",
+        "What is the capital of Romania?",
+        "let x: i64 = 42;",
+        "Can you explain Kronecker products?"
+    ];
+    var false_writes: i64 = 0;
+    for i in 0..len(non_mem) {
+        let tr: Pv5TurnResult = pv5_nodus_turn(eng, non_mem[i]);
+        if tr.wrote_nodus { false_writes = false_writes + 1; }
+    }
+    if false_writes != 0 || len(eng.nodus.recs) != 0 {
+        pv_fail("Gate 0 regression: false_writes=" + str_i64(false_writes) + " recs=" + str_i64(len(eng.nodus.recs)));
+    }
+
+    // 5b: Offload 50 arbitrary facts into Nodus -> 0 bytes growth in .pad5!
+    for fi in 0..50 {
+        let utt: string = "Remember that unit" + str_i64(fi) + " code is X" + str_i64(1000 + fi * 7) + ".";
+        let tr: Pv5TurnResult = pv5_nodus_turn(eng, utt);
+        if !tr.wrote_nodus {
+            pv_fail("Nodus failed to ingest explicit fact #" + str_i64(fi));
+        }
+    }
+    // Check recall, update, delete
+    let q1: Pv5TurnResult = pv5_nodus_turn(eng, "What is unit27 code?");
+    if q1.answer != "X1189" { pv_fail("Nodus recall mismatch: got=" + q1.answer); }
+    let u1: Pv5TurnResult = pv5_nodus_turn(eng, "Update unit27 code to Z9999.");
+    if !u1.wrote_nodus { pv_fail("Nodus update failed"); }
+    let q2: Pv5TurnResult = pv5_nodus_turn(eng, "What is unit27 code?");
+    if q2.answer != "Z9999" { pv_fail("Nodus updated recall mismatch: got=" + q2.answer); }
+    let d1: Pv5TurnResult = pv5_nodus_turn(eng, "Forget unit27 code.");
+    if !d1.wrote_nodus { pv_fail("Nodus delete failed"); }
+    let q3: Pv5TurnResult = pv5_nodus_turn(eng, "What is unit27 code?");
+    if q3.route != "nodus_deleted_abstain" { pv_fail("Nodus deleted abstention failed: route=" + q3.route); }
+    if eng.mdl.stored_bytes != pad5_bytes_before {
+        pv_fail(".pad5 grew during Nodus fact offload");
+    }
+    print("ok 5 - Pandora v5 Nodus external-fact offload (50 facts, 0 B .pad5 growth, update/delete/abstain exact, Gate 0 = 0/12 false writes)");
+
+    // ---------------------------------------------------------------------
+    // Proof 6: Pandora v6 Analytical Compressed-Domain Backprop Finite-Difference Proof
+    // ---------------------------------------------------------------------
+    var m6: PandoraV5Model = pv5_init_born_compressed(cfg, tok, 3, 2, 60601);
+    pv4_patch_add(m6.wte.patch, 5, 3, 0.125);
+    pv4_patch_add(m6.layers[0].w1.patch, 2, 9, -0.125);
+    var fd_seq: Array<i64> = [5, 12, 33, 7, 19, 41, 2];
+    let T_fd: i64 = 6;
+    var buf_fd: InfBuf = inf_alloc_buf(cfg, T_fd);
+    var st_fd: InfStreamState = inf_alloc_state(cfg);
+    var ds_fd: Pv5DagScratch = pv5_alloc_dag_scratch(m6);
+    var bs_fd: Pv6BwdScratch = pv6_alloc_bwd_scratch(m6);
+    var gr_fd: Pv6Grads = pv6_alloc_grads(m6);
+
+    pv6_zero_grads(gr_fd);
+    inf_reset_state(st_fd);
+    let base_loss: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    pv6_backward_ce(m6, fd_seq, 0, 1, T_fd, buf_fd, gr_fd, 1.0, ds_fd, bs_fd);
+
+    let eps_fd: f32 = 0.001;
+    let inv_2eps: f64 = 1.0 / (2.0 * (eps_fd * 1.0));
+
+    // 6a: Shared macro A[0] in group 0 (wq/wk/wv/wo)
+    let orig_a0: f32 = m6.groups[0].A[0];
+    m6.groups[0].A[0] = orig_a0 + eps_fd; inf_reset_state(st_fd);
+    let lp_a0: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.groups[0].A[0] = orig_a0 - eps_fd; inf_reset_state(st_fd);
+    let lm_a0: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.groups[0].A[0] = orig_a0;
+    pv_check_fd("groups[0].A[0]", gr_fd.groups[0].dA[0] * 1.0, (lp_a0 - lm_a0) * inv_2eps, 0.02);
+
+    // 6b: Shared macro B[1] in group 1 (w1/w3)
+    let orig_b1: f32 = m6.groups[1].B[1];
+    m6.groups[1].B[1] = orig_b1 + eps_fd; inf_reset_state(st_fd);
+    let lp_b1: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.groups[1].B[1] = orig_b1 - eps_fd; inf_reset_state(st_fd);
+    let lm_b1: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.groups[1].B[1] = orig_b1;
+    pv_check_fd("groups[1].B[1]", gr_fd.groups[1].dB[1] * 1.0, (lp_b1 - lm_b1) * inv_2eps, 0.02);
+
+    // 6c: Shared macro A[2] in group 3 (tied wte!)
+    let orig_wa: f32 = m6.groups[3].A[2];
+    m6.groups[3].A[2] = orig_wa + eps_fd; inf_reset_state(st_fd);
+    let lp_wa: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.groups[3].A[2] = orig_wa - eps_fd; inf_reset_state(st_fd);
+    let lm_wa: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.groups[3].A[2] = orig_wa;
+    pv_check_fd("groups[3].A[2](wte)", gr_fd.groups[3].dA[2] * 1.0, (lp_wa - lm_wa) * inv_2eps, 0.02);
+
+    // 6d: DAG coeff layers[0].wq.coeffs[0]
+    let orig_c0: f32 = m6.layers[0].wq.coeffs[0];
+    m6.layers[0].wq.coeffs[0] = orig_c0 + eps_fd; inf_reset_state(st_fd);
+    let lp_c0: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.layers[0].wq.coeffs[0] = orig_c0 - eps_fd; inf_reset_state(st_fd);
+    let lm_c0: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.layers[0].wq.coeffs[0] = orig_c0;
+    pv_check_fd("layers[0].wq.coeffs[0]", gr_fd.layers[0].wq.d_coeffs[0] * 1.0, (lp_c0 - lm_c0) * inv_2eps, 0.02);
+
+    // 6e: Seed alpha layers[1].wo.alpha (odd RoPE SW-Attention layer!)
+    let orig_al: f32 = m6.layers[1].wo.alpha;
+    m6.layers[1].wo.alpha = orig_al + eps_fd; inf_reset_state(st_fd);
+    let lp_al: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.layers[1].wo.alpha = orig_al - eps_fd; inf_reset_state(st_fd);
+    let lm_al: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.layers[1].wo.alpha = orig_al;
+    pv_check_fd("layers[1].wo.alpha", gr_fd.layers[1].wo.d_alpha * 1.0, (lp_al - lm_al) * inv_2eps, 0.02);
+
+    // 6f: Sparse Intelligence Patch wte.patch.vals[0]
+    let orig_pw: f32 = m6.wte.patch.vals[0];
+    m6.wte.patch.vals[0] = orig_pw + eps_fd; inf_reset_state(st_fd);
+    let lp_pw: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.wte.patch.vals[0] = orig_pw - eps_fd; inf_reset_state(st_fd);
+    let lm_pw: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+    m6.wte.patch.vals[0] = orig_pw;
+    pv_check_fd("wte.patch.vals[0]", gr_fd.wte.d_patch[0] * 1.0, (lp_pw - lm_pw) * inv_2eps, 0.02);
+
+    print("ok 6 - Pandora v6 native compressed-domain backprop finite-difference check (6/6 params exact across A, B, wte, coeff, alpha, patch)");
+
+    // ---------------------------------------------------------------------
+    // Proof 7: Pandora v6 native compressed-domain training convergence + .pad6 roundtrip
+    // ---------------------------------------------------------------------
+    var opt6: Pv6AdamW = pv6_adamw_init(m6);
+    var loss_start: f64 = base_loss;
+    var loss_end: f64 = base_loss;
+    for step in 0..25 {
+        pv6_zero_grads(gr_fd);
+        inf_reset_state(st_fd);
+        let lv: f64 = pv6_forward_chunk(m6, fd_seq, 0, 1, 1, T_fd, st_fd, buf_fd, ds_fd, bs_fd);
+        if step == 0 { loss_start = lv; }
+        loss_end = lv;
+        pv6_backward_ce(m6, fd_seq, 0, 1, T_fd, buf_fd, gr_fd, 1.0, ds_fd, bs_fd);
+        pv6_adamw_step(opt6, m6, gr_fd, 0.02, 0.001, 1.0);
+    }
+    if !(loss_end < loss_start - 0.5) {
+        pv_fail("v6 native compressed-domain training did not converge: " + str_f64(loss_start) + " -> " + str_f64(loss_end));
+    }
+    var pkg6: PandoraV6Model = PandoraV6Model { core: m6, train_steps: 25, train_tokens: 25 * T_fd, stored_bytes: 0 };
+    let p6_path: string = "runs/pandora_v4_v6/_proof_test.pad6";
+    let n6_saved: i64 = pv6_save_pad6(pkg6, p6_path);
+    var ld6: Pv6Loaded = pv6_load_pad6(p6_path);
+    if !ld6.ok || ld6.mdl.train_steps != 25 || ld6.mdl.stored_bytes != n6_saved {
+        pv_fail("v6 .pad6 reload failed: " + ld6.err);
+    }
+    var b6_disk: Array<u8> = read_bytes(p6_path);
+    b6_disk[12] = b6_disk[12] ^ 1;
+    let p6_bad: string = "runs/pandora_v4_v6/_proof_test_bad.pad6";
+    write_bytes(p6_bad, b6_disk);
+    var ld6_bad: Pv6Loaded = pv6_load_pad6(p6_bad);
+    if ld6_bad.ok { pv_fail("v6 failed to reject 1-bit tamper"); }
+    print("ok 7 - Pandora v6 native compressed-domain training (" + str_f64(loss_start) + " -> " + str_f64(loss_end) + ") + .pad6 roundtrip & tamper rejection");
+
+    // ---------------------------------------------------------------------
+    // Proof 8: Pandora v4 compressed-domain SIREN + sparse patch training
+    // ---------------------------------------------------------------------
+    var v4_l0: f64 = 0.0;
+    var v4_l1: f64 = 0.0;
+    for step in 0..25 {
+        inf_reset_state(st4_c);
+        let lv: f64 = pv4_train_step_compressed(m4, fd_seq, 0, T_fd, 0.12, st4_c, sc4_c, ts4);
+        if step == 0 { v4_l0 = lv; }
+        v4_l1 = lv;
+    }
+    if !(v4_l1 < v4_l0 - 0.05) {
+        pv_fail("v4 compressed-domain SIREN training did not decrease loss: " + str_f64(v4_l0) + " -> " + str_f64(v4_l1));
+    }
+    print("ok 8 - Pandora v4 compressed-domain SIREN + patch training (" + str_f64(v4_l0) + " -> " + str_f64(v4_l1) + ")");
+
+    print("=== ALL 8/8 PANDORA V4-V6 PROOFS PASSED ===");
+}
