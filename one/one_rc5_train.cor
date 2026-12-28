@@ -3,23 +3,6 @@
 // Post-Freeze Pandora Adaptive Compressor, and Live Stats Profiler.
 // 100% pure .cor. Strictly excludes Stress Point v1/v2, Lantern, and Cedar/Maple.
 
-fn rc5_cfg_for_scale(scale: string) -> InfConfig {
-    if scale == "5M" {
-        return InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
-    }
-    if scale == "20M" {
-        return InfConfig { V: 768, L: 6, D: 512, H: 8, MLP: 1408, W: 128 };
-    }
-    if scale == "50M" {
-        return InfConfig { V: 768, L: 8, D: 768, H: 12, MLP: 1664, W: 128 };
-    }
-    if scale == "100M" {
-        return InfConfig { V: 768, L: 10, D: 1024, H: 16, MLP: 1920, W: 128 };
-    }
-    eprint("Unknown scale: " + scale);
-    exit(1);
-    return InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
-}
 
 fn rc5_eval_heldout_nll(var mdl: InfModel, var held_ids: Array<i64>) -> f64 {
     let n: i64 = len(held_ids);
@@ -54,10 +37,9 @@ fn rc5_eval_dev_neural_fast(var mdl: InfModel, var dev: Array<Rc5DevItem>, verbo
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
         var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
         let prompt: string = "User: " + it.prompt + "\nAssistant: ";
-        var cap: i64 = 64;
-        if it.is_code { cap = 160; }
+        let cap: i64 = one_generation_budget(it.is_code);
         var hs: Array<i64> = [0, 0];
-        let reply: string = one_greedy_gen(mdl, st, sc, prompt, cap, "User:", false, hs);
+        let reply: string = one_greedy_gen(mdl, st, sc, prompt, cap, "", false, hs);
         let pass: bool = rc5_grade_reply(it, reply, 0);
         if pass {
             ok = ok + 1;
@@ -66,7 +48,7 @@ fn rc5_eval_dev_neural_fast(var mdl: InfModel, var dev: Array<Rc5DevItem>, verbo
         if verbose {
             var tag: string = "FAIL";
             if pass { tag = "PASS"; }
-            print("DEV_NEURAL[" + str_i64(it.id) + " " + it.family + "] " + tag + " exp=" + it.expected + " reply=" + ep_trim_raw(reply));
+            print("DEV_NEURAL[" + str_i64(it.id) + " " + it.family + "] " + tag + " exp=" + it.expected + " reply=" + json_escape(reply));
         }
     }
     if verbose {
@@ -100,21 +82,19 @@ fn rc5_eval_dev_full(core_path: string, binder_path: string, exec_path: string) 
         if fi < 4 || it.id == 41 {
             one_engine_reset(eng);
         }
-        let n_before: i64 = len(eng.nodus.recs);
+        let before: i64 = eng.nodus.epoch;
         let res: OneTurnResult = one_chat_turn(eng, it.prompt);
-        let n_after_recs: i64 = len(eng.nodus.recs);
+        let delta: i64 = eng.nodus.epoch - before;
         let n_active: i64 = len(nodus_list_active(eng.nodus));
-        if fi < 4 && n_after_recs > n_before {
-            g0_writes = g0_writes + (n_after_recs - n_before);
-        }
-        let pass: bool = rc5_grade_reply(it, res.reply, n_active);
+        g0_writes = g0_writes + rc5_unintended_writes(it, delta);
+        let pass: bool = rc5_grade_full(it, res, eng.nodus, delta);
         if pass {
             ok = ok + 1;
             fam_ok[fi] = fam_ok[fi] + 1;
         }
         var tag: string = "FAIL";
         if pass { tag = "PASS"; }
-        print("DEV_FULL[" + str_i64(it.id) + " " + it.family + "] " + tag + " route=" + res.route + " active=" + str_i64(n_active) + " exp=" + it.expected + " reply=" + ep_trim_raw(res.reply));
+        print("DEV_FULL[" + str_i64(it.id) + " " + it.family + "] " + tag + " route=" + res.route + " active=" + str_i64(n_active) + " exp=" + it.expected + " reply=" + json_escape(res.reply));
     }
     print("DEV_FULL_SUMMARY total=" + str_i64(ok) + "/" + str_i64(len(dev))
         + " (" + str_f64((ok * 100.0) / (len(dev) * 1.0)) + "/100)"
@@ -124,6 +104,7 @@ fn rc5_eval_dev_full(core_path: string, binder_path: string, exec_path: string) 
         + " D_cor=" + str_i64(fam_ok[3]) + "/10"
         + " E_mem=" + str_i64(fam_ok[4]) + "/10"
         + " gate0_unintended_writes=" + str_i64(g0_writes));
+    if g0_writes != 0 { eprint("Gate 0 failed"); exit(1); }
     return ok;
 }
 
@@ -150,10 +131,10 @@ fn rc5_cmd_train(
         wte: [], layers: [], rms_final: [], rope_inv_freq: []
     };
     if base_spec == "scratch" {
-        var ld_tok: InfLoaded = inf_load_cinf("/workspace/cordon-one-rc4/runs/cordon_one_rc4_core.cinf");
-        if !ld_tok.ok { eprint("Failed to load tokenizer from RC4 core"); exit(1); }
+        var tok: InfTok = inf_load_tok_cfnd("experiments/exp_foundation_cor/essence_v1_student.cfnd");
+        if len(tok.ma) != 512 { eprint("Expected BPE-768"); exit(1); }
         let c_new: InfConfig = rc5_cfg_for_scale(scale);
-        mdl = inf_init_random(c_new, ld_tok.mdl.tok, 2026505);
+        mdl = inf_init_random(c_new, tok, 2026505);
     } else {
         var ld: InfLoaded = inf_load_cinf(base_spec);
         if !ld.ok { eprint("Failed to load base: " + base_spec); exit(1); }
@@ -163,7 +144,7 @@ fn rc5_cmd_train(
     let c: InfConfig = mdl.cfg;
     let n_params: i64 = inf_param_count(c);
 
-    var ar: CdsArchive = cds_open_archive(cds_path, "");
+    var ar: CdsArchive = cds_open_archive(cds_path, cds_tok_merges_sha(mdl.tok));
     if !ar.ok { eprint("Failed to open library.cds: " + ar.err); exit(1); }
     let nb: i64 = len(ar.blocks);
 
@@ -194,7 +175,7 @@ fn rc5_cmd_train(
     var exs: Array<OneExample> = one_rc5_build_train_pool(202655, 500);
     var pool: Array<OneTokPack> = one_tokenize_pool_eos(mdl.tok, exs, T_cap);
     let n_pool: i64 = len(pool);
-    var dev_items: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+
 
     var opt: PandoraFactorOpt = pandora_fopt_init(c, 16);
     let opt_mb: f64 = (opt.state_bytes * 1.0) / 1048576.0;
@@ -495,7 +476,7 @@ fn rc5_cmd_train_think(base_path: string, out_path: string, steps: i64, lr_max: 
     let c: InfConfig = mdl.cfg;
     let n_params: i64 = inf_param_count(c);
 
-    var ar: CdsArchive = cds_open_archive("runs/cds/library.cds", "");
+    var ar: CdsArchive = cds_open_archive("runs/cds/library.cds", cds_tok_merges_sha(mdl.tok));
     if !ar.ok { eprint("Failed to open library.cds"); exit(1); }
     let nb: i64 = len(ar.blocks);
     var books_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file("datasets/prepared/english-books.txt"));
@@ -662,6 +643,7 @@ fn main() {
                 rc5_eval_dev_neural_think(ld.mdl, dev, true);
                 return;
             }
+            if a[1] != "full" { eprint("Unknown evaluation mode"); exit(1); }
             var bp: string = "/workspace/cordon-one-rc4/runs/cordon_one_rc4_binder.cinf";
             var ep: string = "/workspace/cordon-one-rc4/runs/cordon_one_rc4_exec.cinf";
             if len(a) >= 4 { bp = a[3]; }

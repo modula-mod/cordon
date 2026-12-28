@@ -1,0 +1,63 @@
+// Synthetic fixtures only. No checkpoint, evaluation data or model training.
+fn model01_check(ok: bool, label: string) {
+    if !ok { eprint("FAIL " + label); exit(1); }
+}
+
+fn main() {
+    var item: Rc5DevItem = Rc5DevItem { id: 700, family: "B_compound", prompt: "Calculate six times seven.", expected: "42", is_code: false, code_test: "" };
+    var bad: Array<string> = ["", "142", "42?", "42 or 6", "42 = 41", "The input is 42", "42\n41",
+        "<|think|>42", "<|think|>42<|answer|>41", "<|think|>42<|answer|>",
+        "41<|answer|>42", "<|answer|>41<|answer|>42", "<|answer|>42<|think|>41",
+        "User: Calculate six times seven.\nAssistant: 42", "Calculate six times seven.<|answer|>42",
+        "<|think|>Calculate six times seven.<|answer|>42", "<|think|>42<|think|>41<|answer|>42"];
+    for i in 0..len(bad) { model01_check(!rc5_grade_reply(item, bad[i], 0), bad[i]); }
+    model01_check(!rc5_grade_completion(item, "42", true), "missing answer tag in think mode");
+    model01_check(rc5_grade_completion(item, "a trace\n<|answer|>42", true), "implicit think");
+    model01_check(rc5_grade_reply(item, "<|think|>wrong 52\n<|answer|>42.", 0), "tagged answer");
+    model01_check(rc5_grade_reply(item, " 42 \n", 0), "plain answer");
+    item.family = "C_neg_logic";
+    item.expected = "No";
+    model01_check(!rc5_grade_reply(item, "Nobody can tell", 0) && !rc5_grade_reply(item, "No, actually yes", 0)
+        && rc5_grade_reply(item, "no.", 0), "logic");
+    item.expected = "__ABSTAIN__";
+    model01_check(!rc5_grade_reply(item, "I do not know. It is 42.", 0)
+        && rc5_grade_reply(item, "I don't know.", 0), "honest abstention");
+    item.expected = "__STORE3__";
+    model01_check(!rc5_grade_reply(item, "Stored!", 3), "unverified write");
+    item.family = "D_unseen_cor";
+    item.is_code = true;
+    item.expected = "42";
+    item.code_test = "fn main() { print(str_i64(twice(21))); }";
+    let code: string = "fn twice(x: i64) -> i64 {\n    return x * 2;\n}";
+    model01_check(rc5_grade_reply(item, "<|answer|>" + code, 0), "multiline code");
+    model01_check(!rc5_grade_reply(item, "<|think|>" + code + "<|answer|>42", 0), "trace code");
+    print("STRICT_GRADER_PASS false_positive_cases=" + str_i64(len(bad)) + " modes=plain,think,logic,memory,code");
+    var ns: NodusStore = nodus_new();
+    var queries: Array<string> = ["My code is red. What is my code?", "What is my code?", "Is my code red?",
+        "My name is Flo", "Remember my pin is 13?", "My code is red. Do not store it. What is it?", "x = 10. What is x?"];
+    for i in 0..len(queries) {
+        var parts: Array<string> = ["", ""];
+        nodus_split_turn_stmt_and_query(queries[i], parts);
+        nodus_try_delete_utterance(ns, parts[0]);
+        nodus_ingest_utterance(ns, parts[0], "user");
+        model01_check(ns.epoch == 1 && len(ns.recs) == 0, queries[i]);
+    }
+    model01_check(rc5_unintended_writes(item, 1) == 1, "mutation detector");
+    print("GATE0_PASS unintended_writes=0");
+    // Tied embeddings with only byte 10 nonzero force newline at every step.
+    let cfg: InfConfig = InfConfig { V: 256, L: 1, D: 16, H: 2, MLP: 32, W: 8 };
+    var tok: InfTok = InfTok { ma: [], mb: [] };
+    var mdl: InfModel = inf_init_random(cfg, tok, 14);
+    inf_zero_layer(mdl.layers[0]);
+    inf_fill_val(mdl.wte, 0.0);
+    mdl.wte[10 * cfg.D] = 1.0;
+    for k in 0..2 {
+        var st: InfStreamState = inf_alloc_state(cfg);
+        var sc: InfStepScratch = inf_alloc_step_scratch(cfg);
+        var stop: Array<i64> = [0, 0, 0];
+        let cap: i64 = one_generation_budget(k == 1);
+        let raw: string = one_greedy_gen(mdl, st, sc, "\n", cap, "", false, stop);
+        model01_check(len(raw) == 1024 * (k + 1) && stop[2] == cap && stop[0] == 0, "full budget");
+        print("BUDGET_PASS newline_tokens=" + str_i64(stop[2]));
+    }
+}

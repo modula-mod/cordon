@@ -225,6 +225,11 @@ fn one_braces_balanced(s: string) -> bool {
 
 // Greedy generation with O(1) incremental decode & clean EOS/turn stop-token detection
 // Supports full 1024/2048-token budgets without artificial first-newline truncation when stop_on_nl==false.
+fn one_generation_budget(code: bool) -> i64 {
+    if code { return 2048; }
+    return 1024;
+}
+
 fn one_greedy_gen(
     var m: InfModel,
     var st: InfStreamState,
@@ -236,6 +241,7 @@ fn one_greedy_gen(
     var hit_stop: Array<i64>
 ) -> string {
     hit_stop[0] = 0;
+    if len(hit_stop) > 2 { hit_stop[2] = 0; }
     if len(hit_stop) >= 2 { hit_stop[1] = 0; }
     var p_ids: Array<i64> = inf_tok_encode(m.tok, prompt);
     for i in 0..len(p_ids) {
@@ -260,6 +266,7 @@ fn one_greedy_gen(
             if len(hit_stop) >= 2 { hit_stop[1] = 2; }
             break;
         }
+        if len(hit_stop) > 2 { hit_stop[2] = step + 1; }
         single[0] = best_v;
         dec = dec + inf_tok_decode(m.tok, single);
         if len(stop_str) > 0 && ep_find_sub(dec, stop_str) >= 0 {
@@ -269,28 +276,18 @@ fn one_greedy_gen(
                 break;
             }
         }
-        if stop_on_nl && ep_find_sub(dec, "\n") >= 0 {
-            hit_stop[0] = 1;
-            if len(hit_stop) >= 2 { hit_stop[1] = 1; }
-            break;
-        }
         // Clean turn/EOS boundaries (never truncates multi-line answers on first newline!)
         if ep_find_sub(dec, "\nUser:") >= 0 || ep_find_sub(dec, "<|endoftext|>") >= 0 || ep_find_sub(dec, "END_TURN") >= 0 {
             hit_stop[0] = 1;
             if len(hit_stop) >= 2 { hit_stop[1] = 1; }
             break;
         }
-        // Also stop cleanly after "ANSWER: ...\n"
-        let ap: i64 = ep_find_sub(dec, "ANSWER:");
-        if ap >= 0 {
-            let tail: string = substring(dec, ap, len(dec) - ap);
-            if ep_find_sub(tail, "\n") >= 0 {
-                hit_stop[0] = 1;
-                if len(hit_stop) >= 2 { hit_stop[1] = 1; }
-                break;
-            }
-        }
         inf_step_token(m, best_v, st, sc);
+    }
+    var ends: Array<string> = ["\nUser:", "<|endoftext|>", "END_TURN"];
+    for i in 0..len(ends) {
+        let at: i64 = ep_find_sub(dec, ends[i]);
+        if at >= 0 { dec = substring(dec, 0, at); }
     }
     return dec;
 }
@@ -306,7 +303,7 @@ fn one_val_binder(var mdl: InfModel, step: i64) {
     var eos_ok: i64 = 0;
     for i in 0..len(val_exs) {
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
-        let gen: string = one_greedy_gen(mdl, st, sc, val_exs[i].prompt, 40, "", false, hit_stop);
+        let gen: string = one_greedy_gen(mdl, st, sc, val_exs[i].prompt, 1024, "", false, hit_stop);
         if hit_stop[0] == 1 { eos_ok = eos_ok + 1; }
         let ans: string = collab_extract_answer(gen);
         let hit: bool = (ans == val_exs[i].expected);
@@ -328,7 +325,7 @@ fn one_val_exec(var mdl: InfModel, step: i64) {
     var eos_ok: i64 = 0;
     for i in 0..len(val_exs) {
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
-        let gen: string = one_greedy_gen(mdl, st, sc, val_exs[i].prompt, 84, "END_COR\n", false, hit_stop);
+        let gen: string = one_greedy_gen(mdl, st, sc, val_exs[i].prompt, 2048, "END_COR\n", false, hit_stop);
         if hit_stop[0] == 1 { eos_ok = eos_ok + 1; }
         let code: string = exec_extract_cor_code(gen);
         let er: ExecResult = exec_run_sandboxed_cor(code, 50000 + step * 100 + i);
@@ -354,25 +351,25 @@ fn one_val_core(var mdl: InfModel, step: i64) {
     for i in 0..15 {
         let ex: OneExample = one_make_core_arith_ex(rng, i % 3, 1);
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
-        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 48, "\n", false, hit_stop);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 1024, "", false, hit_stop);
         if ep_find_sub(gen, ex.expected) >= 0 { ok_arith = ok_arith + 1; }
     }
     for i in 0..6 {
         let ex: OneExample = one_make_core_arith_ex(rng, 3 + (i % 2), 1);
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
-        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 40, "\n", false, hit_stop);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 1024, "", false, hit_stop);
         if ep_find_sub(gen, ex.expected) >= 0 { ok_mem_a = ok_mem_a + 1; }
     }
     for i in 0..6 {
         let ex: OneExample = one_make_core_arith_ex(rng, 5, 1);
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
-        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 40, "\n", false, hit_stop);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 1024, "", false, hit_stop);
         if ep_find_sub(gen, ex.expected) >= 0 { ok_mem_c = ok_mem_c + 1; }
     }
     for i in 0..6 {
         let ex: OneExample = one_make_core_arith_ex(rng, 6, 1);
         var st: InfStreamState = inf_alloc_state(mdl.cfg);
-        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 40, "\n", false, hit_stop);
+        let gen: string = one_greedy_gen(mdl, st, sc, ex.prompt, 1024, "", false, hit_stop);
         if ep_find_sub(gen, ex.expected) >= 0 { ok_ptr_c = ok_ptr_c + 1; }
     }
     print("  VAL_CORE step=" + str_i64(step) + " arith=" + str_i64(ok_arith) + "/15 mem_arith=" + str_i64(ok_mem_a) + "/6 mem_cmp=" + str_i64(ok_mem_c) + "/6 ptr_cmp=" + str_i64(ok_ptr_c) + "/6");

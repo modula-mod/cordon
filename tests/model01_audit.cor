@@ -1,0 +1,86 @@
+// Every 48-byte window of both public prose splits, including shifted and
+// block-spanning matches. Resolve hash collisions by exact byte comparison.
+fn m01_scan(text: string, reference: string, var index: Array<i64>, insert: bool) -> i64 {
+    let n: i64 = len(text);
+    let modv: i64 = 2147483647;
+    var high: i64 = 1;
+    for k in 0..48 { high = (high * 257) % modv; }
+    var h: i64 = 0;
+    var hits: i64 = 0;
+    for i in 0..n {
+        h = (h * 257 + (ord_at(text, i) & 255)) % modv;
+        if i >= 48 { h = (h + modv - ((ord_at(text, i - 48) & 255) * high) % modv) % modv; }
+        if i < 47 { continue; }
+        var slot: i64 = h % len(index);
+        while index[slot] != 0 {
+            if substring(reference, index[slot] - 1, 48) == substring(text, i - 47, 48) {
+                hits = hits + 1;
+                break;
+            }
+            slot = (slot + 1) % len(index);
+        }
+        if insert && index[slot] == 0 { index[slot] = i - 46; }
+    }
+    return hits;
+}
+
+fn main() {
+    var tok: InfTok = m01_tok();
+    var ar: CdsArchive = cds_open_archive(m01_dataset(), cds_tok_merges_sha(tok));
+    m01_require(ar.ok && ar.vocab_size == 768 && len(ar.blocks) > 0, "archive " + ar.err);
+    let identity: string = m01_input_id();
+    let held: string = read_file("datasets/eval/heldout.txt");
+    let audit: string = read_file("datasets/eval/audit.txt");
+    m01_require(len(held) > 48 && len(audit) > 48, "missing prose split");
+    let reference: string = held + chr(0) + audit;
+    var index: Array<i64> = zeros_i64(4 * len(reference));
+    m01_scan(reference, reference, index, true);
+    m01_require(m01_scan("xyz" + substring(held, 13, 48), reference, index, false) == 1, "shifted overlap missed");
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    m01_require(len(dev) == 50, "wrong development suite");
+    var max_len: i64 = 48;
+    var prompts: Array<string> = [];
+    for i in 0..len(dev) {
+        push(prompts, ep_trim_lower(dev[i].prompt));
+        if len(dev[i].prompt) > max_len { max_len = len(dev[i].prompt); }
+    }
+    var admissions: i64 = 0;
+    for i in 0..len(ar.sources) {
+        let s: CdsSourceProv = ar.sources[i];
+        if s.admitted == 0 { continue; }
+        m01_require(cds_check_licence_gate(s.license, s.id, "train").admitted && len(s.sha256_hex) == 64, s.id);
+        print("SOURCE " + s.id + " " + s.license + " sha256=" + s.sha256_hex);
+        admissions = admissions + 1;
+    }
+    var matches: i64 = 0;
+    var prose: i64 = 0;
+    var tokens: i64 = 0;
+    var prior: string = "";
+    var tail: string = "";
+    for i in 0..len(ar.blocks) {
+        var b: CdsDecodedBlock = cds_decode_block(ar, i);
+        m01_require(len(b.ids) > 0 && len(b.ids) == b.meta.raw_ntok, "block " + str_i64(i));
+        let txt: string = inf_tok_decode(tok, b.ids);
+        let chunk: string = prior + txt;
+        let found: i64 = m01_scan(chunk, reference, index, false);
+        if found > 0 { print("PROSE_OVERLAP block=" + str_i64(i) + " count=" + str_i64(found)); }
+        prose = prose + found;
+        let normalized: string = tail + ep_trim_lower(txt);
+        for j in 0..len(prompts) {
+            if cds_contains(normalized, prompts[j]) {
+                print("DEV_OVERLAP block=" + str_i64(i) + " item=" + str_i64(j + 1));
+                matches = matches + 1;
+            }
+        }
+        prior = chunk;
+        if len(chunk) > 47 { prior = substring(chunk, len(chunk) - 47, 47); }
+        tail = normalized;
+        if len(tail) > max_len { tail = substring(tail, len(tail) - max_len, max_len); }
+        tokens = tokens + len(b.ids);
+    }
+    print("AUDIT sources=" + str_i64(admissions) + " blocks=" + str_i64(len(ar.blocks)) + " tokens=" + str_i64(tokens)
+        + " public_prose_48B_hits=" + str_i64(prose) + " dev_prompt_hits=" + str_i64(matches));
+    m01_require(admissions >= 10 && tokens == ar.total_tokens && matches == 0 && prose == 0, "audit failed");
+    m01_require(identity == m01_input_id() && write_file("build/model01.audited", identity), "input changed");
+    print("MODEL01_INPUTS_PASS");
+}

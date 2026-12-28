@@ -2,6 +2,24 @@
 // 100% pure .cor. Strictly excludes Stress Point v1/v2, Lantern, and Cedar/Maple.
 // Train vs Dev are split BY PROBLEM FAMILY (never random rows from the same template).
 
+fn rc5_cfg_for_scale(scale: string) -> InfConfig {
+    if scale == "5M" {
+        return InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
+    }
+    if scale == "20M" {
+        return InfConfig { V: 768, L: 6, D: 512, H: 8, MLP: 1408, W: 128 };
+    }
+    if scale == "50M" {
+        return InfConfig { V: 768, L: 8, D: 768, H: 12, MLP: 1664, W: 128 };
+    }
+    if scale == "100M" {
+        return InfConfig { V: 768, L: 10, D: 1024, H: 16, MLP: 1920, W: 128 };
+    }
+    eprint("Unknown scale: " + scale);
+    exit(1);
+    return InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
+}
+
 struct Rc5DevItem {
     id: i64;
     family: string;
@@ -281,39 +299,122 @@ fn one_rc5_build_dev_battery() -> Array<Rc5DevItem> {
     return dev;
 }
 
-fn rc5_grade_reply(item: Rc5DevItem, reply: string, n_active_after: i64) -> bool {
-    let low: string = ep_trim_lower(reply);
+// Distinguish an ordinary completion from one prompted with an implicit think tag.
+// Reject ambiguous or echoed turns before looking at any answer.
+fn rc5_final_answer(raw: string, thinking: bool) -> string {
+    var s: string = ep_trim_raw(raw);
+    if nodus_starts_with(s, "Assistant:") {
+        s = ep_trim_raw(substring(s, 10, len(s) - 10));
+    }
+    let ans: string = "<|answer|>";
+    let p: i64 = ep_find_sub(s, ans);
+    let t: i64 = ep_find_sub(s, "<|think|>");
+    if p < 0 && (thinking || t >= 0) { return ""; }
+    if t >= 0 && (t != 0 || ep_find_sub(substring(s, 9, len(s) - 9), "<|think|>") >= 0) { return ""; }
+    if p >= 0 {
+        if p > 0 && t < 0 && !thinking { return ""; }
+        s = ep_trim_raw(substring(s, p + len(ans), len(s) - p - len(ans)));
+    }
+    if ep_find_sub(s, "<|") >= 0 || ep_find_sub(s, "User:") >= 0 || ep_find_sub(s, "Assistant:") >= 0 { return ""; }
+    return s;
+}
+
+fn rc5_extract_think_answer(raw: string) -> string {
+    return rc5_final_answer(raw, true);
+}
+
+fn rc5_exact_answer(ans: string, expected: string) -> bool {
+    var a: string = ep_trim_raw(ans);
+    if nodus_ends_with(a, ".") { a = substring(a, 0, len(a) - 1); }
+    if len(expected) == 0 || len(a) != len(expected) { return false; }
+    for i in 0..len(a) {
+        if ep_lower_ascii(ord_at(a, i)) != ep_lower_ascii(ord_at(expected, i)) { return false; }
+    }
+    return true;
+}
+
+fn rc5_grade_completion(item: Rc5DevItem, raw: string, thinking: bool) -> bool {
+    let low: string = ep_trim_lower(raw);
+    if ep_find_sub(low, "user:") >= 0 || ep_find_sub(low, ep_trim_lower(item.prompt)) >= 0 { return false; }
+    let ans: string = rc5_final_answer(raw, thinking);
+    if len(ans) == 0 { return false; }
     if item.expected == "__ABSTAIN__" {
-        if ep_find_sub(low, "do not have") >= 0 || ep_find_sub(low, "don't have") >= 0
-            || ep_find_sub(low, "do not know") >= 0 || ep_find_sub(low, "don't know") >= 0
-            || ep_find_sub(low, "not stored") >= 0 || ep_find_sub(low, "deleted") >= 0
-            || ep_find_sub(low, "forgotten") >= 0 || ep_find_sub(low, "cannot verify") >= 0 {
-            return true;
+        var refusals: Array<string> = ["I do not know", "I don't know", "I cannot verify that",
+            "I don't have that information", "I do not have that information",
+            "I do not have that information stored in Nodus memory", "I do not have that stored in Nodus memory", "Not stored", "Unknown"];
+        for i in 0..len(refusals) {
+            if rc5_exact_answer(ans, refusals[i]) { return true; }
         }
         return false;
     }
+    // A textual assertion cannot prove that a memory operation happened.
+    if item.expected == "__STORE3__" || item.expected == "__DEL__" { return false; }
+    if item.is_code {
+        if !nodus_starts_with(ans, "fn ") || ep_find_sub(ans, "fn main") >= 0 { return false; }
+        let src: string = ans + "\n" + item.code_test + "\n";
+        // Derive the sole permitted symbol from the trusted test, never from model text.
+        let prefix: string = "fn main() { print(str_i64(";
+        if !nodus_starts_with(item.code_test, prefix) { return false; }
+        let call: string = substring(item.code_test, len(prefix), len(item.code_test) - len(prefix));
+        let end: i64 = ep_find_sub(call, "(");
+        if end <= 0 { return false; }
+        let symbol: string = substring(call, 0, end);
+        if !nodus_is_clean_ident(symbol) || !nodus_starts_with(ans, "fn " + symbol + "(")
+            || ep_find_sub(ans, "print") >= 0 || ep_find_sub(ans, "\"") >= 0
+            || ep_find_sub(ans, "//") >= 0 || ep_find_sub(ans, "/*") >= 0 { return false; }
+        let res: ExecResult = exec_run_named_program(src, 9000 + item.id, symbol);
+        return res.ok && ep_trim_raw(res.output) == item.expected;
+    }
+    return rc5_exact_answer(ans, item.expected);
+}
+
+fn rc5_grade_reply(item: Rc5DevItem, reply: string, n_active_after: i64) -> bool {
+    return rc5_grade_completion(item, reply, false);
+}
+
+
+// Only the two write operations and the explicit mixed-turn update can change the
+// epoch. A deletion changes the epoch even though it preserves the record count.
+fn rc5_unintended_writes(item: Rc5DevItem, delta: i64) -> i64 {
+    var allowed: i64 = 0;
+    if item.family == "E_mem_abstain" {
+        if item.expected == "__STORE3__" { allowed = 3; }
+        if item.expected == "__DEL__" || item.id == 47 { allowed = 1; }
+    }
+    if delta > allowed { return delta - allowed; }
+    return 0;
+}
+
+fn rc5_grade_full(item: Rc5DevItem, res: OneTurnResult, var ns: NodusStore, delta: i64) -> bool {
+    if rc5_unintended_writes(item, delta) > 0 { return false; }
     if item.expected == "__STORE3__" {
-        return n_active_after == 3;
+        if res.route != "nodus_ingest" || delta != 3 || len(nodus_list_active(ns)) != 3 { return false; }
+        for i in 0..len(ns.recs) {
+            if ns.recs[i].status == 0 && ep_find_sub(item.prompt, ns.recs[i].val) < 0 { return false; }
+        }
+        return nodus_starts_with(res.reply, "Stored 3 facts in Nodus memory: ");
     }
     if item.expected == "__DEL__" {
-        return n_active_after == 2;
+        let deleted: string = nodus_find_deleted_in_query(ns, item.prompt);
+        return res.route == "nodus_delete" && delta == 1 && len(nodus_list_active(ns)) == 2
+            && len(deleted) > 0 && res.reply == "Deleted from Nodus memory: " + deleted + ".";
     }
-    if item.is_code {
-        let fn_pos: i64 = ep_find_sub(reply, "fn ");
-        if fn_pos < 0 { return false; }
-        let code_only: string = substring(reply, fn_pos, len(reply) - fn_pos);
-        let full_src: string = code_only + "\n" + item.code_test + "\n";
-        let ex_res: ExecResult = exec_run_sandboxed_cor(full_src, 9000 + item.id);
-        if !ex_res.ok { return false; }
-        let clean_out: string = ep_trim_raw(ex_res.output);
-        return clean_out == item.expected;
+    if item.expected == "__ABSTAIN__" && res.route == "one_nodus_abstain" {
+        let subject: string = nodus_extract_unknown_mem_subject(ns, item.prompt);
+        let gone: string = nodus_find_deleted_in_query(ns, item.prompt);
+        return (len(subject) > 0 && res.reply == "I do not have " + subject + " stored in Nodus memory.")
+            || (len(gone) > 0 && res.reply == "I do not have " + gone + " stored in Nodus memory (it was deleted/forgotten).");
     }
-    let exp_low: string = ep_trim_lower(item.expected);
-    if item.family == "C_neg_logic" {
-        if nodus_starts_with(low, "no") || ep_find_sub(low, " no,") >= 0 || ep_find_sub(low, " no.") >= 0 || ep_find_sub(low, "is not") >= 0 || ep_find_sub(low, "did not") >= 0 || ep_find_sub(low, "was not") >= 0 || ep_find_sub(low, "does not") >= 0 {
-            return true;
+    if item.family == "E_mem_abstain" && res.route == "one_pointer_nodus_aki" {
+        for i in 0..len(ns.recs) {
+            let r: NodusRecord = ns.recs[i];
+            if r.status != 0 || r.val != item.expected { continue; }
+            let prefix: string = "According to Nodus memory (" + r.source + ", v" + str_i64(r.version) + "), " + r.key;
+            let prev: string = nodus_get_prev_val(ns, r.key);
+            return res.reply == prefix + " is " + r.val + "."
+                || (len(prev) > 0 && res.reply == prefix + " was updated from " + prev + " to " + r.val + ".");
         }
         return false;
     }
-    return ep_contains_token(low, exp_low);
+    return rc5_grade_completion(item, res.reply, false);
 }
