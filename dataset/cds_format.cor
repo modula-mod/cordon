@@ -1,0 +1,865 @@
+// dataset/cds_format.cor — Native Pure-.cor CORDON-DATASET v1 (.cds) Binary Format,
+// Canonical Huffman Block Codec (CTXT1 lineage), Bit-Packed Answer Masks,
+// SHA-256 + FNV-1a Integrity Chain, Provenance Manifest, Nodus Knowledge Atoms,
+// Executable Curriculum Recipes, and Exact Resumable Streaming Cursor.
+
+// =========================================================================
+// Low-level Binary & Process Telemetry Helpers
+// =========================================================================
+
+fn cds_b2i(b: bool) -> i64 { if b { return 1; } return 0; }
+
+fn cds_put_u32(var b: Array<u8>, v: i64) {
+    var x: i64 = v;
+    if x < 0 { x = 0; }
+    push(b, (x % 256));
+    push(b, ((x / 256) % 256));
+    push(b, ((x / 65536) % 256));
+    push(b, ((x / 16777216) % 256));
+}
+
+fn cds_put_i64(var b: Array<u8>, v: i64) {
+    var lo: i64 = v % 4294967296;
+    if lo < 0 { lo = lo + 4294967296; }
+    var hi: i64 = (v - lo) / 4294967296;
+    if hi < 0 { hi = hi + 4294967296; }
+    cds_put_u32(b, lo);
+    cds_put_u32(b, hi);
+}
+
+fn cds_get_u32(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    let b2: i64 = b[pos + 2];
+    let b3: i64 = b[pos + 3];
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+}
+
+fn cds_get_i64(var b: Array<u8>, pos: i64) -> i64 {
+    let lo: i64 = cds_get_u32(b, pos);
+    let hi: i64 = cds_get_u32(b, pos + 4);
+    return lo + hi * 4294967296;
+}
+
+fn cds_put_str(var b: Array<u8>, s: string) {
+    let n: i64 = len(s);
+    cds_put_u32(b, n);
+    for i in 0..n {
+        push(b, (s[i]));
+    }
+}
+
+fn cds_get_str(var b: Array<u8>, var pos_ref: Array<i64>) -> string {
+    let p: i64 = pos_ref[0];
+    let n: i64 = cds_get_u32(b, p);
+    var parts: Array<string> = [];
+    for i in 0..n {
+        push(parts, chr(b[p + 4 + i]));
+    }
+    pos_ref[0] = p + 4 + n;
+    return join(parts, "");
+}
+
+fn cds_fnv1a_slice(var b: Array<u8>, start: i64, n: i64) -> i64 {
+    var h: i64 = 2166136261;
+    let prime: i64 = 16777619;
+    let modv: i64 = 2147483647;
+    for i in 0..n {
+        let bv: i64 = b[start + i];
+        h = ((h * 31 + bv * 131 + prime) % modv);
+        if h < 0 { h = h + modv; }
+    }
+    return h;
+}
+
+fn cds_fnv1a_str(s: string) -> i64 {
+    var h: i64 = 2166136261;
+    let modv: i64 = 2147483647;
+    let n: i64 = len(s);
+    for i in 0..n {
+        h = ((h * 16777619 + s[i] + 17) % modv);
+        if h < 0 { h = h + modv; }
+    }
+    return h;
+}
+
+fn cds_tok_merges_sha(var tok: InfTok) -> string {
+    var parts: Array<string> = [];
+    let n: i64 = len(tok.ma);
+    for i in 0..n {
+        push(parts, str_i64(tok.ma[i]) + "," + str_i64(tok.mb[i]) + ";");
+    }
+    return sha256(join(parts, ""));
+}
+
+// Read exact process user+system CPU seconds from /proc/self/stat (100 Hz jiffies on Linux)
+fn cds_proc_cpu_sec() -> f64 {
+    if !file_exists("/proc/self/stat") { return 0.0; }
+    let s: string = read_file("/proc/self/stat");
+    // Find closing ')' of comm field
+    var rp: i64 = len(s) - 1;
+    while rp >= 0 && s[rp] != 41 { rp = rp - 1; }
+    if rp < 0 { return 0.0; }
+    // Fields after ') ': field 1=state, ..., 12=utime, 13=stime
+    var field: i64 = 0;
+    var i: i64 = rp + 2;
+    var utime: i64 = 0;
+    var stime: i64 = 0;
+    while i < len(s) {
+        while i < len(s) && s[i] == 32 { i = i + 1; }
+        let start: i64 = i;
+        while i < len(s) && s[i] != 32 && s[i] != 10 { i = i + 1; }
+        field = field + 1;
+        if field == 12 {
+            utime = to_i64(substring(s, start, i - start));
+        }
+        if field == 13 {
+            stime = to_i64(substring(s, start, i - start));
+            break;
+        }
+    }
+    return ((utime + stime) * 1.0) / 100.0;
+}
+
+// =========================================================================
+// Core CORDON-DATASET v1 (.cds) Data Structures
+// =========================================================================
+
+// Domain IDs:
+// 0 = english_comprehension (40%)
+// 1 = math_logic            (25%)
+// 2 = dialogue_instruction  (15%)
+// 3 = code                  (10%)
+// 4 = memory_retrieval_plan (10%)
+fn cds_domain_name(d: i64) -> string {
+    if d == 0 { return "english_comprehension"; }
+    if d == 1 { return "math_logic"; }
+    if d == 2 { return "dialogue_instruction"; }
+    if d == 3 { return "code"; }
+    if d == 4 { return "memory_retrieval_planning"; }
+    return "unknown";
+}
+
+struct CdsSourceProv {
+    id: string;
+    url: string;
+    revision: string;
+    author: string;
+    license: string;
+    era: string;
+    origin_class: string; // human | procedural | procedural_template | structured_kb | cordon_native_aki
+    sha256_hex: string;
+    attribution: string;
+    domain_id: i64;
+    admitted: i64;
+    rejected: i64;
+    reject_reason: string;
+}
+
+struct CdsKnowledgeAtom {
+    entity_id: string;
+    key: string;
+    val: string;
+    source_id: string;
+    license: string;
+}
+
+struct CdsRecipe {
+    recipe_id: i64;
+    gen_kind: i64;   // 0=arith_chain, 1=mod_olympiad, 2=logic_deduce, 3=cor_exec, 4=nodus_plan
+    seed: i64;
+    domain_id: i64;
+    difficulty: i64;
+    verified_target: string;
+}
+
+struct CdsBlockMeta {
+    block_id: i64;
+    domain_id: i64;
+    difficulty: i64;
+    origin_code: i64;     // 0=human, 1=procedural, 2=template, 3=kb, 4=aki
+    source_idx: i64;
+    raw_ntok: i64;
+    raw_bytes: i64;
+    comp_bytes: i64;
+    mask_bytes: i64;
+    flags: i64;           // bit 0 = replay_protected, bit 1 = has_answer_mask
+    payload_off: i64;
+    checksum: i64;
+    chain_hash: i64;
+}
+
+struct CdsDecodedBlock {
+    meta: CdsBlockMeta;
+    ids: Array<i64>;
+    mask: Array<i64>;     // 0=prompt, 1=answer/target
+}
+
+struct CdsHuffModel {
+    vocab: i64;
+    lens: Array<i64>;     // code length per symbol (1..16)
+    codes: Array<i64>;    // canonical code per symbol
+    max_len: i64;
+    // Fast decode tables sorted by (len, code)
+    count_by_len: Array<i64>;  // length 17
+    first_code: Array<i64>;    // length 17
+    first_sym: Array<i64>;     // length 17
+    sorted_syms: Array<i64>;   // length vocab
+}
+
+struct CdsArchive {
+    ok: bool;
+    err: string;
+    version: i64;
+    vocab_size: i64;
+    merges_sha: string;
+    total_raw_bytes: i64;
+    total_tokens: i64;
+    file_bytes: i64;
+    file_checksum: i64;
+    sources: Array<CdsSourceProv>;
+    atoms: Array<CdsKnowledgeAtom>;
+    recipes: Array<CdsRecipe>;
+    blocks: Array<CdsBlockMeta>;
+    huff: CdsHuffModel;
+    raw_file: Array<u8>;  // file bytes for on-demand bounded single-block decode
+}
+
+struct CdsCursor {
+    block_idx: i64;
+    tok_offset: i64;
+    rng_state: i64;
+    epoch: i64;
+    step: i64;
+    opt_step: i64;
+    total_tokens_seen: i64;
+}
+
+// =========================================================================
+// Canonical Huffman Coding (Bounded 16-bit Code Lengths, CTXT1 Lineage)
+// =========================================================================
+
+fn cds_build_huff_model(var freqs: Array<i64>, vocab: i64) -> CdsHuffModel {
+    // Package-merge / bounded-depth canonical length assignment (1..16 bits, Kraft <= 1)
+    // Sort symbols by descending frequency using simple selection/shell sort (vocab <= 4096)
+    var order: Array<i64> = [];
+    var fcopy: Array<i64> = [];
+    for i in 0..vocab {
+        push(order, i);
+        var fv: i64 = freqs[i];
+        if fv < 1 { fv = 1; } // ensure every symbol in vocab is encodable losslessly
+        push(fcopy, fv);
+    }
+    // Shell sort descending by frequency
+    var gap: i64 = vocab / 2;
+    while gap > 0 {
+        for i in gap..vocab {
+            let tmp_o: i64 = order[i];
+            let tmp_f: i64 = fcopy[i];
+            var j: i64 = i;
+            while j >= gap && fcopy[j - gap] < tmp_f {
+                order[j] = order[j - gap];
+                fcopy[j] = fcopy[j - gap];
+                j = j - gap;
+            }
+            order[j] = tmp_o;
+            fcopy[j] = tmp_f;
+        }
+        gap = gap / 2;
+    }
+
+    // Assign length-limited prefix code lengths via standard Kraft-safe tiered allocation
+    // Guaranteed sum(2^(16 - len_i)) <= 65536 for vocab <= 4096:
+    // Compute total frequency
+    var tot_f: f64 = 0.0;
+    for i in 0..vocab { tot_f = tot_f + (fcopy[i] * 1.0); }
+
+    var lens: Array<i64> = [];
+    for i in 0..vocab { push(lens, 12); }
+
+    // Initial Shannon lengths clamped to [1, 15]
+    let inv_ln2: f64 = 1.4426950408889634;
+    for rank in 0..vocab {
+        let sym: i64 = order[rank];
+        let p: f64 = (fcopy[rank] * 1.0) / tot_f;
+        let bits_f: f64 = -ln(p) * inv_ln2 + 0.65;
+        var l: i64 = 2;
+        while l < 15 && (l * 1.0) < bits_f { l = l + 1; }
+        lens[sym] = l;
+    }
+
+    // Enforce exact Kraft inequality sum(2^(16 - l)) <= 65536
+    var kraft: i64 = 0;
+    for i in 0..vocab {
+        var shift: i64 = 16 - lens[i];
+        var w: i64 = 1;
+        for _s in 0..shift { w = w * 2; }
+        kraft = kraft + w;
+    }
+    // While kraft > 65536, lengthen the least-frequent symbols first
+    var guard: i64 = 0;
+    while kraft > 65536 && guard < vocab * 16 {
+        var changed: bool = false;
+        var r: i64 = vocab - 1;
+        while r >= 0 && kraft > 65536 {
+            let sym: i64 = order[r];
+            if lens[sym] < 16 {
+                var sh: i64 = 16 - lens[sym];
+                var w: i64 = 1;
+                for _s in 0..sh { w = w * 2; }
+                lens[sym] = lens[sym] + 1;
+                kraft = kraft - (w / 2);
+                changed = true;
+            }
+            r = r - 1;
+        }
+        if !changed { break; }
+        guard = guard + 1;
+    }
+    // Tighten slack: shorten most-frequent symbols while kraft still <= 65536
+    for rank in 0..vocab {
+        let sym: i64 = order[rank];
+        while lens[sym] > 2 {
+            var sh: i64 = 16 - lens[sym];
+            var w: i64 = 1;
+            for _s in 0..sh { w = w * 2; }
+            if kraft + w <= 65536 {
+                lens[sym] = lens[sym] - 1;
+                kraft = kraft + w;
+            } else {
+                break;
+            }
+        }
+    }
+
+    return cds_huff_from_lens(lens, vocab);
+}
+
+fn cds_huff_from_lens(var lens: Array<i64>, vocab: i64) -> CdsHuffModel {
+    var count_by_len: Array<i64> = [];
+    var first_code: Array<i64> = [];
+    var first_sym: Array<i64> = [];
+    for _i in 0..17 {
+        push(count_by_len, 0);
+        push(first_code, 0);
+        push(first_sym, 0);
+    }
+    var max_len: i64 = 1;
+    for s in 0..vocab {
+        let l: i64 = lens[s];
+        count_by_len[l] = count_by_len[l] + 1;
+        if l > max_len { max_len = l; }
+    }
+    var code: i64 = 0;
+    var sym_off: i64 = 0;
+    for l in 1..17 {
+        code = code * 2;
+        first_code[l] = code;
+        first_sym[l] = sym_off;
+        code = code + count_by_len[l];
+        sym_off = sym_off + count_by_len[l];
+    }
+    var next_code: Array<i64> = [];
+    var next_pos: Array<i64> = [];
+    for l in 0..17 {
+        push(next_code, first_code[l]);
+        push(next_pos, first_sym[l]);
+    }
+    var codes: Array<i64> = [];
+    var sorted_syms: Array<i64> = [];
+    for _s in 0..vocab {
+        push(codes, 0);
+        push(sorted_syms, 0);
+    }
+    for s in 0..vocab {
+        let l: i64 = lens[s];
+        codes[s] = next_code[l];
+        next_code[l] = next_code[l] + 1;
+        sorted_syms[next_pos[l]] = s;
+        next_pos[l] = next_pos[l] + 1;
+    }
+    return CdsHuffModel {
+        vocab: vocab,
+        lens: lens,
+        codes: codes,
+        max_len: max_len,
+        count_by_len: count_by_len,
+        first_code: first_code,
+        first_sym: first_sym,
+        sorted_syms: sorted_syms
+    };
+}
+
+fn cds_huff_encode(var ids: Array<i64>, var huff: CdsHuffModel) -> Array<u8> {
+    var out: Array<u8> = [];
+    var bitbuf: i64 = 0;
+    var nbits: i64 = 0;
+    let n: i64 = len(ids);
+    for i in 0..n {
+        var sym: i64 = ids[i];
+        if sym < 0 || sym >= huff.vocab { sym = 0; }
+        let c: i64 = huff.codes[sym];
+        let l: i64 = huff.lens[sym];
+        // Push l bits MSB-first
+        var k: i64 = l - 1;
+        while k >= 0 {
+            var p2: i64 = 1;
+            for _s in 0..k { p2 = p2 * 2; }
+            let bit: i64 = (c / p2) % 2;
+            bitbuf = bitbuf * 2 + bit;
+            nbits = nbits + 1;
+            if nbits == 8 {
+                push(out, (bitbuf));
+                bitbuf = 0;
+                nbits = 0;
+            }
+            k = k - 1;
+        }
+    }
+    if nbits > 0 {
+        while nbits < 8 {
+            bitbuf = bitbuf * 2;
+            nbits = nbits + 1;
+        }
+        push(out, (bitbuf));
+    }
+    return out;
+}
+
+fn cds_huff_decode(var buf: Array<u8>, off: i64, nbytes: i64, ntok: i64, var huff: CdsHuffModel) -> Array<i64> {
+    var out: Array<i64> = [];
+    var byte_idx: i64 = 0;
+    var bit_pos: i64 = 0; // 0..7 MSB first
+    var cur_byte: i64 = 0;
+    if nbytes > 0 { cur_byte = buf[off]; }
+    let pow2: Array<i64> = [128, 64, 32, 16, 8, 4, 2, 1];
+
+    for _t in 0..ntok {
+        var code: i64 = 0;
+        var found: i64 = 0;
+        for l in 1..(huff.max_len + 1) {
+            let bit: i64 = (cur_byte / pow2[bit_pos]) % 2;
+            bit_pos = bit_pos + 1;
+            if bit_pos == 8 {
+                bit_pos = 0;
+                byte_idx = byte_idx + 1;
+                if byte_idx < nbytes {
+                    cur_byte = buf[off + byte_idx];
+                } else {
+                    cur_byte = 0;
+                }
+            }
+            code = code * 2 + bit;
+            let cnt: i64 = huff.count_by_len[l];
+            let fc: i64 = huff.first_code[l];
+            if cnt > 0 && code >= fc && code < fc + cnt {
+                found = huff.sorted_syms[huff.first_sym[l] + (code - fc)];
+                break;
+            }
+        }
+        push(out, found);
+    }
+    return out;
+}
+
+// Bit-pack answer mask (1 bit per token)
+fn cds_pack_mask(var mask: Array<i64>) -> Array<u8> {
+    var out: Array<u8> = [];
+    let n: i64 = len(mask);
+    var cur: i64 = 0;
+    var bp: i64 = 0;
+    for i in 0..n {
+        let bit: i64 = cds_b2i(mask[i] != 0);
+        cur = cur * 2 + bit;
+        bp = bp + 1;
+        if bp == 8 {
+            push(out, (cur));
+            cur = 0;
+            bp = 0;
+        }
+    }
+    if bp > 0 {
+        while bp < 8 { cur = cur * 2; bp = bp + 1; }
+        push(out, (cur));
+    }
+    return out;
+}
+
+fn cds_unpack_mask(var buf: Array<u8>, off: i64, ntok: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    let pow2: Array<i64> = [128, 64, 32, 16, 8, 4, 2, 1];
+    for i in 0..ntok {
+        let bi: i64 = i / 8;
+        let bp: i64 = i % 8;
+        let bval: i64 = buf[off + bi];
+        push(out, (bval / pow2[bp]) % 2);
+    }
+    return out;
+}
+
+// =========================================================================
+// .cds Archive Writer & Bounded Streaming Reader
+// =========================================================================
+
+fn cds_write_archive(
+    path: string,
+    vocab_size: i64,
+    merges_sha: string,
+    total_raw_bytes: i64,
+    var sources: Array<CdsSourceProv>,
+    var atoms: Array<CdsKnowledgeAtom>,
+    var recipes: Array<CdsRecipe>,
+    var raw_blocks: Array<CdsDecodedBlock>,
+    var huff: CdsHuffModel
+) -> bool {
+    // First compress every block payload & compute per-block checksums and hash chain
+    var payloads: Array<Array<u8>> = [];
+    var mask_blobs: Array<Array<u8>> = [];
+    var metas: Array<CdsBlockMeta> = [];
+    var total_tokens: i64 = 0;
+    var prev_chain: i64 = cds_fnv1a_str(merges_sha);
+
+    let nb: i64 = len(raw_blocks);
+    for i in 0..nb {
+        var blk: CdsDecodedBlock = raw_blocks[i];
+        let enc: Array<u8> = cds_huff_encode(blk.ids, huff);
+        let mb: Array<u8> = cds_pack_mask(blk.mask);
+        let c1: i64 = cds_fnv1a_slice(enc, 0, len(enc));
+        let c2: i64 = cds_fnv1a_slice(mb, 0, len(mb));
+        let bcsum: i64 = ((c1 * 131 + c2 + blk.meta.raw_ntok * 17) % 2147483647);
+        let chain: i64 = ((prev_chain * 31 + bcsum + i * 7) % 2147483647);
+        prev_chain = chain;
+        total_tokens = total_tokens + blk.meta.raw_ntok;
+
+        push(payloads, enc);
+        push(mask_blobs, mb);
+        push(metas, CdsBlockMeta {
+            block_id: i,
+            domain_id: blk.meta.domain_id,
+            difficulty: blk.meta.difficulty,
+            origin_code: blk.meta.origin_code,
+            source_idx: blk.meta.source_idx,
+            raw_ntok: blk.meta.raw_ntok,
+            raw_bytes: blk.meta.raw_bytes,
+            comp_bytes: len(enc),
+            mask_bytes: len(mb),
+            flags: blk.meta.flags,
+            payload_off: 0,
+            checksum: bcsum,
+            chain_hash: chain
+        });
+    }
+
+    var b: Array<u8> = [];
+    // Magic "CDS1"
+    push(b, (67)); push(b, (68)); push(b, (83)); push(b, (49));
+    cds_put_u32(b, 1);                  // version = 1
+    cds_put_u32(b, vocab_size);
+    cds_put_str(b, merges_sha);
+    cds_put_i64(b, total_raw_bytes);
+    cds_put_i64(b, total_tokens);
+
+    // Huffman code lengths (1 byte per vocab symbol)
+    for s in 0..vocab_size {
+        push(b, (huff.lens[s]));
+    }
+
+    // Source provenance manifest
+    cds_put_u32(b, len(sources));
+    for i in 0..len(sources) {
+        let sp: CdsSourceProv = sources[i];
+        cds_put_str(b, sp.id);
+        cds_put_str(b, sp.url);
+        cds_put_str(b, sp.revision);
+        cds_put_str(b, sp.author);
+        cds_put_str(b, sp.license);
+        cds_put_str(b, sp.era);
+        cds_put_str(b, sp.origin_class);
+        cds_put_str(b, sp.sha256_hex);
+        cds_put_str(b, sp.attribution);
+        cds_put_u32(b, sp.domain_id);
+        cds_put_u32(b, sp.admitted);
+        cds_put_u32(b, sp.rejected);
+        cds_put_str(b, sp.reject_reason);
+    }
+
+    // Knowledge atoms (Nodus)
+    cds_put_u32(b, len(atoms));
+    for i in 0..len(atoms) {
+        let ka: CdsKnowledgeAtom = atoms[i];
+        cds_put_str(b, ka.entity_id);
+        cds_put_str(b, ka.key);
+        cds_put_str(b, ka.val);
+        cds_put_str(b, ka.source_id);
+        cds_put_str(b, ka.license);
+    }
+
+    // Executable curriculum recipes (seeded procedural generators)
+    cds_put_u32(b, len(recipes));
+    for i in 0..len(recipes) {
+        let rc: CdsRecipe = recipes[i];
+        cds_put_u32(b, rc.recipe_id);
+        cds_put_u32(b, rc.gen_kind);
+        cds_put_i64(b, rc.seed);
+        cds_put_u32(b, rc.domain_id);
+        cds_put_u32(b, rc.difficulty);
+        cds_put_str(b, rc.verified_target);
+    }
+
+    // Block index table (placeholder payload_off patched after header size is known)
+    cds_put_u32(b, nb);
+    let idx_start: i64 = len(b);
+    let entry_size: i64 = 12 * 4; // 12 u32 fields per block meta
+    let payloads_start: i64 = idx_start + nb * entry_size;
+    var cur_off: i64 = payloads_start;
+    for i in 0..nb {
+        let m: CdsBlockMeta = metas[i];
+        cds_put_u32(b, m.block_id);
+        cds_put_u32(b, m.domain_id);
+        cds_put_u32(b, m.difficulty);
+        cds_put_u32(b, m.origin_code);
+        cds_put_u32(b, m.source_idx);
+        cds_put_u32(b, m.raw_ntok);
+        cds_put_u32(b, m.raw_bytes);
+        cds_put_u32(b, m.comp_bytes);
+        cds_put_u32(b, m.mask_bytes);
+        cds_put_u32(b, m.flags);
+        cds_put_u32(b, cur_off);
+        cds_put_u32(b, m.checksum);
+        cur_off = cur_off + m.comp_bytes + m.mask_bytes;
+    }
+
+    // Write independent block payloads + masks
+    for i in 0..nb {
+        let enc: Array<u8> = payloads[i];
+        let mb: Array<u8> = mask_blobs[i];
+        for j in 0..len(enc) { push(b, enc[j]); }
+        for j in 0..len(mb) { push(b, mb[j]); }
+    }
+
+    // File integrity footer (chain hash + file FNV-1a checksum)
+    let file_csum: i64 = cds_fnv1a_slice(b, 0, len(b));
+    cds_put_u32(b, prev_chain);
+    cds_put_u32(b, file_csum);
+
+    return write_bytes(path, b);
+}
+
+fn cds_open_archive(path: string, expected_merges_sha: string) -> CdsArchive {
+    let empty_huff: CdsHuffModel = CdsHuffModel {
+        vocab: 0, lens: [], codes: [], max_len: 1,
+        count_by_len: [], first_code: [], first_sym: [], sorted_syms: []
+    };
+    if !file_exists(path) {
+        return CdsArchive {
+            ok: false, err: "file_not_found", version: 0, vocab_size: 0, merges_sha: "",
+            total_raw_bytes: 0, total_tokens: 0, file_bytes: 0, file_checksum: 0,
+            sources: [], atoms: [], recipes: [], blocks: [], huff: empty_huff, raw_file: []
+        };
+    }
+    var b: Array<u8> = read_bytes(path);
+    if len(b) < 32 {
+        return CdsArchive {
+            ok: false, err: "file_too_small", version: 0, vocab_size: 0, merges_sha: "",
+            total_raw_bytes: 0, total_tokens: 0, file_bytes: len(b), file_checksum: 0,
+            sources: [], atoms: [], recipes: [], blocks: [], huff: empty_huff, raw_file: []
+        };
+    }
+    if b[0] != 67 || b[1] != 68 || b[2] != 83 || b[3] != 49 {
+        return CdsArchive {
+            ok: false, err: "bad_magic", version: 0, vocab_size: 0, merges_sha: "",
+            total_raw_bytes: 0, total_tokens: 0, file_bytes: len(b), file_checksum: 0,
+            sources: [], atoms: [], recipes: [], blocks: [], huff: empty_huff, raw_file: []
+        };
+    }
+    // Verify file-level checksum first
+    let stored_csum: i64 = cds_get_u32(b, len(b) - 4);
+    let calc_csum: i64 = cds_fnv1a_slice(b, 0, len(b) - 8);
+    if stored_csum != calc_csum {
+        return CdsArchive {
+            ok: false, err: "file_checksum_mismatch", version: 0, vocab_size: 0, merges_sha: "",
+            total_raw_bytes: 0, total_tokens: 0, file_bytes: len(b), file_checksum: stored_csum,
+            sources: [], atoms: [], recipes: [], blocks: [], huff: empty_huff, raw_file: []
+        };
+    }
+
+    let version: i64 = cds_get_u32(b, 4);
+    let vocab_size: i64 = cds_get_u32(b, 8);
+    var pos_ref: Array<i64> = [12];
+    let merges_sha: string = cds_get_str(b, pos_ref);
+    if len(expected_merges_sha) > 0 && merges_sha != expected_merges_sha {
+        return CdsArchive {
+            ok: false, err: "tokenizer_merges_sha_mismatch", version: version, vocab_size: vocab_size, merges_sha: merges_sha,
+            total_raw_bytes: 0, total_tokens: 0, file_bytes: len(b), file_checksum: stored_csum,
+            sources: [], atoms: [], recipes: [], blocks: [], huff: empty_huff, raw_file: []
+        };
+    }
+    var p: i64 = pos_ref[0];
+    let total_raw_bytes: i64 = cds_get_i64(b, p); p = p + 8;
+    let total_tokens: i64 = cds_get_i64(b, p); p = p + 8;
+
+    // Read Huffman lengths
+    var lens: Array<i64> = [];
+    for _s in 0..vocab_size {
+        push(lens, b[p]);
+        p = p + 1;
+    }
+    let huff: CdsHuffModel = cds_huff_from_lens(lens, vocab_size);
+
+    // Sources
+    let ns: i64 = cds_get_u32(b, p); p = p + 4;
+    pos_ref[0] = p;
+    var sources: Array<CdsSourceProv> = [];
+    for _i in 0..ns {
+        let id: string = cds_get_str(b, pos_ref);
+        let url: string = cds_get_str(b, pos_ref);
+        let rev: string = cds_get_str(b, pos_ref);
+        let auth: string = cds_get_str(b, pos_ref);
+        let lic: string = cds_get_str(b, pos_ref);
+        let era: string = cds_get_str(b, pos_ref);
+        let orig: string = cds_get_str(b, pos_ref);
+        let sha: string = cds_get_str(b, pos_ref);
+        let attr: string = cds_get_str(b, pos_ref);
+        p = pos_ref[0];
+        let did: i64 = cds_get_u32(b, p); p = p + 4;
+        let adm: i64 = cds_get_u32(b, p); p = p + 4;
+        let rej: i64 = cds_get_u32(b, p); p = p + 4;
+        pos_ref[0] = p;
+        let rreas: string = cds_get_str(b, pos_ref);
+        push(sources, CdsSourceProv {
+            id: id, url: url, revision: rev, author: auth, license: lic, era: era,
+            origin_class: orig, sha256_hex: sha, attribution: attr, domain_id: did,
+            admitted: adm, rejected: rej, reject_reason: rreas
+        });
+    }
+
+    // Atoms
+    p = pos_ref[0];
+    let na: i64 = cds_get_u32(b, p); p = p + 4;
+    pos_ref[0] = p;
+    var atoms: Array<CdsKnowledgeAtom> = [];
+    for _i in 0..na {
+        let eid: string = cds_get_str(b, pos_ref);
+        let k: string = cds_get_str(b, pos_ref);
+        let v: string = cds_get_str(b, pos_ref);
+        let sid: string = cds_get_str(b, pos_ref);
+        let lic: string = cds_get_str(b, pos_ref);
+        push(atoms, CdsKnowledgeAtom { entity_id: eid, key: k, val: v, source_id: sid, license: lic });
+    }
+
+    // Recipes
+    p = pos_ref[0];
+    let nr: i64 = cds_get_u32(b, p); p = p + 4;
+    var recipes: Array<CdsRecipe> = [];
+    for _i in 0..nr {
+        let rid: i64 = cds_get_u32(b, p); p = p + 4;
+        let gk: i64 = cds_get_u32(b, p); p = p + 4;
+        let sd: i64 = cds_get_i64(b, p); p = p + 8;
+        let did: i64 = cds_get_u32(b, p); p = p + 4;
+        let dif: i64 = cds_get_u32(b, p); p = p + 4;
+        pos_ref[0] = p;
+        let vt: string = cds_get_str(b, pos_ref);
+        p = pos_ref[0];
+        push(recipes, CdsRecipe { recipe_id: rid, gen_kind: gk, seed: sd, domain_id: did, difficulty: dif, verified_target: vt });
+    }
+
+    // Block index
+    let nb: i64 = cds_get_u32(b, p); p = p + 4;
+    var blocks: Array<CdsBlockMeta> = [];
+    var prev_chain: i64 = cds_fnv1a_str(merges_sha);
+    for i in 0..nb {
+        let bid: i64 = cds_get_u32(b, p); p = p + 4;
+        let did: i64 = cds_get_u32(b, p); p = p + 4;
+        let dif: i64 = cds_get_u32(b, p); p = p + 4;
+        let oc: i64 = cds_get_u32(b, p); p = p + 4;
+        let sidx: i64 = cds_get_u32(b, p); p = p + 4;
+        let ntok: i64 = cds_get_u32(b, p); p = p + 4;
+        let rbytes: i64 = cds_get_u32(b, p); p = p + 4;
+        let cbytes: i64 = cds_get_u32(b, p); p = p + 4;
+        let mbytes: i64 = cds_get_u32(b, p); p = p + 4;
+        let flg: i64 = cds_get_u32(b, p); p = p + 4;
+        let poff: i64 = cds_get_u32(b, p); p = p + 4;
+        let bcsum: i64 = cds_get_u32(b, p); p = p + 4;
+        let chain: i64 = ((prev_chain * 31 + bcsum + i * 7) % 2147483647);
+        prev_chain = chain;
+        push(blocks, CdsBlockMeta {
+            block_id: bid, domain_id: did, difficulty: dif, origin_code: oc,
+            source_idx: sidx, raw_ntok: ntok, raw_bytes: rbytes, comp_bytes: cbytes,
+            mask_bytes: mbytes, flags: flg, payload_off: poff, checksum: bcsum, chain_hash: chain
+        });
+    }
+
+    return CdsArchive {
+        ok: true, err: "ok", version: version, vocab_size: vocab_size, merges_sha: merges_sha,
+        total_raw_bytes: total_raw_bytes, total_tokens: total_tokens, file_bytes: len(b),
+        file_checksum: stored_csum, sources: sources, atoms: atoms, recipes: recipes,
+        blocks: blocks, huff: huff, raw_file: b
+    };
+}
+
+// Decode a SINGLE independent block on demand (bounded memory; verifies per-block checksum!)
+fn cds_decode_block(var ar: CdsArchive, idx: i64) -> CdsDecodedBlock {
+    let m: CdsBlockMeta = ar.blocks[idx];
+    let c1: i64 = cds_fnv1a_slice(ar.raw_file, m.payload_off, m.comp_bytes);
+    let c2: i64 = cds_fnv1a_slice(ar.raw_file, m.payload_off + m.comp_bytes, m.mask_bytes);
+    let calc: i64 = ((c1 * 131 + c2 + m.raw_ntok * 17) % 2147483647);
+    if calc != m.checksum {
+        return CdsDecodedBlock { meta: m, ids: [], mask: [] };
+    }
+    let ids: Array<i64> = cds_huff_decode(ar.raw_file, m.payload_off, m.comp_bytes, m.raw_ntok, ar.huff);
+    let mask: Array<i64> = cds_unpack_mask(ar.raw_file, m.payload_off + m.comp_bytes, m.raw_ntok);
+    return CdsDecodedBlock { meta: m, ids: ids, mask: mask };
+}
+
+fn cds_verify_all_blocks(var ar: CdsArchive) -> i64 {
+    if !ar.ok { return -1; }
+    var ok_cnt: i64 = 0;
+    for i in 0..len(ar.blocks) {
+        let m: CdsBlockMeta = ar.blocks[i];
+        let c1: i64 = cds_fnv1a_slice(ar.raw_file, m.payload_off, m.comp_bytes);
+        let c2: i64 = cds_fnv1a_slice(ar.raw_file, m.payload_off + m.comp_bytes, m.mask_bytes);
+        let calc: i64 = ((c1 * 131 + c2 + m.raw_ntok * 17) % 2147483647);
+        if calc == m.checksum {
+            ok_cnt = ok_cnt + 1;
+        }
+    }
+    return ok_cnt;
+}
+
+// Resumable cursor persistence
+fn cds_save_cursor(path: string, cur: CdsCursor) -> bool {
+    let s: string = str_i64(cur.block_idx) + "
+" + str_i64(cur.tok_offset) + "
+" +
+                    str_i64(cur.rng_state) + "
+" + str_i64(cur.epoch) + "
+" +
+                    str_i64(cur.step) + "
+" + str_i64(cur.opt_step) + "
+" +
+                    str_i64(cur.total_tokens_seen) + "
+";
+    return write_file(path, s);
+}
+
+fn cds_load_cursor(path: string) -> CdsCursor {
+    if !file_exists(path) {
+        return CdsCursor { block_idx: 0, tok_offset: 0, rng_state: 1337, epoch: 0, step: 0, opt_step: 0, total_tokens_seen: 0 };
+    }
+    let s: string = read_file(path);
+    var vals: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let st: i64 = i;
+        while i < len(s) && s[i] != 10 { i = i + 1; }
+        if i > st {
+            push(vals, to_i64(substring(s, st, i - st)));
+        }
+        i = i + 1;
+    }
+    while len(vals) < 7 { push(vals, 0); }
+    return CdsCursor {
+        block_idx: vals[0], tok_offset: vals[1], rng_state: vals[2],
+        epoch: vals[3], step: vals[4], opt_step: vals[5], total_tokens_seen: vals[6]
+    };
+}

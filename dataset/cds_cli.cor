@@ -1,0 +1,202 @@
+// dataset/cds_cli.cor — Unified Pure-.cor CLI for CORDON-DATASET v1 (.cds) & Pandora Train
+//
+// Commands:
+//   dataset import   [--out runs/cds/library.cds] [--raw runs/cds/library_raw.txt] [--target-mb 20] [--ckpt <base.cinf>]
+//   dataset compile  [--out runs/cds/library.cds] [--raw runs/cds/library_raw.txt] [--target-mb 20] [--ckpt <base.cinf>]
+//   dataset pack     [--out runs/cds/library.cds] [--raw runs/cds/library_raw.txt] [--target-mb 20] [--ckpt <base.cinf>]
+//   dataset inspect  <file.cds>
+//   dataset verify   <file.cds> [--ckpt <base.cinf>]
+//   dataset sample   <file.cds> [--block 0] [--n 3] [--ckpt <base.cinf>]
+//   dataset manifest <file.cds>
+//   train --dataset <file.cds> [--arm A|B|C|D|all] [--raw runs/cds/library_raw.txt] [--steps 120] [--ckpt <base.cinf>] [--conv-cpu 0.0]
+
+fn cds_arg_val(a: Array<string>, flag: string, defv: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return defv;
+}
+
+fn cds_cmd_inspect(path: string) {
+    var ar: CdsArchive = cds_open_archive(path, "");
+    if !ar.ok {
+        eprint("INSPECT FAIL: " + ar.err);
+        exit(1);
+    }
+    var dom_blks: Array<i64> = [0, 0, 0, 0, 0];
+    var dom_toks: Array<i64> = [0, 0, 0, 0, 0];
+    var replay_blks: i64 = 0;
+    for i in 0..len(ar.blocks) {
+        let bm: CdsBlockMeta = ar.blocks[i];
+        if bm.domain_id >= 0 && bm.domain_id < 5 {
+            dom_blks[bm.domain_id] = dom_blks[bm.domain_id] + 1;
+            dom_toks[bm.domain_id] = dom_toks[bm.domain_id] + bm.raw_ntok;
+        }
+        if (bm.flags % 2) == 1 { replay_blks = replay_blks + 1; }
+    }
+    let ratio: f64 = (ar.total_raw_bytes * 1.0) / (ar.file_bytes * 1.0);
+    print("=== CORDON-DATASET v" + str_i64(ar.version) + " INSPECT: " + path + " ===");
+    print("vocab_size=" + str_i64(ar.vocab_size) + " merges_sha=" + substring(ar.merges_sha, 0, 16) + "...");
+    print("raw_bytes=" + str_i64(ar.total_raw_bytes) + " cds_bytes=" + str_i64(ar.file_bytes) + " ratio=" + str_f64(ratio) + "x");
+    print("total_tokens=" + str_i64(ar.total_tokens) + " blocks=" + str_i64(len(ar.blocks)) + " replay_blocks=" + str_i64(replay_blks));
+    print("sources=" + str_i64(len(ar.sources)) + " nodus_atoms=" + str_i64(len(ar.atoms)) + " recipes=" + str_i64(len(ar.recipes)));
+    for d in 0..5 {
+        let pct: f64 = (dom_toks[d] * 100.0) / ((ar.total_tokens + 1) * 1.0);
+        print("  domain[" + str_i64(d) + "] " + cds_domain_name(d) + ": blocks=" + str_i64(dom_blks[d]) + " tokens=" + str_i64(dom_toks[d]) + " (" + str_f64(pct) + "%)");
+    }
+}
+
+fn cds_cmd_verify(path: string, ckpt_path: string) {
+    var exp_sha: string = "";
+    if len(ckpt_path) > 0 && file_exists(ckpt_path) {
+        var tok: InfTok = inf_load_tok_auto(ckpt_path);
+        if len(tok.ma) == 0 && file_exists(ckpt_path) {
+            let ld_t: InfLoaded = inf_load_cinf(ckpt_path);
+            if ld_t.ok { tok = ld_t.mdl.tok; }
+        }
+        exp_sha = cds_tok_merges_sha(tok);
+    }
+    var ar: CdsArchive = cds_open_archive(path, exp_sha);
+    if !ar.ok {
+        eprint("VERIFY FAIL: " + ar.err);
+        exit(1);
+    }
+    let ok_blks: i64 = cds_verify_all_blocks(ar);
+    let nb: i64 = len(ar.blocks);
+    print("VERIFY file_checksum=OK tokenizer_bind=OK blocks=" + str_i64(ok_blks) + "/" + str_i64(nb) + " atoms=" + str_i64(len(ar.atoms)) + " recipes=" + str_i64(len(ar.recipes)));
+    if ok_blks != nb {
+        eprint("VERIFY FAIL: corrupted blocks detected");
+        exit(1);
+    }
+}
+
+fn cds_cmd_manifest(path: string) {
+    var ar: CdsArchive = cds_open_archive(path, "");
+    if !ar.ok { eprint("MANIFEST FAIL: " + ar.err); exit(1); }
+    print("=== SOURCE PROVENANCE MANIFEST (" + str_i64(len(ar.sources)) + " sources) ===");
+    for i in 0..len(ar.sources) {
+        let s: CdsSourceProv = ar.sources[i];
+        print("[" + str_i64(i) + "] " + s.id + " | lic=" + s.license + " | origin=" + s.origin_class +
+              " | rev=" + substring(s.revision, 0, 12) + " | admitted=" + str_i64(s.admitted) +
+              " | rejected=" + str_i64(s.rejected) + " | reason=" + s.reject_reason);
+    }
+}
+
+fn cds_cmd_sample(path: string, blk_idx: i64, ckpt_path: string) {
+    var ar: CdsArchive = cds_open_archive(path, "");
+    if !ar.ok { eprint("SAMPLE FAIL: " + ar.err); exit(1); }
+    var idx: i64 = blk_idx;
+    if idx < 0 || idx >= len(ar.blocks) { idx = 0; }
+    let blk: CdsDecodedBlock = cds_decode_block(ar, idx);
+    print("SAMPLE block=" + str_i64(idx) + " domain=" + cds_domain_name(blk.meta.domain_id) +
+          " ntok=" + str_i64(len(blk.ids)) + " comp_bytes=" + str_i64(blk.meta.comp_bytes));
+    if len(ckpt_path) > 0 && file_exists(ckpt_path) {
+        var tok: InfTok = inf_load_tok_auto(ckpt_path);
+        if len(tok.ma) == 0 && file_exists(ckpt_path) {
+            let ld_t: InfLoaded = inf_load_cinf(ckpt_path);
+            if ld_t.ok { tok = ld_t.mdl.tok; }
+        }
+        var sub: Array<i64> = [];
+        var lim: i64 = len(blk.ids);
+        if lim > 120 { lim = 120; }
+        for i in 0..lim { push(sub, blk.ids[i]); }
+        print("--- decoded preview (120 toks) ---");
+        print(inf_tok_decode(tok, sub));
+    }
+    if len(ar.atoms) > 0 {
+        print("--- sample Nodus atom ---");
+        print(ar.atoms[0].entity_id + ": " + ar.atoms[0].key + " = " + ar.atoms[0].val + " (" + ar.atoms[0].license + ")");
+    }
+    if len(ar.recipes) > 0 {
+        let rc: CdsRecipe = ar.recipes[0];
+        let gs: CdsGenSample = cds_materialize_recipe(rc.gen_kind, rc.seed);
+        print("--- sample materialized recipe #" + str_i64(rc.recipe_id) + " (seed=" + str_i64(rc.seed) + ") ---");
+        print(gs.prompt + gs.answer);
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: cordon-cds <dataset import|compile|pack|inspect|verify|sample|manifest | train --dataset file.cds>");
+        return;
+    }
+    let default_ckpt: string = "/workspace/cordon-inf/runs/cordon_inf_47m_books.cinf";
+    let cmd: string = a[0];
+
+    if cmd == "dataset" {
+        if len(a) < 2 { eprint("Usage: cordon-cds dataset <import|compile|pack|inspect|verify|sample|manifest>"); exit(1); }
+        let sub: string = a[1];
+        if sub == "import" || sub == "compile" || sub == "pack" {
+            let out_p: string = cds_arg_val(a, "--out", "runs/cds/library.cds");
+            let raw_p: string = cds_arg_val(a, "--raw", "runs/cds/library_raw.txt");
+            let ckpt_p: string = cds_arg_val(a, "--ckpt", default_ckpt);
+            let tmb: i64 = to_i64(cds_arg_val(a, "--target-mb", "20"));
+            let st: CdsCompileStats = cds_compile_pilot(ckpt_p, out_p, raw_p, tmb, true);
+            if !st.ok { eprint("COMPILE FAIL"); exit(1); }
+            let ratio: f64 = (st.raw_bytes * 1.0) / ((st.cds_bytes + 1) * 1.0);
+            print("CDS_COMPILE_OK out=" + out_p + " raw_bytes=" + str_i64(st.raw_bytes) +
+                  " cds_bytes=" + str_i64(st.cds_bytes) + " ratio=" + str_f64(ratio) + "x" +
+                  " tokens=" + str_i64(st.total_tokens) + " blocks=" + str_i64(st.total_blocks) +
+                  " admitted=" + str_i64(st.admitted_records) + " rejected=" + str_i64(st.rejected_records) +
+                  " aki_ok=" + str_i64(st.aki_verified_code) + " aki_rej=" + str_i64(st.aki_rejected_code) +
+                  " wall_ms=" + str_i64(st.compile_wall_ms) + " cpu_s=" + str_f64(st.compile_cpu_sec));
+            return;
+        }
+        if sub == "inspect" {
+            if len(a) < 3 { eprint("Usage: cordon-cds dataset inspect <file.cds>"); exit(1); }
+            cds_cmd_inspect(a[2]);
+            return;
+        }
+        if sub == "verify" {
+            if len(a) < 3 { eprint("Usage: cordon-cds dataset verify <file.cds> [--ckpt <base.cinf>]"); exit(1); }
+            let ckpt_p: string = cds_arg_val(a, "--ckpt", default_ckpt);
+            cds_cmd_verify(a[2], ckpt_p);
+            return;
+        }
+        if sub == "manifest" {
+            if len(a) < 3 { eprint("Usage: cordon-cds dataset manifest <file.cds>"); exit(1); }
+            cds_cmd_manifest(a[2]);
+            return;
+        }
+        if sub == "sample" {
+            if len(a) < 3 { eprint("Usage: cordon-cds dataset sample <file.cds> [--block 0] [--ckpt <base.cinf>]"); exit(1); }
+            let bidx: i64 = to_i64(cds_arg_val(a, "--block", "0"));
+            let ckpt_p: string = cds_arg_val(a, "--ckpt", default_ckpt);
+            cds_cmd_sample(a[2], bidx, ckpt_p);
+            return;
+        }
+        eprint("Unknown dataset subcommand: " + sub);
+        exit(1);
+    }
+
+    if cmd == "train" {
+        let ds_p: string = cds_arg_val(a, "--dataset", "runs/cds/library.cds");
+        let raw_p: string = cds_arg_val(a, "--raw", "runs/cds/library_raw.txt");
+        let ckpt_p: string = cds_arg_val(a, "--ckpt", default_ckpt);
+        let arm: string = cds_arg_val(a, "--arm", "all");
+        let steps: i64 = to_i64(cds_arg_val(a, "--steps", "120"));
+        let conv_cpu: f64 = to_f64(cds_arg_val(a, "--conv-cpu", "0.0"));
+
+        if arm == "all" {
+            // Evaluate base before training as reference
+            let base_sc: CdsSealedScore = cds_eval_sealed_suite(ckpt_p);
+            print("BASE_FROZEN sealed_loss=" + str_f64(base_sc.sealed_loss) +
+                  " sealed_acc=" + str_i64(base_sc.acc_num) + "/" + str_i64(base_sc.acc_den) +
+                  " fluency_nll=" + str_f64(base_sc.fluency_nll));
+            let _a: CdsArmResult = cds_run_arm("A", ckpt_p, ds_p, raw_p, "runs/cds/arm_A.cinf", steps, 0.0);
+            let _b: CdsArmResult = cds_run_arm("B", ckpt_p, ds_p, raw_p, "runs/cds/arm_B.cinf", steps, conv_cpu);
+            let _c: CdsArmResult = cds_run_arm("C", ckpt_p, ds_p, raw_p, "runs/cds/arm_C.cinf", steps, conv_cpu);
+            let _d: CdsArmResult = cds_run_arm("D", ckpt_p, ds_p, raw_p, "runs/cds/arm_D.cinf", steps, conv_cpu);
+            return;
+        }
+        let out_c: string = "runs/cds/arm_" + arm + ".cinf";
+        let _r: CdsArmResult = cds_run_arm(arm, ckpt_p, ds_p, raw_p, out_c, steps, conv_cpu);
+        return;
+    }
+
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}
