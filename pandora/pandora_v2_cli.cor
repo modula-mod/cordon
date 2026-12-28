@@ -1,0 +1,256 @@
+// pandora/pandora_v2_cli.cor — Pandora v2 CLI: compress, train-ste, compressed-domain profile, agree (100% pure .cor)
+
+fn pv2_cmd_compress(ckpt_path: string, out_pad2: string, k_vec: i64, C_cb: i64, scale_mode: i64, iters: i64) {
+    let t0: i64 = now_ms();
+    var ld: InfLoaded = inf_load_cinf(ckpt_path);
+    if !ld.ok {
+        eprint("Failed to load " + ckpt_path);
+        exit(1);
+    }
+    var mdl: InfModel = ld.mdl;
+    let params: i64 = inf_param_count(mdl.cfg);
+    var pm: PandoraV2Model = pv2_compress_inf_model(mdl, k_vec, C_cb, scale_mode, iters);
+    let nb: i64 = pv2_save_pad2(pm, out_pad2);
+    if nb <= 0 {
+        eprint("Failed to save " + out_pad2);
+        exit(1);
+    }
+    // Verify round-trip checksum & load
+    var check: Pv2Loaded = pv2_load_pad2(out_pad2);
+    if !check.ok {
+        eprint("Round-trip verification failed for " + out_pad2);
+        exit(1);
+    }
+    let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+    let fp32_raw: f64 = 18941172.0;
+    let ppb: f64 = (params * 1.0) / (nb * 1.0);
+    let bpp: f64 = (nb * 8.0) / (params * 1.0);
+    let ratio: f64 = fp32_raw / (nb * 1.0);
+    print("PV2_COMPRESS out=" + out_pad2
+        + " k=" + str_i64(k_vec) + " C=" + str_i64(C_cb) + " sm=" + str_i64(scale_mode)
+        + " bytes=" + str_i64(nb)
+        + " params=" + str_i64(params)
+        + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp)
+        + " ratio_vs_rc4_raw=" + str_f64(ratio) + "x"
+        + " wall_s=" + str_f64(dt_s));
+}
+
+// Standalone compressed-domain profiler: NEVER loads .cinf or allocates InfModel or InfBuf!
+fn pv2_cmd_profile(label: string, pad2_path: string) {
+    var ld: Pv2Loaded = pv2_load_pad2(pad2_path);
+    if !ld.ok {
+        eprint("Failed to load .pad2: " + pad2_path);
+        exit(1);
+    }
+    var pm: PandoraV2Model = ld.mdl;
+    let c: InfConfig = pm.cfg;
+    let params: i64 = inf_param_count(c);
+    let sb: i64 = ld.file_bytes;
+    let fp32_raw: f64 = 18941172.0;
+    let ppb: f64 = (params * 1.0) / (sb * 1.0);
+    let bpp: f64 = (sb * 8.0) / (params * 1.0);
+    let ratio: f64 = fp32_raw / (sb * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(pm.tok, read_file("datasets/eval/heldout.txt"));
+    let hnll: f64 = pv2_eval_heldout_nll(pm, held_ids);
+
+    // Measure prefill tok/s (256 tokens, compressed-domain LUT GEMV)
+    var st_p: InfStreamState = inf_alloc_state(c);
+    var sc_p: InfStepScratch = inf_alloc_step_scratch(c);
+    var lsc: Pv2LutScratch = pv2_alloc_lut(pm);
+    let t_pf0: i64 = now_ms();
+    for i in 0..256 {
+        pv2_step_token(pm, held_ids[i % len(held_ids)], st_p, sc_p, lsc);
+    }
+    let dt_pf: i64 = now_ms() - t_pf0;
+    let pf_toks: f64 = (256.0 * 1000.0) / ((dt_pf + 1) * 1.0);
+
+    // Measure autoregressive decode tok/s (256 greedy tokens, compressed-domain LUT GEMV)
+    var cur: i64 = held_ids[256 % len(held_ids)];
+    let V: i64 = c.V;
+    let t_dc0: i64 = now_ms();
+    for _step in 0..256 {
+        pv2_step_token(pm, cur, st_p, sc_p, lsc);
+        var best_v: i64 = 0;
+        var best_s: f32 = sc_p.logits[0];
+        for v in 1..V {
+            if sc_p.logits[v] > best_s { best_s = sc_p.logits[v]; best_v = v; }
+        }
+        cur = best_v;
+    }
+    let dt_dc: i64 = now_ms() - t_dc0;
+    let dc_toks: f64 = (256.0 * 1000.0) / ((dt_dc + 1) * 1.0);
+
+    print("PV2_PROFILE[" + label + "] k=" + str_i64(pm.k_vec) + " C=" + str_i64(pm.C_cb)
+        + " params=" + str_i64(params)
+        + " stored_bytes=" + str_i64(sb)
+        + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp)
+        + " compress_vs_fp32=" + str_f64(ratio) + "x"
+        + " prefill_tok_s=" + str_f64(pf_toks)
+        + " decode_tok_s=" + str_f64(dc_toks)
+        + " heldout_nll=" + str_f64(hnll)
+        + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn pv2_cmd_agree(label: string, pad2_path: string, teacher_path: string, n_tok: i64) {
+    var ld_p: Pv2Loaded = pv2_load_pad2(pad2_path);
+    if !ld_p.ok { eprint("Failed to load " + pad2_path); exit(1); }
+    var ld_t: InfLoaded = inf_load_cinf(teacher_path);
+    if !ld_t.ok { eprint("Failed to load " + teacher_path); exit(1); }
+    var pm: PandoraV2Model = ld_p.mdl;
+    var teacher: InfModel = ld_t.mdl;
+    let V: i64 = pm.cfg.V;
+    var held_ids: Array<i64> = inf_tok_encode(pm.tok, read_file("datasets/eval/heldout.txt"));
+    var lim: i64 = n_tok;
+    if lim > len(held_ids) - 1 { lim = len(held_ids) - 1; }
+
+    var st_m: InfStreamState = inf_alloc_state(pm.cfg);
+    var sc_m: InfStepScratch = inf_alloc_step_scratch(pm.cfg);
+    var lsc: Pv2LutScratch = pv2_alloc_lut(pm);
+    var st_t: InfStreamState = inf_alloc_state(teacher.cfg);
+    var sc_t: InfStepScratch = inf_alloc_step_scratch(teacher.cfg);
+
+    var agree_ok: i64 = 0;
+    var loss_sum: f64 = 0.0;
+    for t in 0..lim {
+        let cur: i64 = held_ids[t];
+        let tgt: i64 = held_ids[t + 1];
+        pv2_step_token(pm, cur, st_m, sc_m, lsc);
+        inf_step_token(teacher, cur, st_t, sc_t);
+        var mx_m: f32 = sc_m.logits[0];
+        var arg_m: i64 = 0;
+        var mx_t: f32 = sc_t.logits[0];
+        var arg_t: i64 = 0;
+        for v in 1..V {
+            if sc_m.logits[v] > mx_m { mx_m = sc_m.logits[v]; arg_m = v; }
+            if sc_t.logits[v] > mx_t { mx_t = sc_t.logits[v]; arg_t = v; }
+        }
+        if arg_m == arg_t { agree_ok = agree_ok + 1; }
+        var sm: f64 = 0.0;
+        for v in 0..V { sm = sm + exp((sc_m.logits[v] - mx_m) * 1.0); }
+        let logp: f64 = ((sc_m.logits[tgt] - mx_m) * 1.0) - ln(sm);
+        loss_sum = loss_sum - logp;
+    }
+    let agree_pct: f64 = (agree_ok * 100.0) / (lim * 1.0);
+    let nll_2k: f64 = loss_sum / (lim * 1.0);
+    print("PV2_AGREE[" + label + "] n_tok=" + str_i64(lim)
+        + " top1_agree=" + str_f64(agree_pct) + "%"
+        + " heldout_nll_2k=" + str_f64(nll_2k));
+}
+
+fn pv2_cmd_train_ste(
+    teacher_path: string,
+    init_pad2: string,
+    out_pad2: string,
+    cds_path: string,
+    books_path: string,
+    steps: i64,
+    lr_cb: f64,
+    lr_ste: f64,
+    reassign_every: i64
+) {
+    let t0: i64 = now_ms();
+    var ld_t: InfLoaded = inf_load_cinf(teacher_path);
+    if !ld_t.ok { eprint("Failed to load teacher: " + teacher_path); exit(1); }
+    var teacher: InfModel = ld_t.mdl;
+
+    var ld_p: Pv2Loaded = pv2_load_pad2(init_pad2);
+    if !ld_p.ok { eprint("Failed to load init pad2: " + init_pad2); exit(1); }
+    var pm: PandoraV2Model = ld_p.mdl;
+
+    // Build clean training chunks from english-books.txt + library.cds (NEVER heldout/Stress Point!)
+    var chunks: Array<Array<i64>> = [];
+    let T_chunk: i64 = 64;
+    var books_ids: Array<i64> = inf_tok_encode(teacher.tok, read_file(books_path));
+    let n_books: i64 = len(books_ids);
+    var rng: InfRng = inf_rng_make(202612289);
+    // 400 chunks from english-books.txt
+    for i in 0..400 {
+        let off: i64 = (i * 2311) % (n_books - T_chunk - 2);
+        var seq: Array<i64> = zeros_i64(T_chunk + 1);
+        for k in 0..(T_chunk + 1) { seq[k] = books_ids[off + k]; }
+        push(chunks, seq);
+    }
+    // 400 chunks from library.cds (all domains)
+    var ar: CdsArchive = cds_open_archive(cds_path, "");
+    if ar.ok && len(ar.blocks) > 0 {
+        let nb: i64 = len(ar.blocks);
+        for i in 0..400 {
+            let bid: i64 = inf_rng_int(rng, nb);
+            var blk: CdsDecodedBlock = cds_decode_block(ar, bid);
+            let blen: i64 = len(blk.ids);
+            if blen >= T_chunk + 2 {
+                let off: i64 = inf_rng_int(rng, blen - T_chunk - 1);
+                var win: Array<i64> = zeros_i64(T_chunk + 1);
+                for k in 0..(T_chunk + 1) { win[k] = blk.ids[off + k]; }
+                push(chunks, win);
+            }
+        }
+    }
+    print("PV2_TRAIN_STE_START init=" + init_pad2 + " out=" + out_pad2
+        + " chunks=" + str_i64(len(chunks))
+        + " steps=" + str_i64(steps)
+        + " lr_cb=" + str_f64(lr_cb) + " lr_ste=" + str_f64(lr_ste)
+        + " reassign_every=" + str_i64(reassign_every));
+
+    let final_l: f64 = pv2_train_ste(pm, teacher, chunks, steps, lr_cb, lr_ste, reassign_every, 0.5, 202677);
+    let nb_out: i64 = pv2_save_pad2(pm, out_pad2);
+    if nb_out <= 0 { eprint("Failed to save " + out_pad2); exit(1); }
+    let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+    let params: i64 = inf_param_count(pm.cfg);
+    let bpp: f64 = (nb_out * 8.0) / (params * 1.0);
+    let ratio: f64 = 18941172.0 / (nb_out * 1.0);
+    print("PV2_TRAIN_STE_DONE out=" + out_pad2
+        + " bytes=" + str_i64(nb_out)
+        + " bits_per_param=" + str_f64(bpp)
+        + " ratio_vs_rc4_raw=" + str_f64(ratio) + "x"
+        + " final_loss=" + str_f64(final_l)
+        + " wall_s=" + str_f64(dt_s));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: pandora-v2 <compress|train-ste|profile|agree>");
+        return;
+    }
+    let cmd: string = a[0];
+    if cmd == "compress" {
+        if len(a) < 7 {
+            eprint("Usage: compress <ckpt> <out.pad2> <k> <C> <scale_mode> <iters>");
+            exit(1);
+        }
+        pv2_cmd_compress(a[1], a[2], to_i64(a[3]), to_i64(a[4]), to_i64(a[5]), to_i64(a[6]));
+        return;
+    }
+    if cmd == "profile" {
+        if len(a) < 3 {
+            eprint("Usage: profile <label> <file.pad2>");
+            exit(1);
+        }
+        pv2_cmd_profile(a[1], a[2]);
+        return;
+    }
+    if cmd == "agree" {
+        if len(a) < 4 {
+            eprint("Usage: agree <label> <file.pad2> <teacher.cinf> [n_tok]");
+            exit(1);
+        }
+        var n_tok: i64 = 2048;
+        if len(a) >= 5 { n_tok = to_i64(a[4]); }
+        pv2_cmd_agree(a[1], a[2], a[3], n_tok);
+        return;
+    }
+    if cmd == "train-ste" {
+        if len(a) < 10 {
+            eprint("Usage: train-ste <teacher.cinf> <init.pad2> <out.pad2> <cds> <books> <steps> <lr_cb> <lr_ste> <reassign_every>");
+            exit(1);
+        }
+        pv2_cmd_train_ste(a[1], a[2], a[3], a[4], a[5], to_i64(a[6]), to_f64(a[7]), to_f64(a[8]), to_i64(a[9]));
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}

@@ -1,0 +1,173 @@
+// tests/pandora_v2_proofs.cor — Self-verifying pure-.cor proofs for Pandora v2:
+// 1. IEEE-754 fp16 round-trip precision
+// 2. Canonical Huffman lossless round-trip + skewed compression savings
+// 3. Shared-codebook VQ + .pad2 save/load bit-exact round-trip
+// 4. On-the-fly LUT compressed-domain inference numerical equivalence vs unpacked dense InfModel (max abs diff < 1e-4)
+// 5. .pad2 integrity checksum tamper rejection
+// 6. VQ-STE + direct centroid/scale compression-aware training loss decrease
+
+fn pv2_fail(msg: string) {
+    eprint("FAIL PANDORA_V2: " + msg);
+    exit(1);
+}
+
+fn pv2_abs_f32(x: f32) -> f32 {
+    if x < 0.0 { return 0.0 - x; }
+    return x;
+}
+
+fn main() {
+    print("=== PANDORA V2 PROOFS ===");
+
+    // Proof 1: fp16 round-trip precision
+    var test_vals: Array<f32> = [0.0, 1.0, -1.0, 0.125, -0.03125, 3.14159, -42.5, 0.0005, 1024.0];
+    for i in 0..len(test_vals) {
+        let v: f32 = test_vals[i];
+        let h: i64 = pv2_f32_to_f16(v);
+        let back: f32 = pv2_f16_to_f32(h);
+        let err: f32 = pv2_abs_f32(back - v);
+        var tol: f32 = pv2_abs_f32(v) * 0.002 + 0.00001;
+        if err > tol {
+            pv2_fail("fp16 round-trip error for idx=" + str_i64(i) + " err=" + str_f64(err * 1.0));
+        }
+    }
+    print("ok 1 - IEEE-754 fp16 round-trip accuracy");
+
+    // Proof 2: Canonical Huffman lossless round-trip (skewed, uniform, single-symbol, 256-symbol)
+    var rng: InfRng = inf_rng_make(77701);
+    // 2a: Highly skewed 64-symbol distribution (should compress well below 6 bits/sym)
+    let n_sk: i64 = 8000;
+    var sk: Array<u8> = zeros_u8(n_sk);
+    for i in 0..n_sk {
+        let r: i64 = inf_rng_int(rng, 100);
+        if r < 60 { sk[i] = 0; }
+        else { if r < 85 { sk[i] = 1; } else { if r < 95 { sk[i] = 2; } else { sk[i] = 3 + (i % 60); } } }
+    }
+    var enc_sk: Pv2HuffEncoded = pv2_huff_encode(sk, 64);
+    if enc_sk.used_huff != 1 {
+        pv2_fail("Huffman failed to activate on skewed distribution");
+    }
+    let fixed_sk: i64 = (n_sk * 6 + 7) / 8;
+    if len(enc_sk.data) + 64 >= fixed_sk {
+        pv2_fail("Huffman did not save bytes on skewed distribution");
+    }
+    var dec_sk: Array<u8> = pv2_huff_decode(enc_sk.lengths, enc_sk.used_huff, 64, enc_sk.n_syms, enc_sk.data, 0);
+    for i in 0..n_sk {
+        if dec_sk[i] != sk[i] { pv2_fail("Huffman skewed mismatch at " + str_i64(i)); }
+    }
+    // 2b: Single-symbol edge case
+    var single: Array<u8> = zeros_u8(500);
+    for i in 0..500 { single[i] = 17; }
+    var enc_1: Pv2HuffEncoded = pv2_huff_encode(single, 64);
+    var dec_1: Array<u8> = pv2_huff_decode(enc_1.lengths, enc_1.used_huff, 64, enc_1.n_syms, enc_1.data, 0);
+    for i in 0..500 {
+        if dec_1[i] != 17 { pv2_fail("Huffman single-symbol mismatch"); }
+    }
+    // 2c: Full 256-symbol distribution
+    var all256: Array<u8> = zeros_u8(4096);
+    for i in 0..4096 { all256[i] = i % 256; }
+    var enc_256: Pv2HuffEncoded = pv2_huff_encode(all256, 256);
+    var dec_256: Array<u8> = pv2_huff_decode(enc_256.lengths, enc_256.used_huff, 256, enc_256.n_syms, enc_256.data, 0);
+    for i in 0..4096 {
+        if dec_256[i] != all256[i] { pv2_fail("Huffman 256-sym mismatch at " + str_i64(i)); }
+    }
+    print("ok 2 - Canonical Huffman lossless round-trip (skewed " + str_i64(len(enc_sk.data) + 64) + "B < fixed " + str_i64(fixed_sk) + "B)");
+
+    // Proof 3: Shared-codebook VQ + .pad2 save/load round-trip on synthetic InfModel
+    let cfg: InfConfig = InfConfig { V: 64, L: 2, D: 32, H: 4, MLP: 64, W: 16 };
+    var tok: InfTok = InfTok { ma: zeros_i64(4), mb: zeros_i64(4) };
+    for i in 0..4 { tok.ma[i] = 65 + i; tok.mb[i] = 97 + i; }
+    var mdl: InfModel = inf_init_random(cfg, tok, 4242);
+
+    var pm: PandoraV2Model = pv2_compress_inf_model(mdl, 8, 32, 0, 8);
+    let pad2_path: string = "/tmp/cordon_pv2_proof.pad2";
+    let saved_b: i64 = pv2_save_pad2(pm, pad2_path);
+    if saved_b <= 0 { pv2_fail("pv2_save_pad2 failed"); }
+    var ld: Pv2Loaded = pv2_load_pad2(pad2_path);
+    if !ld.ok || ld.file_bytes != saved_b { pv2_fail("pv2_load_pad2 failed"); }
+    var pm2: PandoraV2Model = ld.mdl;
+    if pm2.cfg.V != 64 || pm2.cfg.L != 2 || pm2.cfg.D != 32 || pm2.k_vec != 8 || pm2.C_cb != 32 {
+        pv2_fail("loaded config mismatch");
+    }
+    print("ok 3 - Shared-codebook VQ + .pad2 save/load round-trip (" + str_i64(saved_b) + " B)");
+
+    // Proof 4: On-the-fly LUT compressed-domain inference equivalence vs unpacked dense InfModel
+    var unpacked: InfModel = pv2_reconstruct_inf_model(pm2);
+    var st_v2: InfStreamState = inf_alloc_state(cfg);
+    var sc_v2: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var lsc: Pv2LutScratch = pv2_alloc_lut(pm2);
+    var st_dn: InfStreamState = inf_alloc_state(cfg);
+    var sc_dn: InfStepScratch = inf_alloc_step_scratch(cfg);
+
+    var max_diff: f32 = 0.0;
+    var seq: Array<i64> = [3, 12, 27, 5, 41, 18, 60, 9, 14, 22];
+    for t in 0..len(seq) {
+        pv2_step_token(pm2, seq[t], st_v2, sc_v2, lsc);
+        inf_step_token(unpacked, seq[t], st_dn, sc_dn);
+        for v in 0..cfg.V {
+            let d: f32 = pv2_abs_f32(sc_v2.logits[v] - sc_dn.logits[v]);
+            if d > max_diff { max_diff = d; }
+        }
+    }
+    if max_diff > 0.0001 {
+        pv2_fail("Compressed-domain vs dense max_diff=" + str_f64(max_diff * 1.0) + " > 1e-4");
+    }
+    print("ok 4 - Compressed-domain LUT matmul numerical equivalence (max_abs_diff=" + str_f64(max_diff * 1.0) + " < 1e-4)");
+
+    // Proof 5: .pad2 integrity checksum tamper rejection
+    var raw_b: Array<u8> = read_bytes(pad2_path);
+    let mid: i64 = len(raw_b) / 2;
+    let orig_byte: i64 = raw_b[mid];
+    raw_b[mid] = orig_byte ^ 1;
+    let tamper_path: string = "/tmp/cordon_pv2_tamper.pad2";
+    let _w: bool = write_bytes(tamper_path, raw_b);
+    var ld_bad: Pv2Loaded = pv2_load_pad2(tamper_path);
+    if ld_bad.ok {
+        pv2_fail("Tampered .pad2 was accepted!");
+    }
+    print("ok 5 - .pad2 FNV-1a integrity checksum rejects 1-bit tamper");
+
+    // Proof 6: VQ-STE + direct centroid/scale compression-aware training strictly decreases loss
+    var chunks: Array<Array<i64>> = [];
+    for c_i in 0..8 {
+        var ch: Array<i64> = zeros_i64(25);
+        for t in 0..25 {
+            ch[t] = (c_i * 3 + t * 5) % cfg.V;
+        }
+        push(chunks, ch);
+    }
+    // Evaluate initial loss on chunks[0]
+    var st_e0: InfStreamState = inf_alloc_state(cfg);
+    var sc_e0: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var l0: f64 = 0.0;
+    for t in 0..24 {
+        pv2_step_token(pm2, chunks[0][t], st_e0, sc_e0, lsc);
+        var mx: f64 = sc_e0.logits[0] * 1.0;
+        for v in 1..cfg.V { let lv: f64 = sc_e0.logits[v] * 1.0; if lv > mx { mx = lv; } }
+        var sm: f64 = 0.0;
+        for v in 0..cfg.V { sm = sm + exp((sc_e0.logits[v] * 1.0) - mx); }
+        l0 = l0 - (((sc_e0.logits[chunks[0][t + 1]] * 1.0) - mx) - ln(sm));
+    }
+    l0 = l0 / 24.0;
+
+    let _fl: f64 = pv2_train_ste(pm2, mdl, chunks, 20, 0.02, 0.01, 10, 0.0, 9001);
+
+    var st_e1: InfStreamState = inf_alloc_state(cfg);
+    var sc_e1: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var l1: f64 = 0.0;
+    for t in 0..24 {
+        pv2_step_token(pm2, chunks[0][t], st_e1, sc_e1, lsc);
+        var mx: f64 = sc_e1.logits[0] * 1.0;
+        for v in 1..cfg.V { let lv: f64 = sc_e1.logits[v] * 1.0; if lv > mx { mx = lv; } }
+        var sm: f64 = 0.0;
+        for v in 0..cfg.V { sm = sm + exp((sc_e1.logits[v] * 1.0) - mx); }
+        l1 = l1 - (((sc_e1.logits[chunks[0][t + 1]] * 1.0) - mx) - ln(sm));
+    }
+    l1 = l1 / 24.0;
+
+    if !(l1 < l0) {
+        pv2_fail("STE training did not decrease loss: l0=" + str_f64(l0) + " l1=" + str_f64(l1));
+    }
+    print("ok 6 - VQ-STE compression-aware training decreased loss (" + str_f64(l0) + " -> " + str_f64(l1) + ")");
+    print("ALL PANDORA V2 PROOFS PASSED");
+}

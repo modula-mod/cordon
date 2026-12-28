@@ -1,0 +1,2292 @@
+// pandora/pandora_v2.cor — Pandora v2: 100% pure-.cor Sub-1-Bit Vector Quantisation,
+// Cross-Layer Shared Codebooks, Canonical Huffman Entropy Coding,
+// On-the-Fly LUT Compressed-Domain Inference (Zero Dense fp32 Expansion in RAM),
+// and Compression-Aware VQ-STE + Centroid/Scale Training.
+
+// =========================================================================
+// 1. IEEE-754 Binary16 (fp16) & Compact Binary Helpers
+// =========================================================================
+
+fn pv2_put_u16(var b: Array<u8>, pos: i64, v: i64) {
+    b[pos] = v & 255;
+    b[pos + 1] = (v >> 8) & 255;
+}
+
+fn pv2_get_u16(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    return b0 | (b1 << 8);
+}
+
+fn pv2_f32_to_f16(x: f32) -> i64 {
+    if x == 0.0 {
+        return 0;
+    }
+    let d: f64 = x * 1.0;
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let exp64: i64 = (bits >> 52) & 2047;
+    let mant64: i64 = bits & 4503599627370495;
+    if exp64 == 0 {
+        return sign << 15;
+    }
+    var exp16: i64 = exp64 - 1023 + 15;
+    if exp16 <= 0 {
+        // Subnormal or underflow
+        if exp16 < -10 {
+            return sign << 15;
+        }
+        let full_m: i64 = mant64 | 4503599627370496; // implicit leading 1 at bit 52
+        let shift: i64 = 42 + (1 - exp16);
+        let m16: i64 = (full_m + (1 << (shift - 1))) >> shift;
+        return (sign << 15) | (m16 & 1023);
+    }
+    if exp16 >= 31 {
+        // Clamp to max finite fp16 (65504.0)
+        return (sign << 15) | (30 << 10) | 1023;
+    }
+    // Round to nearest
+    var m16: i64 = (mant64 + 2199023255552) >> 42; // 1 << 41
+    if m16 >= 1024 {
+        m16 = 0;
+        exp16 = exp16 + 1;
+        if exp16 >= 31 {
+            return (sign << 15) | (30 << 10) | 1023;
+        }
+    }
+    return (sign << 15) | (exp16 << 10) | (m16 & 1023);
+}
+
+fn pv2_f16_to_f32(h: i64) -> f32 {
+    let sign: i64 = (h >> 15) & 1;
+    let exp16: i64 = (h >> 10) & 31;
+    let mant16: i64 = h & 1023;
+    if exp16 == 0 {
+        if mant16 == 0 {
+            return 0.0;
+        }
+        // Subnormal: (-1)^sign * 2^-14 * (mant16 / 1024)
+        var val: f64 = (mant16 * 1.0) / 16777216.0; // 2^-24
+        if sign == 1 { val = 0.0 - val; }
+        let out_s: f32 = val;
+        return out_s;
+    }
+    let exp64: i64 = exp16 - 15 + 1023;
+    let bits: i64 = (sign << 63) | (exp64 << 52) | (mant16 << 42);
+    let d: f64 = bits_f64(bits);
+    let out: f32 = d;
+    return out;
+}
+
+fn pv2_ceil_log2(C: i64) -> i64 {
+    var b: i64 = 0;
+    var p: i64 = 1;
+    while p < C {
+        p = p * 2;
+        b = b + 1;
+    }
+    if b < 1 { b = 1; }
+    return b;
+}
+
+// =========================================================================
+// 2. Canonical Huffman Entropy Codec (Pure .cor, Lossless, C <= 256)
+// =========================================================================
+
+struct Pv2HuffEncoded {
+    used_huff: i64;
+    n_syms: i64;
+    C: i64;
+    lengths: Array<u8>;
+    data: Array<u8>;
+}
+
+fn pv2_pack_fixed(var syms: Array<u8>, C: i64) -> Pv2HuffEncoded {
+    let n: i64 = len(syms);
+    let bw: i64 = pv2_ceil_log2(C);
+    let n_bytes: i64 = (n * bw + 7) / 8;
+    var out: Array<u8> = zeros_u8(n_bytes);
+    var bit_pos: i64 = 0;
+    for i in 0..n {
+        let v: i64 = syms[i];
+        var k: i64 = bw - 1;
+        while k >= 0 {
+            if ((v >> k) & 1) != 0 {
+                let bi: i64 = bit_pos >> 3;
+                let sh: i64 = 7 - (bit_pos & 7);
+                let cur: i64 = out[bi];
+                out[bi] = cur | (1 << sh);
+            }
+            bit_pos = bit_pos + 1;
+            k = k - 1;
+        }
+    }
+    var empty_lens: Array<u8> = zeros_u8(0);
+    return Pv2HuffEncoded { used_huff: 0, n_syms: n, C: C, lengths: empty_lens, data: out };
+}
+
+fn pv2_huff_encode(var syms: Array<u8>, C: i64) -> Pv2HuffEncoded {
+    let n: i64 = len(syms);
+    if n == 0 || C <= 1 {
+        return pv2_pack_fixed(syms, C);
+    }
+
+    // Count symbol frequencies
+    var freq: Array<i64> = zeros_i64(C);
+    for i in 0..n {
+        let s: i64 = syms[i];
+        if s >= 0 && s < C {
+            freq[s] = freq[s] + 1;
+        }
+    }
+
+    // Collect active symbols
+    var n_act: i64 = 0;
+    for s in 0..C {
+        if freq[s] > 0 { n_act = n_act + 1; }
+    }
+
+    var lens: Array<u8> = zeros_u8(C);
+    if n_act == 1 {
+        for s in 0..C {
+            if freq[s] > 0 { lens[s] = 1; }
+        }
+    } else {
+        // Build Huffman tree over at most 2*C nodes
+        let max_nodes: i64 = 2 * C + 2;
+        var w: Array<i64> = zeros_i64(max_nodes);
+        var left: Array<i64> = zeros_i64(max_nodes);
+        var right: Array<i64> = zeros_i64(max_nodes);
+        var active: Array<i64> = zeros_i64(max_nodes);
+        var depth: Array<i64> = zeros_i64(max_nodes);
+        for i in 0..max_nodes {
+            left[i] = -1;
+            right[i] = -1;
+        }
+        var n_nodes: i64 = C;
+        for s in 0..C {
+            if freq[s] > 0 {
+                w[s] = freq[s];
+                active[s] = 1;
+            }
+        }
+        var rem: i64 = n_act;
+        while rem > 1 {
+            var m1: i64 = -1;
+            var m2: i64 = -1;
+            for i in 0..n_nodes {
+                if active[i] == 1 {
+                    if m1 < 0 || w[i] < w[m1] {
+                        m2 = m1;
+                        m1 = i;
+                    } else {
+                        if m2 < 0 || w[i] < w[m2] {
+                            m2 = i;
+                        }
+                    }
+                }
+            }
+            active[m1] = 0;
+            active[m2] = 0;
+            w[n_nodes] = w[m1] + w[m2];
+            left[n_nodes] = m1;
+            right[n_nodes] = m2;
+            active[n_nodes] = 1;
+            n_nodes = n_nodes + 1;
+            rem = rem - 1;
+        }
+        // Compute depths top-down (root is n_nodes - 1)
+        let root: i64 = n_nodes - 1;
+        depth[root] = 0;
+        var idx: i64 = root;
+        while idx >= C {
+            let lch: i64 = left[idx];
+            let rch: i64 = right[idx];
+            if lch >= 0 { depth[lch] = depth[idx] + 1; }
+            if rch >= 0 { depth[rch] = depth[idx] + 1; }
+            idx = idx - 1;
+        }
+        var max_d: i64 = 0;
+        for s in 0..C {
+            if freq[s] > 0 {
+                let d: i64 = depth[s];
+                if d > max_d { max_d = d; }
+                if d > 15 {
+                    // Fallback to fixed-width if tree exceeds 15 bits
+                    return pv2_pack_fixed(syms, C);
+                }
+                lens[s] = d;
+            }
+        }
+        if max_d == 0 {
+            return pv2_pack_fixed(syms, C);
+        }
+    }
+
+    // Check if Huffman + C-byte length table actually saves bytes vs fixed-width
+    var total_bits: i64 = 0;
+    for s in 0..C {
+        let dl: i64 = lens[s];
+        total_bits = total_bits + freq[s] * dl;
+    }
+    let huff_bytes: i64 = C + (total_bits + 7) / 8;
+    let bw: i64 = pv2_ceil_log2(C);
+    let fixed_bytes: i64 = (n * bw + 7) / 8;
+    if huff_bytes >= fixed_bytes {
+        return pv2_pack_fixed(syms, C);
+    }
+
+    // Assign canonical Huffman codes
+    var bl_count: Array<i64> = zeros_i64(17);
+    for s in 0..C {
+        let dl: i64 = lens[s];
+        if dl > 0 { bl_count[dl] = bl_count[dl] + 1; }
+    }
+    var next_code: Array<i64> = zeros_i64(17);
+    var code: i64 = 0;
+    for bits in 1..16 {
+        code = (code + bl_count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    var sym_code: Array<i64> = zeros_i64(C);
+    for s in 0..C {
+        let dl: i64 = lens[s];
+        if dl > 0 {
+            sym_code[s] = next_code[dl];
+            next_code[dl] = next_code[dl] + 1;
+        }
+    }
+
+    // Bit-pack MSB-first
+    let data_bytes: i64 = (total_bits + 7) / 8;
+    var out: Array<u8> = zeros_u8(data_bytes);
+    var bit_pos: i64 = 0;
+    for i in 0..n {
+        let s: i64 = syms[i];
+        let dl: i64 = lens[s];
+        let cval: i64 = sym_code[s];
+        var k: i64 = dl - 1;
+        while k >= 0 {
+            if ((cval >> k) & 1) != 0 {
+                let bi: i64 = bit_pos >> 3;
+                let sh: i64 = 7 - (bit_pos & 7);
+                let cur: i64 = out[bi];
+                out[bi] = cur | (1 << sh);
+            }
+            bit_pos = bit_pos + 1;
+            k = k - 1;
+        }
+    }
+    return Pv2HuffEncoded { used_huff: 1, n_syms: n, C: C, lengths: lens, data: out };
+}
+
+fn pv2_huff_decode(var lens: Array<u8>, used_huff: i64, C: i64, n_syms: i64, var data: Array<u8>, data_off: i64) -> Array<u8> {
+    var out: Array<u8> = zeros_u8(n_syms);
+    if n_syms == 0 {
+        return out;
+    }
+    if used_huff == 0 {
+        let bw: i64 = pv2_ceil_log2(C);
+        var bit_pos: i64 = 0;
+        for i in 0..n_syms {
+            var v: i64 = 0;
+            for _k in 0..bw {
+                let bi: i64 = data_off + (bit_pos >> 3);
+                let sh: i64 = 7 - (bit_pos & 7);
+                let db: i64 = data[bi];
+                v = (v << 1) | ((db >> sh) & 1);
+                bit_pos = bit_pos + 1;
+            }
+            out[i] = v;
+        }
+        return out;
+    }
+
+    // Build canonical decode tables
+    var bl_count: Array<i64> = zeros_i64(17);
+    for s in 0..C {
+        let dl: i64 = lens[s];
+        if dl > 0 && dl <= 15 {
+            bl_count[dl] = bl_count[dl] + 1;
+        }
+    }
+    var first_code: Array<i64> = zeros_i64(17);
+    var first_sym: Array<i64> = zeros_i64(17);
+    var code: i64 = 0;
+    var sym_off: i64 = 0;
+    for bits in 1..16 {
+        code = (code + bl_count[bits - 1]) << 1;
+        first_code[bits] = code;
+        first_sym[bits] = sym_off;
+        sym_off = sym_off + bl_count[bits];
+    }
+    var sorted_syms: Array<u8> = zeros_u8(C);
+    var cur_off: Array<i64> = zeros_i64(17);
+    for bits in 1..16 {
+        cur_off[bits] = first_sym[bits];
+    }
+    for s in 0..C {
+        let dl: i64 = lens[s];
+        if dl > 0 && dl <= 15 {
+            sorted_syms[cur_off[dl]] = s;
+            cur_off[dl] = cur_off[dl] + 1;
+        }
+    }
+
+    // Decode n_syms symbols
+    var bit_pos: i64 = 0;
+    for i in 0..n_syms {
+        var cval: i64 = 0;
+        var found: i64 = 0;
+        for bits in 1..16 {
+            let bi: i64 = data_off + (bit_pos >> 3);
+            let sh: i64 = 7 - (bit_pos & 7);
+            let db: i64 = data[bi];
+            cval = (cval << 1) | ((db >> sh) & 1);
+            bit_pos = bit_pos + 1;
+            let cnt: i64 = bl_count[bits];
+            if cnt > 0 {
+                let diff: i64 = cval - first_code[bits];
+                if diff >= 0 && diff < cnt {
+                    out[i] = sorted_syms[first_sym[bits] + diff];
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        if found == 0 {
+            out[i] = 0;
+        }
+    }
+    return out;
+}
+
+// =========================================================================
+// 3. Pandora v2 Compressed-Domain Model Structures
+// =========================================================================
+// Every matrix W[K, N] is stored transposed as [rows=N, cols=K] with vector
+// blocks of length k along cols (the reduction dimension K).
+// Token embedding wte[V, D] is stored natively as [rows=V, cols=D] with
+// blocks of length k along D.
+// Cross-layer shared codebook groups:
+//   Group 0: wte
+//   Group 1: wq, wk, wv, wo (all L layers)
+//   Group 2: w1, w3         (all L layers)
+//   Group 3: w2             (all L layers)
+
+struct Pv2Matrix {
+    rows: i64;
+    cols: i64;
+    group_id: i64;
+    k: i64;
+    nb: i64;
+    scale: Array<f32>;
+    idx: Array<u8>;
+}
+
+struct Pv2Codebook {
+    group_id: i64;
+    k: i64;
+    C: i64;
+    data: Array<f32>;
+}
+
+struct Pv2Layer {
+    kind: i64;
+    rms_mix: Array<f32>;
+    wq: Pv2Matrix;
+    wk: Pv2Matrix;
+    wv: Pv2Matrix;
+    wo: Pv2Matrix;
+    w_decay: Array<f32>;
+    b_decay: Array<f32>;
+    w_beta: Array<f32>;
+    b_beta: Array<f32>;
+    rms_ffn: Array<f32>;
+    w1: Pv2Matrix;
+    w3: Pv2Matrix;
+    w2: Pv2Matrix;
+}
+
+struct PandoraV2Model {
+    cfg: InfConfig;
+    tok: InfTok;
+    k_vec: i64;
+    C_cb: i64;
+    scale_mode: i64;
+    codebooks: Array<Pv2Codebook>;
+    wte: Pv2Matrix;
+    layers: Array<Pv2Layer>;
+    rms_final: Array<f32>;
+    rope_inv_freq: Array<f32>;
+}
+
+struct Pv2Loaded {
+    ok: bool;
+    file_bytes: i64;
+    mdl: PandoraV2Model;
+}
+
+struct Pv2LutScratch {
+    lut: Array<f32>;
+}
+
+fn pv2_alloc_lut(var pm: PandoraV2Model) -> Pv2LutScratch {
+    var max_cols: i64 = pm.cfg.D;
+    if pm.cfg.MLP > max_cols { max_cols = pm.cfg.MLP; }
+    let max_nb: i64 = max_cols / pm.k_vec;
+    return Pv2LutScratch { lut: zeros_f32(max_nb * pm.C_cb) };
+}
+
+fn pv2_make_empty_mat(rows: i64, cols: i64, group_id: i64, k: i64) -> Pv2Matrix {
+    let nb: i64 = cols / k;
+    return Pv2Matrix {
+        rows: rows,
+        cols: cols,
+        group_id: group_id,
+        k: k,
+        nb: nb,
+        scale: zeros_f32(rows),
+        idx: zeros_u8(rows * nb)
+    };
+}
+
+fn pv2_copy_f32(var src: Array<f32>) -> Array<f32> {
+    let n: i64 = len(src);
+    var dst: Array<f32> = zeros_f32(n);
+    for i in 0..n { dst[i] = src[i]; }
+    return dst;
+}
+
+fn pv2_snap_f16_arr(var a: Array<f32>) {
+    let n: i64 = len(a);
+    for i in 0..n {
+        a[i] = pv2_f16_to_f32(pv2_f32_to_f16(a[i]));
+    }
+}
+
+fn pv2_round_u8_f32(x: f32) -> i64 {
+    var v: f64 = (x * 1.0) + 0.5;
+    if v <= 0.0 { return 0; }
+    if v >= 255.0 { return 255; }
+    var q: i64 = 0;
+    if v >= 128.0 { q = q + 128; v = v - 128.0; }
+    if v >= 64.0 { q = q + 64; v = v - 64.0; }
+    if v >= 32.0 { q = q + 32; v = v - 32.0; }
+    if v >= 16.0 { q = q + 16; v = v - 16.0; }
+    if v >= 8.0 { q = q + 8; v = v - 8.0; }
+    if v >= 4.0 { q = q + 4; v = v - 4.0; }
+    if v >= 2.0 { q = q + 2; v = v - 2.0; }
+    if v >= 1.0 { q = q + 1; }
+    return q;
+}
+
+fn pv2_round_i8_f32(x: f32) -> i64 {
+    if x >= 0.0 {
+        let q: i64 = pv2_round_u8_f32(x);
+        if q > 127 { return 127; }
+        return q;
+    }
+    let q: i64 = pv2_round_u8_f32(0.0 - x);
+    if q > 127 { return -127; }
+    return 0 - q;
+}
+
+fn pv2_snap_u8_scales(var s: Array<f32>) {
+    let n: i64 = len(s);
+    var mx: f32 = 0.0;
+    for i in 0..n {
+        var v: f32 = s[i];
+        if v < 0.0 { v = 0.0 - v; }
+        if v > mx { mx = v; }
+    }
+    if mx <= 1e-12 { return; }
+    let inv_mx: f32 = 255.0 / mx;
+    let step: f32 = mx / 255.0;
+    for i in 0..n {
+        var v: f32 = s[i];
+        if v < 0.0 { v = 0.0; }
+        var q: i64 = pv2_round_u8_f32(v * inv_mx);
+        if q < 0 { q = 0; }
+        if q > 255 { q = 255; }
+        s[i] = (q * 1.0) * step;
+    }
+}
+
+// =========================================================================
+// 4. Shared-Codebook Vector Quantisation (k-means++ + Parallel Lloyd + Scale Refit)
+// =========================================================================
+
+// Transpose W[K, N] -> WT[N, K] and compute per-row RMS scales, appending normalized
+// vectors of length k into pool[off .. off + N*K].
+fn pv2_extract_matrix_vecs(
+    var W: Array<f32>,
+    K: i64,
+    N: i64,
+    transposed_src: i64,
+    var scale_out: Array<f32>,
+    var pool: Array<f32>,
+    pool_off: i64
+) {
+    // If transposed_src == 1, W is already [rows=N, cols=K] (e.g. wte[V, D])
+    // If transposed_src == 0, W is [K, N] and we transpose into [rows=N, cols=K]
+    let invK: f32 = 1.0 / (K * 1.0);
+    parallel for j in 0..N {
+        var ss: f32 = 0.0;
+        if transposed_src == 1 {
+            let roff: i64 = j * K;
+            for r in 0..K {
+                let v: f32 = W[roff + r];
+                ss = ss + v * v;
+            }
+        } else {
+            for r in 0..K {
+                let v: f32 = W[r * N + j];
+                ss = ss + v * v;
+            }
+        }
+        var rms: f32 = sqrt(ss * invK);
+        if rms < 1e-8 { rms = 1e-8; }
+        scale_out[j] = rms;
+        let inv_rms: f32 = 1.0 / rms;
+        let poff: i64 = pool_off + j * K;
+        if transposed_src == 1 {
+            let roff: i64 = j * K;
+            for r in 0..K {
+                pool[poff + r] = W[roff + r] * inv_rms;
+            }
+        } else {
+            for r in 0..K {
+                pool[poff + r] = W[r * N + j] * inv_rms;
+            }
+        }
+    }
+}
+
+// Train a shared codebook of C centroids of dimension k on n_vecs vectors in pool[0..n_vecs*k]
+fn pv2_train_codebook(
+    var pool: Array<f32>,
+    n_vecs: i64,
+    k: i64,
+    C: i64,
+    iters: i64,
+    seed: i64,
+    var cb_data: Array<f32>,
+    var assign_out: Array<u8>
+) {
+    var rng: InfRng = inf_rng_make(seed);
+
+    // 1. Subsampled k-means++ initialization (up to 16384 vectors for fast seeding)
+    var n_sub: i64 = n_vecs;
+    var stride: i64 = 1;
+    if n_vecs > 16384 {
+        stride = n_vecs / 16384;
+        n_sub = n_vecs / stride;
+    }
+    var min_d2: Array<f32> = zeros_f32(n_sub);
+    let c0_idx: i64 = inf_rng_int(rng, n_vecs);
+    for m in 0..k {
+        cb_data[m] = pool[c0_idx * k + m];
+    }
+    for i in 0..n_sub {
+        let vi: i64 = (i * stride) * k;
+        var d2: f32 = 0.0;
+        for m in 0..k {
+            let diff: f32 = pool[vi + m] - cb_data[m];
+            d2 = d2 + diff * diff;
+        }
+        min_d2[i] = d2;
+    }
+    for c in 1..C {
+        var total_d2: f64 = 0.0;
+        for i in 0..n_sub { total_d2 = total_d2 + (min_d2[i] * 1.0); }
+        var pick: i64 = inf_rng_int(rng, n_sub);
+        if total_d2 > 1e-12 {
+            let target: f64 = inf_rng_uniform(rng) * total_d2;
+            var acc: f64 = 0.0;
+            for i in 0..n_sub {
+                acc = acc + (min_d2[i] * 1.0);
+                if acc >= target { pick = i; break; }
+            }
+        }
+        let p_off: i64 = (pick * stride) * k;
+        let c_off: i64 = c * k;
+        for m in 0..k {
+            cb_data[c_off + m] = pool[p_off + m];
+        }
+        // Update min_d2
+        parallel for i in 0..n_sub {
+            let vi: i64 = (i * stride) * k;
+            var d2: f32 = 0.0;
+            for m in 0..k {
+                let diff: f32 = pool[vi + m] - cb_data[c_off + m];
+                d2 = d2 + diff * diff;
+            }
+            if d2 < min_d2[i] { min_d2[i] = d2; }
+        }
+    }
+
+    // 2. Parallel Lloyd iterations across ALL n_vecs vectors
+    var sums: Array<f64> = []; for _z in 0..(C * k) { push(sums, 0.0); }
+    var counts: Array<i64> = zeros_i64(C);
+
+    for it in 0..iters {
+        // Assign step (parallelized over vectors)
+        parallel for i in 0..n_vecs {
+            let vi: i64 = i * k;
+            var best_c: i64 = 0;
+            var best_d: f32 = 1e30;
+            for c in 0..C {
+                let co: i64 = c * k;
+                var d2: f32 = 0.0;
+                for m in 0..k {
+                    let diff: f32 = pool[vi + m] - cb_data[co + m];
+                    d2 = d2 + diff * diff;
+                }
+                if d2 < best_d {
+                    best_d = d2;
+                    best_c = c;
+                }
+            }
+            assign_out[i] = best_c;
+        }
+
+        // Accumulate new centroids
+        for idx in 0..(C * k) { sums[idx] = 0.0; }
+        for c in 0..C { counts[c] = 0; }
+        for i in 0..n_vecs {
+            let c: i64 = assign_out[i];
+            counts[c] = counts[c] + 1;
+            let vi: i64 = i * k;
+            let co: i64 = c * k;
+            for m in 0..k {
+                sums[co + m] = sums[co + m] + (pool[vi + m] * 1.0);
+            }
+        }
+
+        // Update centroids + resurrect any empty centroid from random vector
+        for c in 0..C {
+            let cnt: i64 = counts[c];
+            let co: i64 = c * k;
+            if cnt > 0 {
+                let inv_cnt: f64 = 1.0 / (cnt * 1.0);
+                for m in 0..k {
+                    let nv: f32 = sums[co + m] * inv_cnt;
+                    cb_data[co + m] = nv;
+                }
+            } else {
+                let ri: i64 = inf_rng_int(rng, n_vecs) * k;
+                for m in 0..k {
+                    cb_data[co + m] = pool[ri + m];
+                }
+            }
+        }
+    }
+
+    // Final exact assignment against fp16-snapped centroids
+    pv2_snap_f16_arr(cb_data);
+    parallel for i in 0..n_vecs {
+        let vi: i64 = i * k;
+        var best_c: i64 = 0;
+        var best_d: f32 = 1e30;
+        for c in 0..C {
+            let co: i64 = c * k;
+            var d2: f32 = 0.0;
+            for m in 0..k {
+                let diff: f32 = pool[vi + m] - cb_data[co + m];
+                d2 = d2 + diff * diff;
+            }
+            if d2 < best_d {
+                best_d = d2;
+                best_c = c;
+            }
+        }
+        assign_out[i] = best_c;
+    }
+}
+
+// Closed-form optimal per-channel scale refinement: scale[j] = dot(w_j, q_j) / dot(q_j, q_j)
+fn pv2_refit_matrix_scales(
+    var W: Array<f32>,
+    K: i64,
+    N: i64,
+    transposed_src: i64,
+    var mat: Pv2Matrix,
+    var cb: Pv2Codebook,
+    scale_mode: i64
+) {
+    let k: i64 = mat.k;
+    let nb: i64 = mat.nb;
+    parallel for j in 0..N {
+        var num: f64 = 0.0;
+        var den: f64 = 0.0;
+        let ibase: i64 = j * nb;
+        for b in 0..nb {
+            let cid: i64 = mat.idx[ibase + b];
+            let co: i64 = cid * k;
+            let r0: i64 = b * k;
+            if transposed_src == 1 {
+                let roff: i64 = j * K + r0;
+                for m in 0..k {
+                    let wv: f64 = W[roff + m] * 1.0;
+                    let qv: f64 = cb.data[co + m] * 1.0;
+                    num = num + wv * qv;
+                    den = den + qv * qv;
+                }
+            } else {
+                for m in 0..k {
+                    let wv: f64 = W[(r0 + m) * N + j] * 1.0;
+                    let qv: f64 = cb.data[co + m] * 1.0;
+                    num = num + wv * qv;
+                    den = den + qv * qv;
+                }
+            }
+        }
+        if den > 1e-12 && num > 0.0 {
+            let ns: f32 = num / den;
+            mat.scale[j] = ns;
+        }
+    }
+    if scale_mode == 1 {
+        pv2_snap_u8_scales(mat.scale);
+    } else {
+        pv2_snap_f16_arr(mat.scale);
+    }
+}
+
+// Re-assign a single matrix's indices from dense W against a fixed codebook + current scales
+fn pv2_reassign_matrix(
+    var W: Array<f32>,
+    K: i64,
+    N: i64,
+    transposed_src: i64,
+    var mat: Pv2Matrix,
+    var cb: Pv2Codebook
+) {
+    let k: i64 = mat.k;
+    let nb: i64 = mat.nb;
+    let C: i64 = cb.C;
+    parallel for j in 0..N {
+        var s: f32 = mat.scale[j];
+        if s < 1e-8 { s = 1e-8; }
+        let inv_s: f32 = 1.0 / s;
+        let ibase: i64 = j * nb;
+        for b in 0..nb {
+            let r0: i64 = b * k;
+            var best_c: i64 = 0;
+            var best_d: f32 = 1e30;
+            for c in 0..C {
+                let co: i64 = c * k;
+                var d2: f32 = 0.0;
+                if transposed_src == 1 {
+                    let roff: i64 = j * K + r0;
+                    for m in 0..k {
+                        let diff: f32 = W[roff + m] * inv_s - cb.data[co + m];
+                        d2 = d2 + diff * diff;
+                    }
+                } else {
+                    for m in 0..k {
+                        let diff: f32 = W[(r0 + m) * N + j] * inv_s - cb.data[co + m];
+                        d2 = d2 + diff * diff;
+                    }
+                }
+                if d2 < best_d {
+                    best_d = d2;
+                    best_c = c;
+                }
+            }
+            mat.idx[ibase + b] = best_c;
+        }
+    }
+}
+
+// Quantise int8 + fp16 scale for tiny gate matrices (w_decay, w_beta)
+fn pv2_snap_int8_arr(var a: Array<f32>) {
+    let n: i64 = len(a);
+    if n == 0 { return; }
+    var mx: f32 = 0.0;
+    for i in 0..n {
+        var v: f32 = a[i];
+        if v < 0.0 { v = 0.0 - v; }
+        if v > mx { mx = v; }
+    }
+    let sc: f32 = pv2_f16_to_f32(pv2_f32_to_f16(mx));
+    if sc <= 1e-12 {
+        for i in 0..n { a[i] = 0.0; }
+        return;
+    }
+    let inv_sc: f32 = 127.0 / sc;
+    let step: f32 = sc / 127.0;
+    for i in 0..n {
+        var q: i64 = pv2_round_i8_f32(a[i] * inv_sc);
+        if q > 127 { q = 127; }
+        if q < -127 { q = -127; }
+        a[i] = (q * 1.0) * step;
+    }
+}
+
+// Compress a full InfModel into a PandoraV2Model (4 cross-layer shared codebooks)
+fn pv2_compress_inf_model(var mdl: InfModel, k_vec: i64, C_cb: i64, scale_mode: i64, kmeans_iters: i64) -> PandoraV2Model {
+    let c: InfConfig = mdl.cfg;
+    let V: i64 = c.V;
+    let L: i64 = c.L;
+    let D: i64 = c.D;
+    let MLP: i64 = c.MLP;
+
+    // Allocate 4 shared codebooks
+    var codebooks: Array<Pv2Codebook> = [];
+    for g in 0..4 {
+        push(codebooks, Pv2Codebook { group_id: g, k: k_vec, C: C_cb, data: zeros_f32(C_cb * k_vec) });
+    }
+
+    // Allocate matrices
+    var wte_m: Pv2Matrix = pv2_make_empty_mat(V, D, 0, k_vec);
+    var layers: Array<Pv2Layer> = [];
+    for l in 0..L {
+        var rm: Array<f32> = pv2_copy_f32(mdl.layers[l].rms_mix);
+        var rf: Array<f32> = pv2_copy_f32(mdl.layers[l].rms_ffn);
+        var wd: Array<f32> = pv2_copy_f32(mdl.layers[l].w_decay);
+        var bd: Array<f32> = pv2_copy_f32(mdl.layers[l].b_decay);
+        var wb: Array<f32> = pv2_copy_f32(mdl.layers[l].w_beta);
+        var bb: Array<f32> = pv2_copy_f32(mdl.layers[l].b_beta);
+        pv2_snap_f16_arr(rm);
+        pv2_snap_f16_arr(rf);
+        pv2_snap_f16_arr(bd);
+        pv2_snap_f16_arr(bb);
+        pv2_snap_int8_arr(wd);
+        pv2_snap_int8_arr(wb);
+        push(layers, Pv2Layer {
+            kind: mdl.layers[l].kind,
+            rms_mix: rm,
+            wq: pv2_make_empty_mat(D, D, 1, k_vec),
+            wk: pv2_make_empty_mat(D, D, 1, k_vec),
+            wv: pv2_make_empty_mat(D, D, 1, k_vec),
+            wo: pv2_make_empty_mat(D, D, 1, k_vec),
+            w_decay: wd,
+            b_decay: bd,
+            w_beta: wb,
+            b_beta: bb,
+            rms_ffn: rf,
+            w1: pv2_make_empty_mat(MLP, D, 2, k_vec),
+            w3: pv2_make_empty_mat(MLP, D, 2, k_vec),
+            w2: pv2_make_empty_mat(D, MLP, 3, k_vec)
+        });
+    }
+
+    // --- Group 0: wte [V, D] ---
+    let g0_nvecs: i64 = (V * D) / k_vec;
+    var g0_pool: Array<f32> = zeros_f32(V * D);
+    var g0_idx: Array<u8> = zeros_u8(g0_nvecs);
+    pv2_extract_matrix_vecs(mdl.wte, D, V, 1, wte_m.scale, g0_pool, 0);
+    pv2_train_codebook(g0_pool, g0_nvecs, k_vec, C_cb, kmeans_iters, 202601, codebooks[0].data, g0_idx);
+    for i in 0..g0_nvecs { wte_m.idx[i] = g0_idx[i]; }
+    pv2_refit_matrix_scales(mdl.wte, D, V, 1, wte_m, codebooks[0], scale_mode);
+    pv2_reassign_matrix(mdl.wte, D, V, 1, wte_m, codebooks[0]);
+    pv2_refit_matrix_scales(mdl.wte, D, V, 1, wte_m, codebooks[0], scale_mode);
+
+    // --- Group 1: Attention wq, wk, wv, wo across all L layers ---
+    let g1_elems: i64 = L * 4 * D * D;
+    let g1_nvecs: i64 = g1_elems / k_vec;
+    var g1_pool: Array<f32> = zeros_f32(g1_elems);
+    var g1_idx: Array<u8> = zeros_u8(g1_nvecs);
+    var off: i64 = 0;
+    for l in 0..L {
+        pv2_extract_matrix_vecs(mdl.layers[l].wq, D, D, 0, layers[l].wq.scale, g1_pool, off); off = off + D * D;
+        pv2_extract_matrix_vecs(mdl.layers[l].wk, D, D, 0, layers[l].wk.scale, g1_pool, off); off = off + D * D;
+        pv2_extract_matrix_vecs(mdl.layers[l].wv, D, D, 0, layers[l].wv.scale, g1_pool, off); off = off + D * D;
+        pv2_extract_matrix_vecs(mdl.layers[l].wo, D, D, 0, layers[l].wo.scale, g1_pool, off); off = off + D * D;
+    }
+    pv2_train_codebook(g1_pool, g1_nvecs, k_vec, C_cb, kmeans_iters, 202602, codebooks[1].data, g1_idx);
+    let dd_v: i64 = (D * D) / k_vec;
+    var voff: i64 = 0;
+    for l in 0..L {
+        for i in 0..dd_v { layers[l].wq.idx[i] = g1_idx[voff + i]; } voff = voff + dd_v;
+        for i in 0..dd_v { layers[l].wk.idx[i] = g1_idx[voff + i]; } voff = voff + dd_v;
+        for i in 0..dd_v { layers[l].wv.idx[i] = g1_idx[voff + i]; } voff = voff + dd_v;
+        for i in 0..dd_v { layers[l].wo.idx[i] = g1_idx[voff + i]; } voff = voff + dd_v;
+        pv2_refit_matrix_scales(mdl.layers[l].wq, D, D, 0, layers[l].wq, codebooks[1], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].wk, D, D, 0, layers[l].wk, codebooks[1], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].wv, D, D, 0, layers[l].wv, codebooks[1], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].wo, D, D, 0, layers[l].wo, codebooks[1], scale_mode);
+        pv2_reassign_matrix(mdl.layers[l].wq, D, D, 0, layers[l].wq, codebooks[1]);
+        pv2_reassign_matrix(mdl.layers[l].wk, D, D, 0, layers[l].wk, codebooks[1]);
+        pv2_reassign_matrix(mdl.layers[l].wv, D, D, 0, layers[l].wv, codebooks[1]);
+        pv2_reassign_matrix(mdl.layers[l].wo, D, D, 0, layers[l].wo, codebooks[1]);
+        pv2_refit_matrix_scales(mdl.layers[l].wq, D, D, 0, layers[l].wq, codebooks[1], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].wk, D, D, 0, layers[l].wk, codebooks[1], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].wv, D, D, 0, layers[l].wv, codebooks[1], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].wo, D, D, 0, layers[l].wo, codebooks[1], scale_mode);
+    }
+
+    // --- Group 2: FFN up/gate w1, w3 across all L layers ---
+    let g2_elems: i64 = L * 2 * D * MLP;
+    let g2_nvecs: i64 = g2_elems / k_vec;
+    var g2_pool: Array<f32> = zeros_f32(g2_elems);
+    var g2_idx: Array<u8> = zeros_u8(g2_nvecs);
+    off = 0;
+    for l in 0..L {
+        pv2_extract_matrix_vecs(mdl.layers[l].w1, D, MLP, 0, layers[l].w1.scale, g2_pool, off); off = off + D * MLP;
+        pv2_extract_matrix_vecs(mdl.layers[l].w3, D, MLP, 0, layers[l].w3.scale, g2_pool, off); off = off + D * MLP;
+    }
+    pv2_train_codebook(g2_pool, g2_nvecs, k_vec, C_cb, kmeans_iters, 202603, codebooks[2].data, g2_idx);
+    let dm_v: i64 = (D * MLP) / k_vec;
+    voff = 0;
+    for l in 0..L {
+        for i in 0..dm_v { layers[l].w1.idx[i] = g2_idx[voff + i]; } voff = voff + dm_v;
+        for i in 0..dm_v { layers[l].w3.idx[i] = g2_idx[voff + i]; } voff = voff + dm_v;
+        pv2_refit_matrix_scales(mdl.layers[l].w1, D, MLP, 0, layers[l].w1, codebooks[2], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].w3, D, MLP, 0, layers[l].w3, codebooks[2], scale_mode);
+        pv2_reassign_matrix(mdl.layers[l].w1, D, MLP, 0, layers[l].w1, codebooks[2]);
+        pv2_reassign_matrix(mdl.layers[l].w3, D, MLP, 0, layers[l].w3, codebooks[2]);
+        pv2_refit_matrix_scales(mdl.layers[l].w1, D, MLP, 0, layers[l].w1, codebooks[2], scale_mode);
+        pv2_refit_matrix_scales(mdl.layers[l].w3, D, MLP, 0, layers[l].w3, codebooks[2], scale_mode);
+    }
+
+    // --- Group 3: FFN down w2 across all L layers ---
+    let g3_elems: i64 = L * MLP * D;
+    let g3_nvecs: i64 = g3_elems / k_vec;
+    var g3_pool: Array<f32> = zeros_f32(g3_elems);
+    var g3_idx: Array<u8> = zeros_u8(g3_nvecs);
+    off = 0;
+    for l in 0..L {
+        pv2_extract_matrix_vecs(mdl.layers[l].w2, MLP, D, 0, layers[l].w2.scale, g3_pool, off); off = off + MLP * D;
+    }
+    pv2_train_codebook(g3_pool, g3_nvecs, k_vec, C_cb, kmeans_iters, 202604, codebooks[3].data, g3_idx);
+    voff = 0;
+    for l in 0..L {
+        for i in 0..dm_v { layers[l].w2.idx[i] = g3_idx[voff + i]; } voff = voff + dm_v;
+        pv2_refit_matrix_scales(mdl.layers[l].w2, MLP, D, 0, layers[l].w2, codebooks[3], scale_mode);
+        pv2_reassign_matrix(mdl.layers[l].w2, MLP, D, 0, layers[l].w2, codebooks[3]);
+        pv2_refit_matrix_scales(mdl.layers[l].w2, MLP, D, 0, layers[l].w2, codebooks[3], scale_mode);
+    }
+
+    var rms_f: Array<f32> = pv2_copy_f32(mdl.rms_final);
+    pv2_snap_f16_arr(rms_f);
+
+    var ma_c: Array<i64> = zeros_i64(len(mdl.tok.ma));
+    var mb_c: Array<i64> = zeros_i64(len(mdl.tok.mb));
+    for i in 0..len(mdl.tok.ma) {
+        ma_c[i] = mdl.tok.ma[i];
+        mb_c[i] = mdl.tok.mb[i];
+    }
+
+    return PandoraV2Model {
+        cfg: c,
+        tok: InfTok { ma: ma_c, mb: mb_c },
+        k_vec: k_vec,
+        C_cb: C_cb,
+        scale_mode: scale_mode,
+        codebooks: codebooks,
+        wte: wte_m,
+        layers: layers,
+        rms_final: rms_f,
+        rope_inv_freq: pv2_copy_f32(mdl.rope_inv_freq)
+    };
+}
+
+// =========================================================================
+// 5. Self-Verifying .pad2 Binary Serialization (Save & Direct Load)
+// =========================================================================
+
+fn pv2_put_f16_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        pv2_put_u16(b, p, pv2_f32_to_f16(a[i]));
+        p = p + 2;
+    }
+    return p;
+}
+
+fn pv2_get_f16_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        a[i] = pv2_f16_to_f32(pv2_get_u16(b, p));
+        p = p + 2;
+    }
+    return p;
+}
+
+fn pv2_put_int8_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    var mx: f32 = 0.0;
+    for i in 0..n {
+        var v: f32 = a[i];
+        if v < 0.0 { v = 0.0 - v; }
+        if v > mx { mx = v; }
+    }
+    let h_sc: i64 = pv2_f32_to_f16(mx);
+    let sc: f32 = pv2_f16_to_f32(h_sc);
+    pv2_put_u16(b, pos, h_sc);
+    var p: i64 = pos + 2;
+    if sc <= 1e-12 {
+        for i in 0..n {
+            b[p] = 128;
+            p = p + 1;
+        }
+        return p;
+    }
+    let inv_sc: f32 = 127.0 / sc;
+    for i in 0..n {
+        var q: i64 = pv2_round_i8_f32(a[i] * inv_sc);
+        if q > 127 { q = 127; }
+        if q < -127 { q = -127; }
+        b[p] = q + 128;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pv2_get_int8_arr(var b: Array<u8>, pos: i64, var a: Array<f32>) -> i64 {
+    let n: i64 = len(a);
+    let sc: f32 = pv2_f16_to_f32(pv2_get_u16(b, pos));
+    var p: i64 = pos + 2;
+    let step: f32 = sc / 127.0;
+    for i in 0..n {
+        let q: i64 = b[p] - 128;
+        a[i] = (q * 1.0) * step;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pv2_put_scales(var b: Array<u8>, pos: i64, var s: Array<f32>, scale_mode: i64) -> i64 {
+    if scale_mode == 0 {
+        return pv2_put_f16_arr(b, pos, s);
+    }
+    let n: i64 = len(s);
+    var mx: f32 = 0.0;
+    for i in 0..n {
+        var v: f32 = s[i];
+        if v < 0.0 { v = 0.0 - v; }
+        if v > mx { mx = v; }
+    }
+    cinf_put_u32(b, pos, cinf_f32_to_u32(mx));
+    var p: i64 = pos + 4;
+    if mx <= 1e-12 {
+        for i in 0..n { b[p] = 0; p = p + 1; }
+        return p;
+    }
+    let inv_mx: f32 = 255.0 / mx;
+    for i in 0..n {
+        var v: f32 = s[i];
+        if v < 0.0 { v = 0.0; }
+        var q: i64 = pv2_round_u8_f32(v * inv_mx);
+        if q < 0 { q = 0; }
+        if q > 255 { q = 255; }
+        b[p] = q;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pv2_get_scales(var b: Array<u8>, pos: i64, var s: Array<f32>, scale_mode: i64) -> i64 {
+    if scale_mode == 0 {
+        return pv2_get_f16_arr(b, pos, s);
+    }
+    let n: i64 = len(s);
+    let mx: f32 = cinf_u32_to_f32(cinf_get_u32(b, pos));
+    var p: i64 = pos + 4;
+    let step: f32 = mx / 255.0;
+    for i in 0..n {
+        let q: i64 = b[p];
+        s[i] = (q * 1.0) * step;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pv2_scale_bytes(n: i64, scale_mode: i64) -> i64 {
+    if scale_mode == 0 { return n * 2; }
+    return 4 + n;
+}
+
+fn pv2_save_pad2(var pm: PandoraV2Model, path: string) -> i64 {
+    let c: InfConfig = pm.cfg;
+    let V: i64 = c.V;
+    let L: i64 = c.L;
+    let D: i64 = c.D;
+    let H: i64 = c.H;
+    let MLP: i64 = c.MLP;
+    let k: i64 = pm.k_vec;
+    let C: i64 = pm.C_cb;
+    let sm: i64 = pm.scale_mode;
+    let nm: i64 = len(pm.tok.ma);
+
+    // Concatenate indices per shared codebook group and Huffman-encode each group
+    let g0_n: i64 = len(pm.wte.idx);
+    var g0_syms: Array<u8> = zeros_u8(g0_n);
+    for i in 0..g0_n { g0_syms[i] = pm.wte.idx[i]; }
+
+    let dd_v: i64 = (D * D) / k;
+    let g1_n: i64 = L * 4 * dd_v;
+    var g1_syms: Array<u8> = zeros_u8(g1_n);
+    var p1: i64 = 0;
+    for l in 0..L {
+        for i in 0..dd_v { g1_syms[p1 + i] = pm.layers[l].wq.idx[i]; } p1 = p1 + dd_v;
+        for i in 0..dd_v { g1_syms[p1 + i] = pm.layers[l].wk.idx[i]; } p1 = p1 + dd_v;
+        for i in 0..dd_v { g1_syms[p1 + i] = pm.layers[l].wv.idx[i]; } p1 = p1 + dd_v;
+        for i in 0..dd_v { g1_syms[p1 + i] = pm.layers[l].wo.idx[i]; } p1 = p1 + dd_v;
+    }
+
+    let dm_v: i64 = (D * MLP) / k;
+    let g2_n: i64 = L * 2 * dm_v;
+    var g2_syms: Array<u8> = zeros_u8(g2_n);
+    var p2: i64 = 0;
+    for l in 0..L {
+        for i in 0..dm_v { g2_syms[p2 + i] = pm.layers[l].w1.idx[i]; } p2 = p2 + dm_v;
+        for i in 0..dm_v { g2_syms[p2 + i] = pm.layers[l].w3.idx[i]; } p2 = p2 + dm_v;
+    }
+
+    let g3_n: i64 = L * dm_v;
+    var g3_syms: Array<u8> = zeros_u8(g3_n);
+    var p3: i64 = 0;
+    for l in 0..L {
+        for i in 0..dm_v { g3_syms[p3 + i] = pm.layers[l].w2.idx[i]; } p3 = p3 + dm_v;
+    }
+
+    var encs: Array<Pv2HuffEncoded> = [];
+    push(encs, pv2_huff_encode(g0_syms, C));
+    push(encs, pv2_huff_encode(g1_syms, C));
+    push(encs, pv2_huff_encode(g2_syms, C));
+    push(encs, pv2_huff_encode(g3_syms, C));
+
+    // Compute exact total bytes
+    var total: i64 = 48 + nm * 4 + D * 2; // header + merges + rms_final
+    for l in 0..L {
+        total = total + D * 2 + D * 2; // rms_mix + rms_ffn
+        if pm.layers[l].kind == 0 {
+            total = total + H * 2 + H * 2; // b_decay + b_beta
+            total = total + (2 + D * H) * 2; // w_decay + w_beta (int8 + fp16 scale)
+        }
+    }
+    total = total + 4 * C * k * 2; // 4 fp16 codebooks
+    total = total + pv2_scale_bytes(V, sm); // wte scales
+    for l in 0..L {
+        total = total + 4 * pv2_scale_bytes(D, sm);
+        total = total + 2 * pv2_scale_bytes(MLP, sm);
+        total = total + pv2_scale_bytes(D, sm);
+    }
+    for g in 0..4 {
+        total = total + 9; // used_huff(1) + n_syms(4) + data_len(4)
+        if encs[g].used_huff == 1 {
+            total = total + C;
+        }
+        total = total + len(encs[g].data);
+    }
+    total = total + 8; // trailing FNV-1a checksum
+
+    var b: Array<u8> = zeros_u8(total);
+    // Header (48 bytes)
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 50; // "PAD2"
+    cinf_put_u32(b, 4, 2); // version 2
+    cinf_put_u32(b, 8, k);
+    cinf_put_u32(b, 12, C);
+    cinf_put_u32(b, 16, sm);
+    cinf_put_u32(b, 20, nm);
+    cinf_put_u32(b, 24, c.V);
+    cinf_put_u32(b, 28, c.L);
+    cinf_put_u32(b, 32, c.D);
+    cinf_put_u32(b, 36, c.H);
+    cinf_put_u32(b, 40, c.MLP);
+    cinf_put_u32(b, 44, c.W);
+    var pos: i64 = 48;
+
+    // BPE merges (u16 pairs)
+    for i in 0..nm {
+        pv2_put_u16(b, pos, pm.tok.ma[i]);
+        pv2_put_u16(b, pos + 2, pm.tok.mb[i]);
+        pos = pos + 4;
+    }
+
+    // Norms & tiny delta-rule gates
+    pos = pv2_put_f16_arr(b, pos, pm.rms_final);
+    for l in 0..L {
+        pos = pv2_put_f16_arr(b, pos, pm.layers[l].rms_mix);
+        pos = pv2_put_f16_arr(b, pos, pm.layers[l].rms_ffn);
+        if pm.layers[l].kind == 0 {
+            pos = pv2_put_f16_arr(b, pos, pm.layers[l].b_decay);
+            pos = pv2_put_f16_arr(b, pos, pm.layers[l].b_beta);
+            pos = pv2_put_int8_arr(b, pos, pm.layers[l].w_decay);
+            pos = pv2_put_int8_arr(b, pos, pm.layers[l].w_beta);
+        }
+    }
+
+    // 4 shared codebooks (fp16)
+    for g in 0..4 {
+        pos = pv2_put_f16_arr(b, pos, pm.codebooks[g].data);
+    }
+
+    // Per-channel scales
+    pos = pv2_put_scales(b, pos, pm.wte.scale, sm);
+    for l in 0..L {
+        pos = pv2_put_scales(b, pos, pm.layers[l].wq.scale, sm);
+        pos = pv2_put_scales(b, pos, pm.layers[l].wk.scale, sm);
+        pos = pv2_put_scales(b, pos, pm.layers[l].wv.scale, sm);
+        pos = pv2_put_scales(b, pos, pm.layers[l].wo.scale, sm);
+        pos = pv2_put_scales(b, pos, pm.layers[l].w1.scale, sm);
+        pos = pv2_put_scales(b, pos, pm.layers[l].w3.scale, sm);
+        pos = pv2_put_scales(b, pos, pm.layers[l].w2.scale, sm);
+    }
+
+    // 4 Huffman-coded index streams
+    for g in 0..4 {
+        b[pos] = encs[g].used_huff;
+        pos = pos + 1;
+        cinf_put_u32(b, pos, encs[g].n_syms);
+        pos = pos + 4;
+        let dl: i64 = len(encs[g].data);
+        cinf_put_u32(b, pos, dl);
+        pos = pos + 4;
+        if encs[g].used_huff == 1 {
+            for s in 0..C {
+                b[pos + s] = encs[g].lengths[s];
+            }
+            pos = pos + C;
+        }
+        for i in 0..dl {
+            b[pos + i] = encs[g].data[i];
+        }
+        pos = pos + dl;
+    }
+
+    // Trailing 64-bit FNV-1a checksum
+    let cksum: i64 = cinf_fnv1a_bytes(b, pos);
+    cinf_put_i64(b, pos, cksum);
+    pos = pos + 8;
+
+    if !write_bytes(path, b) {
+        return -1;
+    }
+    return pos;
+}
+
+fn pv2_make_dummy_model() -> PandoraV2Model {
+    let c: InfConfig = InfConfig { V: 1, L: 0, D: 1, H: 1, MLP: 1, W: 1 };
+    var empty_cbs: Array<Pv2Codebook> = [];
+    var empty_ls: Array<Pv2Layer> = [];
+    return PandoraV2Model {
+        cfg: c,
+        tok: InfTok { ma: zeros_i64(0), mb: zeros_i64(0) },
+        k_vec: 1,
+        C_cb: 1,
+        scale_mode: 0,
+        codebooks: empty_cbs,
+        wte: pv2_make_empty_mat(1, 1, 0, 1),
+        layers: empty_ls,
+        rms_final: zeros_f32(1),
+        rope_inv_freq: zeros_f32(1)
+    };
+}
+
+// Direct compressed-domain loader: NEVER allocates InfModel or dense fp32 weights!
+fn pv2_load_pad2(path: string) -> Pv2Loaded {
+    var b: Array<u8> = read_bytes(path);
+    let nb: i64 = len(b);
+    if nb < 56 {
+        return Pv2Loaded { ok: false, file_bytes: nb, mdl: pv2_make_dummy_model() };
+    }
+    if b[0] != 80 || b[1] != 65 || b[2] != 68 || b[3] != 50 {
+        return Pv2Loaded { ok: false, file_bytes: nb, mdl: pv2_make_dummy_model() };
+    }
+    let ver: i64 = cinf_get_u32(b, 4);
+    if ver != 2 {
+        return Pv2Loaded { ok: false, file_bytes: nb, mdl: pv2_make_dummy_model() };
+    }
+    // Verify 64-bit FNV-1a checksum before decoding
+    let stored_ck: i64 = cinf_get_i64(b, nb - 8);
+    let calc_ck: i64 = cinf_fnv1a_bytes(b, nb - 8);
+    if stored_ck != calc_ck {
+        return Pv2Loaded { ok: false, file_bytes: nb, mdl: pv2_make_dummy_model() };
+    }
+
+    let k: i64 = cinf_get_u32(b, 8);
+    let C: i64 = cinf_get_u32(b, 12);
+    let sm: i64 = cinf_get_u32(b, 16);
+    let nm: i64 = cinf_get_u32(b, 20);
+    let c: InfConfig = InfConfig {
+        V: cinf_get_u32(b, 24),
+        L: cinf_get_u32(b, 28),
+        D: cinf_get_u32(b, 32),
+        H: cinf_get_u32(b, 36),
+        MLP: cinf_get_u32(b, 40),
+        W: cinf_get_u32(b, 44)
+    };
+    let V: i64 = c.V;
+    let L: i64 = c.L;
+    let D: i64 = c.D;
+    let H: i64 = c.H;
+    let MLP: i64 = c.MLP;
+    var pos: i64 = 48;
+
+    // BPE merges
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    for i in 0..nm {
+        ma[i] = pv2_get_u16(b, pos);
+        mb[i] = pv2_get_u16(b, pos + 2);
+        pos = pos + 4;
+    }
+
+    // Norms & tiny delta-rule gates
+    var rms_f: Array<f32> = zeros_f32(D);
+    pos = pv2_get_f16_arr(b, pos, rms_f);
+    var layers: Array<Pv2Layer> = [];
+    for l in 0..L {
+        let kind: i64 = inf_layer_kind(l);
+        var rm: Array<f32> = zeros_f32(D);
+        var rf: Array<f32> = zeros_f32(D);
+        pos = pv2_get_f16_arr(b, pos, rm);
+        pos = pv2_get_f16_arr(b, pos, rf);
+        var wd_sz: i64 = 0;
+        var bd_sz: i64 = 0;
+        if kind == 0 { wd_sz = D * H; bd_sz = H; }
+        var wd: Array<f32> = zeros_f32(wd_sz);
+        var bd: Array<f32> = zeros_f32(bd_sz);
+        var wb: Array<f32> = zeros_f32(wd_sz);
+        var bb: Array<f32> = zeros_f32(bd_sz);
+        if kind == 0 {
+            pos = pv2_get_f16_arr(b, pos, bd);
+            pos = pv2_get_f16_arr(b, pos, bb);
+            pos = pv2_get_int8_arr(b, pos, wd);
+            pos = pv2_get_int8_arr(b, pos, wb);
+        }
+        push(layers, Pv2Layer {
+            kind: kind,
+            rms_mix: rm,
+            wq: pv2_make_empty_mat(D, D, 1, k),
+            wk: pv2_make_empty_mat(D, D, 1, k),
+            wv: pv2_make_empty_mat(D, D, 1, k),
+            wo: pv2_make_empty_mat(D, D, 1, k),
+            w_decay: wd,
+            b_decay: bd,
+            w_beta: wb,
+            b_beta: bb,
+            rms_ffn: rf,
+            w1: pv2_make_empty_mat(MLP, D, 2, k),
+            w3: pv2_make_empty_mat(MLP, D, 2, k),
+            w2: pv2_make_empty_mat(D, MLP, 3, k)
+        });
+    }
+
+    // 4 shared codebooks
+    var codebooks: Array<Pv2Codebook> = [];
+    for g in 0..4 {
+        var cbd: Array<f32> = zeros_f32(C * k);
+        pos = pv2_get_f16_arr(b, pos, cbd);
+        push(codebooks, Pv2Codebook { group_id: g, k: k, C: C, data: cbd });
+    }
+
+    // Per-channel scales
+    var wte_m: Pv2Matrix = pv2_make_empty_mat(V, D, 0, k);
+    pos = pv2_get_scales(b, pos, wte_m.scale, sm);
+    for l in 0..L {
+        pos = pv2_get_scales(b, pos, layers[l].wq.scale, sm);
+        pos = pv2_get_scales(b, pos, layers[l].wk.scale, sm);
+        pos = pv2_get_scales(b, pos, layers[l].wv.scale, sm);
+        pos = pv2_get_scales(b, pos, layers[l].wo.scale, sm);
+        pos = pv2_get_scales(b, pos, layers[l].w1.scale, sm);
+        pos = pv2_get_scales(b, pos, layers[l].w3.scale, sm);
+        pos = pv2_get_scales(b, pos, layers[l].w2.scale, sm);
+    }
+
+    // 4 Huffman-coded index streams
+    var dec_groups: Array<Array<u8>> = [];
+    for g in 0..4 {
+        let used_huff: i64 = b[pos];
+        pos = pos + 1;
+        let n_syms: i64 = cinf_get_u32(b, pos);
+        pos = pos + 4;
+        let dl: i64 = cinf_get_u32(b, pos);
+        pos = pos + 4;
+        var lens: Array<u8> = zeros_u8(C);
+        if used_huff == 1 {
+            for s in 0..C { lens[s] = b[pos + s]; }
+            pos = pos + C;
+        }
+        var syms: Array<u8> = pv2_huff_decode(lens, used_huff, C, n_syms, b, pos);
+        pos = pos + dl;
+        push(dec_groups, syms);
+    }
+
+    // Scatter decoded indices into matrices
+    let g0_n: i64 = len(wte_m.idx);
+    for i in 0..g0_n { wte_m.idx[i] = dec_groups[0][i]; }
+
+    let dd_v: i64 = (D * D) / k;
+    var p1: i64 = 0;
+    for l in 0..L {
+        for i in 0..dd_v { layers[l].wq.idx[i] = dec_groups[1][p1 + i]; } p1 = p1 + dd_v;
+        for i in 0..dd_v { layers[l].wk.idx[i] = dec_groups[1][p1 + i]; } p1 = p1 + dd_v;
+        for i in 0..dd_v { layers[l].wv.idx[i] = dec_groups[1][p1 + i]; } p1 = p1 + dd_v;
+        for i in 0..dd_v { layers[l].wo.idx[i] = dec_groups[1][p1 + i]; } p1 = p1 + dd_v;
+    }
+
+    let dm_v: i64 = (D * MLP) / k;
+    var p2: i64 = 0;
+    for l in 0..L {
+        for i in 0..dm_v { layers[l].w1.idx[i] = dec_groups[2][p2 + i]; } p2 = p2 + dm_v;
+        for i in 0..dm_v { layers[l].w3.idx[i] = dec_groups[2][p2 + i]; } p2 = p2 + dm_v;
+    }
+
+    var p3: i64 = 0;
+    for l in 0..L {
+        for i in 0..dm_v { layers[l].w2.idx[i] = dec_groups[3][p3 + i]; } p3 = p3 + dm_v;
+    }
+
+    // Compute analytical RoPE inverse frequencies
+    let HD: i64 = D / H;
+    let half: i64 = HD / 2;
+    var rope: Array<f32> = zeros_f32(half);
+    for i in 0..half {
+        let exponent: f64 = ((2 * i) * 1.0) / (HD * 1.0);
+        let invf: f32 = exp((0.0 - exponent) * ln(10000.0));
+        rope[i] = invf;
+    }
+
+    return Pv2Loaded {
+        ok: true,
+        file_bytes: nb,
+        mdl: PandoraV2Model {
+            cfg: c,
+            tok: InfTok { ma: ma, mb: mb },
+            k_vec: k,
+            C_cb: C,
+            scale_mode: sm,
+            codebooks: codebooks,
+            wte: wte_m,
+            layers: layers,
+            rms_final: rms_f,
+            rope_inv_freq: rope
+        }
+    };
+}
+
+// =========================================================================
+// 6. On-the-Fly LUT Compressed-Domain Inference (Zero Dense fp32 Weights!)
+// =========================================================================
+
+// y[rows] = x[cols] @ W_compressed^T, using precomputed per-block LUT[b, c] = dot(x_b, centroid_c)
+fn pv2_gemv_lut(
+    var x: Array<f32>,
+    var mat: Pv2Matrix,
+    var cb: Pv2Codebook,
+    var lsc: Pv2LutScratch,
+    var y: Array<f32>
+) {
+    let rows: i64 = mat.rows;
+    let nb: i64 = mat.nb;
+    let k: i64 = mat.k;
+    let C: i64 = cb.C;
+
+    // Step 1: Precompute LUT[b * C + c] = dot(x[b*k .. b*k+k], cb[c*k .. c*k+k])
+    for b in 0..nb {
+        let xb: i64 = b * k;
+        let lb: i64 = b * C;
+        for c in 0..C {
+            let co: i64 = c * k;
+            var dot: f32 = 0.0;
+            for m in 0..k {
+                dot = dot + x[xb + m] * cb.data[co + m];
+            }
+            lsc.lut[lb + c] = dot;
+        }
+    }
+
+    // Step 2: Gather & accumulate via LUT (pure table lookups + additions!)
+    for j in 0..rows {
+        let ibase: i64 = j * nb;
+        var acc: f32 = 0.0;
+        for b in 0..nb {
+            let cid: i64 = mat.idx[ibase + b];
+            acc = acc + lsc.lut[b * C + cid];
+        }
+        y[j] = acc * mat.scale[j];
+    }
+}
+
+// Gather single token embedding row directly from compressed wte (zero dense allocation!)
+fn pv2_wte_lookup(var wte: Pv2Matrix, var cb: Pv2Codebook, tok_id: i64, var x_out: Array<f32>) {
+    let nb: i64 = wte.nb;
+    let k: i64 = wte.k;
+    let sc: f32 = wte.scale[tok_id];
+    let ibase: i64 = tok_id * nb;
+    for b in 0..nb {
+        let cid: i64 = wte.idx[ibase + b];
+        let co: i64 = cid * k;
+        let xo: i64 = b * k;
+        for m in 0..k {
+            x_out[xo + m] = cb.data[co + m] * sc;
+        }
+    }
+}
+
+// Full single-token O(1)-RAM compressed-domain forward pass (exact mirror of inf_step_token)
+fn pv2_step_token(
+    var pm: PandoraV2Model,
+    tok_id: i64,
+    var st: InfStreamState,
+    var sc: InfStepScratch,
+    var lsc: Pv2LutScratch
+) {
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = pm.cfg.MLP;
+    let W: i64 = pm.cfg.W;
+    let pos: i64 = st.stream_pos;
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    // Token embedding lookup directly from compressed wte
+    pv2_wte_lookup(pm.wte, pm.codebooks[0], tok_id, sc.x);
+
+    for l in 0..pm.cfg.L {
+        // Pre-RMSNorm 1
+        var ss1: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss1 = ss1 + v * v;
+        }
+        let inv1: f32 = 1.0 / sqrt(ss1 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv1 * pm.layers[l].rms_mix[d];
+        }
+
+        // Q, K, V projections via LUT compressed-domain GEMV
+        // (Note: all three share sc.xn AND codebooks[1], so we can even reuse the LUT!)
+        let nb_d: i64 = D / pm.k_vec;
+        let k_v: i64 = pm.k_vec;
+        let C_v: i64 = pm.C_cb;
+        for b in 0..nb_d {
+            let xb: i64 = b * k_v;
+            let lb: i64 = b * C_v;
+            for c in 0..C_v {
+                let co: i64 = c * k_v;
+                var dot: f32 = 0.0;
+                for m in 0..k_v {
+                    dot = dot + sc.xn[xb + m] * pm.codebooks[1].data[co + m];
+                }
+                lsc.lut[lb + c] = dot;
+            }
+        }
+        for j in 0..D {
+            let ibase: i64 = j * nb_d;
+            var aq: f32 = 0.0;
+            var ak: f32 = 0.0;
+            var av: f32 = 0.0;
+            for b in 0..nb_d {
+                let lbo: i64 = b * C_v;
+                let cq: i64 = pm.layers[l].wq.idx[ibase + b];
+                let ck: i64 = pm.layers[l].wk.idx[ibase + b];
+                let cv: i64 = pm.layers[l].wv.idx[ibase + b];
+                aq = aq + lsc.lut[lbo + cq];
+                ak = ak + lsc.lut[lbo + ck];
+                av = av + lsc.lut[lbo + cv];
+            }
+            sc.q[j] = aq * pm.layers[l].wq.scale[j];
+            sc.k[j] = ak * pm.layers[l].wk.scale[j];
+            sc.v[j] = av * pm.layers[l].wv.scale[j];
+        }
+
+        if pm.layers[l].kind == 0 {
+            // --- Gated Delta-Rule Recurrent State ---
+            let S_stride: i64 = HD * HD;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var a_log: f32 = pm.layers[l].b_decay[h];
+                var b_log: f32 = pm.layers[l].b_beta[h];
+                for d in 0..D {
+                    let xv: f32 = sc.xn[d];
+                    a_log = a_log + xv * pm.layers[l].w_decay[d * H + h];
+                    b_log = b_log + xv * pm.layers[l].w_beta[d * H + h];
+                }
+                let dec: f32 = inf_sigmoid(a_log);
+                let bet: f32 = inf_sigmoid(b_log);
+
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    let qv: f32 = sc.q[hoff + i];
+                    let kv: f32 = sc.k[hoff + i];
+                    qss = qss + qv * qv;
+                    kss = kss + kv * kv;
+                }
+                let inv_qr: f32 = 1.0 / sqrt(qss + eps);
+                let inv_kr: f32 = 1.0 / sqrt(kss + eps);
+                for i in 0..HD {
+                    sc.q[hoff + i] = sc.q[hoff + i] * inv_qr;
+                    sc.k[hoff + i] = sc.k[hoff + i] * inv_kr;
+                }
+
+                let soff: i64 = h * S_stride;
+                for j in 0..HD { sc.v_pred[j] = 0.0; }
+                for i in 0..HD {
+                    let ki: f32 = sc.k[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        sc.v_pred[j] = sc.v_pred[j] + st.layers[l].S[row_off + j] * ki;
+                    }
+                }
+                for j in 0..HD { sc.y[hoff + j] = 0.0; }
+                for i in 0..HD {
+                    let bki: f32 = bet * sc.k[hoff + i];
+                    let qi: f32 = sc.q[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        let erj: f32 = sc.v[hoff + j] - sc.v_pred[j];
+                        let s_new: f32 = dec * st.layers[l].S[row_off + j] + bki * erj;
+                        st.layers[l].S[row_off + j] = s_new;
+                        sc.y[hoff + j] = sc.y[hoff + j] + s_new * qi;
+                    }
+                }
+            }
+        } else {
+            // --- Sliding-Window Local Attention with Analytical RoPE ---
+            inf_rope_apply_pos(sc.q, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+            inf_rope_apply_pos(sc.k, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+            let slot: i64 = pos % W;
+            let slot_off: i64 = slot * D;
+            for d in 0..D {
+                st.layers[l].kv_k[slot_off + d] = sc.k[d];
+                st.layers[l].kv_v[slot_off + d] = sc.v[d];
+            }
+            var n_valid: i64 = st.layers[l].kv_len + 1;
+            if n_valid > W { n_valid = W; }
+            st.layers[l].kv_len = n_valid;
+
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                var mx: f32 = -1000000000.0;
+                for s in 0..n_valid {
+                    let k_off: i64 = s * D + hoff;
+                    var dot: f32 = 0.0;
+                    for i in 0..HD {
+                        dot = dot + sc.q[hoff + i] * st.layers[l].kv_k[k_off + i];
+                    }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    sc.att_scores[s] = scv;
+                    if scv > mx { mx = scv; }
+                }
+                var sm: f32 = 0.0;
+                for s in 0..n_valid {
+                    let ev: f32 = exp((sc.att_scores[s] - mx) * 1.0);
+                    sc.att_scores[s] = ev;
+                    sm = sm + ev;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for i in 0..HD { sc.y[hoff + i] = 0.0; }
+                for s in 0..n_valid {
+                    let p: f32 = sc.att_scores[s] * inv_sm;
+                    let v_off: i64 = s * D + hoff;
+                    for i in 0..HD {
+                        sc.y[hoff + i] = sc.y[hoff + i] + p * st.layers[l].kv_v[v_off + i];
+                    }
+                }
+            }
+        }
+
+        // Output projection + residual
+        pv2_gemv_lut(sc.y, pm.layers[l].wo, pm.codebooks[1], lsc, sc.out);
+        for d in 0..D {
+            sc.x[d] = sc.x[d] + sc.out[d];
+        }
+
+        // Pre-RMSNorm 2
+        var ss2: f32 = 0.0;
+        for d in 0..D {
+            let v: f32 = sc.x[d];
+            ss2 = ss2 + v * v;
+        }
+        let inv2: f32 = 1.0 / sqrt(ss2 * invD + eps);
+        for d in 0..D {
+            sc.xn[d] = sc.x[d] * inv2 * pm.layers[l].rms_ffn[d];
+        }
+
+        // SwiGLU FFN: w1 and w3 share sc.xn AND codebooks[2], so reuse the LUT once!
+        for b in 0..nb_d {
+            let xb: i64 = b * k_v;
+            let lb: i64 = b * C_v;
+            for c in 0..C_v {
+                let co: i64 = c * k_v;
+                var dot: f32 = 0.0;
+                for m in 0..k_v {
+                    dot = dot + sc.xn[xb + m] * pm.codebooks[2].data[co + m];
+                }
+                lsc.lut[lb + c] = dot;
+            }
+        }
+        for j in 0..MLP {
+            let ibase: i64 = j * nb_d;
+            var a1: f32 = 0.0;
+            var a3: f32 = 0.0;
+            for b in 0..nb_d {
+                let lbo: i64 = b * C_v;
+                let c1: i64 = pm.layers[l].w1.idx[ibase + b];
+                let c3: i64 = pm.layers[l].w3.idx[ibase + b];
+                a1 = a1 + lsc.lut[lbo + c1];
+                a3 = a3 + lsc.lut[lbo + c3];
+            }
+            let g: f32 = a1 * pm.layers[l].w1.scale[j];
+            let u: f32 = a3 * pm.layers[l].w3.scale[j];
+            let sig: f32 = inf_sigmoid(g);
+            sc.h1[j] = (g * sig) * u;
+        }
+        pv2_gemv_lut(sc.h1, pm.layers[l].w2, pm.codebooks[3], lsc, sc.out);
+        for d in 0..D {
+            sc.x[d] = sc.x[d] + sc.out[d];
+        }
+    }
+
+    // Final RMSNorm + tied LM head logits via LUT compressed-domain GEMV
+    var ssf: f32 = 0.0;
+    for d in 0..D {
+        let v: f32 = sc.x[d];
+        ssf = ssf + v * v;
+    }
+    let invf: f32 = 1.0 / sqrt(ssf * invD + eps);
+    for d in 0..D {
+        sc.xn[d] = sc.x[d] * invf * pm.rms_final[d];
+    }
+    pv2_gemv_lut(sc.xn, pm.wte, pm.codebooks[0], lsc, sc.logits);
+    st.stream_pos = pos + 1;
+}
+
+// Evaluate full held-out NLL directly in compressed domain (matches rc4_eval_heldout_nll token span)
+fn pv2_eval_heldout_nll(var pm: PandoraV2Model, var held_ids: Array<i64>) -> f64 {
+    let V: i64 = pm.cfg.V;
+    var st: InfStreamState = inf_alloc_state(pm.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(pm.cfg);
+    var lsc: Pv2LutScratch = pv2_alloc_lut(pm);
+    // Match rc4_eval_heldout_nll exact token count: floor((len - 2) / 64) * 64
+    var n_tok: i64 = 0;
+    var off: i64 = 0;
+    while off + 65 < len(held_ids) {
+        n_tok = n_tok + 64;
+        off = off + 64;
+    }
+    if n_tok == 0 { return 99.0; }
+    var loss_sum: f64 = 0.0;
+    for t in 0..n_tok {
+        let cur: i64 = held_ids[t];
+        let tgt: i64 = held_ids[t + 1];
+        pv2_step_token(pm, cur, st, sc, lsc);
+        var mx: f64 = sc.logits[0] * 1.0;
+        for v in 1..V {
+            let lv: f64 = sc.logits[v] * 1.0;
+            if lv > mx { mx = lv; }
+        }
+        var sm: f64 = 0.0;
+        for v in 0..V {
+            sm = sm + exp((sc.logits[v] * 1.0) - mx);
+        }
+        let logp: f64 = ((sc.logits[tgt] * 1.0) - mx) - ln(sm);
+        loss_sum = loss_sum - logp;
+    }
+    return loss_sum / (n_tok * 1.0);
+}
+
+// =========================================================================
+// 7. Reconstruct Helper (For Equivalence Proof & STE Training Bridge Only)
+// =========================================================================
+
+fn pv2_unpack_mat_into(var mat: Pv2Matrix, var cb: Pv2Codebook, var W_out: Array<f32>, transposed_dst: i64) {
+    let rows: i64 = mat.rows;
+    let cols: i64 = mat.cols;
+    let nb: i64 = mat.nb;
+    let k: i64 = mat.k;
+    parallel for j in 0..rows {
+        let sc: f32 = mat.scale[j];
+        let ibase: i64 = j * nb;
+        for b in 0..nb {
+            let cid: i64 = mat.idx[ibase + b];
+            let co: i64 = cid * k;
+            let r0: i64 = b * k;
+            if transposed_dst == 1 {
+                let doff: i64 = j * cols + r0;
+                for m in 0..k {
+                    W_out[doff + m] = cb.data[co + m] * sc;
+                }
+            } else {
+                for m in 0..k {
+                    W_out[(r0 + m) * rows + j] = cb.data[co + m] * sc;
+                }
+            }
+        }
+    }
+}
+
+fn pv2_sync_inf_from_pm(var pm: PandoraV2Model, var dst: InfModel) {
+    pv2_unpack_mat_into(pm.wte, pm.codebooks[0], dst.wte, 1);
+    for d in 0..pm.cfg.D { dst.rms_final[d] = pm.rms_final[d]; }
+    for l in 0..pm.cfg.L {
+        for d in 0..pm.cfg.D {
+            dst.layers[l].rms_mix[d] = pm.layers[l].rms_mix[d];
+            dst.layers[l].rms_ffn[d] = pm.layers[l].rms_ffn[d];
+        }
+        pv2_unpack_mat_into(pm.layers[l].wq, pm.codebooks[1], dst.layers[l].wq, 0);
+        pv2_unpack_mat_into(pm.layers[l].wk, pm.codebooks[1], dst.layers[l].wk, 0);
+        pv2_unpack_mat_into(pm.layers[l].wv, pm.codebooks[1], dst.layers[l].wv, 0);
+        pv2_unpack_mat_into(pm.layers[l].wo, pm.codebooks[1], dst.layers[l].wo, 0);
+        pv2_unpack_mat_into(pm.layers[l].w1, pm.codebooks[2], dst.layers[l].w1, 0);
+        pv2_unpack_mat_into(pm.layers[l].w3, pm.codebooks[2], dst.layers[l].w3, 0);
+        pv2_unpack_mat_into(pm.layers[l].w2, pm.codebooks[3], dst.layers[l].w2, 0);
+        if pm.layers[l].kind == 0 {
+            for i in 0..len(pm.layers[l].w_decay) {
+                dst.layers[l].w_decay[i] = pm.layers[l].w_decay[i];
+                dst.layers[l].w_beta[i] = pm.layers[l].w_beta[i];
+            }
+            for i in 0..len(pm.layers[l].b_decay) {
+                dst.layers[l].b_decay[i] = pm.layers[l].b_decay[i];
+                dst.layers[l].b_beta[i] = pm.layers[l].b_beta[i];
+            }
+        }
+    }
+}
+
+fn pv2_reconstruct_inf_model(var pm: PandoraV2Model) -> InfModel {
+    var m: InfModel = inf_init_random(pm.cfg, pm.tok, 1);
+    pv2_sync_inf_from_pm(pm, m);
+    return m;
+}
+
+// =========================================================================
+// 8. Compression-Aware Training: VQ-STE + Direct Centroid & Scale PV-Tuning
+// =========================================================================
+
+// Accumulate exact analytical gradients wrt codebook centroids and per-channel scales
+fn pv2_accum_mat_grads(
+    var G: Array<f32>,
+    var mat: Pv2Matrix,
+    var cb: Pv2Codebook,
+    transposed_src: i64,
+    var g_cb: Array<f32>,
+    var g_scale: Array<f32>
+) {
+    let rows: i64 = mat.rows;
+    let cols: i64 = mat.cols;
+    let nb: i64 = mat.nb;
+    let k: i64 = mat.k;
+    for j in 0..rows {
+        let sc: f32 = mat.scale[j];
+        let ibase: i64 = j * nb;
+        var gs: f32 = 0.0;
+        for b in 0..nb {
+            let cid: i64 = mat.idx[ibase + b];
+            let co: i64 = cid * k;
+            let r0: i64 = b * k;
+            if transposed_src == 1 {
+                let goff: i64 = j * cols + r0;
+                for m in 0..k {
+                    let gv: f32 = G[goff + m];
+                    gs = gs + gv * cb.data[co + m];
+                    g_cb[co + m] = g_cb[co + m] + gv * sc;
+                }
+            } else {
+                for m in 0..k {
+                    let gv: f32 = G[(r0 + m) * rows + j];
+                    gs = gs + gv * cb.data[co + m];
+                    g_cb[co + m] = g_cb[co + m] + gv * sc;
+                }
+            }
+        }
+        g_scale[j] = gs;
+    }
+}
+
+fn pv2_adam_update_arr(var p: Array<f32>, var g: Array<f32>, var m1: Array<f32>, var m2: Array<f32>, lr: f32, bc1: f32, bc2: f32) {
+    let n: i64 = len(p);
+    let b1: f32 = 0.9;
+    let b2: f32 = 0.999;
+    let eps: f32 = 1e-8;
+    for i in 0..n {
+        let gv: f32 = g[i];
+        let nm1: f32 = b1 * m1[i] + (1.0 - b1) * gv;
+        let nm2: f32 = b2 * m2[i] + (1.0 - b2) * gv * gv;
+        m1[i] = nm1;
+        m2[i] = nm2;
+        let mh: f32 = nm1 / bc1;
+        let vh: f32 = nm2 / bc2;
+        p[i] = p[i] - lr * mh / (sqrt(vh) + eps);
+    }
+}
+
+fn pv2_scale_arr(var a: Array<f32>, sc: f32) {
+    let n: i64 = len(a);
+    for i in 0..n { a[i] = a[i] * sc; }
+}
+
+fn pv2_clip_grads(var g: InfGrads, max_norm: f32) -> f64 {
+    var sq: f64 = inf_sq_norm(g.wte) + inf_sq_norm(g.rms_final);
+    for l in 0..len(g.layers) {
+        sq = sq + inf_sq_norm(g.layers[l].rms_mix) + inf_sq_norm(g.layers[l].rms_ffn);
+        sq = sq + inf_sq_norm(g.layers[l].wq) + inf_sq_norm(g.layers[l].wk) + inf_sq_norm(g.layers[l].wv) + inf_sq_norm(g.layers[l].wo);
+        sq = sq + inf_sq_norm(g.layers[l].w1) + inf_sq_norm(g.layers[l].w3) + inf_sq_norm(g.layers[l].w2);
+        if g.layers[l].kind == 0 {
+            sq = sq + inf_sq_norm(g.layers[l].w_decay) + inf_sq_norm(g.layers[l].b_decay);
+            sq = sq + inf_sq_norm(g.layers[l].w_beta) + inf_sq_norm(g.layers[l].b_beta);
+        }
+    }
+    let gn: f64 = sqrt(sq);
+    if max_norm > 0.0 && gn > (max_norm * 1.0) {
+        let sc: f32 = (max_norm * 1.0) / gn;
+        pv2_scale_arr(g.wte, sc);
+        pv2_scale_arr(g.rms_final, sc);
+        for l in 0..len(g.layers) {
+            pv2_scale_arr(g.layers[l].rms_mix, sc);
+            pv2_scale_arr(g.layers[l].rms_ffn, sc);
+            pv2_scale_arr(g.layers[l].wq, sc);
+            pv2_scale_arr(g.layers[l].wk, sc);
+            pv2_scale_arr(g.layers[l].wv, sc);
+            pv2_scale_arr(g.layers[l].wo, sc);
+            pv2_scale_arr(g.layers[l].w1, sc);
+            pv2_scale_arr(g.layers[l].w3, sc);
+            pv2_scale_arr(g.layers[l].w2, sc);
+            if g.layers[l].kind == 0 {
+                pv2_scale_arr(g.layers[l].w_decay, sc);
+                pv2_scale_arr(g.layers[l].b_decay, sc);
+                pv2_scale_arr(g.layers[l].w_beta, sc);
+                pv2_scale_arr(g.layers[l].b_beta, sc);
+            }
+        }
+    }
+    return gn;
+}
+
+fn pv2_ste_update_arr(var w: Array<f32>, var g: Array<f32>, lr: f32) {
+    let n: i64 = len(w);
+    for i in 0..n {
+        w[i] = w[i] - lr * g[i];
+    }
+}
+
+// Compute hybrid 0.5*CE + 0.5*KL(teacher || student) dlogits and return scalar loss
+fn pv2_hybrid_ce_kl_dlogits(
+    var buf_s: InfBuf,
+    var buf_t: InfBuf,
+    var seq: Array<i64>,
+    tgt_off: i64,
+    T: i64,
+    V: i64,
+    kl_alpha: f32,
+    batch_scale: f32
+) -> f64 {
+    let invT: f32 = batch_scale / (T * 1.0);
+    let ce_w: f32 = 1.0 - kl_alpha;
+    var loss_sum: f64 = 0.0;
+    for t in 0..T {
+        let loff: i64 = t * V;
+        let tgt: i64 = seq[tgt_off + t];
+        var mxs: f32 = buf_s.logits[loff];
+        var mxt: f32 = buf_t.logits[loff];
+        for v in 1..V {
+            let ls: f32 = buf_s.logits[loff + v];
+            let lt: f32 = buf_t.logits[loff + v];
+            if ls > mxs { mxs = ls; }
+            if lt > mxt { mxt = lt; }
+        }
+        var sms: f64 = 0.0;
+        var smt: f64 = 0.0;
+        for v in 0..V {
+            sms = sms + exp((buf_s.logits[loff + v] - mxs) * 1.0);
+            smt = smt + exp((buf_t.logits[loff + v] - mxt) * 1.0);
+        }
+        let inv_sms: f64 = 1.0 / sms;
+        let inv_smt: f64 = 1.0 / smt;
+        let ps_tgt: f64 = exp((buf_s.logits[loff + tgt] - mxs) * 1.0) * inv_sms;
+        loss_sum = loss_sum - ln(ps_tgt + 1e-12);
+        for v in 0..V {
+            let ps: f32 = exp((buf_s.logits[loff + v] - mxs) * 1.0) * inv_sms;
+            let pt: f32 = exp((buf_t.logits[loff + v] - mxt) * 1.0) * inv_smt;
+            var dl: f32 = ce_w * ps + kl_alpha * (ps - pt);
+            if v == tgt { dl = dl - ce_w; }
+            buf_s.dlogits[loff + v] = dl * invT;
+        }
+    }
+    return loss_sum / (T * 1.0);
+}
+
+// Run VQ-STE + direct centroid/scale Adam PV-Tuning on clean token chunks
+fn pv2_train_ste(
+    var pm: PandoraV2Model,
+    var teacher: InfModel,
+    var chunks: Array<Array<i64>>,
+    steps: i64,
+    lr_cb: f64,
+    lr_ste: f64,
+    reassign_every: i64,
+    kl_alpha: f32,
+    seed: i64
+) -> f64 {
+    let c: InfConfig = pm.cfg;
+    let V: i64 = c.V;
+    let L: i64 = c.L;
+    let D: i64 = c.D;
+    let MLP: i64 = c.MLP;
+    let n_chunks: i64 = len(chunks);
+    if n_chunks == 0 || steps <= 0 { return 0.0; }
+
+    // Shadow weights start as a clone of teacher weights
+    var shadow: InfModel = inf_init_random(c, pm.tok, 1);
+    for i in 0..len(teacher.wte) { shadow.wte[i] = teacher.wte[i]; }
+    for i in 0..len(teacher.rms_final) { shadow.rms_final[i] = teacher.rms_final[i]; }
+    for l in 0..L {
+        for i in 0..D {
+            shadow.layers[l].rms_mix[i] = teacher.layers[l].rms_mix[i];
+            shadow.layers[l].rms_ffn[i] = teacher.layers[l].rms_ffn[i];
+        }
+        for i in 0..(D * D) {
+            shadow.layers[l].wq[i] = teacher.layers[l].wq[i];
+            shadow.layers[l].wk[i] = teacher.layers[l].wk[i];
+            shadow.layers[l].wv[i] = teacher.layers[l].wv[i];
+            shadow.layers[l].wo[i] = teacher.layers[l].wo[i];
+        }
+        for i in 0..(D * MLP) {
+            shadow.layers[l].w1[i] = teacher.layers[l].w1[i];
+            shadow.layers[l].w3[i] = teacher.layers[l].w3[i];
+            shadow.layers[l].w2[i] = teacher.layers[l].w2[i];
+        }
+        if pm.layers[l].kind == 0 {
+            for i in 0..len(teacher.layers[l].w_decay) {
+                shadow.layers[l].w_decay[i] = teacher.layers[l].w_decay[i];
+                shadow.layers[l].w_beta[i] = teacher.layers[l].w_beta[i];
+            }
+            for i in 0..len(teacher.layers[l].b_decay) {
+                shadow.layers[l].b_decay[i] = teacher.layers[l].b_decay[i];
+                shadow.layers[l].b_beta[i] = teacher.layers[l].b_beta[i];
+            }
+        }
+    }
+
+    // Active quantised forward/backward model
+    var wq_mdl: InfModel = pv2_reconstruct_inf_model(pm);
+
+    // Find max chunk len
+    var max_T: i64 = 64;
+    for i in 0..n_chunks {
+        let cl: i64 = len(chunks[i]) - 1;
+        if cl > max_T { max_T = cl; }
+    }
+
+    let B: i64 = 4;
+    var g_acc: InfGrads = inf_alloc_grads(c);
+    var wgrads: Array<InfGrads> = [];
+    var bufs_s: Array<InfBuf> = [];
+    var bufs_t: Array<InfBuf> = [];
+    var sts_s: Array<InfStreamState> = [];
+    var sts_t: Array<InfStreamState> = [];
+    var w_losses: Array<f32> = zeros_f32(B);
+    for _w in 0..B {
+        push(wgrads, inf_alloc_grads(c));
+        push(bufs_s, inf_alloc_buf(c, max_T));
+        push(bufs_t, inf_alloc_buf(c, max_T));
+        push(sts_s, inf_alloc_state(c));
+        push(sts_t, inf_alloc_state(c));
+    }
+
+    // Adam states for 4 shared codebooks
+    var g_cbs: Array<Array<f32>> = [];
+    var m1_cbs: Array<Array<f32>> = [];
+    var m2_cbs: Array<Array<f32>> = [];
+    for g in 0..4 {
+        let sz: i64 = pm.C_cb * pm.k_vec;
+        push(g_cbs, zeros_f32(sz));
+        push(m1_cbs, zeros_f32(sz));
+        push(m2_cbs, zeros_f32(sz));
+    }
+
+    // Adam states for wte scales & per-layer scales
+    var g_sc_wte: Array<f32> = zeros_f32(V);
+    var m1_sc_wte: Array<f32> = zeros_f32(V);
+    var m2_sc_wte: Array<f32> = zeros_f32(V);
+
+    var g_sc_l: Array<Array<f32>> = [];
+    var m1_sc_l: Array<Array<f32>> = [];
+    var m2_sc_l: Array<Array<f32>> = [];
+    // 7 matrices per layer: wq(D), wk(D), wv(D), wo(D), w1(MLP), w3(MLP), w2(D)
+    for l in 0..L {
+        for m in 0..7 {
+            var rsz: i64 = D;
+            if m == 4 || m == 5 { rsz = MLP; }
+            push(g_sc_l, zeros_f32(rsz));
+            push(m1_sc_l, zeros_f32(rsz));
+            push(m2_sc_l, zeros_f32(rsz));
+        }
+    }
+
+    var rng: InfRng = inf_rng_make(seed);
+    let inv_B: f32 = 1.0 / (B * 1.0);
+    var last_loss: f64 = 0.0;
+    let t0: i64 = now_ms();
+
+    for step in 1..(steps + 1) {
+        // Cosine LR schedule with 10% warmup
+        var warm: i64 = steps / 10;
+        if warm < 2 { warm = 2; }
+        var scale_lr: f64 = 1.0;
+        if step <= warm {
+            scale_lr = (step * 1.0) / (warm * 1.0);
+        } else {
+            let prog: f64 = ((step - warm) * 1.0) / ((steps - warm + 1) * 1.0);
+            scale_lr = 0.1 + 0.9 * 0.5 * (1.0 + cos(3.141592653589793 * prog));
+        }
+        let cur_lr_cb: f32 = lr_cb * scale_lr;
+        let cur_lr_ste: f32 = lr_ste * scale_lr;
+
+        // Sample B chunks
+        var cids: Array<i64> = zeros_i64(B);
+        for w in 0..B { cids[w] = inf_rng_int(rng, n_chunks); }
+
+        parallel for w in 0..B {
+            inf_zero_grads(wgrads[w]);
+            inf_reset_state(sts_s[w]);
+            inf_reset_state(sts_t[w]);
+            let seq: Array<i64> = chunks[cids[w]];
+            let Tw: i64 = len(seq) - 1;
+            let _ls: f64 = inf_forward_chunk(wq_mdl, seq, 0, 1, 0, Tw, sts_s[w], bufs_s[w]);
+            let _lt: f64 = inf_forward_chunk(teacher, seq, 0, 1, 0, Tw, sts_t[w], bufs_t[w]);
+            let lv: f64 = pv2_hybrid_ce_kl_dlogits(bufs_s[w], bufs_t[w], seq, 1, Tw, V, kl_alpha, inv_B);
+            inf_backward_from_dlogits(wq_mdl, seq, 0, Tw, bufs_s[w], wgrads[w]);
+            w_losses[w] = lv;
+        }
+
+        // Merge worker grads into g_acc
+        inf_zero_grads(g_acc);
+        var avg_l: f64 = 0.0;
+        for w in 0..B {
+            avg_l = avg_l + (w_losses[w] * 1.0);
+            inf_add_grads(g_acc, wgrads[w]);
+        }
+        avg_l = avg_l / (B * 1.0);
+        last_loss = avg_l;
+        let _gn: f64 = pv2_clip_grads(g_acc, 1.0);
+
+        // Zero codebook grads
+        for g in 0..4 {
+            let sz: i64 = len(g_cbs[g]);
+            for i in 0..sz { g_cbs[g][i] = 0.0; }
+        }
+
+        // Accumulate exact centroid & scale grads across all 43 matrices
+        pv2_accum_mat_grads(g_acc.wte, pm.wte, pm.codebooks[0], 1, g_cbs[0], g_sc_wte);
+        for l in 0..L {
+            let b7: i64 = l * 7;
+            pv2_accum_mat_grads(g_acc.layers[l].wq, pm.layers[l].wq, pm.codebooks[1], 0, g_cbs[1], g_sc_l[b7 + 0]);
+            pv2_accum_mat_grads(g_acc.layers[l].wk, pm.layers[l].wk, pm.codebooks[1], 0, g_cbs[1], g_sc_l[b7 + 1]);
+            pv2_accum_mat_grads(g_acc.layers[l].wv, pm.layers[l].wv, pm.codebooks[1], 0, g_cbs[1], g_sc_l[b7 + 2]);
+            pv2_accum_mat_grads(g_acc.layers[l].wo, pm.layers[l].wo, pm.codebooks[1], 0, g_cbs[1], g_sc_l[b7 + 3]);
+            pv2_accum_mat_grads(g_acc.layers[l].w1, pm.layers[l].w1, pm.codebooks[2], 0, g_cbs[2], g_sc_l[b7 + 4]);
+            pv2_accum_mat_grads(g_acc.layers[l].w3, pm.layers[l].w3, pm.codebooks[2], 0, g_cbs[2], g_sc_l[b7 + 5]);
+            pv2_accum_mat_grads(g_acc.layers[l].w2, pm.layers[l].w2, pm.codebooks[3], 0, g_cbs[3], g_sc_l[b7 + 6]);
+        }
+
+        // Bias corrections for Adam
+        let bc1: f32 = 1.0 - exp((step * 1.0) * ln(0.9));
+        let bc2: f32 = 1.0 - exp((step * 1.0) * ln(0.999));
+
+        // Update 4 shared codebooks
+        for g in 0..4 {
+            pv2_adam_update_arr(pm.codebooks[g].data, g_cbs[g], m1_cbs[g], m2_cbs[g], cur_lr_cb, bc1, bc2);
+        }
+        // Update per-channel scales (slightly smaller lr for stability)
+        let cur_lr_sc: f32 = cur_lr_cb * 0.5;
+        pv2_adam_update_arr(pm.wte.scale, g_sc_wte, m1_sc_wte, m2_sc_wte, cur_lr_sc, bc1, bc2);
+        for l in 0..L {
+            let b7: i64 = l * 7;
+            pv2_adam_update_arr(pm.layers[l].wq.scale, g_sc_l[b7 + 0], m1_sc_l[b7 + 0], m2_sc_l[b7 + 0], cur_lr_sc, bc1, bc2);
+            pv2_adam_update_arr(pm.layers[l].wk.scale, g_sc_l[b7 + 1], m1_sc_l[b7 + 1], m2_sc_l[b7 + 1], cur_lr_sc, bc1, bc2);
+            pv2_adam_update_arr(pm.layers[l].wv.scale, g_sc_l[b7 + 2], m1_sc_l[b7 + 2], m2_sc_l[b7 + 2], cur_lr_sc, bc1, bc2);
+            pv2_adam_update_arr(pm.layers[l].wo.scale, g_sc_l[b7 + 3], m1_sc_l[b7 + 3], m2_sc_l[b7 + 3], cur_lr_sc, bc1, bc2);
+            pv2_adam_update_arr(pm.layers[l].w1.scale, g_sc_l[b7 + 4], m1_sc_l[b7 + 4], m2_sc_l[b7 + 4], cur_lr_sc, bc1, bc2);
+            pv2_adam_update_arr(pm.layers[l].w3.scale, g_sc_l[b7 + 5], m1_sc_l[b7 + 5], m2_sc_l[b7 + 5], cur_lr_sc, bc1, bc2);
+            pv2_adam_update_arr(pm.layers[l].w2.scale, g_sc_l[b7 + 6], m1_sc_l[b7 + 6], m2_sc_l[b7 + 6], cur_lr_sc, bc1, bc2);
+        }
+
+        // Update tiny norms & delta-rule gates directly
+        let lr_tiny: f32 = cur_lr_cb * 0.25;
+        pv2_ste_update_arr(pm.rms_final, g_acc.rms_final, lr_tiny);
+        for l in 0..L {
+            pv2_ste_update_arr(pm.layers[l].rms_mix, g_acc.layers[l].rms_mix, lr_tiny);
+            pv2_ste_update_arr(pm.layers[l].rms_ffn, g_acc.layers[l].rms_ffn, lr_tiny);
+            if pm.layers[l].kind == 0 {
+                pv2_ste_update_arr(pm.layers[l].w_decay, g_acc.layers[l].w_decay, lr_tiny);
+                pv2_ste_update_arr(pm.layers[l].b_decay, g_acc.layers[l].b_decay, lr_tiny);
+                pv2_ste_update_arr(pm.layers[l].w_beta, g_acc.layers[l].w_beta, lr_tiny);
+                pv2_ste_update_arr(pm.layers[l].b_beta, g_acc.layers[l].b_beta, lr_tiny);
+            }
+        }
+
+        // STE shadow weight update + periodic index re-assignment
+        if cur_lr_ste > 0.0 && reassign_every > 0 {
+            pv2_ste_update_arr(shadow.wte, g_acc.wte, cur_lr_ste);
+            for l in 0..L {
+                pv2_ste_update_arr(shadow.layers[l].wq, g_acc.layers[l].wq, cur_lr_ste);
+                pv2_ste_update_arr(shadow.layers[l].wk, g_acc.layers[l].wk, cur_lr_ste);
+                pv2_ste_update_arr(shadow.layers[l].wv, g_acc.layers[l].wv, cur_lr_ste);
+                pv2_ste_update_arr(shadow.layers[l].wo, g_acc.layers[l].wo, cur_lr_ste);
+                pv2_ste_update_arr(shadow.layers[l].w1, g_acc.layers[l].w1, cur_lr_ste);
+                pv2_ste_update_arr(shadow.layers[l].w3, g_acc.layers[l].w3, cur_lr_ste);
+                pv2_ste_update_arr(shadow.layers[l].w2, g_acc.layers[l].w2, cur_lr_ste);
+            }
+            if (step % reassign_every) == 0 && step < steps {
+                pv2_reassign_matrix(shadow.wte, D, V, 1, pm.wte, pm.codebooks[0]);
+                for l in 0..L {
+                    pv2_reassign_matrix(shadow.layers[l].wq, D, D, 0, pm.layers[l].wq, pm.codebooks[1]);
+                    pv2_reassign_matrix(shadow.layers[l].wk, D, D, 0, pm.layers[l].wk, pm.codebooks[1]);
+                    pv2_reassign_matrix(shadow.layers[l].wv, D, D, 0, pm.layers[l].wv, pm.codebooks[1]);
+                    pv2_reassign_matrix(shadow.layers[l].wo, D, D, 0, pm.layers[l].wo, pm.codebooks[1]);
+                    pv2_reassign_matrix(shadow.layers[l].w1, D, MLP, 0, pm.layers[l].w1, pm.codebooks[2]);
+                    pv2_reassign_matrix(shadow.layers[l].w3, D, MLP, 0, pm.layers[l].w3, pm.codebooks[2]);
+                    pv2_reassign_matrix(shadow.layers[l].w2, MLP, D, 0, pm.layers[l].w2, pm.codebooks[3]);
+                }
+            }
+        }
+
+        // Sync active quantised forward model from updated (codebooks, scales, indices)
+        pv2_sync_inf_from_pm(pm, wq_mdl);
+
+        if step == 1 || (step % 50) == 0 || step == steps {
+            let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+            print("  [PV2_STE] step=" + str_i64(step) + "/" + str_i64(steps)
+                + " ce_loss=" + str_f64(avg_l)
+                + " lr_cb=" + str_f64(cur_lr_cb * 1.0)
+                + " wall_s=" + str_f64(dt_s));
+        }
+    }
+
+    // Final snap to exact .pad2 storage precision (fp16 codebooks/norms, fp16 or u8 scales, int8 gates)
+    for g in 0..4 { pv2_snap_f16_arr(pm.codebooks[g].data); }
+    pv2_snap_f16_arr(pm.rms_final);
+    if pm.scale_mode == 1 { pv2_snap_u8_scales(pm.wte.scale); }
+    else { pv2_snap_f16_arr(pm.wte.scale); }
+    for l in 0..L {
+        pv2_snap_f16_arr(pm.layers[l].rms_mix);
+        pv2_snap_f16_arr(pm.layers[l].rms_ffn);
+        if pm.layers[l].kind == 0 {
+            pv2_snap_f16_arr(pm.layers[l].b_decay);
+            pv2_snap_f16_arr(pm.layers[l].b_beta);
+            pv2_snap_int8_arr(pm.layers[l].w_decay);
+            pv2_snap_int8_arr(pm.layers[l].w_beta);
+        }
+        if pm.scale_mode == 1 {
+            pv2_snap_u8_scales(pm.layers[l].wq.scale);
+            pv2_snap_u8_scales(pm.layers[l].wk.scale);
+            pv2_snap_u8_scales(pm.layers[l].wv.scale);
+            pv2_snap_u8_scales(pm.layers[l].wo.scale);
+            pv2_snap_u8_scales(pm.layers[l].w1.scale);
+            pv2_snap_u8_scales(pm.layers[l].w3.scale);
+            pv2_snap_u8_scales(pm.layers[l].w2.scale);
+        } else {
+            pv2_snap_f16_arr(pm.layers[l].wq.scale);
+            pv2_snap_f16_arr(pm.layers[l].wk.scale);
+            pv2_snap_f16_arr(pm.layers[l].wv.scale);
+            pv2_snap_f16_arr(pm.layers[l].wo.scale);
+            pv2_snap_f16_arr(pm.layers[l].w1.scale);
+            pv2_snap_f16_arr(pm.layers[l].w3.scale);
+            pv2_snap_f16_arr(pm.layers[l].w2.scale);
+        }
+    }
+    return last_loss;
+}
