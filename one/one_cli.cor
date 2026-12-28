@@ -1,16 +1,18 @@
-// one/one_cli.cor — Cordon One Single Unified Entry Point (100% pure .cor)
+// one/one_cli.cor — Cordon One RC3 Single Unified Entry Point (100% pure .cor)
 // Subcommands:
-//   gradcheck                              — finite-difference gradcheck of answer-masked loss
-//   train-exec   [steps] [lr]              — train One-Exec specialist (Gate 0 validated)
-//   train-binder [steps] [lr]              — train One-Binder specialist (Gate 0 validated)
-//   train-core   [steps] [lr]              — train One-Core generalist + books replay
-//   ask  "<message>" [--session <prefix>]  — single turn with optional durable session
-//   chat [--session <prefix>]              — persistent multi-turn interactive CLI
-//   serve [--port 8080] [--max-reqs 0]     — native pure-.cor HTTP/1.1 JSON API server
-//   eval-one                               — post-freeze sealed 6-gate acceptance benchmark
+//   gradcheck                                                  — finite-difference gradcheck of answer-masked loss
+//   train-exec   [steps] [lr] [base]                           — train One-Exec specialist (Gate 0 validated)
+//   train-binder [steps] [lr] [base]                           — train One-Binder specialist (Gate 0 validated)
+//   train-core   [steps] [lr] [base]                           — train One-Core generalist + books replay
+//   ask  "<message>" [--session <p>] [--neural-only] [--max-tokens N] [--show-route] [--stop-nl]
+//   chat [--session <p>] [--neural-only] [--max-tokens N] [--stop-nl]
+//   serve [--port 8080] [--max-reqs 0]                         — native pure-.cor HTTP/1.1 JSON API server
+//   eval-one                                                   — post-freeze sealed 6-gate acceptance benchmark
 
-fn one_cmd_chat(core_path: string, binder_path: string, exec_path: string, sess_prefix: string) {
+fn one_cmd_chat(core_path: string, binder_path: string, exec_path: string, sess_prefix: string, neural_only: bool, max_tokens: i64, stop_on_nl: bool) {
     var eng: OneEngine = one_engine_load(core_path, binder_path, exec_path);
+    if max_tokens > 0 { eng.max_gen_tokens = max_tokens; }
+    eng.stop_on_nl = stop_on_nl;
     if len(sess_prefix) > 0 && file_exists(sess_prefix + ".cinf") {
         let _ok: bool = one_engine_load_session(eng, sess_prefix);
         print("Loaded session from " + sess_prefix + " (stream_pos=" + str_i64(eng.core_st.stream_pos) + ", nodus_records=" + str_i64(len(eng.nodus.recs)) + ")");
@@ -68,7 +70,12 @@ fn one_cmd_chat(core_path: string, binder_path: string, exec_path: string, sess_
             print("Loaded session from " + pfx + " ok=" + str_i64(one_b2i(ok)));
             continue;
         }
-        let res: OneTurnResult = one_chat_turn(eng, line);
+        var res: OneTurnResult = OneTurnResult { reply: "", route: "", verified: false, sources: "", latency_ms: 0, ram_mb: 0.0, exec_code: "", raw_gen: "" };
+        if neural_only {
+            res = one_neural_only_turn(eng, line, max_tokens);
+        } else {
+            res = one_chat_turn(eng, line);
+        }
         print("User: " + line);
         print("Cordon One [" + res.route + ", " + str_i64(res.latency_ms) + "ms]: " + res.reply);
     }
@@ -83,6 +90,10 @@ fn main() {
     var core_p: string = "runs/cordon_one_core.cinf";
     var bind_p: string = "runs/cordon_one_binder.cinf";
     var exec_p: string = "runs/cordon_one_exec.cinf";
+    var neural_only: bool = false;
+    var show_route: bool = false;
+    var stop_on_nl: bool = false;
+    var max_tokens: i64 = 0;
     var a: Array<string> = [];
     var ai: i64 = 0;
     while ai < len(raw_a) {
@@ -92,9 +103,17 @@ fn main() {
             bind_p = raw_a[ai + 1]; ai = ai + 2;
         } else { if raw_a[ai] == "--exec" && ai + 1 < len(raw_a) {
             exec_p = raw_a[ai + 1]; ai = ai + 2;
+        } else { if raw_a[ai] == "--max-tokens" && ai + 1 < len(raw_a) {
+            max_tokens = to_i64(raw_a[ai + 1]); ai = ai + 2;
+        } else { if raw_a[ai] == "--neural-only" {
+            neural_only = true; ai = ai + 1;
+        } else { if raw_a[ai] == "--show-route" {
+            show_route = true; ai = ai + 1;
+        } else { if raw_a[ai] == "--stop-nl" {
+            stop_on_nl = true; ai = ai + 1;
         } else {
             push(a, raw_a[ai]); ai = ai + 1;
-        } } }
+        } } } } } } }
     }
     if len(a) < 1 {
         print("Usage: cordon-one <gradcheck|train-exec|train-binder|train-core|ask|chat|serve|eval-one>");
@@ -147,12 +166,22 @@ fn main() {
             else { i = i + 1; }
         }
         var eng: OneEngine = one_engine_load(core_p, bind_p, exec_p);
+        if max_tokens > 0 { eng.max_gen_tokens = max_tokens; }
+        eng.stop_on_nl = stop_on_nl;
         if len(sess) > 0 && file_exists(sess + ".cinf") {
             let _ok: bool = one_engine_load_session(eng, sess);
         }
-        let res: OneTurnResult = one_chat_turn(eng, msg);
+        var res: OneTurnResult = OneTurnResult { reply: "", route: "", verified: false, sources: "", latency_ms: 0, ram_mb: 0.0, exec_code: "", raw_gen: "" };
+        if neural_only {
+            res = one_neural_only_turn(eng, msg, max_tokens);
+        } else {
+            res = one_chat_turn(eng, msg);
+        }
         if len(sess) > 0 {
             let _s: bool = one_engine_save_session(eng, sess);
+        }
+        if show_route {
+            print("ROUTE=" + res.route + " STOP_KIND=" + str_i64(eng.last_stop_kind) + " LATENCY_MS=" + str_i64(res.latency_ms) + " NODUS_RECS=" + str_i64(len(eng.nodus.recs)) + " RAM_MB=" + str_f64(res.ram_mb));
         }
         print(res.reply);
         return;
@@ -164,7 +193,7 @@ fn main() {
             if a[i] == "--session" && i + 1 < len(a) { sess = a[i + 1]; i = i + 2; }
             else { i = i + 1; }
         }
-        one_cmd_chat(core_p, bind_p, exec_p, sess);
+        one_cmd_chat(core_p, bind_p, exec_p, sess, neural_only, max_tokens, stop_on_nl);
         return;
     }
     if cmd == "serve" {

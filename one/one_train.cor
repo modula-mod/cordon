@@ -38,6 +38,34 @@ fn one_tokenize_pool(var tok: InfTok, var exs: Array<OneExample>, T_cap: i64) ->
     return out;
 }
 
+fn one_tokenize_ex_eos(var tok: InfTok, prompt: string, completion: string, T_cap: i64) -> OneTokPack {
+    var p_ids: Array<i64> = inf_tok_encode(tok, prompt);
+    var c_ids: Array<i64> = inf_tok_encode(tok, completion);
+    if len(p_ids) < 2 || len(c_ids) < 1 {
+        return OneTokPack { ids: [], mask_start: 0, valid: false };
+    }
+    if len(p_ids) + len(c_ids) + 1 > T_cap + 1 {
+        return OneTokPack { ids: [], mask_start: 0, valid: false };
+    }
+    var ids: Array<i64> = [];
+    for i in 0..len(p_ids) { push(ids, p_ids[i]); }
+    let mask_start: i64 = len(p_ids) - 1;
+    for i in 0..len(c_ids) { push(ids, c_ids[i]); }
+    push(ids, inf_eos_id());
+    return OneTokPack { ids: ids, mask_start: mask_start, valid: true };
+}
+
+fn one_tokenize_pool_eos(var tok: InfTok, var exs: Array<OneExample>, T_cap: i64) -> Array<OneTokPack> {
+    var out: Array<OneTokPack> = [];
+    for i in 0..len(exs) {
+        let p: OneTokPack = one_tokenize_ex_eos(tok, exs[i].prompt, exs[i].completion, T_cap);
+        if p.valid {
+            push(out, p);
+        }
+    }
+    return out;
+}
+
 // Compute exact masked CE loss without backward (for finite-difference gradcheck)
 fn one_masked_loss_only(var m: InfModel, var seq: Array<i64>, T: i64, mask_start: i64, var init_st: InfStreamState, var buf: InfBuf) -> f64 {
     var st: InfStreamState = inf_clone_state(init_st);
@@ -195,7 +223,8 @@ fn one_braces_balanced(s: string) -> bool {
     return open_b > 0 && close_b >= open_b;
 }
 
-// Greedy generation with clean stop-token detection (returns gen; sets hit_stop[0]=1 if EOS/stop reached)
+// Greedy generation with O(1) incremental decode & clean EOS/turn stop-token detection
+// Supports full 1024/2048-token budgets without artificial first-newline truncation when stop_on_nl==false.
 fn one_greedy_gen(
     var m: InfModel,
     var st: InfStreamState,
@@ -207,12 +236,15 @@ fn one_greedy_gen(
     var hit_stop: Array<i64>
 ) -> string {
     hit_stop[0] = 0;
+    if len(hit_stop) >= 2 { hit_stop[1] = 0; }
     var p_ids: Array<i64> = inf_tok_encode(m.tok, prompt);
     for i in 0..len(p_ids) {
         inf_step_token(m, p_ids[i], st, sc);
     }
-    var gen_ids: Array<i64> = [];
+    var dec: string = "";
+    var single: Array<i64> = [0];
     let V: i64 = m.cfg.V;
+    let eos_id: i64 = inf_eos_id();
     for step in 0..max_new {
         var best_v: i64 = 0;
         var best_s: f32 = -1000000000.0;
@@ -222,16 +254,30 @@ fn one_greedy_gen(
                 best_v = v;
             }
         }
-        push(gen_ids, best_v);
-        let dec: string = inf_tok_decode(m.tok, gen_ids);
+        // Dedicated <|eos|> token stop (no artificial newline cutoff!)
+        if best_v == eos_id {
+            hit_stop[0] = 1;
+            if len(hit_stop) >= 2 { hit_stop[1] = 2; }
+            break;
+        }
+        single[0] = best_v;
+        dec = dec + inf_tok_decode(m.tok, single);
         if len(stop_str) > 0 && ep_find_sub(dec, stop_str) >= 0 {
             if stop_str != "}\n" || one_braces_balanced(dec) {
                 hit_stop[0] = 1;
+                if len(hit_stop) >= 2 { hit_stop[1] = 1; }
                 break;
             }
         }
         if stop_on_nl && ep_find_sub(dec, "\n") >= 0 {
             hit_stop[0] = 1;
+            if len(hit_stop) >= 2 { hit_stop[1] = 1; }
+            break;
+        }
+        // Clean turn/EOS boundaries (never truncates multi-line answers on first newline!)
+        if ep_find_sub(dec, "\nUser:") >= 0 || ep_find_sub(dec, "<|endoftext|>") >= 0 || ep_find_sub(dec, "END_TURN") >= 0 {
+            hit_stop[0] = 1;
+            if len(hit_stop) >= 2 { hit_stop[1] = 1; }
             break;
         }
         // Also stop cleanly after "ANSWER: ...\n"
@@ -240,12 +286,13 @@ fn one_greedy_gen(
             let tail: string = substring(dec, ap, len(dec) - ap);
             if ep_find_sub(tail, "\n") >= 0 {
                 hit_stop[0] = 1;
+                if len(hit_stop) >= 2 { hit_stop[1] = 1; }
                 break;
             }
         }
         inf_step_token(m, best_v, st, sc);
     }
-    return inf_tok_decode(m.tok, gen_ids);
+    return dec;
 }
 
 // Validation helper for One-Binder on disjoint bucket 1 (logs accuracy + EOS calibration)

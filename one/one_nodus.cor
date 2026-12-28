@@ -1,8 +1,9 @@
-// one/one_nodus.cor — Provenance-Bearing Nodus Memory for Cordon One (100% pure .cor)
+// one/one_nodus.cor — Provenance-Bearing Nodus Memory for Cordon One RC4 (100% pure .cor)
 // Stores facts with key, value, source, timestamp (turn), confidence, version, and status:
-//   status: 0 = ACTIVE, 1 = SUPERSEDED, 2 = CONFLICT
-// Supports automatic fact extraction, fact updates ("Actually, X is now Y"),
-// multi-source conflict detection, multi-hop retrieval, and durable CNOD snapshot save/load.
+//   status: 0 = ACTIVE, 1 = SUPERSEDED, 2 = CONFLICT, 3 = DELETED
+// Gate 0: Strict explicit-intent-only ingestion (ZERO unintended writes),
+// plus general natural-language multi-sentence/clause splitting, possessive pronoun resolution,
+// natural updates/deletes, token-overlap recall, and clean unknown/deleted-key abstention.
 
 struct NodusRecord {
     key: string;
@@ -35,7 +36,8 @@ fn nodus_reset(var ns: NodusStore) {
 fn nodus_status_str(st: i64) -> string {
     if st == 0 { return "ACTIVE"; }
     if st == 1 { return "SUPERSEDED"; }
-    return "CONFLICT";
+    if st == 2 { return "CONFLICT"; }
+    return "DELETED";
 }
 
 fn nodus_strip_punct(s: string) -> string {
@@ -52,20 +54,143 @@ fn nodus_strip_punct(s: string) -> string {
     return t;
 }
 
+fn nodus_starts_with(s: string, pfx: string) -> bool {
+    let n: i64 = len(pfx);
+    if len(s) < n { return false; }
+    return substring(s, 0, n) == pfx;
+}
+
+fn nodus_ends_with(s: string, sfx: string) -> bool {
+    let n: i64 = len(sfx);
+    if len(s) < n { return false; }
+    return substring(s, len(s) - n, n) == sfx;
+}
+
+fn nodus_strip_possessive(s: string) -> string {
+    let n: i64 = len(s);
+    if n >= 2 && substring(s, n - 2, 2) == "'s" {
+        return substring(s, 0, n - 2);
+    }
+    return s;
+}
+
 fn nodus_norm_key(k: string) -> string {
     var t: string = ep_trim_lower(nodus_strip_punct(k));
-    // Strip leading articles "the ", "my ", "a ", "an "
+    // Normalize "'s " inside keys (e.g. "helios's budget" -> "helios budget")
+    var p_pos: i64 = ep_find_sub(t, "'s ");
+    while p_pos >= 0 {
+        t = substring(t, 0, p_pos) + " " + substring(t, p_pos + 3, len(t) - p_pos - 3);
+        p_pos = ep_find_sub(t, "'s ");
+    }
+    // Strip leading articles/possessives
     if len(t) > 4 && substring(t, 0, 4) == "the " { t = substring(t, 4, len(t) - 4); }
     if len(t) > 3 && substring(t, 0, 3) == "my " { t = substring(t, 3, len(t) - 3); }
+    if len(t) > 4 && substring(t, 0, 4) == "our " { t = substring(t, 4, len(t) - 4); }
+    if len(t) > 5 && substring(t, 0, 5) == "your " { t = substring(t, 5, len(t) - 5); }
     if len(t) > 2 && substring(t, 0, 2) == "a " { t = substring(t, 2, len(t) - 2); }
     if len(t) > 3 && substring(t, 0, 3) == "an " { t = substring(t, 3, len(t) - 3); }
     return ep_trim_lower(t);
 }
 
+// Canonicalize "<attr> of <entity>" and "<entity>'s <attr>" into "<entity> <attr>"
+fn nodus_canonicalize_key(k_raw: string) -> string {
+    var k: string = nodus_strip_punct(k_raw);
+    var kl: string = ep_trim_lower(k);
+    if nodus_starts_with(kl, "the ") { k = ep_trim_raw(substring(k, 4, len(k) - 4)); kl = ep_trim_lower(k); }
+    if nodus_starts_with(kl, "my ") { k = ep_trim_raw(substring(k, 3, len(k) - 3)); kl = ep_trim_lower(k); }
+    if nodus_starts_with(kl, "our ") { k = ep_trim_raw(substring(k, 4, len(k) - 4)); kl = ep_trim_lower(k); }
+    // Handle "<entity>'s <attr>"
+    let p_ap: i64 = ep_find_sub(k, "'s ");
+    if p_ap > 0 && p_ap + 3 < len(k) {
+        let ent: string = ep_trim_raw(substring(k, 0, p_ap));
+        let attr: string = ep_trim_raw(substring(k, p_ap + 3, len(k) - p_ap - 3));
+        if len(ent) > 0 && len(attr) > 0 {
+            return ent + " " + attr;
+        }
+    }
+    // Handle "<attr> of <entity>"
+    let p_of: i64 = ep_find_sub(kl, " of ");
+    if p_of > 0 && p_of + 4 < len(k) {
+        let attr: string = ep_trim_raw(substring(k, 0, p_of));
+        var ent: string = ep_trim_raw(substring(k, p_of + 4, len(k) - p_of - 4));
+        if nodus_starts_with(ep_trim_lower(ent), "the ") {
+            ent = ep_trim_raw(substring(ent, 4, len(ent) - 4));
+        }
+        if len(ent) > 0 && len(attr) > 0 && len(ent) <= 28 {
+            return ent + " " + attr;
+        }
+    }
+    return k;
+}
+
+fn nodus_is_stopword(w: string) -> bool {
+    if len(w) < 2 { return true; }
+    var sw: Array<string> = [
+        "the", "my", "our", "your", "its", "his", "her", "their",
+        "is", "are", "was", "were", "be", "been", "being",
+        "to", "of", "in", "on", "at", "for", "by", "with", "from", "about",
+        "what", "whats", "who", "whos", "where", "when", "which", "how", "why",
+        "tell", "me", "give", "show", "list", "do", "does", "did", "you",
+        "remember", "know", "have", "has", "had", "stored", "memory", "nodus",
+        "current", "currently", "now", "please", "can", "could", "would",
+        "and", "or", "an", "that", "this", "these", "those", "all", "any",
+        "still", "also", "just", "as", "everything", "details", "facts", "fact", "value"
+    ];
+    for i in 0..len(sw) {
+        if w == sw[i] { return true; }
+    }
+    return false;
+}
+
+fn nodus_content_tokens(s: string) -> Array<string> {
+    let low: string = ep_trim_lower(s);
+    var out: Array<string> = [];
+    var cur: string = "";
+    let n: i64 = len(low);
+    for i in 0..(n + 1) {
+        var ch: i64 = 32;
+        if i < n { ch = ord_at(low, i) & 255; }
+        let is_alnum: bool = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 45 || ch == 39;
+        if is_alnum {
+            cur = cur + chr(ch);
+        } else {
+            if len(cur) > 0 {
+                let w: string = nodus_strip_possessive(cur);
+                if len(w) >= 2 && !nodus_is_stopword(w) {
+                    var seen: bool = false;
+                    for j in 0..len(out) { if out[j] == w { seen = true; break; } }
+                    if !seen { push(out, w); }
+                }
+                cur = "";
+            }
+        }
+    }
+    return out;
+}
+
+fn nodus_str_in_arr(var arr: Array<string>, s: string) -> bool {
+    for i in 0..len(arr) {
+        if arr[i] == s { return true; }
+    }
+    return false;
+}
+
+// Check if string is a clean bare identifier (e.g. vps_host, server-port, alpha2; len 2..32, no spaces)
+fn nodus_is_clean_ident(s: string) -> bool {
+    let n: i64 = len(s);
+    if n < 2 || n > 32 { return false; }
+    let c0: i64 = ord_at(s, 0) & 255;
+    let first_ok: bool = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+    if !first_ok { return false; }
+    for i in 1..n {
+        let c: i64 = ord_at(s, i) & 255;
+        let ok: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46;
+        if !ok { return false; }
+    }
+    return true;
+}
+
 // Put a fact into Nodus with provenance.
-// If is_update == true OR same source updates same key: prior ACTIVE records become SUPERSEDED.
-// If a DIFFERENT source asserts a DIFFERENT value while an ACTIVE record exists and !is_update:
-// BOTH active records are marked CONFLICT so Cordon One surfaces the conflict honestly!
 fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: string, confidence: f64, is_update: bool) -> i64 {
     let k: string = nodus_strip_punct(key_raw);
     let kn: string = nodus_norm_key(k);
@@ -74,15 +199,11 @@ fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: strin
 
     var max_ver: i64 = 0;
     var has_diff_source_active: bool = false;
-    var same_val_exists: bool = false;
 
     for i in 0..len(ns.recs) {
         if ns.recs[i].key_norm == kn {
             if ns.recs[i].version > max_ver { max_ver = ns.recs[i].version; }
             if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
-                if ep_trim_lower(ns.recs[i].val) == ep_trim_lower(v) && ns.recs[i].source == source {
-                    same_val_exists = true;
-                }
                 if is_update || ns.recs[i].source == source {
                     ns.recs[i].status = 1; // SUPERSEDED
                 } else {
@@ -119,12 +240,113 @@ fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: strin
     return len(ns.recs) - 1;
 }
 
+// Soft-delete all ACTIVE or CONFLICT records for a key (preserves provenance as status=3 DELETED)
+fn nodus_delete(var ns: NodusStore, key_raw: string) -> i64 {
+    let kn: string = nodus_norm_key(key_raw);
+    if len(kn) == 0 { return 0; }
+    var n_del: i64 = 0;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn && (ns.recs[i].status == 0 || ns.recs[i].status == 2) {
+            ns.recs[i].status = 3; // DELETED
+            n_del = n_del + 1;
+        }
+    }
+    if n_del > 0 {
+        ns.epoch = ns.epoch + 1;
+    }
+    return n_del;
+}
+
+// Return true if key was explicitly deleted and has no active/conflict records
+fn nodus_was_deleted(var ns: NodusStore, key_raw: string) -> bool {
+    let kn: string = nodus_norm_key(key_raw);
+    if len(kn) == 0 { return false; }
+    var saw_del: bool = false;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn {
+            if ns.recs[i].status == 0 || ns.recs[i].status == 2 { return false; }
+            if ns.recs[i].status == 3 { saw_del = true; }
+        }
+    }
+    return saw_del;
+}
+
 // Return indices of all ACTIVE or CONFLICT records for a normalized key
 fn nodus_get_active(var ns: NodusStore, key_raw: string) -> Array<i64> {
     let kn: string = nodus_norm_key(key_raw);
     var out: Array<i64> = [];
     for i in 0..len(ns.recs) {
         if ns.recs[i].key_norm == kn && (ns.recs[i].status == 0 || ns.recs[i].status == 2) {
+            push(out, i);
+        }
+    }
+    return out;
+}
+
+// Resolve a natural key reference (e.g. "server port" or "owner of X") to an unambiguous existing active key
+fn nodus_resolve_existing_key(var ns: NodusStore, k_raw: string) -> string {
+    if len(nodus_get_active(ns, k_raw)) > 0 { return k_raw; }
+    let canon: string = nodus_canonicalize_key(k_raw);
+    if len(nodus_get_active(ns, canon)) > 0 { return canon; }
+    var qtoks: Array<string> = nodus_content_tokens(canon);
+    if len(qtoks) == 0 { return canon; }
+    var matched_key: string = "";
+    var matched_kn: string = "";
+    var n_matches: i64 = 0;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
+            if ns.recs[i].key_norm == matched_kn { continue; }
+            var rtoks: Array<string> = nodus_content_tokens(ns.recs[i].key_norm);
+            var all_in: bool = true;
+            for qi in 0..len(qtoks) {
+                if !nodus_str_in_arr(rtoks, qtoks[qi]) {
+                    all_in = false;
+                    break;
+                }
+            }
+            if all_in {
+                matched_key = ns.recs[i].key;
+                matched_kn = ns.recs[i].key_norm;
+                n_matches = n_matches + 1;
+            }
+        }
+    }
+    if n_matches == 1 { return matched_key; }
+    return canon;
+}
+
+// Check if query references a previously deleted key (exact OR content-token match; returns key or "")
+fn nodus_find_deleted_in_query(var ns: NodusStore, query: string) -> string {
+    let qlow: string = ep_trim_lower(query);
+    var qtoks: Array<string> = nodus_content_tokens(query);
+    var best_key: string = "";
+    var best_score: i64 = 0;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 3 && len(ns.recs[i].key_norm) >= 2 && nodus_was_deleted(ns, ns.recs[i].key_norm) {
+            if ep_contains_token(qlow, ns.recs[i].key_norm) {
+                return ns.recs[i].key;
+            }
+            var ktoks: Array<string> = nodus_content_tokens(ns.recs[i].key_norm);
+            if len(ktoks) > 0 {
+                var hit: i64 = 0;
+                for ki in 0..len(ktoks) {
+                    if nodus_str_in_arr(qtoks, ktoks[ki]) { hit = hit + 1; }
+                }
+                if hit == len(ktoks) && hit * 10 > best_score {
+                    best_score = hit * 10;
+                    best_key = ns.recs[i].key;
+                }
+            }
+        }
+    }
+    return best_key;
+}
+
+// Return indices of ALL active/conflict records in Nodus
+fn nodus_list_active(var ns: NodusStore) -> Array<i64> {
+    var out: Array<i64> = [];
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
             push(out, i);
         }
     }
@@ -155,20 +377,123 @@ fn nodus_has_conflict(var ns: NodusStore, key_raw: string) -> bool {
     return n_conf >= 2;
 }
 
-// Retrieve relevant active/conflict record indices for a natural query (including multi-hop 2-3 hops!)
+// Retrieve relevant active/conflict record indices for a natural query
+// Uses exact key match + content-token overlap (case-insensitive, entity-aware) + 2-3 hop expansion.
 fn nodus_query_relevant(var ns: NodusStore, query: string, max_recs: i64) -> Array<i64> {
     let qlow: string = ep_trim_lower(query);
-    var out: Array<i64> = [];
-    // Hop 1: direct key match inside query
+    var qtoks: Array<string> = nodus_content_tokens(query);
+
+    // Collect known single-word entity values stored in Nodus that appear in the query
+    var mentioned_ents: Array<string> = [];
     for i in 0..len(ns.recs) {
         if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
-            if len(ns.recs[i].key_norm) >= 2 && ep_contains_token(qlow, ns.recs[i].key_norm) {
-                if !ep_slot_in_list(out, i) && len(out) < max_recs {
-                    push(out, i);
-                }
+            let vl: string = ep_trim_lower(ns.recs[i].val);
+            if len(vl) >= 2 && ep_find_sub(vl, " ") < 0 && nodus_str_in_arr(qtoks, vl) {
+                if !nodus_str_in_arr(mentioned_ents, vl) { push(mentioned_ents, vl); }
             }
         }
     }
+
+    var cand_idx: Array<i64> = [];
+    var cand_sc: Array<i64> = [];
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status != 0 && ns.recs[i].status != 2 { continue; }
+        let kn: string = ns.recs[i].key_norm;
+        if len(kn) < 2 { continue; }
+        var score: i64 = 0;
+        if ep_contains_token(qlow, kn) {
+            score = 200 + len(kn);
+        } else {
+            var ktoks: Array<string> = nodus_content_tokens(kn);
+            if len(ktoks) > 0 {
+                var hit: i64 = 0;
+                for ki in 0..len(ktoks) {
+                    if nodus_str_in_arr(qtoks, ktoks[ki]) { hit = hit + 1; }
+                }
+                if hit == len(ktoks) {
+                    score = 150 + 10 * hit;
+                } else {
+                    if hit > 0 {
+                        // Partial match: if query names a specific known entity, require this key or val to match it
+                        var ent_ok: bool = true;
+                        if len(mentioned_ents) > 0 {
+                            ent_ok = false;
+                            let vl: string = ep_trim_lower(ns.recs[i].val);
+                            for ei in 0..len(mentioned_ents) {
+                                if nodus_str_in_arr(ktoks, mentioned_ents[ei]) || vl == mentioned_ents[ei] {
+                                    ent_ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // Broad summary queries ("about X", "remember X") return all facts for the entity.
+                        // Specific attribute queries require ALL non-entity attribute tokens of the key to match
+                        // (so "server password" NEVER falsely matches "server port", while "server port" matches "X server port"!).
+                        let is_broad: bool = (ep_find_sub(qlow, "about ") >= 0 || ep_find_sub(qlow, "everything") >= 0 || ep_find_sub(qlow, "details") >= 0 || ep_find_sub(qlow, "remember") >= 0);
+                        if ent_ok {
+                            if is_broad {
+                                score = 80 + 15 * hit;
+                            } else {
+                                // Check if key is "<known_entity> <attr...>" and ALL <attr...> tokens appear in query
+                                var attr_tot: i64 = 0;
+                                var attr_hit: i64 = 0;
+                                for ki in 0..len(ktoks) {
+                                    // Treat ktoks[0] as an entity prefix if it appears as a stored single-word value in Nodus
+                                    var is_ent_tok: bool = false;
+                                    if ki == 0 && len(ktoks) >= 2 {
+                                        for ri in 0..len(ns.recs) {
+                                            if (ns.recs[ri].status == 0 || ns.recs[ri].status == 2) && ep_trim_lower(ns.recs[ri].val) == ktoks[0] {
+                                                is_ent_tok = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !is_ent_tok {
+                                        attr_tot = attr_tot + 1;
+                                        if nodus_str_in_arr(qtoks, ktoks[ki]) { attr_hit = attr_hit + 1; }
+                                    }
+                                }
+                                if attr_tot > 0 && attr_hit == attr_tot {
+                                    score = 60 + 20 * hit;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also if broad query mentions entity value directly (e.g. "Tell me about Helios" where project = Helios)
+        if score == 0 && len(mentioned_ents) > 0 {
+            let is_broad2: bool = (ep_find_sub(qlow, "about ") >= 0 || ep_find_sub(qlow, "everything") >= 0 || ep_find_sub(qlow, "details") >= 0 || ep_find_sub(qlow, "remember") >= 0);
+            if is_broad2 && nodus_str_in_arr(mentioned_ents, ep_trim_lower(ns.recs[i].val)) {
+                score = 75;
+            }
+        }
+        if score > 0 {
+            push(cand_idx, i);
+            push(cand_sc, score);
+        }
+    }
+
+    // Sort candidates by descending score
+    for a in 1..len(cand_idx) {
+        let ki: i64 = cand_idx[a];
+        let ks: i64 = cand_sc[a];
+        var b: i64 = a - 1;
+        while b >= 0 && cand_sc[b] < ks {
+            cand_idx[b + 1] = cand_idx[b];
+            cand_sc[b + 1] = cand_sc[b];
+            b = b - 1;
+        }
+        cand_idx[b + 1] = ki;
+        cand_sc[b + 1] = ks;
+    }
+
+    var out: Array<i64> = [];
+    for i in 0..len(cand_idx) {
+        if len(out) < max_recs { push(out, cand_idx[i]); }
+    }
+
     // Hop 2 & 3: expand along values -> keys (for multi-hop chains)
     for hop in 0..2 {
         let cur_n: i64 = len(out);
@@ -190,19 +515,61 @@ fn nodus_query_relevant(var ns: NodusStore, query: string, max_recs: i64) -> Arr
     return out;
 }
 
+// Extract the actually queried subject for honest abstention when a memory query has 0 matches.
+// Returns "" for ordinary general-knowledge questions when Nodus has no reason to abstain.
+fn nodus_extract_unknown_mem_subject(var ns: NodusStore, query: string) -> string {
+    let qlow: string = ep_trim_lower(nodus_strip_punct(query));
+    let explicit_mem_q: bool = (
+        ep_find_sub(qlow, "do you remember") >= 0 ||
+        ep_find_sub(qlow, "in memory") >= 0 ||
+        ep_find_sub(qlow, "in nodus") >= 0 ||
+        ep_find_sub(qlow, "stored in") >= 0 ||
+        nodus_starts_with(qlow, "what is my ") ||
+        nodus_starts_with(qlow, "what's my ") ||
+        nodus_starts_with(qlow, "who is my ") ||
+        nodus_starts_with(qlow, "where is my ")
+    );
+    var qtoks: Array<string> = nodus_content_tokens(query);
+    if len(qtoks) == 0 { return ""; }
+
+    // Check if query references an entity currently known in Nodus
+    var mentions_known_entity: bool = false;
+    var active_n: i64 = 0;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
+            active_n = active_n + 1;
+            let vl: string = ep_trim_lower(ns.recs[i].val);
+            if len(vl) >= 2 && ep_find_sub(vl, " ") < 0 && nodus_str_in_arr(qtoks, vl) {
+                mentions_known_entity = true;
+            }
+            var ktoks: Array<string> = nodus_content_tokens(ns.recs[i].key_norm);
+            if len(ktoks) >= 2 && nodus_str_in_arr(qtoks, ktoks[0]) {
+                mentions_known_entity = true;
+            }
+        }
+    }
+
+    if !explicit_mem_q && !(active_n > 0 && mentions_known_entity) {
+        return "";
+    }
+    return join(qtoks, " ");
+}
+
 // Format retrieved Nodus records for model grounding (both [MEM] and [NODUS] styles)
 fn nodus_format_mem_lines(var ns: NodusStore, var idxs: Array<i64>) -> string {
     var lines: Array<string> = [];
     for i in 0..len(idxs) {
         let r: NodusRecord = ns.recs[idxs[i]];
-        push(lines, "[MEM] " + r.key + " = " + r.val + "\n");
+        push(lines, "[MEM] " + r.key + " = " + r.val + "
+");
     }
     return join(lines, "");
 }
 
 fn nodus_format_provenance(var ns: NodusStore, var idxs: Array<i64>) -> string {
     if len(idxs) == 0 {
-        return "[NODUS] (none)\n";
+        return "[NODUS] (none)
+";
     }
     var lines: Array<string> = [];
     for i in 0..len(idxs) {
@@ -214,90 +581,481 @@ fn nodus_format_provenance(var ns: NodusStore, var idxs: Array<i64>) -> string {
                 line = line + " [updated from " + prev + "]";
             }
         }
-        push(lines, line + "\n");
+        push(lines, line + "
+");
     }
     return join(lines, "");
 }
 
-// Parse natural user utterances for fact assertions & corrections!
-// Returns number of facts ingested.
+// --- Gate 0: Strict Explicit-Intent-Only Safety Filters ---
+
+fn nodus_has_refusal(low: string) -> bool {
+    if ep_find_sub(low, "do not store") >= 0 { return true; }
+    if ep_find_sub(low, "don't store") >= 0 { return true; }
+    if ep_find_sub(low, "dont store") >= 0 { return true; }
+    if ep_find_sub(low, "do not remember") >= 0 { return true; }
+    if ep_find_sub(low, "don't remember") >= 0 { return true; }
+    if ep_find_sub(low, "dont remember") >= 0 { return true; }
+    if ep_find_sub(low, "do not save") >= 0 { return true; }
+    if ep_find_sub(low, "don't save") >= 0 { return true; }
+    if ep_find_sub(low, "dont save") >= 0 { return true; }
+    if ep_find_sub(low, "do not record") >= 0 { return true; }
+    if ep_find_sub(low, "don't record") >= 0 { return true; }
+    if ep_find_sub(low, "dont record") >= 0 { return true; }
+    if ep_find_sub(low, "do not memorize") >= 0 { return true; }
+    if ep_find_sub(low, "don't memorize") >= 0 { return true; }
+    if ep_find_sub(low, "never store") >= 0 { return true; }
+    if ep_find_sub(low, "never remember") >= 0 { return true; }
+    if ep_find_sub(low, "off the record") >= 0 { return true; }
+    if ep_find_sub(low, "no memory") >= 0 { return true; }
+    if ep_find_sub(low, "temporary only") >= 0 { return true; }
+    if ep_find_sub(low, "just for this turn") >= 0 { return true; }
+    return false;
+}
+
+fn nodus_is_blocked_non_memory(trimmed: string, low: string) -> bool {
+    if nodus_has_refusal(low) { return true; }
+    // Questions NEVER write to Nodus
+    if ep_find_sub(trimmed, "?") >= 0 { return true; }
+    // Quoted utterances NEVER write to Nodus
+    let c0: i64 = ord_at(trimmed, 0) & 255;
+    if c0 == 34 || c0 == 39 { return true; }
+    if ep_find_sub(low, "he said") >= 0 || ep_find_sub(low, "she said") >= 0 || ep_find_sub(low, "according to the passage") >= 0 { return true; }
+    // Code blocks / coding tasks NEVER write to Nodus
+    if ep_find_sub(low, "```") >= 0 || ep_find_sub(low, "def ") >= 0 || ep_find_sub(low, "fn ") >= 0 || ep_find_sub(low, "class ") >= 0 || ep_find_sub(low, "import ") >= 0 {
+        return true;
+    }
+    // Interrogatives, task imperatives, and hypothetical/logic premises
+    var blocked: Array<string> = [
+        "what ", "what's ", "who ", "who's ", "where ", "where's ", "when ", "why ", "how ", "which ",
+        "does ", "do ", "did ", "is ", "are ", "was ", "were ", "can ", "could ", "would ", "should ", "will ",
+        "find ", "calculate ", "compute ", "solve ", "prove ", "determine ", "write ", "implement ", "explain ",
+        "list ", "show ", "tell ", "give ", "summarize ", "compare ", "evaluate ", "check ", "verify ", "trace ",
+        "return ", "output ", "print ", "design ", "build ", "create ", "debug ", "fix ", "analyze ", "classify ",
+        "identify ", "rank ", "order ", "schedule ",
+        "suppose ", "assume ", "if ", "consider ", "given ", "let ", "imagine ", "pretend ", "hypothetically",
+        "for the sake", "premise", "all ", "some ", "every ", "no ", "none ", "either ", "neither "
+    ];
+    for i in 0..len(blocked) {
+        if nodus_starts_with(low, blocked[i]) { return true; }
+    }
+    return false;
+}
+
+fn nodus_has_problem_keywords(low: string) -> bool {
+    var kws: Array<string> = [
+        "calculate", "compute", "determine", "prove", "solve", "equation", "probability",
+        "km/h", "mph", "algorithm", "function", "return ", "output ", "schedule", "duration"
+    ];
+    for i in 0..len(kws) {
+        if ep_find_sub(low, kws[i]) >= 0 { return true; }
+    }
+    return false;
+}
+
+fn nodus_is_valid_key(k: string) -> bool {
+    let kn: string = nodus_norm_key(k);
+    if len(kn) == 0 || len(kn) > 48 { return false; }
+    if ep_find_sub(kn, "?") >= 0 || ep_find_sub(kn, "
+") >= 0 { return false; }
+    if kn == "it" || kn == "this" || kn == "that" || kn == "there" || kn == "here" { return false; }
+    if kn == "what" || kn == "who" || kn == "how" || kn == "where" || kn == "when" || kn == "why" || kn == "which" { return false; }
+    if kn == "if" || kn == "suppose" || kn == "assume" || kn == "all" || kn == "some" || kn == "every" || kn == "no" { return false; }
+    return true;
+}
+
+// Handle explicit delete / forget / clear utterances. Returns deleted key name (or "" if not a delete command).
+fn nodus_try_delete_utterance(var ns: NodusStore, text: string) -> string {
+    let trimmed: string = ep_trim_raw(text);
+    if len(trimmed) == 0 { return ""; }
+    let low: string = ep_trim_lower(trimmed);
+    if nodus_has_refusal(low) || ep_find_sub(trimmed, "?") >= 0 { return ""; }
+
+    var pfxs: Array<string> = [
+        "please forget that ", "please forget ", "please delete ", "please remove ", "please clear ",
+        "forget that ", "forget ", "delete ", "remove ", "erase ", "clear "
+    ];
+    var work: string = "";
+    var matched: bool = false;
+    for i in 0..len(pfxs) {
+        if nodus_starts_with(low, pfxs[i]) {
+            work = ep_trim_raw(substring(trimmed, len(pfxs[i]), len(trimmed) - len(pfxs[i])));
+            matched = true;
+            break;
+        }
+    }
+    if !matched { return ""; }
+    if nodus_starts_with(ep_trim_lower(work), "the fact ") { work = ep_trim_raw(substring(work, 9, len(work) - 9)); }
+    if nodus_starts_with(ep_trim_lower(work), "fact ") { work = ep_trim_raw(substring(work, 5, len(work) - 5)); }
+    if nodus_starts_with(ep_trim_lower(work), "memory ") { work = ep_trim_raw(substring(work, 7, len(work) - 7)); }
+    if nodus_starts_with(ep_trim_lower(work), "the ") { work = ep_trim_raw(substring(work, 4, len(work) - 4)); }
+    if nodus_starts_with(ep_trim_lower(work), "my ") { work = ep_trim_raw(substring(work, 3, len(work) - 3)); }
+    work = nodus_strip_punct(work);
+    if len(work) == 0 || len(work) > 48 { return ""; }
+    let resolved: string = nodus_resolve_existing_key(ns, work);
+    let nd: i64 = nodus_delete(ns, resolved);
+    if nd > 0 { return resolved; }
+    return "__NOT_FOUND__:" + work;
+}
+
+// Strip trailing explicit memory cues ("Remember that.", "Please remember this.", etc.)
+fn nodus_strip_trailing_cue(work: string, var found: Array<i64>) -> string {
+    var w: string = ep_trim_raw(work);
+    var wl: string = ep_trim_lower(w);
+    var cues: Array<string> = [
+        "please remember that.", "please remember that",
+        "please remember this.", "please remember this",
+        "please remember.", "please remember",
+        "remember that.", "remember that",
+        "remember this.", "remember this",
+        "keep that in mind.", "keep that in mind",
+        "keep this in mind.", "keep this in mind",
+        "please keep that in mind.", "please keep this in mind.",
+        "store that.", "store that", "store this.", "store this",
+        "save that.", "save that", "save this.", "save this",
+        "note that.", "note that", "record that.", "record that",
+        "for future reference.", "for future reference"
+    ];
+    for i in 0..len(cues) {
+        if nodus_ends_with(wl, cues[i]) {
+            let cut: i64 = len(w) - len(cues[i]);
+            if cut > 0 {
+                found[0] = 1;
+                w = ep_trim_raw(substring(w, 0, cut));
+                return w;
+            }
+        }
+    }
+    return w;
+}
+
+fn nodus_has_predicate(pl: string) -> bool {
+    if ep_find_sub(pl, " is ") > 0 { return true; }
+    if ep_find_sub(pl, " are ") > 0 { return true; }
+    if ep_find_sub(pl, " was ") > 0 { return true; }
+    if ep_find_sub(pl, "=") > 0 { return true; }
+    if ep_find_sub(pl, ": ") > 0 { return true; }
+    if ep_find_sub(pl, " to ") > 0 { return true; }
+    if ep_find_sub(pl, " with ") > 0 { return true; }
+    return false;
+}
+
+// Split multi-sentence and comma/"and"-joined declarative clauses cleanly
+fn nodus_split_fact_clauses(work: string) -> Array<string> {
+    var stage1: Array<string> = collab_split_by(work, ";");
+    var sents: Array<string> = [];
+    for i in 0..len(stage1) {
+        var lines: Array<string> = collab_split_by(stage1[i], "
+");
+        for li in 0..len(lines) {
+            var parts_dot: Array<string> = collab_split_by(lines[li], ". ");
+            for di in 0..len(parts_dot) {
+                let ch: string = ep_trim_raw(parts_dot[di]);
+                if len(ch) >= 3 { push(sents, ch); }
+            }
+        }
+    }
+    var out: Array<string> = [];
+    for si in 0..len(sents) {
+        let chunk: string = ep_trim_raw(sents[si]);
+        if len(chunk) < 3 { continue; }
+        // Try splitting on ", " when >= 2 parts contain a fact predicate
+        var parts: Array<string> = collab_split_by(chunk, ", ");
+        if len(parts) >= 2 {
+            var n_assign: i64 = 0;
+            for pi in 0..len(parts) {
+                if nodus_has_predicate(ep_trim_lower(parts[pi])) { n_assign = n_assign + 1; }
+            }
+            if n_assign >= 2 {
+                for pi in 0..len(parts) {
+                    var p: string = ep_trim_raw(parts[pi]);
+                    if nodus_starts_with(ep_trim_lower(p), "and ") {
+                        p = ep_trim_raw(substring(p, 4, len(p) - 4));
+                    }
+                    if len(p) >= 3 { push(out, p); }
+                }
+                continue;
+            }
+        }
+        // Try splitting on " and " when both sides contain a fact predicate
+        var parts_and: Array<string> = collab_split_by(chunk, " and ");
+        if len(parts_and) >= 2 {
+            var n_assign2: i64 = 0;
+            for pi in 0..len(parts_and) {
+                if nodus_has_predicate(ep_trim_lower(parts_and[pi])) { n_assign2 = n_assign2 + 1; }
+            }
+            if n_assign2 >= 2 {
+                for pi in 0..len(parts_and) {
+                    let p: string = ep_trim_raw(parts_and[pi]);
+                    if len(p) >= 3 { push(out, p); }
+                }
+                continue;
+            }
+        }
+        push(out, chunk);
+    }
+    return out;
+}
+
+fn nodus_is_entity_intro_key(kn: string) -> bool {
+    var ek: Array<string> = [
+        "project", "team", "service", "server", "app", "application", "system",
+        "company", "client", "city", "repo", "repository", "model", "branch",
+        "account", "site", "product", "workspace", "host", "database", "codename", "name"
+    ];
+    for i in 0..len(ek) {
+        if kn == ek[i] { return true; }
+    }
+    return false;
+}
+
+// Parse natural user utterances for EXPLICIT fact assertions & corrections ONLY (Gate 0 hardened).
+// Returns number of facts ingested (0 for all non-memory prompts!).
 fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i64 {
     let trimmed: string = ep_trim_raw(text);
     if len(trimmed) == 0 { return 0; }
     let low: string = ep_trim_lower(trimmed);
-    // Do not ingest questions as facts
-    if ord_at(trimmed, len(trimmed) - 1) == 63 { return 0; }
-    if ep_find_sub(low, "what is ") == 0 || ep_find_sub(low, "who is ") == 0 || ep_find_sub(low, "where is ") == 0 {
-        return 0;
+
+    // Gate 0 Rule 1: Refusals and questions ALWAYS return 0 immediately
+    if nodus_has_refusal(low) { return 0; }
+    if ep_find_sub(trimmed, "?") >= 0 { return 0; }
+    // Never ingest quoted text or code blocks even if a memory cue appears
+    let c0: i64 = ord_at(trimmed, 0) & 255;
+    if c0 == 34 || c0 == 39 { return 0; }
+    if ep_find_sub(low, "```") >= 0 || ep_find_sub(low, "def ") >= 0 || ep_find_sub(low, "fn ") >= 0 { return 0; }
+
+    var explicit_intent: bool = false;
+    var is_update: bool = false;
+    var is_replace: bool = false;
+    var work: string = trimmed;
+
+    // Gate 0 Rule 2: Strip trailing explicit memory cue ("Remember that.", "Please remember this.", etc.)
+    var trail_hit: Array<i64> = [0];
+    work = nodus_strip_trailing_cue(work, trail_hit);
+    if trail_hit[0] == 1 {
+        explicit_intent = true;
     }
 
-    var is_update: bool = false;
-    var work: string = trimmed;
-    if ep_find_sub(low, "actually, ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 10, len(trimmed) - 10));
-    } else { if ep_find_sub(low, "actually ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 9, len(trimmed) - 9));
-    } else { if ep_find_sub(low, "update: ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 8, len(trimmed) - 8));
-    } else { if ep_find_sub(low, "correction: ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 12, len(trimmed) - 12));
-    } else { if ep_find_sub(low, "remember that ") == 0 {
-        work = ep_trim_raw(substring(trimmed, 14, len(trimmed) - 14));
-    } else { if ep_find_sub(low, "remember: ") == 0 {
-        work = ep_trim_raw(substring(trimmed, 10, len(trimmed) - 10));
-    } else { if ep_find_sub(low, "fact: ") == 0 {
-        work = ep_trim_raw(substring(trimmed, 6, len(trimmed) - 6));
-    } } } } } } }
+    let w_low0: string = ep_trim_lower(work);
 
-    if ep_find_sub(ep_trim_lower(work), " is now ") >= 0 {
+    // Gate 0 Rule 3: Explicit update / correction / replace prefixes
+    var upd_pfxs: Array<string> = [
+        "actually, ", "actually ", "update: ", "update ", "correction: ", "correction ",
+        "change ", "correct ", "revise ", "replace "
+    ];
+    for i in 0..len(upd_pfxs) {
+        if nodus_starts_with(w_low0, upd_pfxs[i]) {
+            explicit_intent = true;
+            is_update = true;
+            if upd_pfxs[i] == "replace " { is_replace = true; }
+            work = ep_trim_raw(substring(work, len(upd_pfxs[i]), len(work) - len(upd_pfxs[i])));
+            break;
+        }
+    }
+
+    // Gate 0 Rule 4: Explicit store / remember leading prefixes
+    let w_low1: string = ep_trim_lower(work);
+    var store_pfxs: Array<string> = [
+        "please remember that ", "please remember this: ", "please remember: ", "please remember, ", "please remember ",
+        "please store the following: ", "please store that ", "please store: ", "please store ",
+        "store the following: ", "store the following ",
+        "please save that ", "please save: ", "please save ",
+        "please note that ", "please note: ",
+        "for future reference, ", "for future reference: ",
+        "keep in mind that ", "keep in mind: ", "keep in mind ",
+        "remember that ", "remember this: ", "remember: ", "remember, ", "remember ",
+        "store that ", "store: ", "store, ", "store ",
+        "save that ", "save: ", "save, ", "save ",
+        "note that ", "note: ", "note, ",
+        "record that ", "record: ", "record ",
+        "memorize that ", "memorize: ", "memorize ",
+        "log that ", "log: ",
+        "fact: ", "memory: "
+    ];
+    for i in 0..len(store_pfxs) {
+        if nodus_starts_with(w_low1, store_pfxs[i]) {
+            explicit_intent = true;
+            work = ep_trim_raw(substring(work, len(store_pfxs[i]), len(work) - len(store_pfxs[i])));
+            break;
+        }
+    }
+
+    // Gate 0 Rule 5: Short declarative "my <attr> is/=/is now <val>", bare clean "ident = val",
+    // OR natural update ("<existing_key> has changed to / is now <val>") ONLY when key already exists in Nodus!
+    if !explicit_intent {
+        if nodus_is_blocked_non_memory(trimmed, low) { return 0; }
+        if nodus_has_problem_keywords(low) { return 0; }
+        if len(trimmed) > 140 || ep_find_sub(trimmed, "
+") >= 0 { return 0; }
+        if nodus_starts_with(low, "my ") {
+            if ep_find_sub(low, " is now ") > 0 || ep_find_sub(low, " has changed to ") > 0 || ep_find_sub(low, " is ") > 0 || ep_find_sub(trimmed, "=") > 0 {
+                explicit_intent = true;
+            }
+        } else {
+            let eq0: i64 = ep_find_sub(trimmed, "=");
+            if eq0 > 0 && eq0 + 1 < len(trimmed) {
+                let lhs: string = ep_trim_raw(substring(trimmed, 0, eq0));
+                if nodus_is_clean_ident(lhs) {
+                    explicit_intent = true;
+                }
+            } else {
+                // Safe natural update for an ALREADY-STORED Nodus key (cannot fire when Nodus is empty!)
+                var u_seps: Array<string> = [" has changed to ", " changed to ", " was updated to ", " was changed to ", " is now "];
+                for ui in 0..len(u_seps) {
+                    let up: i64 = ep_find_sub(low, u_seps[ui]);
+                    if up > 0 && up < 48 {
+                        let lhs: string = ep_trim_raw(substring(trimmed, 0, up));
+                        let res_k: string = nodus_resolve_existing_key(ns, lhs);
+                        if len(nodus_get_active(ns, res_k)) > 0 {
+                            explicit_intent = true;
+                            is_update = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !explicit_intent { return 0; }
+
+    let wlow: string = ep_trim_lower(work);
+    if nodus_has_refusal(wlow) || ep_find_sub(work, "?") >= 0 { return 0; }
+    if ep_find_sub(wlow, " is now ") >= 0 || ep_find_sub(wlow, " has changed to ") >= 0 || ep_find_sub(wlow, " changed to ") >= 0 {
         is_update = true;
     }
 
     var ingested: i64 = 0;
-    // Support semicolon-separated clauses
-    var clauses: Array<string> = collab_split_by(work, ";");
+    var ctx_entity: string = "";
+    var clauses: Array<string> = nodus_split_fact_clauses(work);
     for ci in 0..len(clauses) {
-        let cl: string = ep_trim_raw(clauses[ci]);
+        var cl: string = ep_trim_raw(clauses[ci]);
         if len(cl) < 3 { continue; }
+        if nodus_starts_with(ep_trim_lower(cl), "also ") {
+            cl = ep_trim_raw(substring(cl, 5, len(cl) - 5));
+        }
         let cl_low: string = ep_trim_lower(cl);
+        var raw_k: string = "";
+        var raw_v: string = "";
+        var cl_upd: bool = is_update;
+        var matched_pat: bool = false;
 
         // Pattern 1: "key = val"
         let eq: i64 = ep_find_sub(cl, "=");
-        if eq > 0 && eq + 1 < len(cl) {
-            let k: string = ep_trim_raw(substring(cl, 0, eq));
-            let v: string = ep_trim_raw(substring(cl, eq + 1, len(cl) - eq - 1));
-            if len(k) > 0 && len(v) > 0 && len(k) <= 48 && len(v) <= 80 {
-                let idx: i64 = nodus_put(ns, k, v, source, 1.0, is_update);
-                if idx >= 0 { ingested = ingested + 1; }
-                continue;
+        if !matched_pat && eq > 0 && eq + 1 < len(cl) {
+            raw_k = ep_trim_raw(substring(cl, 0, eq));
+            raw_v = ep_trim_raw(substring(cl, eq + 1, len(cl) - eq - 1));
+            matched_pat = true;
+        }
+        // Pattern 2: "X has changed to Y" / "X changed to Y" / "X was updated to Y" / "X is now Y"
+        if !matched_pat {
+            var upd_seps: Array<string> = [" has changed to ", " changed to ", " was updated to ", " was changed to ", " is now "];
+            for ui in 0..len(upd_seps) {
+                let p_u: i64 = ep_find_sub(cl_low, upd_seps[ui]);
+                if p_u > 0 && p_u < 52 {
+                    raw_k = ep_trim_raw(substring(cl, 0, p_u));
+                    let slen: i64 = len(upd_seps[ui]);
+                    raw_v = ep_trim_raw(substring(cl, p_u + slen, len(cl) - p_u - slen));
+                    cl_upd = true;
+                    matched_pat = true;
+                    break;
+                }
             }
         }
-        // Pattern 2: "X is now Y"
-        let p_now: i64 = ep_find_sub(cl_low, " is now ");
-        if p_now > 0 {
-            let k: string = ep_trim_raw(substring(cl, 0, p_now));
-            let v: string = ep_trim_raw(substring(cl, p_now + 8, len(cl) - p_now - 8));
-            if len(k) > 0 && len(v) > 0 && len(k) <= 48 && len(v) <= 80 {
-                let idx: i64 = nodus_put(ns, k, v, source, 1.0, true);
-                if idx >= 0 { ingested = ingested + 1; }
-                continue;
+        // Pattern 3: "Replace X with Y"
+        if !matched_pat && is_replace {
+            let p_w: i64 = ep_find_sub(cl_low, " with ");
+            if p_w > 0 && p_w < 52 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_w));
+                raw_v = ep_trim_raw(substring(cl, p_w + 6, len(cl) - p_w - 6));
+                cl_upd = true;
+                matched_pat = true;
             }
         }
-        // Pattern 3: "X is Y" (excluding common non-fact chat phrases)
-        let p_is: i64 = ep_find_sub(cl_low, " is ");
-        if p_is > 0 && p_is < 44 {
-            let k: string = ep_trim_raw(substring(cl, 0, p_is));
-            let kl: string = ep_trim_lower(k);
-            if kl != "it" && kl != "this" && kl != "that" && kl != "there" && kl != "here" && kl != "what" && kl != "who" && kl != "how" {
-                let v: string = ep_trim_raw(substring(cl, p_is + 4, len(cl) - p_is - 4));
-                if len(k) > 0 && len(v) > 0 && len(v) <= 80 {
-                    let idx: i64 = nodus_put(ns, k, v, source, 0.95, is_update);
-                    if idx >= 0 { ingested = ingested + 1; }
-                    continue;
+        // Pattern 4: "update/change/correct X to Y"
+        if !matched_pat && is_update {
+            let p_to: i64 = ep_find_sub(cl_low, " to ");
+            if p_to > 0 && ep_find_sub(cl_low, " is ") < 0 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_to));
+                raw_v = ep_trim_raw(substring(cl, p_to + 4, len(cl) - p_to - 4));
+                cl_upd = true;
+                matched_pat = true;
+            }
+        }
+        // Pattern 5: "X is called Y" / "X is named Y"
+        if !matched_pat {
+            let p_cal: i64 = ep_find_sub(cl_low, " is called ");
+            if p_cal > 0 && p_cal < 48 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_cal));
+                raw_v = ep_trim_raw(substring(cl, p_cal + 11, len(cl) - p_cal - 11));
+                matched_pat = true;
+            }
+        }
+        if !matched_pat {
+            let p_nam: i64 = ep_find_sub(cl_low, " is named ");
+            if p_nam > 0 && p_nam < 48 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_nam));
+                raw_v = ep_trim_raw(substring(cl, p_nam + 10, len(cl) - p_nam - 10));
+                matched_pat = true;
+            }
+        }
+        // Pattern 6: "X is Y" / "X are Y" / "X was Y"
+        if !matched_pat {
+            let p_is: i64 = ep_find_sub(cl_low, " is ");
+            if p_is > 0 && p_is < 48 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_is));
+                raw_v = ep_trim_raw(substring(cl, p_is + 4, len(cl) - p_is - 4));
+                matched_pat = true;
+            }
+        }
+        if !matched_pat {
+            let p_are: i64 = ep_find_sub(cl_low, " are ");
+            if p_are > 0 && p_are < 48 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_are));
+                raw_v = ep_trim_raw(substring(cl, p_are + 5, len(cl) - p_are - 5));
+                matched_pat = true;
+            }
+        }
+        // Pattern 7: "X: Y"
+        if !matched_pat {
+            let p_col: i64 = ep_find_sub(cl, ": ");
+            if p_col > 0 && p_col < 40 {
+                raw_k = ep_trim_raw(substring(cl, 0, p_col));
+                raw_v = ep_trim_raw(substring(cl, p_col + 2, len(cl) - p_col - 2));
+                matched_pat = true;
+            }
+        }
+
+        if !matched_pat { continue; }
+
+        // Resolve possessive pronoun back-reference ("Its <attr>", "Her <attr>", "His <attr>", "Their <attr>")
+        var k_clean: string = ep_trim_raw(raw_k);
+        let kl_c: string = ep_trim_lower(k_clean);
+        var had_pron: bool = false;
+        if nodus_starts_with(kl_c, "its ") { k_clean = ep_trim_raw(substring(k_clean, 4, len(k_clean) - 4)); had_pron = true; }
+        if !had_pron && nodus_starts_with(kl_c, "her ") { k_clean = ep_trim_raw(substring(k_clean, 4, len(k_clean) - 4)); had_pron = true; }
+        if !had_pron && nodus_starts_with(kl_c, "his ") { k_clean = ep_trim_raw(substring(k_clean, 4, len(k_clean) - 4)); had_pron = true; }
+        if !had_pron && nodus_starts_with(kl_c, "their ") { k_clean = ep_trim_raw(substring(k_clean, 6, len(k_clean) - 6)); had_pron = true; }
+
+        if had_pron && len(ctx_entity) > 0 {
+            k_clean = ctx_entity + " " + k_clean;
+        } else {
+            k_clean = nodus_canonicalize_key(k_clean);
+        }
+
+        // For updates, map unambiguous short attribute names back to the stored key
+        if cl_upd {
+            k_clean = nodus_resolve_existing_key(ns, k_clean);
+        }
+
+        let v_clean: string = nodus_strip_punct(raw_v);
+        if nodus_is_valid_key(k_clean) && len(v_clean) > 0 && len(v_clean) <= 120 {
+            let idx: i64 = nodus_put(ns, k_clean, v_clean, source, 0.95, cl_upd);
+            if idx >= 0 {
+                ingested = ingested + 1;
+                let kn_stored: string = nodus_norm_key(k_clean);
+                if nodus_is_entity_intro_key(kn_stored) && ep_find_sub(v_clean, " ") < 0 {
+                    ctx_entity = v_clean;
                 }
             }
         }
@@ -308,38 +1066,41 @@ fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i
 // Durable CNOD text snapshot save/load (tab-separated, exact round-trip)
 fn nodus_save(var ns: NodusStore, path: string) -> bool {
     var lines: Array<string> = [];
-    push(lines, "CNOD1\t" + str_i64(ns.turn_counter) + "\t" + str_i64(len(ns.recs)));
+    push(lines, "CNOD1	" + str_i64(ns.turn_counter) + "	" + str_i64(ns.epoch));
     for i in 0..len(ns.recs) {
         let r: NodusRecord = ns.recs[i];
-        push(lines, r.key + "\t" + r.key_norm + "\t" + r.val + "\t" + r.source + "\t" + str_i64(r.turn) + "\t" + str_f64(r.confidence) + "\t" + str_i64(r.version) + "\t" + str_i64(r.status));
+        push(lines, r.key + "	" + r.val + "	" + r.source + "	" + str_i64(r.turn) + "	" + str_f64(r.confidence) + "	" + str_i64(r.version) + "	" + str_i64(r.status));
     }
-    return write_file(path, join(lines, "\n") + "\n");
+    return write_file(path, join(lines, "
+") + "
+");
 }
 
 fn nodus_load(var ns: NodusStore, path: string) -> bool {
     if !file_exists(path) { return false; }
-    let txt: string = read_file(path);
-    var lines: Array<string> = collab_split_by(txt, "\n");
+    let raw: string = read_file(path);
+    var lines: Array<string> = collab_split_by(raw, "
+");
     if len(lines) == 0 { return false; }
-    var hdr: Array<string> = collab_split_by(lines[0], "\t");
+    var hdr: Array<string> = collab_split_by(lines[0], "	");
     if len(hdr) < 3 || hdr[0] != "CNOD1" { return false; }
-    nodus_reset(ns);
+    truncate(ns.recs, 0);
     ns.turn_counter = to_i64(hdr[1]);
+    ns.epoch = to_i64(hdr[2]);
     for i in 1..len(lines) {
         if len(lines[i]) == 0 { continue; }
-        var cols: Array<string> = collab_split_by(lines[i], "\t");
-        if len(cols) >= 8 {
-            push(ns.recs, NodusRecord {
-                key: cols[0],
-                key_norm: cols[1],
-                val: cols[2],
-                source: cols[3],
-                turn: to_i64(cols[4]),
-                confidence: to_f64(cols[5]),
-                version: to_i64(cols[6]),
-                status: to_i64(cols[7])
-            });
-        }
+        var p: Array<string> = collab_split_by(lines[i], "	");
+        if len(p) < 7 { continue; }
+        push(ns.recs, NodusRecord {
+            key: p[0],
+            key_norm: nodus_norm_key(p[0]),
+            val: p[1],
+            source: p[2],
+            turn: to_i64(p[3]),
+            confidence: to_f64(p[4]),
+            version: to_i64(p[5]),
+            status: to_i64(p[6])
+        });
     }
     return true;
 }
