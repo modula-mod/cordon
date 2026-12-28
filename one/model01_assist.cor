@@ -1,0 +1,93 @@
+// The same single-checkpoint One route is used for both architectures.
+// Its only inputs are the user turn, the raw plain generation and session memory.
+fn m01_assist(var ns: NodusStore, msg: string, raw: string) -> OneTurnResult {
+    let t0: i64 = now_ms();
+    var res: OneTurnResult = OneTurnResult { reply: raw, raw_gen: raw, route: "one_core",
+        verified: false, sources: "core", latency_ms: 0, ram_mb: 0.0, exec_code: "" };
+    ns.turn_counter = ns.turn_counter + 1;
+    var parts: Array<string> = ["", ""];
+    nodus_split_turn_stmt_and_query(msg, parts);
+    var query: string = msg;
+    if len(parts[0]) > 0 {
+        let deleted: string = nodus_try_delete_utterance(ns, parts[0]);
+        if len(deleted) > 0 {
+            if len(parts[1]) == 0 {
+                if nodus_starts_with(deleted, "__NOT_FOUND__:") {
+                    res.route = "nodus_delete_miss";
+                    res.reply = "No matching active memory.";
+                } else {
+                    res.route = "nodus_delete";
+                    res.reply = "Deleted from Nodus memory: " + deleted + ".";
+                    res.verified = true;
+                }
+                res.sources = "nodus";
+                return res;
+            }
+            query = parts[1];
+        } else {
+            let count: i64 = nodus_ingest_utterance(ns, parts[0], "user");
+            if count > 0 {
+                if len(parts[1]) == 0 {
+                    var facts: Array<string> = [];
+                    for i in (len(ns.recs) - count)..len(ns.recs) {
+                        push(facts, ns.recs[i].key + " = " + ns.recs[i].val);
+                    }
+                    res.reply = "Stored " + str_i64(count) + " facts in Nodus memory: " + join(facts, "; ") + ".";
+                    res.route = "nodus_ingest";
+                    res.sources = "user";
+                    res.verified = true;
+                    return res;
+                }
+                query = parts[1];
+            }
+        }
+    }
+    let gone: string = nodus_find_deleted_in_query(ns, query);
+    var relevant: Array<i64> = nodus_query_relevant(ns, query, 6);
+    if len(gone) > 0 && len(relevant) == 0 {
+        res.reply = "I do not have " + gone + " stored in Nodus memory (it was deleted/forgotten).";
+        res.route = "one_nodus_abstain";
+        res.sources = "nodus_deleted";
+        res.verified = true;
+        return res;
+    }
+    if len(relevant) > 0 && nodus_is_query_sentence(query) {
+        let rec: NodusRecord = ns.recs[relevant[0]];
+        if rec.status != 0 || nodus_has_conflict(ns, rec.key) {
+            res.reply = "I have conflicting records. Please clarify.";
+            res.route = "nodus_conflict";
+            return res;
+        }
+        res.reply = "According to Nodus memory (" + rec.source + ", v" + str_i64(rec.version) + "), " + rec.key + " is " + rec.val + ".";
+        res.route = "one_pointer_nodus_aki";
+        res.sources = "nodus";
+        res.verified = true;
+        return res;
+    }
+    let unknown: string = nodus_extract_unknown_mem_subject(ns, query);
+    if len(unknown) > 0 && len(relevant) == 0 {
+        res.reply = "I do not have " + unknown + " stored in Nodus memory.";
+        res.route = "one_nodus_abstain";
+        res.sources = "nodus_absent";
+        res.verified = true;
+        return res;
+    }
+    // Only an explicit, complete executable answer may invoke One-Exec.
+    let ans: string = rc5_final_answer(raw, false);
+    if one_is_arith_query(query) && nodus_starts_with(ans, "COR_CODE:") && nodus_ends_with(ans, "END_COR") {
+        let code: string = exec_extract_cor_code(ans);
+        var symbols: IdentTable = ident_table_build("", query);
+        if one_aki_verify_exec("", query, code) && ident_check_cor_literals(symbols, code) {
+            let ex: ExecResult = exec_run_sandboxed_cor(code, 61000 + ns.turn_counter);
+            if ex.ok {
+                res.reply = ep_trim_raw(ex.output);
+                res.route = "one_exec_aki";
+                res.sources = "sandboxed_cor_exec";
+                res.exec_code = code;
+                res.verified = true;
+            }
+        }
+    }
+    res.latency_ms = now_ms() - t0;
+    return res;
+}

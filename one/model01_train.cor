@@ -1,0 +1,208 @@
+// Model-01 matched runs. Every arm consumes the same prefix of one shuffled
+// block order without replacement. Training sees no dev examples or answers.
+struct Model01Stream {
+    order: Array<i64>;
+    cursor: i64;
+    ids: Array<i64>;
+    offset: i64;
+    digest: i64;
+}
+
+fn m01_stream(n: i64) -> Model01Stream {
+    var order: Array<i64> = [];
+    for i in 0..n { push(order, i); }
+    var rng: InfRng = inf_rng_make(202612285);
+    var i: i64 = n - 1;
+    while i > 0 {
+        let j: i64 = inf_rng_int(rng, i + 1);
+        let tmp: i64 = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+        i = i - 1;
+    }
+    return Model01Stream { order: order, cursor: 0, ids: [], offset: 0, digest: 1 };
+}
+
+fn m01_next(var ar: CdsArchive, var stream: Model01Stream, size: i64) -> Array<i64> {
+    var window: Array<i64> = [];
+    while len(window) <= size {
+        if stream.offset == len(stream.ids) {
+            m01_require(stream.cursor < len(stream.order), "end of unique corpus");
+            var block: CdsDecodedBlock = cds_decode_block(ar, stream.order[stream.cursor]);
+            m01_require(len(block.ids) == block.meta.raw_ntok && len(block.ids) > 0, "block integrity");
+            stream.ids = block.ids;
+            stream.cursor = stream.cursor + 1;
+            stream.offset = 0;
+        }
+        let id: i64 = stream.ids[stream.offset];
+        m01_require(id >= 0 && id < 768, "token range");
+        push(window, id);
+        if len(window) <= size {
+            stream.offset = stream.offset + 1;
+            stream.digest = (stream.digest * 65537 + id) % 2147483647;
+        }
+    }
+    return window;
+}
+
+fn m01_freeze(path: string, n: i64, wall: f64, cpu: f64, digest: i64, loss: f64) {
+    let dst: string = path + "/model";
+    let tmp: string = path + "/partial";
+    m01_require(file_exists(tmp) && !file_exists(dst), "checkpoint exists or write failed");
+    let payload: string = read_file(tmp);
+    let hash: string = sha256(payload);
+    let manifest: string = hash + "  " + dst + "\n";
+    let record: string = "path=" + dst + " train_tokens=" + str_i64(n) + " stream=" + str_i64(digest)
+        + " cpu_s=" + str_f64(cpu) + " cpu_h=" + str_f64(cpu / 3600.0) + " wall_s=" + str_f64(wall)
+        + " train_tok_s=" + str_f64((n * 1.0) / wall) + " loss=" + str_f64(loss)
+        + " train_peak_mib=" + str_f64(inf_read_vmhwm_mb()) + " bytes=" + str_i64(len(payload)) + " sha256=" + hash;
+    m01_require(write_file(path + "/training.txt", record + "\n" + m01_input_id()), "training record");
+    m01_require(write_file(path + "/SHA256SUMS.txt", manifest), "write manifest");
+    m01_require(system("sync -f " + tmp) == 0 && system("mv -n " + tmp + " " + dst) == 0, "atomic publish");
+    m01_require(system("sync -f " + dst) == 0 && system("sha256sum --strict -c " + path + "/SHA256SUMS.txt") == 0, "checkpoint verification");
+    eprint("FROZEN " + record);
+}
+
+fn m01_dense(scale: string, var tok: InfTok, var ar: CdsArchive, target: i64, cpu_target: f64, tune: bool) {
+    let c: InfConfig = rc5_cfg_for_scale(scale);
+    var mdl: InfModel = inf_init_random(c, tok, 2026505);
+    var opt: PandoraFactorOpt = pandora_fopt_init(c, 16);
+    let T: i64 = 64;
+    let B: i64 = 12;
+    var stream: Model01Stream = m01_stream(len(ar.blocks));
+    var total: InfGrads = inf_alloc_grads(c);
+    var grads: Array<InfGrads> = [];
+    var bufs: Array<InfBuf> = [];
+    var states: Array<InfStreamState> = [];
+    var losses: Array<f32> = zeros_f32(B);
+    for w in 0..B {
+        push(grads, inf_alloc_grads(c));
+        push(bufs, inf_alloc_buf(c, T));
+        push(states, inf_alloc_state(c));
+    }
+    var timed: bool = false;
+    var seen: i64 = 0;
+    var cpu: f64 = 0.0;
+    var wall_ms: i64 = 0;
+    while seen < target || !timed {
+        let t0: i64 = now_ms();
+        let c0: f64 = cds_proc_cpu_sec();
+        var seq: Array<Array<i64>> = [];
+        for w in 0..B { push(seq, m01_next(ar, stream, T)); }
+        parallel for w in 0..B {
+            inf_reset_state(states[w]);
+            inf_zero_grads(grads[w]);
+            losses[w] = inf_forward_chunk(mdl, seq[w], 0, 1, 1, T, states[w], bufs[w]);
+            inf_backward_ce(mdl, seq[w], 0, 1, T, bufs[w], grads[w], 1.0 / (B * T * 1.0));
+        }
+        inf_zero_grads(total);
+        var loss: f64 = 0.0;
+        for w in 0..B {
+            m01_require(inf_is_finite(losses[w]), "nonfinite dense loss");
+            loss = loss + losses[w] / (B * 1.0);
+            inf_add_grads(total, grads[w]);
+        }
+        let step: i64 = seen / (B * T) + 1;
+        var lr: f32 = 0.0007;
+        if scale == "50M" { lr = 0.0005; }
+        if step < 10 { lr = lr * step / 10.0; }
+        pandora_fopt_step(opt, mdl, total, lr, 0.01, 1.0);
+        seen = seen + B * T;
+        cpu = cpu + cds_proc_cpu_sec() - c0;
+        wall_ms = wall_ms + now_ms() - t0;
+        let wall: f64 = wall_ms / 1000.0;
+        if step == 1 || step % 10 == 0 || seen == target {
+            eprint("DENSE " + scale + " step=" + str_i64(step) + " tokens=" + str_i64(seen) + " cpu_s=" + str_f64(cpu)
+                + " wall_s=" + str_f64(wall) + " tok_s=" + str_f64(seen / wall) + " loss=" + str_f64(loss));
+        }
+        m01_require(cpu > 0.0 && wall > 0.0, "training clock");
+        if tune && seen == target { return; }
+        for which in 0..2 {
+            if (which == 0 && seen == target) || (which == 1 && !timed && cpu >= cpu_target) {
+                var path: string = "checkpoints/model01/" + scale + ".tokens";
+                if which == 1 { path = "checkpoints/model01/" + scale + ".cpu"; timed = true; }
+                var blank: InfStreamState = inf_alloc_state(c);
+                var mem: InfEpisodicMem = ep_alloc(16);
+                m01_require(inf_save_cinf(mdl, blank, 0, mem, 0, path + "/partial"), "dense save");
+                m01_freeze(path, seen, wall, cpu, stream.digest, loss);
+            }
+        }
+    }
+}
+
+fn m01_pandora(var ar: CdsArchive, target: i64, cpu_target: f64) {
+    let c: Pv11Config = Pv11Config { V: 768, L: 4, D: 256, H: 8, MLP: 512, W: 64,
+        r_emb: 16, r_tt_max: 4, E: 34, K_top: 2, r_spec: 2, r_router: 8,
+        R_attn_arr: [3,3,3,3], r_tt_arr: [3,3,3,3] };
+    var m: Pv11Model = pv11_init_model(c, 2026505);
+    var opt: Pv11AdamW = pv11_adamw_init(m);
+    var g: Pv11Grads = pv11_alloc_grads(m);
+    var sc: Pv11Scratch = pv11_alloc_scratch(c);
+    let T: i64 = 64;
+    var buf: Pv11Buf = pv11_alloc_buf(c, T);
+    var rs: Pv11RouterStats = pv11_alloc_router_stats(c.E);
+    var sens: Array<f64> = pv11_zeros_f64(c.L);
+    var weights: Array<f32> = zeros_f32(T);
+    inf_fill_val(weights, 1.0);
+    var stream: Model01Stream = m01_stream(len(ar.blocks));
+    var seen: i64 = 0;
+    var cpu: f64 = 0.0;
+    var wall_ms: i64 = 0;
+    var timed: bool = false;
+    while seen < target || !timed {
+        let t0: i64 = now_ms();
+        let c0: f64 = cds_proc_cpu_sec();
+        var seq: Array<i64> = m01_next(ar, stream, T);
+        let step: i64 = seen / T;
+        if step == (target / T * 4) / 10 {
+            pv11_reallocate_ranks(m, sens, 1, 5, 1, 4, 11301 + step);
+            opt = pv11_adamw_init(m);
+            g = pv11_alloc_grads(m);
+            sc = pv11_alloc_scratch(m.cfg);
+        }
+        if step == (target / T * 3) / 4 {
+            pv11_discover_patches(m, seq, 0, T, 128, 11401 + step);
+            opt = pv11_adamw_init(m);
+            g = pv11_alloc_grads(m);
+        }
+        pv11_zero_grads(g);
+        let loss: f64 = pv11_forward_backward_chunk(m, seq, 0, 1, T, weights, buf, sc, g, rs, 0.02, 0.0001, 0.0001, sens);
+        m01_require(inf_is_finite(loss), "nonfinite Pandora loss");
+        pv11_adamw_step(opt, m, g, 0.003, 0.001, 1.0);
+        seen = seen + T;
+        cpu = cpu + cds_proc_cpu_sec() - c0;
+        wall_ms = wall_ms + now_ms() - t0;
+        let wall: f64 = wall_ms / 1000.0;
+        if step == 0 || seen % 16384 == 0 || seen == target {
+            eprint("PANDORA tokens=" + str_i64(seen) + " cpu_s=" + str_f64(cpu) + " wall_s=" + str_f64(wall)
+                + " patches=" + str_i64(m.patches.n) + " loss=" + str_f64(loss));
+        }
+        for which in 0..2 {
+            if (which == 0 && seen == target) || (which == 1 && !timed && cpu >= cpu_target) {
+                var path: string = "checkpoints/model01/v11.tokens";
+                if which == 1 { path = "checkpoints/model01/v11.cpu"; timed = true; }
+                m01_require(m.patches.n > 0 && pv11_save_pad11(m, path + "/partial") == pv11_accounted_bytes(m), "v11 save");
+                m01_freeze(path, seen, wall, cpu, stream.digest, loss);
+            }
+        }
+    }
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) == 3, "train <20M|50M|v11|tune> <target tokens> <CPU seconds>");
+    let scale: string = a[0];
+    let tokens: i64 = to_i64(a[1]);
+    let cpu: f64 = to_f64(a[2]);
+    m01_require(tokens > 0 && tokens % 768 == 0 && cpu > 0.0, "budget");
+    var tok: InfTok = m01_tok();
+    m01_require(read_file("build/model01.audited") == m01_input_id(), "data audit required");
+    var ar: CdsArchive = cds_open_archive(m01_dataset(), cds_tok_merges_sha(tok));
+    m01_require(ar.ok && ar.vocab_size == 768 && cds_verify_all_blocks(ar) == len(ar.blocks), "archive integrity");
+    if scale == "tune" { m01_dense("20M", tok, ar, tokens, cpu, true); return; }
+    m01_require(scale == "20M" || scale == "50M" || scale == "v11", "unknown arm");
+    m01_require(!file_exists("checkpoints/model01/" + scale + ".tokens/model")
+        && !file_exists("checkpoints/model01/" + scale + ".cpu/model"), "preserve existing run");
+    if scale == "v11" { m01_pandora(ar, tokens, cpu); }
+    else { m01_dense(scale, tok, ar, tokens, cpu, false); }
+}

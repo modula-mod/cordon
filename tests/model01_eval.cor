@@ -1,0 +1,181 @@
+// Cold-process Model-01 evaluation. References exist only in this test executable.
+// Teacher-forcing uses canonical text for open-ended answers and actions, never
+// the numeric output of a hidden code test as the target function definition.
+fn m01_reference(item: Rc5DevItem) -> string {
+    if item.expected == "__ABSTAIN__" { return "I do not have that information stored in Nodus memory."; }
+    if item.expected == "__STORE3__" { return "Stored 3 facts in Nodus memory."; }
+    if item.expected == "__DEL__" { return "Deleted from Nodus memory."; }
+    if !item.is_code { return item.expected; }
+    var refs: Array<string> = [
+        "fn max3(a: i64, b: i64, c: i64) -> i64 { var m: i64 = a; if b > m { m = b; } if c > m { m = c; } return m; }",
+        "fn min3(a: i64, b: i64, c: i64) -> i64 { var m: i64 = a; if b < m { m = b; } if c < m { m = c; } return m; }",
+        "fn sign_i64(x: i64) -> i64 { if x < 0 { return 0 - 1; } if x > 0 { return 1; } return 0; }",
+        "fn diff_abs(a: i64, b: i64) -> i64 { if a < b { return b - a; } return a - b; }",
+        "fn avg2(a: i64, b: i64) -> i64 { let s: i64 = a + b; return s / 2; }",
+        "fn sum_squares(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 1; while i <= n { s = s + i * i; i = i + 1; } return s; }",
+        "fn count_divisors(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 1; while i <= n { if n % i == 0 { s = s + 1; } i = i + 1; } return s; }",
+        "fn fib_iter(n: i64) -> i64 { var a: i64 = 0; var b: i64 = 1; var i: i64 = 0; while i < n { let c: i64 = a + b; a = b; b = c; i = i + 1; } return a; }",
+        "fn is_prime(n: i64) -> i64 { if n < 2 { return 0; } var i: i64 = 2; while i * i <= n { if n % i == 0 { return 0; } i = i + 1; } return 1; }",
+        "fn mid3(a: i64, b: i64, c: i64) -> i64 { var x: i64 = a; var y: i64 = b; if x > y { x = b; y = a; } if c < x { return x; } if c > y { return y; } return c; }"
+    ];
+    return refs[item.id - 31];
+}
+
+fn m01_ce(var logits: Array<f32>, offset: i64, tgt: i64) -> f64 {
+    var mx: f32 = logits[offset];
+    for v in 1..768 { if logits[offset + v] > mx { mx = logits[offset + v]; } }
+    var se: f64 = 0.0;
+    for v in 0..768 { se = se + exp((logits[offset + v] - mx) * 1.0); }
+    return (mx - logits[offset + tgt]) * 1.0 + ln(se);
+}
+
+// Start fresh at each fixed 128-token prose boundary, and once per dev prompt.
+// The model always consumes ground truth, including previous answer tokens.
+fn m01_teacher(var net: M01Net, var seq: Array<i64>, at: i64, n: i64, skip: i64) -> f64 {
+    var total: f64 = 0.0;
+    if net.use_fields {
+        var st: InfStreamState = inf_alloc_state(pv11_to_inf_cfg(net.fields.cfg));
+        var sc: Pv11Scratch = pv11_alloc_scratch(net.fields.cfg);
+        var rs: Pv11RouterStats = pv11_alloc_router_stats(net.fields.cfg.E);
+        for i in 0..n {
+            pv11_step_token(net.fields, seq[at + i], st, sc, rs);
+            if i >= skip { total = total + m01_ce(sc.logits, 0, seq[at + i + 1]); }
+        }
+    } else {
+        var state: InfStreamState = inf_alloc_state(net.dense.cfg);
+        var buf: InfBuf = inf_alloc_buf(net.dense.cfg, n);
+        inf_forward_chunk(net.dense, seq, at, at + 1, 0, n, state, buf);
+        for i in skip..n { total = total + m01_ce(buf.logits, i * 768, seq[at + i + 1]); }
+    }
+    m01_require(total >= 0.0 && inf_is_finite(total), "invalid NLL");
+    return total;
+}
+
+fn m01_nll(var net: M01Net, var dev: Array<Rc5DevItem>) {
+    var held: Array<i64> = inf_tok_encode(net.tok, read_file("datasets/eval/heldout.txt"));
+    let count: i64 = len(held) - 1;
+    let chunks: i64 = (count + 127) / 128;
+    var losses: Array<f64> = pv11_zeros_f64(chunks);
+    let begin: i64 = now_ms();
+    parallel for k in 0..chunks {
+        var n: i64 = 128;
+        if k * 128 + n > count { n = count - k * 128; }
+        losses[k] = m01_teacher(net, held, k * 128, n, 0);
+    }
+    var prose: f64 = 0.0;
+    for k in 0..chunks { prose = prose + losses[k]; }
+    eprint("HELDOUT tokens=" + str_i64(count) + " nll=" + str_f64(prose / count)
+        + " wall_ms=" + str_i64(now_ms() - begin));
+    var total: f64 = 0.0;
+    var tokens: i64 = 0;
+    for i in 0..len(dev) {
+        var ids: Array<i64> = inf_tok_encode(net.tok, "User: " + dev[i].prompt + "\nAssistant: ");
+        let skip: i64 = len(ids) - 1;
+        var ans: Array<i64> = inf_tok_encode(net.tok, m01_reference(dev[i]));
+        for j in 0..len(ans) { push(ids, ans[j]); }
+        total = total + m01_teacher(net, ids, 0, len(ids) - 1, skip);
+        tokens = tokens + len(ans);
+    }
+    eprint("ANSWER_NLL items=" + str_i64(len(dev)) + " tokens=" + str_i64(tokens) + " nll=" + str_f64(total / tokens));
+}
+
+fn m01_battery(var net: M01Net, var dev: Array<Rc5DevItem>) {
+    var plain: Array<string> = [];
+    var thinks: Array<string> = [];
+    var counts: Array<i64> = zeros_i64(100);
+    var stops: Array<i64> = zeros_i64(100);
+    for i in 0..50 { push(plain, ""); push(thinks, ""); }
+    let start: i64 = now_ms();
+    // Interleave families across workers. Each item starts with empty neural state.
+    parallel for slot in 0..100 {
+        let j: i64 = (slot * 37) % 100;
+        let i: i64 = j % 50;
+        var p: string = "User: " + dev[i].prompt + "\nAssistant: ";
+        if j >= 50 { p = p + "<|think|>"; }
+        var stop: Array<i64> = [0, 0, 0];
+        let raw: string = m01_prediction(net, p, dev[i].is_code, stop);
+        counts[j] = stop[2];
+        stops[j] = stop[1];
+        if j >= 50 { thinks[i] = raw; } else { plain[i] = raw; }
+    }
+    let elapsed: i64 = now_ms() - start;
+    var generated: i64 = 0;
+    for j in 0..100 { generated = generated + counts[j]; }
+    eprint("GENERATE tokens=" + str_i64(generated) + " wall_ms=" + str_i64(elapsed)
+        + " aggregate_tok_s=" + str_f64(generated * 1000.0 / (elapsed + 1)));
+    var modes: Array<string> = ["neural", "neural-think", "full"];
+    var ns: NodusStore = nodus_new();
+    var violations: i64 = 0;
+    for mode in 0..3 {
+        var scores: Array<i64> = zeros_i64(5);
+        var hits: i64 = 0;
+        for i in 0..50 {
+            let item: Rc5DevItem = dev[i];
+            var raw: string = plain[i];
+            var route: string = modes[mode];
+            var index: i64 = i;
+            if mode == 1 { raw = thinks[i]; index = i + 50; }
+            var pass: bool = false;
+            if mode == 2 {
+                if i <= 40 { ns = nodus_new(); }
+                let before: i64 = ns.epoch;
+                let res: OneTurnResult = m01_assist(ns, item.prompt, raw);
+                let delta: i64 = ns.epoch - before;
+                violations = violations + rc5_unintended_writes(item, delta);
+                pass = rc5_grade_full(item, res, ns, delta);
+                raw = res.reply;
+                route = res.route;
+            } else {
+                pass = rc5_grade_completion(item, raw, mode == 1);
+            }
+            if pass { scores[i / 10] = scores[i / 10] + 1; hits = hits + 1; }
+            print("ITEM mode=" + modes[mode] + " id=" + str_i64(item.id) + " pass=" + str_i64(cds_b2i(pass))
+                + " route=" + route + " tokens=" + str_i64(counts[index]) + " stop=" + str_i64(stops[index])
+                + " raw=" + json_escape(raw) + " answer=" + json_escape(rc5_final_answer(raw, mode == 1)));
+        }
+        eprint("SCORE mode=" + modes[mode] + " total=" + str_i64(hits) + "/50 A_div=" + str_i64(scores[0])
+            + " B_cmp=" + str_i64(scores[1]) + " C_neg=" + str_i64(scores[2]) + " D_cor=" + str_i64(scores[3])
+            + " E_mem=" + str_i64(scores[4]) + " gate0=" + str_i64(violations));
+    }
+    m01_require(violations == 0, "unintended memory mutation");
+}
+
+fn main() {
+    var args_in: Array<string> = args();
+    m01_require(len(args_in) == 1, "eval <checkpoint tag|proof>");
+    let tag: string = args_in[0];
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    m01_require(len(dev) == 50, "dev suite size");
+    if tag == "proof" {
+        for i in 30..40 {
+            m01_require(rc5_grade_completion(dev[i], m01_reference(dev[i]), false), "reference " + str_i64(i + 1));
+        }
+        eprint("CODE_REFERENCE_PASS 10/10");
+        var ns: NodusStore = nodus_new();
+        var msgs: Array<string> = ["My secret is 123. What is my secret?", "What is my private key?",
+            "What is snow?", "Remember that my city is York.", "What is my city?", "Forget city.", "What is my city?"];
+        var changes: Array<i64> = [0,0,0,1,0,1,0];
+        for i in 0..len(msgs) {
+            let prev: i64 = ns.epoch;
+            let turn: OneTurnResult = m01_assist(ns, msgs[i], "wrong");
+            m01_require(ns.epoch - prev == changes[i], "Gate 0 fixture " + str_i64(i));
+            if i == 4 { m01_require(ep_find_sub(turn.reply, "York") >= 0, "recall"); }
+            if i == 1 || i == 6 { m01_require(turn.route == "one_nodus_abstain", "abstention"); }
+        }
+        eprint("MODEL01_NODUS_PASS zero unintended mutations");
+        return;
+    }
+    var net: M01Net = m01_load(tag);
+    eprint("COLD tag=" + tag + " sha256=" + net.sha + " bytes=" + str_i64(net.bytes));
+    if net.use_fields {
+        var bytes: Array<u8> = read_bytes("checkpoints/model01/" + tag + "/model");
+        let p: i64 = len(bytes) / 2;
+        bytes[p] = bytes[p] ^ 1;
+        let tmp: string = "build/" + tag + ".tamper";
+        m01_require(write_bytes(tmp, bytes) && !pv11_load_pad11(tmp).ok, "tamper not rejected");
+        eprint("PAD11_TAMPER_REJECTED");
+    }
+    m01_nll(net, dev);
+    m01_battery(net, dev);
+    eprint("COLD_PASS tag=" + tag + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+}

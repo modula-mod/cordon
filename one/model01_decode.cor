@@ -1,0 +1,69 @@
+// Shared inference path for cold evaluation and loopback testing.
+struct M01Net {
+    dense: InfModel;
+    fields: Pv11Model;
+    use_fields: bool;
+    tok: InfTok;
+    sha: string;
+    bytes: i64;
+}
+
+fn m01_load(tag: string) -> M01Net {
+    var tok: InfTok = m01_tok();
+    var valid: Array<string> = ["20M.tokens", "20M.cpu", "50M.tokens", "50M.cpu", "v11.tokens", "v11.cpu"];
+    m01_require(nodus_str_in_arr(valid, tag), "unknown checkpoint");
+    let base: string = "checkpoints/model01/" + tag;
+    let path: string = base + "/model";
+    let raw: string = read_file(path);
+    let digest: string = sha256(raw);
+    m01_require(read_file(base + "/SHA256SUMS.txt") == digest + "  " + path + "\n", "checkpoint SHA-256");
+    let fields: bool = nodus_starts_with(tag, "v11.");
+    // Unused variant is an empty holder with no output path.
+    var dense: InfModel = InfModel { cfg: rc5_cfg_for_scale("5M"), tok: tok, wte: [], layers: [], rms_final: [], rope_inv_freq: [] };
+    var pv: Pv11Model = Pv11Model {};
+    if fields {
+        var p: Pv11Loaded = pv11_load_pad11(path);
+        m01_require(p.ok && p.file_bytes == p.accounted_bytes && p.file_bytes == len(raw) && p.mdl.cfg.V == 768, "PAD11 integrity");
+        pv = p.mdl;
+    } else {
+        var ld: InfLoaded = inf_load_cinf(path);
+        m01_require(ld.ok && ld.mdl.cfg.V == 768 && cds_tok_merges_sha(ld.mdl.tok) == cds_tok_merges_sha(tok), "CINF integrity");
+        m01_require(len(raw) == 52 + 8 * len(tok.ma) + 4 * inf_param_count(ld.mdl.cfg), "CINF byte count");
+        dense = ld.mdl;
+    }
+    return M01Net { dense: dense, fields: pv, use_fields: fields, tok: tok, sha: digest, bytes: len(raw) };
+}
+
+fn m01_prediction(var net: M01Net, prompt: string, code: bool, var stop: Array<i64>) -> string {
+    let budget: i64 = one_generation_budget(code);
+    if !net.use_fields {
+        var state: InfStreamState = inf_alloc_state(net.dense.cfg);
+        var scratch: InfStepScratch = inf_alloc_step_scratch(net.dense.cfg);
+        return one_greedy_gen(net.dense, state, scratch, prompt, budget, "", false, stop);
+    }
+    var st: InfStreamState = inf_alloc_state(pv11_to_inf_cfg(net.fields.cfg));
+    var sc: Pv11Scratch = pv11_alloc_scratch(net.fields.cfg);
+    var rs: Pv11RouterStats = pv11_alloc_router_stats(net.fields.cfg.E);
+    var ids: Array<i64> = inf_tok_encode(net.tok, prompt);
+    for i in 0..len(ids) { pv11_step_token(net.fields, ids[i], st, sc, rs); }
+    var response: string = "";
+    var piece: Array<i64> = [0];
+    var ends: Array<string> = ["\nUser:", "<|endoftext|>", "END_TURN"];
+    for i in 0..budget {
+        var pred: i64 = 0;
+        for v in 1..768 {
+            if sc.logits[v] > sc.logits[pred] { pred = v; }
+        }
+        m01_require(inf_is_finite(sc.logits[pred]), "nonfinite prediction");
+        if pred == inf_eos_id() { stop[0] = 1; stop[1] = 2; break; }
+        piece[0] = pred;
+        stop[2] = i + 1;
+        response = response + inf_tok_decode(net.tok, piece);
+        for j in 0..len(ends) {
+            let at: i64 = ep_find_sub(response, ends[j]);
+            if at >= 0 { stop[0] = 1; stop[1] = 1; return substring(response, 0, at); }
+        }
+        pv11_step_token(net.fields, pred, st, sc, rs);
+    }
+    return response;
+}
