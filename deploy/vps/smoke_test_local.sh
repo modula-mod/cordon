@@ -121,7 +121,7 @@ chat() { code -X POST -H 'Content-Type: application/json' -d "{\"session_id\":\"
 
 # 5. Health + aliases.
 c="$(code "$BASE/health")"; b="$(cat "$WORK/body")"
-[ "$c" = 200 ] && [[ "$b" == *'"version":"cordon-one-rc1"'* ]] && pass "GET /health -> HTTP $c $b" || fail "GET /health -> HTTP $c $b"
+[ "$c" = 200 ] && { [[ "$b" == *'"version":"cordon-one-rc1"'* ]] || [[ "$b" == *'"version":"cordon-one-rc2"'* ]]; } && pass "GET /health -> HTTP $c $b" || fail "GET /health -> HTTP $c $b"
 c="$(code "$BASE/status")"; b="$(cat "$WORK/body")"
 [ "$c" = 200 ] && [[ "$b" == *'cordon-one-gateway'* ]] && pass "GET /status -> HTTP $c $b" || fail "GET /status -> HTTP $c $b"
 

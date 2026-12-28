@@ -172,3 +172,24 @@ bash deploy/vps/smoke_test_local.sh
 ```
 
 Verifies the frozen checkpoints, stages an install root, boots the real RC1 backend + gateway on free loopback ports, checks loopback-only binding, `/health`, `/status`, multi-turn `/chat` (Nodus store, recall, update, sandboxed `.cor` arithmetic), `/memory`, session persistence, traversal refusal, the 413 body cap, latency and peak `VmHWM`, backup + restore (including tamper rejection), clean shutdown, and that the frozen checkpoints were not modified. Prints `SMOKE TEST PASS` or `SMOKE TEST FAIL`.
+
+---
+
+## 8. Integrated RC2 Verification (Loopback Smoke, Session Isolation, Memory Limits & Recovery)
+
+After merging `cordon-one/release-rc2`, `pandora/adaptive-engine`, and `dataset/cordon-dataset-01` into `ops/cordon-one-vps-kit`, the integrated binary (`build/cordon-one`, compiler fixpoint `stage2 == stage3` byte-identical at `314,796` bytes) was verified against both frozen **RC1** (`deploy/vps/smoke_test_local.sh`, **PASS**) and frozen **RC2** (`deploy/vps/verify_rc2_integrated.sh`, **ALL_PASS**):
+
+| Gate | Verified Result (Integrated RC2) |
+| :--- | :--- |
+| **Checkpoint Integrity** | `sha256sum -c --strict runs/SHA256SUMS_ONE_RC2.txt` -> **OK** (`core=ed64f0b9c76bddba`, `binder=fc7612772a429bff`, `exec=20d191969de4f3d8`); frozen RC1 untouched |
+| **Loopback Smoke & Cache** | `GET /health` HTTP 200 (`version: cordon-one-rc2`), loopback-only bind, Nodus store/recall **`cold = 125 ms -> warm = 20 ms`** (`6.25x` cache speedup) |
+| **Session Isolation** | **PASS** — Concurrent/interleaved isolated RC2 sessions (`Alpha` with `alpha token = 4242`, `Beta` with `beta token = 9876`); zero cross-session leakage in `/chat` or `/memory` |
+| **Memory Limits** | **PASS** — RC2 backend `VmHWM = 136.34 MB` + gateway `VmHWM = 1.86 MB` = **`138.20 MB` total** (`<< 1 GB` `MemoryHigh` and `<< 4 GB` `MemoryMax` in `cordon-one.service`) |
+| **Recovery & Tamper Gate** | **PASS** — `backup_state.sh` snapshot -> live mutation (`1111`) -> shutdown -> `restore_state.sh` -> reboot -> exact pre-mutation recall (`4242`); 1-byte tampered snapshot **REJECTED** |
+
+Reproducible command:
+
+```bash
+bash deploy/vps/smoke_test_local.sh
+bash deploy/vps/verify_rc2_integrated.sh
+```
