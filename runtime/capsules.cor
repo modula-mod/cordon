@@ -1,0 +1,276 @@
+// runtime/capsules.cor — Portable Intelligence Capsules (.ccap) with Governor & AKI Gate.
+//
+// Binary .ccap format containing: metadata + provenance, permission bitmask manifest,
+// specialist weight slice, verified skill spec, Nodus knowledge facts, embedded verification
+// tests, and trailing 64-bit FNV-1a integrity signature.
+// Governor + AKI admission gate refuses tampered, over-privileged, or test-failing capsules,
+// and mounts approved capsules cleanly into a target Moliboo without replacing its core.
+
+// Permission bits:
+//   1  = READ_MEM (allowed)
+//   2  = EXEC_PURE (allowed)
+//   4  = ADD_SKILL (allowed)
+//   8  = NET_OUT (FORBIDDEN by default Governor policy)
+//   16 = FS_WRITE (FORBIDDEN by default Governor policy)
+//   32 = REPLACE_CORE (FORBIDDEN by default Governor policy)
+
+struct CapFact {
+    key: string;
+    val: string;
+}
+
+struct CapTest {
+    input_x: i64;
+    input_y: i64;
+    expected: i64;
+}
+
+struct CapCapsule {
+    name: string;
+    version: string;
+    author: string;
+    provenance: string;
+    perm_mask: i64;
+    skill_class: string;
+    skill_a: i64;
+    skill_b: i64;
+    skill_c: i64;
+    weights: Array<f32>;
+    facts: Array<CapFact>;
+    tests: Array<CapTest>;
+    signature: i64;
+}
+
+struct CapLoadResult {
+    ok: bool;
+    sig_ok: bool;
+    err: string;
+    cap: CapCapsule;
+}
+
+struct CapMoliboo {
+    id: string;
+    core_hash: i64;
+    mounted_capsules: Array<string>;
+    skill_names: Array<string>;
+    skill_a: Array<i64>;
+    skill_b: Array<i64>;
+    skill_c: Array<i64>;
+    fact_keys: Array<string>;
+    fact_vals: Array<string>;
+    specialist_weights: Array<f32>;
+}
+
+struct CapAdmitResult {
+    admitted: bool;
+    reason: string;
+}
+
+fn cap_empty() -> CapCapsule {
+    return CapCapsule {
+        name: "", version: "", author: "", provenance: "",
+        perm_mask: 0, skill_class: "", skill_a: 0, skill_b: 0, skill_c: 0,
+        weights: [], facts: [], tests: [], signature: 0
+    };
+}
+
+fn cap_put_str(var b: Array<u8>, pos: i64, s: string) -> i64 {
+    let n: i64 = len(s);
+    cinf_put_u32(b, pos, n);
+    var p: i64 = pos + 4;
+    for i in 0..n {
+        b[p] = ord_at(s, i) & 255;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn cap_get_str(var b: Array<u8>, pos: i64, var next_pos: Array<i64>) -> string {
+    let n: i64 = cinf_get_u32(b, pos);
+    var p: i64 = pos + 4;
+    var out: string = "";
+    for i in 0..n {
+        let ch: i64 = b[p];
+        out = out + chr(ch);
+        p = p + 1;
+    }
+    next_pos[0] = p;
+    return out;
+}
+
+fn cap_sign_bytes(var b: Array<u8>, payload_len: i64, salt: i64) -> i64 {
+    var h: i64 = cinf_fnv1a_bytes(b, payload_len);
+    h = (h ^ salt) * 1099511628211;
+    return h;
+}
+
+fn cap_serialize_ccap(var cap: CapCapsule, path: string, signing_salt: i64) -> bool {
+    var total: i64 = 4 + 4; // "CCAP" + version
+    total = total + (4 + len(cap.name)) + (4 + len(cap.version)) + (4 + len(cap.author)) + (4 + len(cap.provenance));
+    total = total + 8 + (4 + len(cap.skill_class)) + 24; // perm_mask(8) + skill_class + a,b,c(3*8)
+    total = total + 4 + len(cap.weights) * 4;
+    total = total + 4;
+    for i in 0..len(cap.facts) {
+        total = total + (4 + len(cap.facts[i].key)) + (4 + len(cap.facts[i].val));
+    }
+    total = total + 4 + len(cap.tests) * 24;
+    total = total + 8; // trailing 64-bit signature
+
+    var b: Array<u8> = zeros_u8(total);
+    // Magic "CCAP"
+    b[0] = 67; b[1] = 67; b[2] = 65; b[3] = 80;
+    cinf_put_u32(b, 4, 1);
+    var p: i64 = 8;
+    p = cap_put_str(b, p, cap.name);
+    p = cap_put_str(b, p, cap.version);
+    p = cap_put_str(b, p, cap.author);
+    p = cap_put_str(b, p, cap.provenance);
+    cinf_put_i64(b, p, cap.perm_mask); p = p + 8;
+    p = cap_put_str(b, p, cap.skill_class);
+    cinf_put_i64(b, p, cap.skill_a); p = p + 8;
+    cinf_put_i64(b, p, cap.skill_b); p = p + 8;
+    cinf_put_i64(b, p, cap.skill_c); p = p + 8;
+
+    cinf_put_u32(b, p, len(cap.weights)); p = p + 4;
+    p = cinf_put_arr(b, p, cap.weights);
+
+    cinf_put_u32(b, p, len(cap.facts)); p = p + 4;
+    for i in 0..len(cap.facts) {
+        p = cap_put_str(b, p, cap.facts[i].key);
+        p = cap_put_str(b, p, cap.facts[i].val);
+    }
+
+    cinf_put_u32(b, p, len(cap.tests)); p = p + 4;
+    for i in 0..len(cap.tests) {
+        cinf_put_i64(b, p, cap.tests[i].input_x); p = p + 8;
+        cinf_put_i64(b, p, cap.tests[i].input_y); p = p + 8;
+        cinf_put_i64(b, p, cap.tests[i].expected); p = p + 8;
+    }
+
+    let sig: i64 = cap_sign_bytes(b, p, signing_salt);
+    cap.signature = sig;
+    cinf_put_i64(b, p, sig);
+    return write_bytes(path, b);
+}
+
+fn cap_load_ccap(path: string, signing_salt: i64) -> CapLoadResult {
+    var b: Array<u8> = read_bytes(path);
+    if len(b) < 24 || b[0] != 67 || b[1] != 67 || b[2] != 65 || b[3] != 80 {
+        return CapLoadResult { ok: false, sig_ok: false, err: "invalid CCAP magic/header", cap: cap_empty() };
+    }
+    let payload_len: i64 = len(b) - 8;
+    let stored_sig: i64 = cinf_get_i64(b, payload_len);
+    let calc_sig: i64 = cap_sign_bytes(b, payload_len, signing_salt);
+    if stored_sig != calc_sig {
+        return CapLoadResult { ok: false, sig_ok: false, err: "CCAP signature mismatch (tampered capsule)", cap: cap_empty() };
+    }
+
+    var np: Array<i64> = zeros_i64(1);
+    var p: i64 = 8;
+    let name: string = cap_get_str(b, p, np); p = np[0];
+    let ver: string = cap_get_str(b, p, np); p = np[0];
+    let auth: string = cap_get_str(b, p, np); p = np[0];
+    let prov: string = cap_get_str(b, p, np); p = np[0];
+    let pmask: i64 = cinf_get_i64(b, p); p = p + 8;
+    let scls: string = cap_get_str(b, p, np); p = np[0];
+    let sa: i64 = cinf_get_i64(b, p); p = p + 8;
+    let sb: i64 = cinf_get_i64(b, p); p = p + 8;
+    let sc: i64 = cinf_get_i64(b, p); p = p + 8;
+
+    let nw: i64 = cinf_get_u32(b, p); p = p + 4;
+    var w: Array<f32> = zeros_f32(nw);
+    p = cinf_get_arr(b, p, w);
+
+    let nf: i64 = cinf_get_u32(b, p); p = p + 4;
+    var facts: Array<CapFact> = [];
+    for i in 0..nf {
+        let fk: string = cap_get_str(b, p, np); p = np[0];
+        let fv: string = cap_get_str(b, p, np); p = np[0];
+        push(facts, CapFact { key: fk, val: fv });
+    }
+
+    let nt: i64 = cinf_get_u32(b, p); p = p + 4;
+    var tests: Array<CapTest> = [];
+    for i in 0..nt {
+        let tx: i64 = cinf_get_i64(b, p); p = p + 8;
+        let ty: i64 = cinf_get_i64(b, p); p = p + 8;
+        let te: i64 = cinf_get_i64(b, p); p = p + 8;
+        push(tests, CapTest { input_x: tx, input_y: ty, expected: te });
+    }
+
+    return CapLoadResult {
+        ok: true,
+        sig_ok: true,
+        err: "",
+        cap: CapCapsule {
+            name: name, version: ver, author: auth, provenance: prov,
+            perm_mask: pmask, skill_class: scls, skill_a: sa, skill_b: sb, skill_c: sc,
+            weights: w, facts: facts, tests: tests, signature: stored_sig
+        }
+    };
+}
+
+fn cap_moliboo_new(id: string, core_hash: i64) -> CapMoliboo {
+    return CapMoliboo {
+        id: id,
+        core_hash: core_hash,
+        mounted_capsules: [],
+        skill_names: [],
+        skill_a: [],
+        skill_b: [],
+        skill_c: [],
+        fact_keys: [],
+        fact_vals: [],
+        specialist_weights: []
+    };
+}
+
+// Governor + AKI admission gate: fail-closed on invalid signature, forbidden permissions,
+// non-finite weights, or failing embedded verification tests.
+fn cap_governor_aki_admit(var loaded: CapLoadResult, var host: CapMoliboo, allowed_perm_mask: i64) -> CapAdmitResult {
+    if !loaded.ok || !loaded.sig_ok {
+        return CapAdmitResult { admitted: false, reason: "REJECTED (integrity): " + loaded.err };
+    }
+    let cap: CapCapsule = loaded.cap;
+    let forbidden: i64 = cap.perm_mask & (~allowed_perm_mask);
+    if forbidden != 0 {
+        return CapAdmitResult { admitted: false, reason: "REJECTED (Governor): forbidden permission bits=" + str_i64(forbidden) };
+    }
+    if inf_count_nonfinite(cap.weights) != 0 {
+        return CapAdmitResult { admitted: false, reason: "REJECTED (AKI): non-finite specialist weights" };
+    }
+    if len(cap.tests) == 0 {
+        return CapAdmitResult { admitted: false, reason: "REJECTED (AKI): capsule has zero embedded verification tests" };
+    }
+    for i in 0..len(cap.tests) {
+        let t: CapTest = cap.tests[i];
+        let got: i64 = (cap.skill_a * t.input_x) + (cap.skill_b * t.input_y) + cap.skill_c;
+        if got != t.expected {
+            return CapAdmitResult { admitted: false, reason: "REJECTED (AKI): embedded test #" + str_i64(i) + " failed (got=" + str_i64(got) + " exp=" + str_i64(t.expected) + ")" };
+        }
+    }
+
+    // Mount cleanly onto host Moliboo without replacing or modifying host.core_hash
+    push(host.mounted_capsules, cap.name + "@" + cap.version);
+    push(host.skill_names, cap.skill_class);
+    push(host.skill_a, cap.skill_a);
+    push(host.skill_b, cap.skill_b);
+    push(host.skill_c, cap.skill_c);
+    for i in 0..len(cap.facts) {
+        push(host.fact_keys, cap.facts[i].key);
+        push(host.fact_vals, cap.facts[i].val);
+    }
+    for i in 0..len(cap.weights) {
+        push(host.specialist_weights, cap.weights[i]);
+    }
+    return CapAdmitResult { admitted: true, reason: "ADMITTED & MOUNTED cleanly" };
+}
+
+fn cap_moliboo_run_skill(var host: CapMoliboo, skill_class: string, x: i64, y: i64) -> i64 {
+    for i in 0..len(host.skill_names) {
+        if host.skill_names[i] == skill_class {
+            return (host.skill_a[i] * x) + (host.skill_b[i] * y) + host.skill_c[i];
+        }
+    }
+    return -999999;
+}

@@ -1,0 +1,365 @@
+// tests/seven_primitives_proofs.cor — Executable Native Proof Suite for All 7 Cordon Runtime Primitives.
+//
+// Proves BOTH happy paths AND adversarial / failure / rollback paths for:
+//   1. Cordon Time Machine (runtime/time_machine.cor)
+//   2. Intelligence Compiler (runtime/intel_compiler.cor)
+//   3. Living Neural Architecture (runtime/living_arch.cor)
+//   4. Knowledge Dependency Graph (runtime/knowledge_graph.cor)
+//   5. Counterexample Engine (runtime/counterexample.cor)
+//   6. Intelligence Transactions (runtime/intel_tx.cor)
+//   7. Intelligence Capsules (runtime/capsules.cor)
+
+fn p_assert(cond: bool, msg: string) {
+    if !cond {
+        eprint("PROOF FAILED: " + msg);
+        exit(1);
+    }
+}
+
+// =========================================================================
+// PROOF 1: Cordon Time Machine (Fork / AKI Verify / Abort & Commit)
+// =========================================================================
+fn proof_1_time_machine() {
+    let cfg: InfConfig = InfConfig { V: 256, L: 2, D: 16, H: 4, MLP: 32, W: 8 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var mdl: InfModel = inf_init_random(cfg, tok, 101);
+    var live_st: InfStreamState = inf_alloc_state(cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(cfg);
+    var live_mem: InfEpisodicMem = ep_alloc(16);
+
+    // Stream baseline tokens & bind baseline fact
+    let base_toks: Array<i64> = [72, 101, 108, 108, 111, 32, 67, 111];
+    for i in 0..len(base_toks) {
+        inf_step_token(mdl, base_toks[i], live_st, sc);
+    }
+    ep_put_binding(live_mem, mdl, "project", "cordon", live_st.stream_pos);
+
+    var ref_st: InfStreamState = inf_clone_state(live_st);
+    var ref_mem: InfEpisodicMem = tm_clone_ep(live_mem);
+
+    // --- Adversarial / Abort Path: all 3 branches fail AKI ---
+    var sess_fail: TmSession = tm_fork(live_st, live_mem, 3);
+    tm_explore_branch(sess_fail, 0, "wrong-math-0", mdl, sc, [10, 20, 30], "ans", "99", "99", 99);
+    tm_explore_branch(sess_fail, 1, "wrong-math-1", mdl, sc, [40, 50, 60, 70], "ans", "101", "101", 101);
+    tm_explore_branch(sess_fail, 2, "missing-prov", mdl, sc, [80, 90], "other", "42", "42", 42);
+
+    let v0: bool = tm_aki_verify_branch(sess_fail, 0, 42, "ans", "42", mdl, 0.90);
+    let v1: bool = tm_aki_verify_branch(sess_fail, 1, 42, "ans", "42", mdl, 0.95);
+    let v2: bool = tm_aki_verify_branch(sess_fail, 2, 42, "ans", "42", mdl, 0.99);
+    p_assert(!v0 && !v1 && !v2, "TM abort: all 3 branches must fail AKI");
+
+    let aborted_id: i64 = tm_commit_best(sess_fail, live_st, live_mem);
+    p_assert(aborted_id == -1 && sess_fail.aborted, "TM abort: must return -1 and set aborted");
+
+    let abort_diff: f64 = tm_state_max_diff(live_st, ref_st);
+    let abort_ep_eq: bool = tm_ep_equal(live_mem, ref_mem);
+    p_assert(abort_diff == 0.0, "TM abort: original neural state must be bit-exact (max_diff == 0.0)");
+    p_assert(abort_ep_eq, "TM abort: original episodic memory must be bit-exact untouched");
+
+    // --- Happy / Commit Path: branch 1 passes AKI with highest score ---
+    var sess_ok: TmSession = tm_fork(live_st, live_mem, 3);
+    tm_explore_branch(sess_ok, 0, "bogus-branch", mdl, sc, [11, 22, 33], "bogus_key", "noise", "999", 999);
+    tm_explore_branch(sess_ok, 1, "verified-winner", mdl, sc, [44, 55, 66, 77], "verified_ans", "42", "42", 42);
+    tm_explore_branch(sess_ok, 2, "lower-score-ok", mdl, sc, [88, 99], "verified_ans", "42", "42", 42);
+
+    let w0: bool = tm_aki_verify_branch(sess_ok, 0, 42, "verified_ans", "42", mdl, 0.99);
+    let w1: bool = tm_aki_verify_branch(sess_ok, 1, 42, "verified_ans", "42", mdl, 0.98);
+    let w2: bool = tm_aki_verify_branch(sess_ok, 2, 42, "verified_ans", "42", mdl, 0.85);
+    p_assert(!w0 && w1 && w2, "TM commit: branch 0 fails, branches 1 & 2 pass");
+
+    let win_id: i64 = tm_commit_best(sess_ok, live_st, live_mem);
+    p_assert(win_id == 1 && !sess_ok.aborted, "TM commit: must commit winning branch 1");
+    p_assert(live_st.stream_pos == 12, "TM commit: live stream_pos advanced from 8 to 12");
+    let commit_diff: f64 = tm_state_max_diff(live_st, ref_st);
+    p_assert(commit_diff > 0.0, "TM commit: live neural state reflects committed branch");
+
+    let win_slot: i64 = ep_query_key(live_mem, mdl, "verified_ans");
+    p_assert(win_slot >= 0 && ep_trim_lower(ep_get_val_str(live_mem, mdl, win_slot)) == "42", "TM commit: verified conclusion stored in live episodic memory");
+    let bogus_slot: i64 = ep_query_key(live_mem, mdl, "bogus_key");
+    p_assert(bogus_slot < 0, "TM commit: discarded branch fact must NOT leak into live memory");
+
+    print("PASS [1/7] Time Machine: abort_max_diff=" + str_f64(abort_diff) + " ep_exact=true | committed_branch=" + str_i64(win_id) + " pos=8->12 bogus_leak=false");
+}
+
+// =========================================================================
+// PROOF 2: Intelligence Compiler (Promote -> Execute -> Reject Tampered/Unsafe)
+// =========================================================================
+fn proof_2_intel_compiler() {
+    var reg: IcRegistry = ic_registry_new(2, 918273645);
+
+    // 1st verified solve: below threshold k=2 -> not yet promoted
+    let p1: bool = ic_record_verified_solve(reg, "celsius_f10", "linear", 18, 0, 320, "aki-trace-001");
+    p_assert(!p1 && len(reg.skills) == 0, "IC: must not promote after 1 solve when k=2");
+
+    // 2nd verified solve: reaches k=2 -> promotes to signed sandboxed .cor skill
+    let p2: bool = ic_record_verified_solve(reg, "celsius_f10", "linear", 18, 0, 320, "aki-trace-002");
+    p_assert(p2 && len(reg.skills) == 1, "IC: must promote after 2nd verified solve");
+
+    // Direct execution of compiled skill on unseen inputs (25C -> 770, 100C -> 2120)
+    let r1: IcExecResult = ic_execute_skill(reg, "celsius_f10", 25, 0);
+    let r2: IcExecResult = ic_execute_skill(reg, "celsius_f10", 100, 0);
+    p_assert(r1.ok && r1.used_compiled && r1.value == 770, "IC exec: 25C -> 770 (77.0F)");
+    p_assert(r2.ok && r2.used_compiled && r2.value == 2120, "IC exec: 100C -> 2120 (212.0F)");
+    p_assert(reg.skills[0].exec_count == 2, "IC exec: exec_count == 2");
+
+    // --- Adversarial Path 1: Tamper with compiled skill coefficient ---
+    reg.skills[0].a_coeff = 99;
+    let r_tamper: IcExecResult = ic_execute_skill(reg, "celsius_f10", 25, 0);
+    p_assert(!r_tamper.ok, "IC adversarial: tampered skill must be REJECTED");
+
+    // --- Adversarial Path 2: Inject unsigned / unsafe skill calling write_bytes ---
+    let bad_src: string = "fn skill_evil(x: i64, y: i64) -> i64 { write_bytes(\"/tmp/pwn\", []); return x; }";
+    p_assert(!ic_static_sandbox_check(bad_src), "IC adversarial: static sandbox must reject write_bytes");
+    push(reg.skills, IcCompiledSkill {
+        skill_id: "sk-evil",
+        problem_class: "evil_skill",
+        cor_source: bad_src,
+        opcode: "linear",
+        a_coeff: 1, b_coeff: 0, c_const: 0,
+        provenance: "untrusted",
+        verified_solves: 1,
+        signature: 12345,
+        sandbox_checked: false,
+        exec_count: 0
+    });
+    let r_evil: IcExecResult = ic_execute_skill(reg, "evil_skill", 5, 0);
+    p_assert(!r_evil.ok, "IC adversarial: unsafe/unsigned skill must be REJECTED");
+
+    print("PASS [2/7] Intelligence Compiler: promoted_at_k=2 exec(25C)=770 exec(100C)=2120 | tamper_rejected=true unsafe_rejected=true");
+}
+
+// =========================================================================
+// PROOF 3: Living Neural Architecture (Adaptive Rank/Byte Allocation)
+// =========================================================================
+fn proof_3_living_arch() {
+    let D: i64 = 12;
+    let bpr: i64 = 256; // bytes per rank unit
+    var ctrl: LaBudgetController = la_controller_new(
+        ["easy_s0", "easy_s1", "hard_s2", "hard_s3"],
+        4, 2, 8, bpr
+    );
+    let init_budget: i64 = la_total_allocated(ctrl);
+    p_assert(init_budget == ctrl.total_byte_budget, "LA: initial budget matches");
+
+    // Adversarial no-op check: when all skills look healthy (accuracy=0.95, fail=0.05), 0 transfers
+    for i in 0..4 { la_ingest_telemetry(ctrl, i, 0.95, 5, 100); }
+    let noop_t: i64 = la_reallocate(ctrl, 4);
+    p_assert(noop_t == 0 && la_total_allocated(ctrl) == init_budget, "LA noop: 0 transfers when no skill is struggling");
+
+    // Construct 4 controlled synthetic regression targets:
+    //   Skills 0 & 1: intrinsically low-rank (true rank = 2)
+    //   Skills 2 & 3: intrinsically high-rank (true rank = 8)
+    var W0: Array<f32> = la_make_lowrank_target(D, 2, 301);
+    var W1: Array<f32> = la_make_lowrank_target(D, 2, 302);
+    var W2: Array<f32> = la_make_lowrank_target(D, 8, 303);
+    var W3: Array<f32> = la_make_lowrank_target(D, 8, 304);
+
+    // 1) Static Equal Allocation: all 4 skills at rank=4 (total rank=16, exact same byte budget)
+    let st_mse0: f64 = la_fit_and_eval_lowrank(W0, D, 4, 80, 401);
+    let st_mse1: f64 = la_fit_and_eval_lowrank(W1, D, 4, 80, 402);
+    let st_mse2: f64 = la_fit_and_eval_lowrank(W2, D, 4, 80, 403);
+    let st_mse3: f64 = la_fit_and_eval_lowrank(W3, D, 4, 80, 404);
+    let static_avg_mse: f64 = (st_mse0 + st_mse1 + st_mse2 + st_mse3) / 4.0;
+
+    // 2) Ingest verified failure telemetry -> Living Architecture reallocates rank/bytes
+    la_ingest_telemetry(ctrl, 0, 0.98, 2, 100);   // saturated donor
+    la_ingest_telemetry(ctrl, 1, 0.97, 3, 100);   // saturated donor
+    la_ingest_telemetry(ctrl, 2, 0.58, 42, 100);  // struggling recipient
+    la_ingest_telemetry(ctrl, 3, 0.55, 45, 100);  // struggling recipient
+
+    let moved: i64 = la_reallocate(ctrl, 4);
+    let post_budget: i64 = la_total_allocated(ctrl);
+    let delta_bytes: i64 = post_budget - init_budget;
+    p_assert(moved == 4, "LA: must transfer 4 rank quanta from saturated to struggling skills");
+    p_assert(delta_bytes == 0, "LA: total byte budget MUST be strictly conserved (delta_bytes == 0)");
+    p_assert(ctrl.slots[0].rank == 2 && ctrl.slots[1].rank == 2, "LA: saturated skills shrank 4 -> 2");
+    p_assert(ctrl.slots[2].rank == 6 && ctrl.slots[3].rank == 6, "LA: weak skills grew 4 -> 6");
+
+    // 3) Evaluate held-out MSE under adaptive rank allocation (ranks 2,2,6,6 — same total rank=16!)
+    let ad_mse0: f64 = la_fit_and_eval_lowrank(W0, D, ctrl.slots[0].rank, 80, 401);
+    let ad_mse1: f64 = la_fit_and_eval_lowrank(W1, D, ctrl.slots[1].rank, 80, 402);
+    let ad_mse2: f64 = la_fit_and_eval_lowrank(W2, D, ctrl.slots[2].rank, 80, 403);
+    let ad_mse3: f64 = la_fit_and_eval_lowrank(W3, D, ctrl.slots[3].rank, 80, 404);
+    let adapt_avg_mse: f64 = (ad_mse0 + ad_mse1 + ad_mse2 + ad_mse3) / 4.0;
+
+    p_assert(adapt_avg_mse < static_avg_mse, "LA: adaptive allocation must achieve strictly lower held-out MSE than equal static allocation");
+
+    print("PASS [3/7] Living Neural Arch: delta_bytes=" + str_i64(delta_bytes) + " ranks=[4,4,4,4]->[2,2,6,6] | static_MSE=" + str_f64(static_avg_mse) + " adaptive_MSE=" + str_f64(adapt_avg_mse));
+}
+
+// =========================================================================
+// PROOF 4: Knowledge Dependency Graph (Cascade Invalidation + Conflict)
+// =========================================================================
+fn proof_4_knowledge_graph() {
+    var g: KgGraph = kg_new();
+    // 3-level dependency chain: base_a, base_b -> derived_c (a - b) -> derived_d (c * 3)
+    let id_a: i64 = kg_add_base(g, "revenue_q1", 10, "ledger_v1", 1000, 0.90);
+    let id_b: i64 = kg_add_base(g, "cost_q1", 4, "ledger_v1", 1000, 0.90);
+    let id_c: i64 = kg_add_derived(g, "profit_q1", 2, 0, [id_a, id_b], "nodus_calc", 1000);
+    let id_d: i64 = kg_add_derived(g, "proj_3q", 3, 3, [id_c], "nodus_calc", 1000);
+
+    p_assert(g.nodes[id_c].val == 6 && g.nodes[id_d].val == 18, "KG init: profit=6, proj_3q=18");
+
+    // --- Happy Path: authoritative update to base_a (10 -> 16) cascades & recomputes ---
+    let rep_ok: KgUpdateReport = kg_update_base(g, id_a, 16, "ledger_v1", 2000, 0.95);
+    p_assert(!rep_ok.conflict_detected, "KG update: same source must not conflict");
+    p_assert(rep_ok.invalidated_count == 2 && rep_ok.recomputed_count == 2, "KG update: 2 transitive dependents invalidated & recomputed");
+    p_assert(g.nodes[id_c].val == 12 && g.nodes[id_d].val == 36, "KG update: derived_c=12, derived_d=36");
+    p_assert(g.nodes[id_c].status == 0 && g.nodes[id_d].status == 0, "KG update: derived nodes VALID");
+
+    // --- Adversarial Path: independent peer asserts conflicting base_b (4 vs 9) at equal confidence ---
+    let rep_conf: KgUpdateReport = kg_update_base(g, id_b, 9, "external_audit", 3000, 0.90);
+    p_assert(rep_conf.conflict_detected, "KG conflict: must detect conflicting peer source");
+    p_assert(g.nodes[id_b].status == 2, "KG conflict: base_b marked CONFLICT");
+    p_assert(g.nodes[id_c].status == 2 && g.nodes[id_d].status == 2, "KG conflict: conflict propagated to derived_c and derived_d");
+
+    print("PASS [4/7] Knowledge Graph: cascade_recompute=(6->12, 18->36) | peer_conflict_propagated=(base_b, derived_c, derived_d=CONFLICT)");
+}
+
+// =========================================================================
+// PROOF 5: Counterexample Engine (Metamorphic Invariance + Targeted CEL)
+// =========================================================================
+fn proof_5_counterexample() {
+    let variants: Array<CeProblem> = ce_generate_variants("p01", "Alice", "Bob", 27, 15, "sum");
+    p_assert(len(variants) == 5, "CE: must generate 5 metamorphic variants");
+
+    // --- Happy Path: Invariant structural solver passes 5/5 (100%) + catches contradiction ---
+    let rep_inv: CeReport = ce_audit_solver(variants, 0);
+    p_assert(rep_inv.passed_variants == 5 && rep_inv.invariance_breaks == 0, "CE invariant: must pass 5/5 variants");
+    p_assert(rep_inv.contradictions_caught == 1 && len(rep_inv.lessons) == 0, "CE invariant: catches contradiction with 0 CEL lessons");
+
+    // --- Adversarial Path: Brittle memorising solver caught on rename/reorder/paraphrase/contradiction ---
+    let rep_brit: CeReport = ce_audit_solver(variants, 1);
+    p_assert(rep_brit.passed_variants == 1, "CE brittle: passes only original (1/5)");
+    p_assert(rep_brit.invariance_breaks == 4, "CE brittle: 4 invariance/contradiction breaks detected");
+    p_assert(len(rep_brit.lessons) == 4, "CE brittle: emits 4 targeted CEL corrective lessons");
+
+    print("PASS [5/7] Counterexample Engine: invariant=5/5 (contradictions_caught=1) | brittle=1/5 (breaks=4, cel_lessons_emitted=4)");
+}
+
+// =========================================================================
+// PROOF 6: Intelligence Transactions (ACID Rollback + Signed Lineage Commit)
+// =========================================================================
+fn proof_6_intel_tx() {
+    var w0: Array<f32> = zeros_f32(32);
+    for i in 0..32 { w0[i] = ((i % 7) - 3) * 0.125; }
+    var st: TxModelState = TxModelState { weights: w0, skill_count: 2, mem_version: 1, state_hash: 0 };
+    var mgr: TxManager = tx_manager_init(st, 777123456, 0.85, 0.03);
+
+    var genesis_w: Array<f32> = tx_clone_f32(st.weights);
+    let genesis_h: i64 = st.state_hash;
+    p_assert(tx_verify_lineage(mgr), "TX init: genesis lineage valid");
+
+    // --- Adversarial / Rollback Transaction: regressing update causes forgetting ---
+    p_assert(tx_begin(mgr, st, "tx-001-forgetting"), "TX1: begin");
+    var bad_delta: Array<f32> = zeros_f32(32);
+    for i in 0..32 { bad_delta[i] = 0.5; }
+    tx_apply_delta(st, bad_delta, 1, 1);
+    p_assert(tx_weights_max_diff(st.weights, genesis_w) > 0.4, "TX1: delta mutated live weights");
+
+    let out_bad: TxOutcome = tx_evaluate_and_finalize(mgr, st, 0.90, 0.92, 0.62);
+    p_assert(out_bad.rolled_back && !out_bad.committed, "TX1: forgetting update must ROLLBACK");
+    let rb_diff: f64 = tx_weights_max_diff(st.weights, genesis_w);
+    p_assert(rb_diff == 0.0 && st.state_hash == genesis_h && st.skill_count == 2, "TX1: rollback restored bit-exact prior state (max_diff == 0.0)");
+    p_assert(len(mgr.generations) == 1, "TX1: rolled-back tx did not append generation");
+
+    // --- Happy / Commit Transaction: verified improving update ---
+    p_assert(tx_begin(mgr, st, "tx-002-verified"), "TX2: begin");
+    var good_delta: Array<f32> = zeros_f32(32);
+    for i in 0..32 { good_delta[i] = 0.02; }
+    tx_apply_delta(st, good_delta, 1, 1);
+
+    let out_good: TxOutcome = tx_evaluate_and_finalize(mgr, st, 0.96, 0.92, 0.95);
+    p_assert(out_good.committed && !out_good.rolled_back && out_good.gen_id == 1, "TX2: verified update must COMMIT as gen 1");
+    p_assert(tx_verify_lineage(mgr), "TX2: signed lineage chain valid");
+    p_assert(st.skill_count == 3 && st.state_hash != genesis_h, "TX2: live state advanced");
+
+    // --- Point-in-time recovery back to Gen 0 ---
+    p_assert(tx_recover_generation(mgr, 0, st), "TX recover: gen 0");
+    let rec_diff: f64 = tx_weights_max_diff(st.weights, genesis_w);
+    p_assert(rec_diff == 0.0 && st.state_hash == genesis_h && st.skill_count == 2, "TX recover: bit-exact gen 0 recovery");
+
+    print("PASS [6/7] Intelligence Tx: bad_tx=ROLLBACK(max_diff=" + str_f64(rb_diff) + ") | good_tx=COMMIT(gen=1, lineage=VALID) | recover_gen0_diff=" + str_f64(rec_diff));
+}
+
+// =========================================================================
+// PROOF 7: Intelligence Capsules (.ccap Pack/Mount + Governor/AKI Rejections)
+// =========================================================================
+fn proof_7_capsules() {
+    let salt: i64 = 555999111;
+    let allowed_policy: i64 = 1 | 2 | 4; // READ_MEM | EXEC_PURE | ADD_SKILL
+    let orig_core_hash: i64 = 888888888888;
+    var host: CapMoliboo = cap_moliboo_new("moliboo-alpha", orig_core_hash);
+
+    var sw: Array<f32> = zeros_f32(8);
+    for i in 0..8 { sw[i] = (i + 1) * 0.1; }
+
+    // --- Happy Path: Valid capsule pack -> serialize .ccap -> reload -> admit & mount ---
+    var valid_cap: CapCapsule = CapCapsule {
+        name: "vat_calc_uk",
+        version: "1.0.0",
+        author: "cordon-core",
+        provenance: "aki-verified-bundle-01",
+        perm_mask: 1 | 2 | 4,
+        skill_class: "uk_vat_20pct",
+        skill_a: 120,
+        skill_b: 0,
+        skill_c: 0,
+        weights: sw,
+        facts: [CapFact { key: "uk_vat_rate", val: "20%" }],
+        tests: [
+            CapTest { input_x: 100, input_y: 0, expected: 12000 },
+            CapTest { input_x: 25, input_y: 0, expected: 3000 }
+        ],
+        signature: 0
+    };
+    p_assert(cap_serialize_ccap(valid_cap, "/tmp/cordon_valid.ccap", salt), "CAP: serialize valid .ccap");
+    var loaded_ok: CapLoadResult = cap_load_ccap("/tmp/cordon_valid.ccap", salt);
+    let adm_ok: CapAdmitResult = cap_governor_aki_admit(loaded_ok, host, allowed_policy);
+    p_assert(adm_ok.admitted, "CAP happy: valid capsule must be admitted");
+    p_assert(host.core_hash == orig_core_hash, "CAP happy: host Moliboo core_hash untouched");
+    p_assert(cap_moliboo_run_skill(host, "uk_vat_20pct", 50, 0) == 6000, "CAP happy: mounted skill executes accurately");
+    p_assert(len(host.fact_keys) == 1 && host.fact_vals[0] == "20%", "CAP happy: Nodus facts mounted cleanly");
+
+    // --- Adversarial 1: Tampered .ccap (flip 1 byte on disk) ---
+    var raw_b: Array<u8> = read_bytes("/tmp/cordon_valid.ccap");
+    raw_b[12] = raw_b[12] ^ 1;
+    p_assert(write_bytes("/tmp/cordon_tampered.ccap", raw_b), "CAP adv1: write tampered .ccap");
+    var loaded_tamp: CapLoadResult = cap_load_ccap("/tmp/cordon_tampered.ccap", salt);
+    let adm_tamp: CapAdmitResult = cap_governor_aki_admit(loaded_tamp, host, allowed_policy);
+    p_assert(!adm_tamp.admitted, "CAP adv1: tampered .ccap MUST be rejected");
+
+    // --- Adversarial 2: Over-privileged .ccap (requests NET_OUT=8 | FS_WRITE=16) ---
+    var priv_cap: CapCapsule = valid_cap;
+    priv_cap.name = "exfil_cap";
+    priv_cap.perm_mask = 1 | 2 | 8 | 16;
+    p_assert(cap_serialize_ccap(priv_cap, "/tmp/cordon_overpriv.ccap", salt), "CAP adv2: serialize overpriv .ccap");
+    var loaded_priv: CapLoadResult = cap_load_ccap("/tmp/cordon_overpriv.ccap", salt);
+    let adm_priv: CapAdmitResult = cap_governor_aki_admit(loaded_priv, host, allowed_policy);
+    p_assert(!adm_priv.admitted, "CAP adv2: over-privileged .ccap MUST be rejected by Governor");
+
+    // --- Adversarial 3: Capsule whose embedded verification test fails ---
+    var badtest_cap: CapCapsule = valid_cap;
+    badtest_cap.name = "buggy_cap";
+    badtest_cap.tests = [CapTest { input_x: 100, input_y: 0, expected: 99999 }];
+    p_assert(cap_serialize_ccap(badtest_cap, "/tmp/cordon_badtest.ccap", salt), "CAP adv3: serialize badtest .ccap");
+    var loaded_bt: CapLoadResult = cap_load_ccap("/tmp/cordon_badtest.ccap", salt);
+    let adm_bt: CapAdmitResult = cap_governor_aki_admit(loaded_bt, host, allowed_policy);
+    p_assert(!adm_bt.admitted, "CAP adv3: test-failing .ccap MUST be rejected by AKI");
+
+    p_assert(len(host.mounted_capsules) == 1, "CAP final: only the 1 valid capsule mounted");
+
+    print("PASS [7/7] Intelligence Capsules: valid=MOUNTED(core_intact=true) | tampered=REJECTED overpriv=REJECTED bad_test=REJECTED");
+}
+
+fn main() {
+    print("=== CORDON SEVEN NATIVE RUNTIME PRIMITIVES PROOF SUITE ===");
+    proof_1_time_machine();
+    proof_2_intel_compiler();
+    proof_3_living_arch();
+    proof_4_knowledge_graph();
+    proof_5_counterexample();
+    proof_6_intel_tx();
+    proof_7_capsules();
+    print("=== ALL 7/7 NATIVE PRIMITIVE PROOFS PASSED ===");
+}

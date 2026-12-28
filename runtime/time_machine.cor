@@ -1,0 +1,277 @@
+// runtime/time_machine.cor — Cordon Time Machine (Native State Fork / Verify / Commit).
+//
+// Forks a live Cordon-Inf neural stream state (InfStreamState) and episodic memory
+// (InfEpisodicMem) into N isolated temporary branches, explores candidate continuations
+// independently, verifies outcomes via AKI, discards unsuccessful branches, and commits
+// ONLY the winning verified branch. If no branch passes AKI, the original live state and
+// memory remain bit-exact (max_diff == 0.0) untouched.
+
+struct TmBranch {
+    branch_id: i64;
+    label: string;
+    state: InfStreamState;
+    mem: InfEpisodicMem;
+    candidate_answer: string;
+    candidate_value: i64;
+    aki_verified: bool;
+    aki_score: f64;
+    aki_reason: string;
+    active: bool;
+}
+
+struct TmSession {
+    branches: Array<TmBranch>;
+    committed_branch: i64;
+    aborted: bool;
+}
+
+fn tm_clone_ep(var src: InfEpisodicMem) -> InfEpisodicMem {
+    var used_c: Array<u8> = zeros_u8(len(src.used));
+    for i in 0..len(src.used) { used_c[i] = src.used[i]; }
+
+    var kh_c: Array<i64> = zeros_i64(len(src.key_hash));
+    var pos_c: Array<i64> = zeros_i64(len(src.pos));
+    var kl_c: Array<i64> = zeros_i64(len(src.key_len));
+    var vl_c: Array<i64> = zeros_i64(len(src.val_len));
+    for i in 0..src.cap {
+        kh_c[i] = src.key_hash[i];
+        pos_c[i] = src.pos[i];
+        kl_c[i] = src.key_len[i];
+        vl_c[i] = src.val_len[i];
+    }
+
+    var ki_c: Array<i64> = zeros_i64(len(src.key_ids));
+    for i in 0..len(src.key_ids) { ki_c[i] = src.key_ids[i]; }
+
+    var vi_c: Array<i64> = zeros_i64(len(src.val_ids));
+    for i in 0..len(src.val_ids) { vi_c[i] = src.val_ids[i]; }
+
+    var pk_c: Array<f32> = zeros_f32(len(src.proj_key));
+    for i in 0..len(src.proj_key) { pk_c[i] = src.proj_key[i]; }
+
+    var lb_c: Array<u8> = zeros_u8(len(src.line_buf));
+    for i in 0..len(src.line_buf) { lb_c[i] = src.line_buf[i]; }
+
+    return InfEpisodicMem {
+        cap: src.cap,
+        max_k: src.max_k,
+        max_v: src.max_v,
+        d_mem: src.d_mem,
+        count: src.count,
+        write_cursor: src.write_cursor,
+        used: used_c,
+        key_hash: kh_c,
+        pos: pos_c,
+        key_len: kl_c,
+        val_len: vl_c,
+        key_ids: ki_c,
+        val_ids: vi_c,
+        proj_key: pk_c,
+        line_buf: lb_c,
+        line_len: src.line_len
+    };
+}
+
+fn tm_copy_state_into(var dst: InfStreamState, var src: InfStreamState) {
+    dst.stream_pos = src.stream_pos;
+    for l in 0..len(src.layers) {
+        dst.layers[l].kind = src.layers[l].kind;
+        dst.layers[l].kv_len = src.layers[l].kv_len;
+        for i in 0..len(src.layers[l].S) {
+            dst.layers[l].S[i] = src.layers[l].S[i];
+        }
+        for i in 0..len(src.layers[l].kv_k) {
+            dst.layers[l].kv_k[i] = src.layers[l].kv_k[i];
+            dst.layers[l].kv_v[i] = src.layers[l].kv_v[i];
+        }
+    }
+}
+
+fn tm_copy_ep_into(var dst: InfEpisodicMem, var src: InfEpisodicMem) {
+    dst.count = src.count;
+    dst.write_cursor = src.write_cursor;
+    dst.line_len = src.line_len;
+    for i in 0..src.cap {
+        dst.used[i] = src.used[i];
+        dst.key_hash[i] = src.key_hash[i];
+        dst.pos[i] = src.pos[i];
+        dst.key_len[i] = src.key_len[i];
+        dst.val_len[i] = src.val_len[i];
+    }
+    for i in 0..len(src.key_ids) { dst.key_ids[i] = src.key_ids[i]; }
+    for i in 0..len(src.val_ids) { dst.val_ids[i] = src.val_ids[i]; }
+    for i in 0..len(src.proj_key) { dst.proj_key[i] = src.proj_key[i]; }
+    for i in 0..len(src.line_buf) { dst.line_buf[i] = src.line_buf[i]; }
+}
+
+fn tm_state_max_diff(var a: InfStreamState, var b: InfStreamState) -> f64 {
+    if a.stream_pos != b.stream_pos || len(a.layers) != len(b.layers) {
+        return 999999.0;
+    }
+    var max_d: f64 = 0.0;
+    for l in 0..len(a.layers) {
+        if a.layers[l].kv_len != b.layers[l].kv_len {
+            return 999999.0;
+        }
+        for i in 0..len(a.layers[l].S) {
+            let d: f64 = abs((a.layers[l].S[i] * 1.0) - (b.layers[l].S[i] * 1.0));
+            if d > max_d { max_d = d; }
+        }
+        for i in 0..len(a.layers[l].kv_k) {
+            let dk: f64 = abs((a.layers[l].kv_k[i] * 1.0) - (b.layers[l].kv_k[i] * 1.0));
+            if dk > max_d { max_d = dk; }
+            let dv: f64 = abs((a.layers[l].kv_v[i] * 1.0) - (b.layers[l].kv_v[i] * 1.0));
+            if dv > max_d { max_d = dv; }
+        }
+    }
+    return max_d;
+}
+
+fn tm_ep_equal(var a: InfEpisodicMem, var b: InfEpisodicMem) -> bool {
+    if a.cap != b.cap || a.count != b.count || a.write_cursor != b.write_cursor || a.line_len != b.line_len {
+        return false;
+    }
+    for i in 0..a.cap {
+        if a.used[i] != b.used[i] || a.key_hash[i] != b.key_hash[i] || a.pos[i] != b.pos[i] || a.key_len[i] != b.key_len[i] || a.val_len[i] != b.val_len[i] {
+            return false;
+        }
+    }
+    for i in 0..len(a.key_ids) {
+        if a.key_ids[i] != b.key_ids[i] { return false; }
+    }
+    for i in 0..len(a.val_ids) {
+        if a.val_ids[i] != b.val_ids[i] { return false; }
+    }
+    for i in 0..len(a.proj_key) {
+        if abs((a.proj_key[i] * 1.0) - (b.proj_key[i] * 1.0)) > 0.0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fork live Cordon-Inf neural + episodic state into N isolated branches.
+fn tm_fork(var live_st: InfStreamState, var live_mem: InfEpisodicMem, n_branches: i64) -> TmSession {
+    var bs: Array<TmBranch> = [];
+    for i in 0..n_branches {
+        push(bs, TmBranch {
+            branch_id: i,
+            label: "branch-" + str_i64(i),
+            state: inf_clone_state(live_st),
+            mem: tm_clone_ep(live_mem),
+            candidate_answer: "",
+            candidate_value: 0,
+            aki_verified: false,
+            aki_score: 0.0,
+            aki_reason: "unverified",
+            active: true
+        });
+    }
+    return TmSession {
+        branches: bs,
+        committed_branch: -1,
+        aborted: false
+    };
+}
+
+// Explore a candidate solution independently on one isolated branch.
+fn tm_explore_branch(
+    var sess: TmSession,
+    bidx: i64,
+    label: string,
+    var mdl: InfModel,
+    var sc: InfStepScratch,
+    tokens: Array<i64>,
+    fact_key: string,
+    fact_val: string,
+    cand_answer: string,
+    cand_value: i64
+) {
+    sess.branches[bidx].label = label;
+    for i in 0..len(tokens) {
+        let tid: i64 = tokens[i] % mdl.cfg.V;
+        inf_step_token(mdl, tid, sess.branches[bidx].state, sc);
+    }
+    if len(fact_key) > 0 {
+        ep_put_binding(sess.branches[bidx].mem, mdl, fact_key, fact_val, sess.branches[bidx].state.stream_pos);
+    }
+    sess.branches[bidx].candidate_answer = cand_answer;
+    sess.branches[bidx].candidate_value = cand_value;
+}
+
+// AKI verification gate on a single branch:
+// Checks neural state finiteness, exact outcome, and episodic provenance support.
+fn tm_aki_verify_branch(
+    var sess: TmSession,
+    bidx: i64,
+    expected_value: i64,
+    required_key: string,
+    required_val: string,
+    var mdl: InfModel,
+    quality_score: f64
+) -> bool {
+    let nf: i64 = inf_state_nonfinite(sess.branches[bidx].state);
+    if nf != 0 {
+        sess.branches[bidx].aki_verified = false;
+        sess.branches[bidx].aki_score = 0.0;
+        sess.branches[bidx].aki_reason = "REJECTED: non-finite neural state";
+        return false;
+    }
+    if sess.branches[bidx].candidate_value != expected_value {
+        sess.branches[bidx].aki_verified = false;
+        sess.branches[bidx].aki_score = 0.0;
+        sess.branches[bidx].aki_reason = "REJECTED: outcome mismatch";
+        return false;
+    }
+    if len(required_key) > 0 {
+        let slot: i64 = ep_query_key(sess.branches[bidx].mem, mdl, required_key);
+        if slot < 0 {
+            sess.branches[bidx].aki_verified = false;
+            sess.branches[bidx].aki_score = 0.0;
+            sess.branches[bidx].aki_reason = "REJECTED: missing episodic provenance";
+            return false;
+        }
+        let got_v: string = ep_trim_lower(ep_get_val_str(sess.branches[bidx].mem, mdl, slot));
+        let exp_v: string = ep_trim_lower(required_val);
+        if got_v != exp_v {
+            sess.branches[bidx].aki_verified = false;
+            sess.branches[bidx].aki_score = 0.0;
+            sess.branches[bidx].aki_reason = "REJECTED: provenance value mismatch";
+            return false;
+        }
+    }
+    sess.branches[bidx].aki_verified = true;
+    sess.branches[bidx].aki_score = quality_score;
+    sess.branches[bidx].aki_reason = "VERIFIED";
+    return true;
+}
+
+// Commit ONLY the highest-scoring AKI-verified branch into live_st / live_mem.
+// Discards all non-winning branches. If none verified, aborts and leaves live state untouched.
+fn tm_commit_best(var sess: TmSession, var live_st: InfStreamState, var live_mem: InfEpisodicMem) -> i64 {
+    var best_idx: i64 = -1;
+    var best_score: f64 = -1.0;
+    for i in 0..len(sess.branches) {
+        if sess.branches[i].active && sess.branches[i].aki_verified {
+            if sess.branches[i].aki_score > best_score {
+                best_score = sess.branches[i].aki_score;
+                best_idx = i;
+            }
+        }
+    }
+    for i in 0..len(sess.branches) {
+        if i != best_idx {
+            sess.branches[i].active = false;
+        }
+    }
+    if best_idx < 0 {
+        sess.committed_branch = -1;
+        sess.aborted = true;
+        return -1;
+    }
+    tm_copy_state_into(live_st, sess.branches[best_idx].state);
+    tm_copy_ep_into(live_mem, sess.branches[best_idx].mem);
+    sess.committed_branch = best_idx;
+    sess.aborted = false;
+    return best_idx;
+}

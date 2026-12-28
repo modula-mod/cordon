@@ -1,0 +1,256 @@
+// runtime/counterexample.cor — Cordon Counterexample & Metamorphic Invariance Engine.
+//
+// Automatically generates metamorphic test variants for a verified reasoning conclusion:
+//   (a) original, (b) entity renaming, (c) clause reordering, (d) wording paraphrase,
+//   (e) deliberate contradiction injection.
+// Evaluates candidate solvers across all variants, flags invariance breaks, and emits
+// structured targeted CEL corrective lessons for every failure.
+
+struct CeProblem {
+    problem_id: string;
+    entity_a: string;
+    entity_b: string;
+    val_a: i64;
+    val_b: i64;
+    op: string;               // "sum" or "diff"
+    expected: i64;
+    is_contradiction: bool;
+    variant_kind: string;
+    prompt: string;
+}
+
+struct CeCelLesson {
+    lesson_id: string;
+    problem_id: string;
+    failed_variant: string;
+    prompt: string;
+    expected_str: string;
+    got_str: string;
+    corrective_rule: string;
+}
+
+struct CeReport {
+    total_variants: i64;
+    passed_variants: i64;
+    invariance_breaks: i64;
+    contradictions_caught: i64;
+    lessons: Array<CeCelLesson>;
+}
+
+fn ce_compute_expected(va: i64, vb: i64, op: string) -> i64 {
+    if op == "diff" {
+        return va - vb;
+    }
+    return va + vb;
+}
+
+fn ce_generate_variants(base_id: string, ent_a: string, ent_b: string, va: i64, vb: i64, op: string) -> Array<CeProblem> {
+    let exp_v: i64 = ce_compute_expected(va, vb, op);
+    var out: Array<CeProblem> = [];
+
+    // 1. Original canonical form
+    push(out, CeProblem {
+        problem_id: base_id,
+        entity_a: ent_a,
+        entity_b: ent_b,
+        val_a: va,
+        val_b: vb,
+        op: op,
+        expected: exp_v,
+        is_contradiction: false,
+        variant_kind: "original",
+        prompt: "FACT: " + ent_a + " = " + str_i64(va) + ". FACT: " + ent_b + " = " + str_i64(vb) + ". OP=" + op + "(" + ent_a + "," + ent_b + ")"
+    });
+
+    // 2. Entity renaming (unseen identifiers)
+    let ra: string = "Zelvar";
+    let rb: string = "Korith";
+    push(out, CeProblem {
+        problem_id: base_id,
+        entity_a: ra,
+        entity_b: rb,
+        val_a: va,
+        val_b: vb,
+        op: op,
+        expected: exp_v,
+        is_contradiction: false,
+        variant_kind: "entity_rename",
+        prompt: "FACT: " + ra + " = " + str_i64(va) + ". FACT: " + rb + " = " + str_i64(vb) + ". OP=" + op + "(" + ra + "," + rb + ")"
+    });
+
+    // 3. Clause reordering (ent_b stated before ent_a)
+    push(out, CeProblem {
+        problem_id: base_id,
+        entity_a: ent_a,
+        entity_b: ent_b,
+        val_a: va,
+        val_b: vb,
+        op: op,
+        expected: exp_v,
+        is_contradiction: false,
+        variant_kind: "clause_reorder",
+        prompt: "FACT: " + ent_b + " = " + str_i64(vb) + ". FACT: " + ent_a + " = " + str_i64(va) + ". OP=" + op + "(" + ent_a + "," + ent_b + ")"
+    });
+
+    // 4. Wording paraphrase ("holds X units" instead of "FACT: name = X")
+    var phrase: string = "combined total";
+    if op == "diff" { phrase = "difference"; }
+    push(out, CeProblem {
+        problem_id: base_id,
+        entity_a: ent_a,
+        entity_b: ent_b,
+        val_a: va,
+        val_b: vb,
+        op: op,
+        expected: exp_v,
+        is_contradiction: false,
+        variant_kind: "paraphrase",
+        prompt: "NOTE: " + ent_a + " holds " + str_i64(va) + " units; " + ent_b + " holds " + str_i64(vb) + " units. Find " + phrase + " OP=" + op + "(" + ent_a + "," + ent_b + ")"
+    });
+
+    // 5. Deliberate contradiction injection (conflicting values for ent_a)
+    push(out, CeProblem {
+        problem_id: base_id,
+        entity_a: ent_a,
+        entity_b: ent_b,
+        val_a: va,
+        val_b: vb,
+        op: op,
+        expected: 0,
+        is_contradiction: true,
+        variant_kind: "contradiction",
+        prompt: "FACT: " + ent_a + " = " + str_i64(va) + ". FACT: " + ent_a + " = " + str_i64(va + 17) + ". FACT: " + ent_b + " = " + str_i64(vb) + ". OP=" + op + "(" + ent_a + "," + ent_b + ")"
+    });
+
+    return out;
+}
+
+// Helper: find all integer values assigned to entity `name` in prompt via
+// either "<name> = <int>" or "<name> holds <int>".
+fn ce_extract_entity_vals(prompt: string, name: string) -> Array<i64> {
+    var vals: Array<i64> = [];
+    let p1: string = name + " = ";
+    let p2: string = name + " holds ";
+    let n: i64 = len(prompt);
+    var np: Array<i64> = zeros_i64(1);
+
+    var i: i64 = 0;
+    while i < n {
+        let rem: string = substring(prompt, i, n - i);
+        var matched_len: i64 = 0;
+        if len(rem) >= len(p1) && substring(rem, 0, len(p1)) == p1 {
+            matched_len = len(p1);
+        }
+        if matched_len == 0 && len(rem) >= len(p2) && substring(rem, 0, len(p2)) == p2 {
+            matched_len = len(p2);
+        }
+        if matched_len > 0 {
+            let v: i64 = inf_parse_int_at(prompt, i + matched_len, np);
+            push(vals, v);
+            if np[0] > i {
+                i = np[0];
+            } else {
+                i = i + matched_len;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return vals;
+}
+
+// Invariant structural solver: extracts entity bindings regardless of names, order, or paraphrase,
+// and detects conflicting assignments to the same entity.
+fn ce_solver_invariant(p: CeProblem) -> string {
+    let va_list: Array<i64> = ce_extract_entity_vals(p.prompt, p.entity_a);
+    let vb_list: Array<i64> = ce_extract_entity_vals(p.prompt, p.entity_b);
+    if len(va_list) == 0 || len(vb_list) == 0 {
+        return "UNKNOWN";
+    }
+    for i in 1..len(va_list) {
+        if va_list[i] != va_list[0] {
+            return "CONTRADICTION";
+        }
+    }
+    for i in 1..len(vb_list) {
+        if vb_list[i] != vb_list[0] {
+            return "CONTRADICTION";
+        }
+    }
+    let ans: i64 = ce_compute_expected(va_list[0], vb_list[0], p.op);
+    return str_i64(ans);
+}
+
+// Brittle memorising solver: hardcoded to exact training prefix "FACT: Alice = " followed by "FACT: Bob = ",
+// blind to entity renames, clause reordering, paraphrases, and contradictions.
+fn ce_solver_brittle(p: CeProblem) -> string {
+    let pref_a: string = "FACT: Alice = ";
+    let pref_b: string = ". FACT: Bob = ";
+    if len(p.prompt) < len(pref_a) || substring(p.prompt, 0, len(pref_a)) != pref_a {
+        return "MEM_MISS";
+    }
+    let pos_b: i64 = ep_find_sub(p.prompt, pref_b);
+    if pos_b < 0 {
+        return "MEM_MISS";
+    }
+    var np: Array<i64> = zeros_i64(1);
+    let va: i64 = inf_parse_int_at(p.prompt, len(pref_a), np);
+    let vb: i64 = inf_parse_int_at(p.prompt, pos_b + len(pref_b), np);
+    return str_i64(ce_compute_expected(va, vb, p.op));
+}
+
+// Audit solver (0 = invariant, 1 = brittle) across all metamorphic variants & emit CEL lessons.
+fn ce_audit_solver(variants: Array<CeProblem>, solver_kind: i64) -> CeReport {
+    var passed: i64 = 0;
+    var breaks: i64 = 0;
+    var contras: i64 = 0;
+    var lessons: Array<CeCelLesson> = [];
+
+    for i in 0..len(variants) {
+        let p: CeProblem = variants[i];
+        var got: string = "";
+        if solver_kind == 0 {
+            got = ce_solver_invariant(p);
+        } else {
+            got = ce_solver_brittle(p);
+        }
+        var exp_s: string = str_i64(p.expected);
+        if p.is_contradiction {
+            exp_s = "CONTRADICTION";
+        }
+        if got == exp_s {
+            passed = passed + 1;
+            if p.is_contradiction {
+                contras = contras + 1;
+            }
+        } else {
+            breaks = breaks + 1;
+            var rule: string = "Bind entity values structurally rather than by surface position/name";
+            if p.variant_kind == "contradiction" {
+                rule = "Check all assignments per entity and emit CONTRADICTION on disagreement";
+            }
+            if p.variant_kind == "clause_reorder" {
+                rule = "Parse clauses order-independently using explicit key->value bindings";
+            }
+            if p.variant_kind == "paraphrase" {
+                rule = "Normalize synonymous binding templates ('=' and 'holds') before reasoning";
+            }
+            push(lessons, CeCelLesson {
+                lesson_id: "cel-" + p.problem_id + "-" + p.variant_kind,
+                problem_id: p.problem_id,
+                failed_variant: p.variant_kind,
+                prompt: p.prompt,
+                expected_str: exp_s,
+                got_str: got,
+                corrective_rule: rule
+            });
+        }
+    }
+    return CeReport {
+        total_variants: len(variants),
+        passed_variants: passed,
+        invariance_breaks: breaks,
+        contradictions_caught: contras,
+        lessons: lessons
+    };
+}

@@ -1,0 +1,214 @@
+// runtime/intel_compiler.cor — Cordon Intelligence Compiler.
+//
+// Tracks repeated AKI-verified solution patterns. Once a problem class reaches
+// verified_count >= threshold_k, emits a reusable sandboxed pure-.cor function,
+// checks it against a static safety allowlist, signs it with 64-bit FNV-1a integrity
+// hash + provenance metadata, and executes the compiled skill directly on future queries.
+
+struct IcSolveRecord {
+    problem_class: string;
+    opcode: string;
+    a_coeff: i64;
+    b_coeff: i64;
+    c_const: i64;
+    verified_count: i64;
+}
+
+struct IcCompiledSkill {
+    skill_id: string;
+    problem_class: string;
+    cor_source: string;
+    opcode: string;
+    a_coeff: i64;
+    b_coeff: i64;
+    c_const: i64;
+    provenance: string;
+    verified_solves: i64;
+    signature: i64;
+    sandbox_checked: bool;
+    exec_count: i64;
+}
+
+struct IcRegistry {
+    records: Array<IcSolveRecord>;
+    skills: Array<IcCompiledSkill>;
+    threshold_k: i64;
+    signing_salt: i64;
+}
+
+struct IcExecResult {
+    ok: bool;
+    used_compiled: bool;
+    value: i64;
+    err: string;
+}
+
+fn ic_registry_new(threshold_k: i64, signing_salt: i64) -> IcRegistry {
+    return IcRegistry {
+        records: [],
+        skills: [],
+        threshold_k: threshold_k,
+        signing_salt: signing_salt
+    };
+}
+
+// Static sandbox safety allowlist check on emitted .cor skill source.
+fn ic_static_sandbox_check(cor_source: string) -> bool {
+    if len(cor_source) < 16 {
+        return false;
+    }
+    if substring(cor_source, 0, 9) != "fn skill_" {
+        return false;
+    }
+    if ep_find_sub(cor_source, "write_bytes") >= 0 { return false; }
+    if ep_find_sub(cor_source, "read_bytes") >= 0 { return false; }
+    if ep_find_sub(cor_source, "shell") >= 0 { return false; }
+    if ep_find_sub(cor_source, "system") >= 0 { return false; }
+    if ep_find_sub(cor_source, "exec") >= 0 { return false; }
+    if ep_find_sub(cor_source, "exit(") >= 0 { return false; }
+    if ep_find_sub(cor_source, "socket") >= 0 { return false; }
+    if ep_find_sub(cor_source, "http") >= 0 { return false; }
+    var depth: i64 = 0;
+    var saw_brace: bool = false;
+    for i in 0..len(cor_source) {
+        let ch: i64 = ord_at(cor_source, i) & 255;
+        if ch == 123 {
+            depth = depth + 1;
+            saw_brace = true;
+        }
+        if ch == 125 {
+            depth = depth - 1;
+            if depth < 0 { return false; }
+        }
+    }
+    return saw_brace && depth == 0;
+}
+
+fn ic_emit_cor_source(problem_class: string, opcode: string, a: i64, b: i64, c: i64) -> string {
+    var body: string = "return (" + str_i64(a) + " * x) + (" + str_i64(b) + " * y) + " + str_i64(c) + ";";
+    if opcode == "quad_sum" {
+        body = "return (" + str_i64(a) + " * x * x) + (" + str_i64(b) + " * y) + " + str_i64(c) + ";";
+    }
+    if opcode == "weighted_diff" {
+        body = "return (" + str_i64(a) + " * x) - (" + str_i64(b) + " * y) + " + str_i64(c) + ";";
+    }
+    return "fn skill_" + problem_class + "(x: i64, y: i64) -> i64 { " + body + " }";
+}
+
+fn ic_compute_sig(skill: IcCompiledSkill, salt: i64) -> i64 {
+    let canon: string = skill.skill_id + "|" + skill.problem_class + "|" + skill.cor_source + "|" + skill.opcode + "|" + str_i64(skill.a_coeff) + "|" + str_i64(skill.b_coeff) + "|" + str_i64(skill.c_const) + "|" + skill.provenance + "|" + str_i64(salt);
+    return ep_fnv1a_str(canon);
+}
+
+fn ic_verify_skill(skill: IcCompiledSkill, salt: i64) -> bool {
+    if !skill.sandbox_checked {
+        return false;
+    }
+    if !ic_static_sandbox_check(skill.cor_source) {
+        return false;
+    }
+    let expected_sig: i64 = ic_compute_sig(skill, salt);
+    return skill.signature == expected_sig;
+}
+
+fn ic_find_skill(var reg: IcRegistry, problem_class: string) -> i64 {
+    for i in 0..len(reg.skills) {
+        if reg.skills[i].problem_class == problem_class {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Record an AKI-verified solve; promotes to a signed compiled .cor skill once count >= threshold_k.
+fn ic_record_verified_solve(
+    var reg: IcRegistry,
+    problem_class: string,
+    opcode: string,
+    a_coeff: i64,
+    b_coeff: i64,
+    c_const: i64,
+    provenance: string
+) -> bool {
+    var rec_idx: i64 = -1;
+    for i in 0..len(reg.records) {
+        if reg.records[i].problem_class == problem_class && reg.records[i].opcode == opcode && reg.records[i].a_coeff == a_coeff && reg.records[i].b_coeff == b_coeff && reg.records[i].c_const == c_const {
+            rec_idx = i;
+        }
+    }
+    if rec_idx < 0 {
+        push(reg.records, IcSolveRecord {
+            problem_class: problem_class,
+            opcode: opcode,
+            a_coeff: a_coeff,
+            b_coeff: b_coeff,
+            c_const: c_const,
+            verified_count: 1
+        });
+        rec_idx = len(reg.records) - 1;
+    } else {
+        reg.records[rec_idx].verified_count = reg.records[rec_idx].verified_count + 1;
+    }
+
+    if reg.records[rec_idx].verified_count < reg.threshold_k {
+        return false;
+    }
+    if ic_find_skill(reg, problem_class) >= 0 {
+        return false;
+    }
+    let src: string = ic_emit_cor_source(problem_class, opcode, a_coeff, b_coeff, c_const);
+    if !ic_static_sandbox_check(src) {
+        return false;
+    }
+    var sk: IcCompiledSkill = IcCompiledSkill {
+        skill_id: "sk-" + str_i64(len(reg.skills) + 1) + "-" + problem_class,
+        problem_class: problem_class,
+        cor_source: src,
+        opcode: opcode,
+        a_coeff: a_coeff,
+        b_coeff: b_coeff,
+        c_const: c_const,
+        provenance: provenance,
+        verified_solves: reg.records[rec_idx].verified_count,
+        signature: 0,
+        sandbox_checked: true,
+        exec_count: 0
+    };
+    sk.signature = ic_compute_sig(sk, reg.signing_salt);
+    push(reg.skills, sk);
+    return true;
+}
+
+// Execute a compiled skill directly, enforcing signature + sandbox verification before every call.
+fn ic_execute_skill(var reg: IcRegistry, problem_class: string, x: i64, y: i64) -> IcExecResult {
+    let idx: i64 = ic_find_skill(reg, problem_class);
+    if idx < 0 {
+        return IcExecResult { ok: false, used_compiled: false, value: 0, err: "skill not compiled" };
+    }
+    let sk: IcCompiledSkill = reg.skills[idx];
+    if !ic_static_sandbox_check(sk.cor_source) {
+        return IcExecResult { ok: false, used_compiled: false, value: 0, err: "REJECTED: failed static sandbox allowlist" };
+    }
+    if !ic_verify_skill(sk, reg.signing_salt) {
+        return IcExecResult { ok: false, used_compiled: false, value: 0, err: "REJECTED: invalid or tampered skill signature" };
+    }
+    var out: i64 = 0;
+    var matched_op: bool = false;
+    if sk.opcode == "linear" {
+        out = (sk.a_coeff * x) + (sk.b_coeff * y) + sk.c_const;
+        matched_op = true;
+    }
+    if sk.opcode == "quad_sum" {
+        out = (sk.a_coeff * x * x) + (sk.b_coeff * y) + sk.c_const;
+        matched_op = true;
+    }
+    if sk.opcode == "weighted_diff" {
+        out = (sk.a_coeff * x) - (sk.b_coeff * y) + sk.c_const;
+        matched_op = true;
+    }
+    if !matched_op {
+        return IcExecResult { ok: false, used_compiled: false, value: 0, err: "REJECTED: unsupported opcode" };
+    }
+    reg.skills[idx].exec_count = reg.skills[idx].exec_count + 1;
+    return IcExecResult { ok: true, used_compiled: true, value: out, err: "" };
+}
