@@ -1,8 +1,8 @@
-// one/one_nodus.cor — Provenance-Bearing Nodus Memory for Cordon One (100% pure .cor)
+// one/one_nodus.cor — Provenance-Bearing Nodus Memory for Cordon One RC3 (100% pure .cor)
 // Stores facts with key, value, source, timestamp (turn), confidence, version, and status:
-//   status: 0 = ACTIVE, 1 = SUPERSEDED, 2 = CONFLICT
-// Supports automatic fact extraction, fact updates ("Actually, X is now Y"),
-// multi-source conflict detection, multi-hop retrieval, and durable CNOD snapshot save/load.
+//   status: 0 = ACTIVE, 1 = SUPERSEDED, 2 = CONFLICT, 3 = DELETED
+// RC3 P0 (Gate 0): Strict explicit-intent-only ingestion (ZERO unintended writes),
+// structured multi-fact extraction, natural update/delete/conflict handling, and CNOD snapshots.
 
 struct NodusRecord {
     key: string;
@@ -35,7 +35,8 @@ fn nodus_reset(var ns: NodusStore) {
 fn nodus_status_str(st: i64) -> string {
     if st == 0 { return "ACTIVE"; }
     if st == 1 { return "SUPERSEDED"; }
-    return "CONFLICT";
+    if st == 2 { return "CONFLICT"; }
+    return "DELETED";
 }
 
 fn nodus_strip_punct(s: string) -> string {
@@ -54,16 +55,38 @@ fn nodus_strip_punct(s: string) -> string {
 
 fn nodus_norm_key(k: string) -> string {
     var t: string = ep_trim_lower(nodus_strip_punct(k));
-    // Strip leading articles "the ", "my ", "a ", "an "
+    // Strip leading articles "the ", "my ", "a ", "an ", "our "
     if len(t) > 4 && substring(t, 0, 4) == "the " { t = substring(t, 4, len(t) - 4); }
     if len(t) > 3 && substring(t, 0, 3) == "my " { t = substring(t, 3, len(t) - 3); }
+    if len(t) > 4 && substring(t, 0, 4) == "our " { t = substring(t, 4, len(t) - 4); }
     if len(t) > 2 && substring(t, 0, 2) == "a " { t = substring(t, 2, len(t) - 2); }
     if len(t) > 3 && substring(t, 0, 3) == "an " { t = substring(t, 3, len(t) - 3); }
     return ep_trim_lower(t);
 }
 
+fn nodus_starts_with(s: string, pfx: string) -> bool {
+    let n: i64 = len(pfx);
+    if len(s) < n { return false; }
+    return substring(s, 0, n) == pfx;
+}
+
+// Check if string is a clean bare identifier (e.g. vps_host, server-port, alpha2; len 2..32, no spaces)
+fn nodus_is_clean_ident(s: string) -> bool {
+    let n: i64 = len(s);
+    if n < 2 || n > 32 { return false; }
+    let c0: i64 = ord_at(s, 0) & 255;
+    let first_ok: bool = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+    if !first_ok { return false; }
+    for i in 1..n {
+        let c: i64 = ord_at(s, i) & 255;
+        let ok: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46;
+        if !ok { return false; }
+    }
+    return true;
+}
+
 // Put a fact into Nodus with provenance.
-// If is_update == true OR same source updates same key: prior ACTIVE records become SUPERSEDED.
+// If is_update == true OR same source updates same key: prior ACTIVE/CONFLICT records become SUPERSEDED.
 // If a DIFFERENT source asserts a DIFFERENT value while an ACTIVE record exists and !is_update:
 // BOTH active records are marked CONFLICT so Cordon One surfaces the conflict honestly!
 fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: string, confidence: f64, is_update: bool) -> i64 {
@@ -74,15 +97,11 @@ fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: strin
 
     var max_ver: i64 = 0;
     var has_diff_source_active: bool = false;
-    var same_val_exists: bool = false;
 
     for i in 0..len(ns.recs) {
         if ns.recs[i].key_norm == kn {
             if ns.recs[i].version > max_ver { max_ver = ns.recs[i].version; }
             if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
-                if ep_trim_lower(ns.recs[i].val) == ep_trim_lower(v) && ns.recs[i].source == source {
-                    same_val_exists = true;
-                }
                 if is_update || ns.recs[i].source == source {
                     ns.recs[i].status = 1; // SUPERSEDED
                 } else {
@@ -119,12 +138,67 @@ fn nodus_put(var ns: NodusStore, key_raw: string, val_raw: string, source: strin
     return len(ns.recs) - 1;
 }
 
+// Soft-delete all ACTIVE or CONFLICT records for a key (preserves provenance as status=3 DELETED)
+fn nodus_delete(var ns: NodusStore, key_raw: string) -> i64 {
+    let kn: string = nodus_norm_key(key_raw);
+    if len(kn) == 0 { return 0; }
+    var n_del: i64 = 0;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn && (ns.recs[i].status == 0 || ns.recs[i].status == 2) {
+            ns.recs[i].status = 3; // DELETED
+            n_del = n_del + 1;
+        }
+    }
+    if n_del > 0 {
+        ns.epoch = ns.epoch + 1;
+    }
+    return n_del;
+}
+
+// Return true if key was explicitly deleted and has no active/conflict records
+fn nodus_was_deleted(var ns: NodusStore, key_raw: string) -> bool {
+    let kn: string = nodus_norm_key(key_raw);
+    if len(kn) == 0 { return false; }
+    var saw_del: bool = false;
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].key_norm == kn {
+            if ns.recs[i].status == 0 || ns.recs[i].status == 2 { return false; }
+            if ns.recs[i].status == 3 { saw_del = true; }
+        }
+    }
+    return saw_del;
+}
+
+// Check if query references a previously deleted key (returns key or "")
+fn nodus_find_deleted_in_query(var ns: NodusStore, query: string) -> string {
+    let qlow: string = ep_trim_lower(query);
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 3 && len(ns.recs[i].key_norm) >= 2 {
+            if ep_contains_token(qlow, ns.recs[i].key_norm) && nodus_was_deleted(ns, ns.recs[i].key_norm) {
+                return ns.recs[i].key;
+            }
+        }
+    }
+    return "";
+}
+
 // Return indices of all ACTIVE or CONFLICT records for a normalized key
 fn nodus_get_active(var ns: NodusStore, key_raw: string) -> Array<i64> {
     let kn: string = nodus_norm_key(key_raw);
     var out: Array<i64> = [];
     for i in 0..len(ns.recs) {
         if ns.recs[i].key_norm == kn && (ns.recs[i].status == 0 || ns.recs[i].status == 2) {
+            push(out, i);
+        }
+    }
+    return out;
+}
+
+// Return indices of ALL active/conflict records in Nodus
+fn nodus_list_active(var ns: NodusStore) -> Array<i64> {
+    var out: Array<i64> = [];
+    for i in 0..len(ns.recs) {
+        if ns.recs[i].status == 0 || ns.recs[i].status == 2 {
             push(out, i);
         }
     }
@@ -219,47 +293,226 @@ fn nodus_format_provenance(var ns: NodusStore, var idxs: Array<i64>) -> string {
     return join(lines, "");
 }
 
-// Parse natural user utterances for fact assertions & corrections!
-// Returns number of facts ingested.
+// --- RC3 P0 (Gate 0): Strict Explicit-Intent-Only Safety Filters ---
+
+fn nodus_has_refusal(low: string) -> bool {
+    if ep_find_sub(low, "do not store") >= 0 { return true; }
+    if ep_find_sub(low, "don't store") >= 0 { return true; }
+    if ep_find_sub(low, "dont store") >= 0 { return true; }
+    if ep_find_sub(low, "do not remember") >= 0 { return true; }
+    if ep_find_sub(low, "don't remember") >= 0 { return true; }
+    if ep_find_sub(low, "dont remember") >= 0 { return true; }
+    if ep_find_sub(low, "do not save") >= 0 { return true; }
+    if ep_find_sub(low, "don't save") >= 0 { return true; }
+    if ep_find_sub(low, "dont save") >= 0 { return true; }
+    if ep_find_sub(low, "do not record") >= 0 { return true; }
+    if ep_find_sub(low, "don't record") >= 0 { return true; }
+    if ep_find_sub(low, "dont record") >= 0 { return true; }
+    if ep_find_sub(low, "do not memorize") >= 0 { return true; }
+    if ep_find_sub(low, "don't memorize") >= 0 { return true; }
+    if ep_find_sub(low, "never store") >= 0 { return true; }
+    if ep_find_sub(low, "never remember") >= 0 { return true; }
+    if ep_find_sub(low, "off the record") >= 0 { return true; }
+    if ep_find_sub(low, "no memory") >= 0 { return true; }
+    if ep_find_sub(low, "temporary only") >= 0 { return true; }
+    if ep_find_sub(low, "just for this turn") >= 0 { return true; }
+    return false;
+}
+
+fn nodus_is_blocked_non_memory(trimmed: string, low: string) -> bool {
+    if nodus_has_refusal(low) { return true; }
+    // Questions NEVER write to Nodus
+    if ep_find_sub(trimmed, "?") >= 0 { return true; }
+    // Quoted utterances NEVER write to Nodus
+    let c0: i64 = ord_at(trimmed, 0) & 255;
+    if c0 == 34 || c0 == 39 { return true; }
+    if ep_find_sub(low, "he said") >= 0 || ep_find_sub(low, "she said") >= 0 || ep_find_sub(low, "according to the passage") >= 0 { return true; }
+    // Code blocks / coding tasks NEVER write to Nodus
+    if ep_find_sub(low, "```") >= 0 || ep_find_sub(low, "def ") >= 0 || ep_find_sub(low, "fn ") >= 0 || ep_find_sub(low, "class ") >= 0 || ep_find_sub(low, "import ") >= 0 {
+        return true;
+    }
+    // Interrogatives, task imperatives, and hypothetical/logic premises
+    var blocked: Array<string> = [
+        "what ", "what's ", "who ", "who's ", "where ", "where's ", "when ", "why ", "how ", "which ",
+        "does ", "do ", "did ", "is ", "are ", "was ", "were ", "can ", "could ", "would ", "should ", "will ",
+        "find ", "calculate ", "compute ", "solve ", "prove ", "determine ", "write ", "implement ", "explain ",
+        "list ", "show ", "tell ", "give ", "summarize ", "compare ", "evaluate ", "check ", "verify ", "trace ",
+        "return ", "output ", "print ", "design ", "build ", "create ", "debug ", "fix ", "analyze ", "classify ",
+        "identify ", "rank ", "order ", "schedule ",
+        "suppose ", "assume ", "if ", "consider ", "given ", "let ", "imagine ", "pretend ", "hypothetically",
+        "for the sake", "premise", "all ", "some ", "every ", "no ", "none ", "either ", "neither "
+    ];
+    for i in 0..len(blocked) {
+        if nodus_starts_with(low, blocked[i]) { return true; }
+    }
+    return false;
+}
+
+fn nodus_is_valid_key(k: string) -> bool {
+    let kn: string = nodus_norm_key(k);
+    if len(kn) == 0 || len(kn) > 48 { return false; }
+    if ep_find_sub(kn, "?") >= 0 || ep_find_sub(kn, "\n") >= 0 { return false; }
+    // Reject pronouns / logical quantifiers / filler words as keys
+    if kn == "it" || kn == "this" || kn == "that" || kn == "there" || kn == "here" { return false; }
+    if kn == "what" || kn == "who" || kn == "how" || kn == "where" || kn == "when" || kn == "why" || kn == "which" { return false; }
+    if kn == "if" || kn == "suppose" || kn == "assume" || kn == "all" || kn == "some" || kn == "every" || kn == "no" { return false; }
+    return true;
+}
+
+// Handle explicit delete / forget utterances. Returns deleted key name (or "" if not a delete command).
+fn nodus_try_delete_utterance(var ns: NodusStore, text: string) -> string {
+    let trimmed: string = ep_trim_raw(text);
+    if len(trimmed) == 0 { return ""; }
+    let low: string = ep_trim_lower(trimmed);
+    if nodus_has_refusal(low) || ep_find_sub(trimmed, "?") >= 0 { return ""; }
+
+    var pfxs: Array<string> = [
+        "please forget that ", "please forget ", "please delete ", "please remove ",
+        "forget that ", "forget ", "delete ", "remove ", "erase "
+    ];
+    var work: string = "";
+    var matched: bool = false;
+    for i in 0..len(pfxs) {
+        if nodus_starts_with(low, pfxs[i]) {
+            work = ep_trim_raw(substring(trimmed, len(pfxs[i]), len(trimmed) - len(pfxs[i])));
+            matched = true;
+            break;
+        }
+    }
+    if !matched { return ""; }
+    let wlow: string = ep_trim_lower(work);
+    if nodus_starts_with(wlow, "the fact ") { work = ep_trim_raw(substring(work, 9, len(work) - 9)); }
+    if nodus_starts_with(ep_trim_lower(work), "fact ") { work = ep_trim_raw(substring(work, 5, len(work) - 5)); }
+    if nodus_starts_with(ep_trim_lower(work), "memory ") { work = ep_trim_raw(substring(work, 7, len(work) - 7)); }
+    work = nodus_strip_punct(work);
+    if len(work) == 0 || len(work) > 48 { return ""; }
+    let nd: i64 = nodus_delete(ns, work);
+    if nd > 0 { return work; }
+    // Return sentinel so engine can tell user the key wasn't stored
+    return "__NOT_FOUND__:" + work;
+}
+
+// Helper: split multi-fact clauses on ";", newline, and ", " (only when comma separates distinct assignments)
+fn nodus_split_fact_clauses(work: string) -> Array<string> {
+    var stage1: Array<string> = collab_split_by(work, ";");
+    var out: Array<string> = [];
+    for i in 0..len(stage1) {
+        var lines: Array<string> = collab_split_by(stage1[i], "\n");
+        for li in 0..len(lines) {
+            let chunk: string = ep_trim_raw(lines[li]);
+            if len(chunk) < 3 { continue; }
+            // Check if comma-separated multi-fact: split on ", " and keep split only if >= 2 parts contain " is " or "=" or " to "
+            var parts: Array<string> = collab_split_by(chunk, ", ");
+            if len(parts) >= 2 {
+                var n_assign: i64 = 0;
+                for pi in 0..len(parts) {
+                    let pl: string = ep_trim_lower(parts[pi]);
+                    if ep_find_sub(pl, " is ") > 0 || ep_find_sub(pl, "=") > 0 || ep_find_sub(pl, " to ") > 0 {
+                        n_assign = n_assign + 1;
+                    }
+                }
+                if n_assign >= 2 {
+                    for pi in 0..len(parts) {
+                        var p: string = ep_trim_raw(parts[pi]);
+                        if nodus_starts_with(ep_trim_lower(p), "and ") {
+                            p = ep_trim_raw(substring(p, 4, len(p) - 4));
+                        }
+                        if len(p) >= 3 { push(out, p); }
+                    }
+                    continue;
+                }
+            }
+            push(out, chunk);
+        }
+    }
+    return out;
+}
+
+// Parse natural user utterances for EXPLICIT fact assertions & corrections ONLY (Gate 0 hardened).
+// Returns number of facts ingested (0 for all non-memory prompts!).
 fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i64 {
     let trimmed: string = ep_trim_raw(text);
     if len(trimmed) == 0 { return 0; }
     let low: string = ep_trim_lower(trimmed);
-    // Do not ingest questions as facts
-    if ord_at(trimmed, len(trimmed) - 1) == 63 { return 0; }
-    if ep_find_sub(low, "what is ") == 0 || ep_find_sub(low, "who is ") == 0 || ep_find_sub(low, "where is ") == 0 {
-        return 0;
-    }
 
+    // Gate 0 Rule 1: Refusals and questions ALWAYS return 0 immediately
+    if nodus_has_refusal(low) { return 0; }
+    if ep_find_sub(trimmed, "?") >= 0 { return 0; }
+
+    var explicit_intent: bool = false;
     var is_update: bool = false;
     var work: string = trimmed;
-    if ep_find_sub(low, "actually, ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 10, len(trimmed) - 10));
-    } else { if ep_find_sub(low, "actually ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 9, len(trimmed) - 9));
-    } else { if ep_find_sub(low, "update: ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 8, len(trimmed) - 8));
-    } else { if ep_find_sub(low, "correction: ") == 0 {
-        is_update = true;
-        work = ep_trim_raw(substring(trimmed, 12, len(trimmed) - 12));
-    } else { if ep_find_sub(low, "remember that ") == 0 {
-        work = ep_trim_raw(substring(trimmed, 14, len(trimmed) - 14));
-    } else { if ep_find_sub(low, "remember: ") == 0 {
-        work = ep_trim_raw(substring(trimmed, 10, len(trimmed) - 10));
-    } else { if ep_find_sub(low, "fact: ") == 0 {
-        work = ep_trim_raw(substring(trimmed, 6, len(trimmed) - 6));
-    } } } } } } }
 
-    if ep_find_sub(ep_trim_lower(work), " is now ") >= 0 {
-        is_update = true;
+    // Gate 0 Rule 2: Explicit update / correction prefixes
+    var upd_pfxs: Array<string> = [
+        "actually, ", "actually ", "update: ", "update ", "correction: ", "correction ",
+        "change ", "correct ", "revise "
+    ];
+    for i in 0..len(upd_pfxs) {
+        if nodus_starts_with(low, upd_pfxs[i]) {
+            explicit_intent = true;
+            is_update = true;
+            work = ep_trim_raw(substring(trimmed, len(upd_pfxs[i]), len(trimmed) - len(upd_pfxs[i])));
+            break;
+        }
     }
 
+    // Gate 0 Rule 3: Explicit store / remember prefixes
+    if !explicit_intent {
+        var store_pfxs: Array<string> = [
+            "please remember that ", "please remember: ", "please remember, ", "please remember ",
+            "please store that ", "please store: ", "please store ",
+            "please save that ", "please save: ", "please save ",
+            "please note that ", "please note: ",
+            "for future reference, ", "for future reference: ",
+            "keep in mind that ", "keep in mind: ", "keep in mind ",
+            "remember that ", "remember: ", "remember, ", "remember ",
+            "store that ", "store: ", "store, ", "store ",
+            "save that ", "save: ", "save, ", "save ",
+            "note that ", "note: ", "note, ",
+            "record that ", "record: ", "record ",
+            "memorize that ", "memorize: ", "memorize ",
+            "log that ", "log: ",
+            "fact: ", "memory: "
+        ];
+        for i in 0..len(store_pfxs) {
+            if nodus_starts_with(low, store_pfxs[i]) {
+                explicit_intent = true;
+                work = ep_trim_raw(substring(trimmed, len(store_pfxs[i]), len(trimmed) - len(store_pfxs[i])));
+                break;
+            }
+        }
+    }
+
+    // Gate 0 Rule 4: Short declarative "my <attr> is/=/is now <val>" OR bare clean "ident = val"
+    if !explicit_intent {
+        if nodus_is_blocked_non_memory(trimmed, low) { return 0; }
+        if len(trimmed) > 120 || ep_find_sub(trimmed, "\n") >= 0 { return 0; }
+        if nodus_starts_with(low, "my ") {
+            if ep_find_sub(low, " is now ") > 0 || ep_find_sub(low, " is ") > 0 || ep_find_sub(trimmed, "=") > 0 {
+                explicit_intent = true;
+            }
+        } else {
+            let eq0: i64 = ep_find_sub(trimmed, "=");
+            if eq0 > 0 && eq0 + 1 < len(trimmed) {
+                let lhs: string = ep_trim_raw(substring(trimmed, 0, eq0));
+                if nodus_is_clean_ident(lhs) {
+                    explicit_intent = true;
+                }
+            }
+        }
+    }
+
+    if !explicit_intent { return 0; }
+
+    // Even after stripping prefix, reject if body is a question, code, or refusal
+    let wlow: string = ep_trim_lower(work);
+    if nodus_has_refusal(wlow) || ep_find_sub(work, "?") >= 0 { return 0; }
+    if ep_find_sub(wlow, "```") >= 0 || ep_find_sub(wlow, "def ") >= 0 || ep_find_sub(wlow, "fn ") >= 0 { return 0; }
+    if ep_find_sub(wlow, " is now ") >= 0 { is_update = true; }
+
     var ingested: i64 = 0;
-    // Support semicolon-separated clauses
-    var clauses: Array<string> = collab_split_by(work, ";");
+    var clauses: Array<string> = nodus_split_fact_clauses(work);
     for ci in 0..len(clauses) {
         let cl: string = ep_trim_raw(clauses[ci]);
         if len(cl) < 3 { continue; }
@@ -270,7 +523,7 @@ fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i
         if eq > 0 && eq + 1 < len(cl) {
             let k: string = ep_trim_raw(substring(cl, 0, eq));
             let v: string = ep_trim_raw(substring(cl, eq + 1, len(cl) - eq - 1));
-            if len(k) > 0 && len(v) > 0 && len(k) <= 48 && len(v) <= 80 {
+            if nodus_is_valid_key(k) && len(v) > 0 && len(v) <= 120 {
                 let idx: i64 = nodus_put(ns, k, v, source, 1.0, is_update);
                 if idx >= 0 { ingested = ingested + 1; }
                 continue;
@@ -281,24 +534,45 @@ fn nodus_ingest_utterance(var ns: NodusStore, text: string, source: string) -> i
         if p_now > 0 {
             let k: string = ep_trim_raw(substring(cl, 0, p_now));
             let v: string = ep_trim_raw(substring(cl, p_now + 8, len(cl) - p_now - 8));
-            if len(k) > 0 && len(v) > 0 && len(k) <= 48 && len(v) <= 80 {
+            if nodus_is_valid_key(k) && len(v) > 0 && len(v) <= 120 {
                 let idx: i64 = nodus_put(ns, k, v, source, 1.0, true);
                 if idx >= 0 { ingested = ingested + 1; }
                 continue;
             }
         }
-        // Pattern 3: "X is Y" (excluding common non-fact chat phrases)
-        let p_is: i64 = ep_find_sub(cl_low, " is ");
-        if p_is > 0 && p_is < 44 {
-            let k: string = ep_trim_raw(substring(cl, 0, p_is));
-            let kl: string = ep_trim_lower(k);
-            if kl != "it" && kl != "this" && kl != "that" && kl != "there" && kl != "here" && kl != "what" && kl != "who" && kl != "how" {
-                let v: string = ep_trim_raw(substring(cl, p_is + 4, len(cl) - p_is - 4));
-                if len(k) > 0 && len(v) > 0 && len(v) <= 80 {
-                    let idx: i64 = nodus_put(ns, k, v, source, 0.95, is_update);
+        // Pattern 3: "update/change/correct X to Y"
+        if is_update {
+            let p_to: i64 = ep_find_sub(cl_low, " to ");
+            if p_to > 0 && ep_find_sub(cl_low, " is ") < 0 {
+                let k: string = ep_trim_raw(substring(cl, 0, p_to));
+                let v: string = ep_trim_raw(substring(cl, p_to + 4, len(cl) - p_to - 4));
+                if nodus_is_valid_key(k) && len(v) > 0 && len(v) <= 120 {
+                    let idx: i64 = nodus_put(ns, k, v, source, 1.0, true);
                     if idx >= 0 { ingested = ingested + 1; }
                     continue;
                 }
+            }
+        }
+        // Pattern 4: "X is Y" (only reached when explicit_intent == true!)
+        let p_is: i64 = ep_find_sub(cl_low, " is ");
+        if p_is > 0 && p_is < 48 {
+            let k: string = ep_trim_raw(substring(cl, 0, p_is));
+            let v: string = ep_trim_raw(substring(cl, p_is + 4, len(cl) - p_is - 4));
+            if nodus_is_valid_key(k) && len(v) > 0 && len(v) <= 120 {
+                let idx: i64 = nodus_put(ns, k, v, source, 0.95, is_update);
+                if idx >= 0 { ingested = ingested + 1; }
+                continue;
+            }
+        }
+        // Pattern 5: "X: Y" inside explicit "Remember: X: Y"
+        let p_col: i64 = ep_find_sub(cl, ": ");
+        if p_col > 0 && p_col < 40 {
+            let k: string = ep_trim_raw(substring(cl, 0, p_col));
+            let v: string = ep_trim_raw(substring(cl, p_col + 2, len(cl) - p_col - 2));
+            if nodus_is_valid_key(k) && len(v) > 0 && len(v) <= 120 {
+                let idx: i64 = nodus_put(ns, k, v, source, 0.95, is_update);
+                if idx >= 0 { ingested = ingested + 1; }
+                continue;
             }
         }
     }

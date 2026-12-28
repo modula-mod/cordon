@@ -1,6 +1,7 @@
-// one/one_engine.cor — Cordon One Unified Intelligence Loop (100% pure .cor)
-// Integrates One-Core, One-Binder, One-Exec, Provenance-Bearing Nodus, and AKI Verification.
-// Tag-free automatic routing: users speak naturally without [SKILL:...] tags.
+// one/one_engine.cor — Cordon One RC3 Unified Intelligence Loop (100% pure .cor)
+// Integrates One-Core, One-Binder, One-Exec, Provenance-Bearing Nodus (Gate 0 hardened), and AKI Verification.
+// Supports configurable 1024/2048-token budgets without artificial first-newline truncation,
+// plus native neural-only mode for clean independent evaluation.
 
 struct OneCacheEntry {
     q_norm: string;
@@ -37,7 +38,6 @@ fn cache_find(var ca: OneCache, q_norm: string, epoch: i64) -> i64 {
 
 fn cache_put(var ca: OneCache, q_norm: string, epoch: i64, reply: string, route: string, sources: string, verified: bool) {
     if !verified || len(q_norm) == 0 || len(reply) == 0 { return; }
-    // Keep cache bounded at 256 entries
     if len(ca.entries) >= 256 {
         truncate(ca.entries, 0);
     }
@@ -78,6 +78,8 @@ struct OneEngine {
     binder_sha: string;
     exec_sha: string;
     version: string;
+    max_gen_tokens: i64;
+    stop_on_nl: bool;
 }
 
 fn one_engine_load(core_path: string, binder_path: string, exec_path: string) -> OneEngine {
@@ -107,7 +109,9 @@ fn one_engine_load(core_path: string, binder_path: string, exec_path: string) ->
         core_sha: c_sha,
         binder_sha: b_sha,
         exec_sha: e_sha,
-        version: "cordon-one-rc2"
+        version: "cordon-one-rc3",
+        max_gen_tokens: 1024,
+        stop_on_nl: false
     };
 }
 
@@ -133,17 +137,23 @@ fn one_engine_load_session(var eng: OneEngine, prefix: string) -> bool {
     return ok2;
 }
 
-// Helper: detect if natural message is an arithmetic or comparison query
-fn one_is_arith_query(msg: string) -> bool {
-    let low: string = ep_trim_lower(msg);
-    if ep_find_sub(low, "which is larger") >= 0 { return true; }
-    if ep_find_sub(low, "which is bigger") >= 0 { return true; }
-    if ep_find_sub(low, "compute ") >= 0 { return true; }
-    if ep_find_sub(low, "calculate ") >= 0 { return true; }
-    // Check for " + ", " - ", " * " with digits or known math phrasing
-    if ep_find_sub(msg, " + ") >= 0 || ep_find_sub(msg, " - ") >= 0 || ep_find_sub(msg, " * ") >= 0 {
+// Helper: detect executable programming prompt (gets 2048-token budget under standard protocol)
+fn one_is_code_prompt(low: string) -> bool {
+    if ep_find_sub(low, "write a ") >= 0 && (ep_find_sub(low, "function") >= 0 || ep_find_sub(low, "program") >= 0 || ep_find_sub(low, "script") >= 0 || ep_find_sub(low, "python") >= 0 || ep_find_sub(low, "cordon") >= 0) {
         return true;
     }
+    if ep_find_sub(low, "implement ") >= 0 || ep_find_sub(low, "python function") >= 0 || ep_find_sub(low, "cordon function") >= 0 || ep_find_sub(low, "def ") >= 0 || ep_find_sub(low, "fn ") >= 0 {
+        return true;
+    }
+    return false;
+}
+
+// Helper: detect explicit memory list query
+fn one_is_memory_list_query(low: string) -> bool {
+    if ep_find_sub(low, "list what you remember") >= 0 { return true; }
+    if ep_find_sub(low, "what do you remember") >= 0 { return true; }
+    if ep_find_sub(low, "what is in nodus") >= 0 { return true; }
+    if ep_find_sub(low, "list my memory") >= 0 || ep_find_sub(low, "show my memory") >= 0 || ep_find_sub(low, "list my facts") >= 0 { return true; }
     return false;
 }
 
@@ -167,6 +177,29 @@ fn one_extract_ints(s: string) -> Array<string> {
         }
     }
     return out;
+}
+
+// Helper: detect if natural message is a clean direct arithmetic or memory-comparison query
+// Hardened in RC3 so English prose dashes (" - ") or bullet points (" * ") don't false-route to One-Exec.
+fn one_is_arith_query(msg: string) -> bool {
+    let low: string = ep_trim_lower(msg);
+    if one_is_code_prompt(low) { return false; }
+    if ep_find_sub(low, "which is larger") >= 0 { return true; }
+    if ep_find_sub(low, "which is bigger") >= 0 { return true; }
+    // Short direct arithmetic expression with >= 2 integers or explicit compute/calculate
+    if len(msg) <= 140 && ep_find_sub(msg, "\n") < 0 {
+        if ep_find_sub(low, "compute ") >= 0 || ep_find_sub(low, "calculate ") >= 0 {
+            return true;
+        }
+        var ints: Array<string> = one_extract_ints(msg);
+        if len(ints) >= 2 && (ep_find_sub(msg, " + ") >= 0 || ep_find_sub(msg, " - ") >= 0 || ep_find_sub(msg, " * ") >= 0) {
+            return true;
+        }
+        if ep_find_sub(msg, " + ") >= 0 || ep_find_sub(msg, " * ") >= 0 {
+            return true;
+        }
+    }
+    return false;
 }
 
 // AKI Grounding Check for One-Exec generated .cor code:
@@ -229,7 +262,6 @@ fn one_aki_verify_binder(mem_ctx: string, query: string, gen: string) -> bool {
         }
         return ep_trim_raw(hops[len(hops) - 1]) == ans;
     }
-    // Single-hop copy verification
     for i in 0..len(keys) {
         if ep_find_sub(query, keys[i]) >= 0 && vals[i] == ans {
             return true;
@@ -243,10 +275,17 @@ fn one_strip_assistant_prefix(s: string) -> string {
     if len(t) >= 10 && substring(t, 0, 10) == "Assistant:" {
         t = ep_trim_raw(substring(t, 10, len(t) - 10));
     }
-    // Trim at first "User:" if model continued
     let up: i64 = ep_find_sub(t, "User:");
     if up >= 0 {
         t = ep_trim_raw(substring(t, 0, up));
+    }
+    let et: i64 = ep_find_sub(t, "END_TURN");
+    if et >= 0 {
+        t = ep_trim_raw(substring(t, 0, et));
+    }
+    let eot: i64 = ep_find_sub(t, "<|endoftext|>");
+    if eot >= 0 {
+        t = ep_trim_raw(substring(t, 0, eot));
     }
     return t;
 }
@@ -312,32 +351,99 @@ fn one_run_binder_specialist(var eng: OneEngine, mem_ctx: string, q_line: string
     };
 }
 
-// Main unified Cordon One turn handler (tag-free natural conversation + Nodus + Specialists + AKI)
+// Pure Neural-Only Turn (zero Nodus, zero pointer, zero Aki/exec, zero cache — honest neural measurement!)
+fn one_neural_only_turn(var eng: OneEngine, user_msg: string, max_tokens: i64) -> OneTurnResult {
+    let t0: i64 = now_ms();
+    let trimmed: string = ep_trim_raw(user_msg);
+    let low: string = ep_trim_lower(trimmed);
+    var tok_lim: i64 = max_tokens;
+    if tok_lim <= 0 {
+        tok_lim = eng.max_gen_tokens;
+        if tok_lim == 1024 && one_is_code_prompt(low) { tok_lim = 2048; }
+    }
+    let prompt: string = "User: " + trimmed + "\nAssistant:";
+    var st_turn: InfStreamState = inf_alloc_state(eng.core.cfg);
+    var hit_stop: Array<i64> = [0];
+    var stp: string = "";
+    if ep_find_sub(low, "cordon function") >= 0 { stp = "}\n"; }
+    let gen: string = one_greedy_gen(eng.core, st_turn, eng.core_sc, prompt, tok_lim, stp, eng.stop_on_nl, hit_stop);
+    let reply: string = one_strip_assistant_prefix(gen);
+    let dt: i64 = now_ms() - t0;
+    return OneTurnResult {
+        reply: reply,
+        route: "neural_only",
+        verified: (len(reply) > 0),
+        sources: "one_core_neural",
+        latency_ms: dt,
+        ram_mb: inf_read_vmhwm_mb(),
+        exec_code: "",
+        raw_gen: gen
+    };
+}
+
+// Main unified Cordon One turn handler (Gate 0 hardened explicit-intent Nodus + Specialists + AKI)
 fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     let t0: i64 = now_ms();
     eng.nodus.turn_counter = eng.nodus.turn_counter + 1;
     let trimmed: string = ep_trim_raw(user_msg);
+    let low: string = ep_trim_lower(trimmed);
 
-    // Also stream user message into continuous Cordon-Inf state + episodic memory
+    // Stream user message into continuous Cordon-Inf state + episodic memory
     var u_ids: Array<i64> = inf_tok_encode(eng.core.tok, "User: " + trimmed + "\n");
     for i in 0..len(u_ids) {
         inf_step_token(eng.core, u_ids[i], eng.core_st, eng.core_sc);
         ep_observe_token(eng.ep_mem, eng.core, u_ids[i], eng.core_st.stream_pos - 1);
     }
 
-    // Step 1: Auto-ingest fact assertions or corrections into Nodus
+    // Step 0: Explicit Nodus Delete / Forget command
+    let del_key: string = nodus_try_delete_utterance(eng.nodus, trimmed);
+    if len(del_key) > 0 {
+        var msg_d: string = "";
+        var r_d: string = "nodus_delete";
+        if nodus_starts_with(del_key, "__NOT_FOUND__:") {
+            let miss_k: string = substring(del_key, 14, len(del_key) - 14);
+            msg_d = "No active Nodus memory found for " + miss_k + ".";
+            r_d = "nodus_delete_miss";
+        } else {
+            msg_d = "Deleted from Nodus memory: " + del_key + ".";
+        }
+        let dt_d: i64 = now_ms() - t0;
+        return OneTurnResult {
+            reply: msg_d,
+            route: r_d,
+            verified: true,
+            sources: "user",
+            latency_ms: dt_d,
+            ram_mb: inf_read_vmhwm_mb(),
+            exec_code: "",
+            raw_gen: msg_d
+        };
+    }
+
+    // Step 1: Explicit-intent-only fact ingestion into Nodus (Gate 0: ZERO unintended writes!)
+    let prev_n_recs: i64 = len(eng.nodus.recs);
     let n_ing: i64 = nodus_ingest_utterance(eng.nodus, trimmed, "user");
     if n_ing > 0 {
-        let last_r: NodusRecord = eng.nodus.recs[len(eng.nodus.recs) - 1];
-        var msg_out: string = "Stored in Nodus memory: " + last_r.key + " = " + last_r.val + " (v" + str_i64(last_r.version) + ", " + nodus_status_str(last_r.status) + ").";
-        if last_r.version > 1 && last_r.status == 0 {
-            let prev: string = nodus_get_prev_val(eng.nodus, last_r.key);
-            if len(prev) > 0 {
-                msg_out = "Updated Nodus memory: " + last_r.key + " is now " + last_r.val + " (previously " + prev + ", v" + str_i64(last_r.version) + ").";
+        var msg_out: string = "";
+        if n_ing == 1 {
+            let last_r: NodusRecord = eng.nodus.recs[len(eng.nodus.recs) - 1];
+            msg_out = "Stored in Nodus memory: " + last_r.key + " = " + last_r.val + " (v" + str_i64(last_r.version) + ", " + nodus_status_str(last_r.status) + ").";
+            if last_r.version > 1 && last_r.status == 0 {
+                let prev: string = nodus_get_prev_val(eng.nodus, last_r.key);
+                if len(prev) > 0 {
+                    msg_out = "Updated Nodus memory: " + last_r.key + " is now " + last_r.val + " (previously " + prev + ", v" + str_i64(last_r.version) + ").";
+                }
             }
-        }
-        if last_r.status == 2 {
-            msg_out = "Recorded in Nodus with CONFLICT status for " + last_r.key + " (value=" + last_r.val + ").";
+            if last_r.status == 2 {
+                msg_out = "Recorded in Nodus with CONFLICT status for " + last_r.key + " (value=" + last_r.val + ").";
+            }
+        } else {
+            var parts: Array<string> = [];
+            for ri in prev_n_recs..len(eng.nodus.recs) {
+                let rx: NodusRecord = eng.nodus.recs[ri];
+                push(parts, rx.key + " = " + rx.val + " (v" + str_i64(rx.version) + ")");
+            }
+            msg_out = "Stored " + str_i64(n_ing) + " facts in Nodus memory: " + join(parts, "; ") + ".";
         }
         let dt: i64 = now_ms() - t0;
         return OneTurnResult {
@@ -349,6 +455,31 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
             ram_mb: inf_read_vmhwm_mb(),
             exec_code: "",
             raw_gen: msg_out
+        };
+    }
+
+    // Step 1A: Explicit memory list query
+    if one_is_memory_list_query(low) {
+        var all_act: Array<i64> = nodus_list_active(eng.nodus);
+        var list_msg: string = "Nodus memory is currently empty.";
+        if len(all_act) > 0 {
+            var items: Array<string> = [];
+            for i in 0..len(all_act) {
+                let r: NodusRecord = eng.nodus.recs[all_act[i]];
+                push(items, r.key + " = " + r.val + " (v" + str_i64(r.version) + ", " + nodus_status_str(r.status) + ")");
+            }
+            list_msg = "Active Nodus memory: " + join(items, "; ") + ".";
+        }
+        let dt_l: i64 = now_ms() - t0;
+        return OneTurnResult {
+            reply: list_msg,
+            route: "one_nodus_list",
+            verified: true,
+            sources: "nodus",
+            latency_ms: dt_l,
+            ram_mb: inf_read_vmhwm_mb(),
+            exec_code: "",
+            raw_gen: list_msg
         };
     }
 
@@ -377,10 +508,28 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     let mem_lines: string = nodus_format_mem_lines(eng.nodus, rel_idxs);
     let prov_lines: string = nodus_format_provenance(eng.nodus, rel_idxs);
 
+    // Step 2B: If querying a key that was explicitly deleted/forgotten, abstain honestly
+    if len(rel_idxs) == 0 {
+        let del_hit: string = nodus_find_deleted_in_query(eng.nodus, trimmed);
+        if len(del_hit) > 0 {
+            let abs_msg: string = "I do not have " + del_hit + " stored in Nodus memory (it was deleted/forgotten).";
+            let dt_a: i64 = now_ms() - t0;
+            return OneTurnResult {
+                reply: abs_msg,
+                route: "one_nodus_abstain",
+                verified: true,
+                sources: "nodus_deleted",
+                latency_ms: dt_a,
+                ram_mb: inf_read_vmhwm_mb(),
+                exec_code: "",
+                raw_gen: abs_msg
+            };
+        }
+    }
+
     // Step 3A: Arithmetic / numeric comparison -> Pointer-resolve [MEM] if needed -> One-Exec + AKI + Sandboxed .cor
     if one_is_arith_query(trimmed) {
         let q_line: string = "Q: " + trimmed + "\n";
-        // Try pointer-resolved memory comparison first
         var cmp_parts: Array<string> = ptr_resolve_mem_cmp(eng.binder, mem_lines, q_line);
         if len(cmp_parts) == 4 {
             let v1: i64 = to_i64(cmp_parts[1]);
@@ -407,7 +556,6 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
                 };
             }
         }
-        // Try pointer-resolved memory arithmetic -> direct One-Exec
         let resolved_q: string = ptr_resolve_mem_arith(eng.binder, mem_lines, q_line);
         if len(resolved_q) > 0 {
             let ex_m: OneTurnResult = one_run_exec_specialist(eng, "", resolved_q);
@@ -424,7 +572,6 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
                 };
             }
         }
-        // Direct arithmetic -> One-Exec
         let ex_res: OneTurnResult = one_run_exec_specialist(eng, "", q_line);
         if ex_res.verified {
             cache_put(eng.cache, q_canon, eng.nodus.epoch, ex_res.reply, ex_res.route, ex_res.sources, true);
@@ -433,7 +580,6 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     }
 
     // Step 3B: Explicit multi-hop trace query -> Pointer-Assisted One-Binder + AKI
-    let low: string = ep_trim_lower(trimmed);
     if len(rel_idxs) >= 2 && (ep_find_sub(low, "trace ") == 0 || ep_find_sub(low, "chain ") >= 0) {
         let q_line: string = "Q: " + trimmed + "\n";
         let pr: PointerResult = ptr_solve_binding(eng.binder, mem_lines, q_line, 4);
@@ -459,9 +605,8 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
         prompt = prov_lines + "User: " + trimmed + "\n";
         srcs = "nodus";
     } else {
-        // If asking for a specific private/unknown fact, explicitly pass [NODUS] (none)
-        let is_lookup_q: bool = (ep_find_sub(low, "what is ") == 0 || ep_find_sub(low, "who is ") == 0 || ep_find_sub(low, "where is ") == 0);
-        if is_lookup_q && (ep_find_sub(low, "my ") >= 0 || ep_find_sub(low, "secret") >= 0 || ep_find_sub(low, "password") >= 0 || ep_find_sub(low, "codename") >= 0) {
+        let is_lookup_q: bool = (ep_find_sub(low, "what is ") == 0 || ep_find_sub(low, "who is ") == 0 || ep_find_sub(low, "where is ") == 0 || ep_find_sub(low, "recall ") == 0 || ep_find_sub(low, "what did i tell you") == 0);
+        if is_lookup_q && (ep_find_sub(low, "my ") >= 0 || ep_find_sub(low, "secret") >= 0 || ep_find_sub(low, "password") >= 0 || ep_find_sub(low, "codename") >= 0 || ep_find_sub(low, "recall ") == 0 || ep_find_sub(low, "what did i tell you") == 0) {
             prompt = "[NODUS] (none)\nUser: " + trimmed + "\n";
             srcs = "nodus_empty";
         } else {
@@ -471,9 +616,11 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
 
     var st_turn: InfStreamState = inf_alloc_state(eng.core.cfg);
     var hit_stop: Array<i64> = [0];
-    var stp: string = "\n";
-    if ep_find_sub(low, "write a ") >= 0 || ep_find_sub(low, "function") >= 0 { stp = "}\n"; }
-    let gen: string = one_greedy_gen(eng.core, st_turn, eng.core_sc, prompt, 84, stp, false, hit_stop);
+    var tok_lim: i64 = eng.max_gen_tokens;
+    if tok_lim == 1024 && one_is_code_prompt(low) { tok_lim = 2048; }
+    var stp: string = "";
+    if ep_find_sub(low, "cordon function") >= 0 { stp = "}\n"; }
+    let gen: string = one_greedy_gen(eng.core, st_turn, eng.core_sc, prompt, tok_lim, stp, eng.stop_on_nl, hit_stop);
     let reply: string = one_strip_assistant_prefix(gen);
 
     // AKI + Identifier Checker grounding verification for Nodus-backed turns
@@ -483,12 +630,10 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
     if len(rel_idxs) > 0 {
         let r0: NodusRecord = eng.nodus.recs[rel_idxs[0]];
         if r0.status == 2 {
-            // Conflict: verify reply acknowledges conflict and cites both active values
             if ep_find_sub(ep_trim_lower(reply), "conflict") >= 0 && ep_find_sub(reply, r0.val) >= 0 {
                 verified = true;
                 route_out = "one_core_nodus_aki";
             } else {
-                // Pointer + Identifier Checker verified conflict summary
                 var v2_str: string = "";
                 var s2_str: string = "";
                 for ri in 1..len(rel_idxs) {
@@ -512,7 +657,6 @@ fn one_chat_turn(var eng: OneEngine, user_msg: string) -> OneTurnResult {
                 verified = true;
                 route_out = "one_core_nodus_aki";
             } else {
-                // Pointer + Identifier Checker exact value copy from Nodus
                 let prev: string = nodus_get_prev_val(eng.nodus, r0.key);
                 if r0.version > 1 && len(prev) > 0 {
                     final_reply = "According to Nodus memory (" + r0.source + ", v" + str_i64(r0.version) + "), " + r0.key + " was updated from " + prev + " to " + r0.val + ".";
