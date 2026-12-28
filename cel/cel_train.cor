@@ -1,0 +1,363 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Controlled 3-Arm Trainer
+// 100% native .cor — equal compute, equal tokens, exact CEL1 resume.
+//   Arm A (id=1): Language only (english-books.txt)
+//   Arm B (id=2): 50% Language + 50% AKI-verified QA (answer-masked, no traces)
+//   Arm C (id=3): 50% Language + 50% AKI-verified CEL traces + graduated
+//                 curriculum (mastery-gated) + replay + AKI corrective lessons
+// =========================================================================
+
+fn cel_arm_from_str(s: string) -> i64 {
+    if s == "A" || s == "a" { return 1; }
+    if s == "B" || s == "b" { return 2; }
+    if s == "C" || s == "c" { return 3; }
+    return 1;
+}
+
+fn cel_arm_name(id: i64) -> string {
+    if id == 1 { return "A"; }
+    if id == 2 { return "B"; }
+    return "C";
+}
+
+fn cel_arr_max_diff(var a: Array<f32>, var b: Array<f32>) -> f64 {
+    var mx: f64 = 0.0;
+    let n: i64 = len(a);
+    for i in 0..n {
+        let d: f64 = abs((a[i] * 1.0) - (b[i] * 1.0));
+        if d > mx { mx = d; }
+    }
+    return mx;
+}
+
+fn cel_grads_max_diff(var a: FndGrads, var b: FndGrads, L: i64) -> f64 {
+    var mx: f64 = cel_arr_max_diff(a.wte, b.wte);
+    for l in 0..L {
+        let d0: f64 = cel_arr_max_diff(a.layers[l].rms_att, b.layers[l].rms_att);
+        let d1: f64 = cel_arr_max_diff(a.layers[l].wq, b.layers[l].wq);
+        let d2: f64 = cel_arr_max_diff(a.layers[l].wk, b.layers[l].wk);
+        let d3: f64 = cel_arr_max_diff(a.layers[l].wv, b.layers[l].wv);
+        let d4: f64 = cel_arr_max_diff(a.layers[l].wo, b.layers[l].wo);
+        let d5: f64 = cel_arr_max_diff(a.layers[l].rms_ffn, b.layers[l].rms_ffn);
+        let d6: f64 = cel_arr_max_diff(a.layers[l].w1, b.layers[l].w1);
+        let d7: f64 = cel_arr_max_diff(a.layers[l].w3, b.layers[l].w3);
+        let d8: f64 = cel_arr_max_diff(a.layers[l].w2, b.layers[l].w2);
+        if d0 > mx { mx = d0; }
+        if d1 > mx { mx = d1; }
+        if d2 > mx { mx = d2; }
+        if d3 > mx { mx = d3; }
+        if d4 > mx { mx = d4; }
+        if d5 > mx { mx = d5; }
+        if d6 > mx { mx = d6; }
+        if d7 > mx { mx = d7; }
+        if d8 > mx { mx = d8; }
+    }
+    let df: f64 = cel_arr_max_diff(a.rms_final, b.rms_final);
+    if df > mx { mx = df; }
+    return mx;
+}
+
+fn cel_model_max_diff(var a: FndModel, var b: FndModel) -> f64 {
+    var mx: f64 = cel_arr_max_diff(a.wte, b.wte);
+    let L: i64 = a.cfg.L;
+    for l in 0..L {
+        let d0: f64 = cel_arr_max_diff(a.layers[l].rms_att, b.layers[l].rms_att);
+        let d1: f64 = cel_arr_max_diff(a.layers[l].wq, b.layers[l].wq);
+        let d2: f64 = cel_arr_max_diff(a.layers[l].wk, b.layers[l].wk);
+        let d3: f64 = cel_arr_max_diff(a.layers[l].wv, b.layers[l].wv);
+        let d4: f64 = cel_arr_max_diff(a.layers[l].wo, b.layers[l].wo);
+        let d5: f64 = cel_arr_max_diff(a.layers[l].rms_ffn, b.layers[l].rms_ffn);
+        let d6: f64 = cel_arr_max_diff(a.layers[l].w1, b.layers[l].w1);
+        let d7: f64 = cel_arr_max_diff(a.layers[l].w3, b.layers[l].w3);
+        let d8: f64 = cel_arr_max_diff(a.layers[l].w2, b.layers[l].w2);
+        if d0 > mx { mx = d0; }
+        if d1 > mx { mx = d1; }
+        if d2 > mx { mx = d2; }
+        if d3 > mx { mx = d3; }
+        if d4 > mx { mx = d4; }
+        if d5 > mx { mx = d5; }
+        if d6 > mx { mx = d6; }
+        if d7 > mx { mx = d7; }
+        if d8 > mx { mx = d8; }
+    }
+    let df: f64 = cel_arr_max_diff(a.rms_final, b.rms_final);
+    if df > mx { mx = df; }
+    return mx;
+}
+
+fn cel_cmd_train(a: Array<string>) {
+    var arm_str: string = "C";
+    var init_cfnd: string = "";
+    var resume_cel1: string = "";
+    var books_path: string = "/workspace/cordon-cel01/datasets/prepared/english-books.txt";
+    var eval_path: string = "/workspace/cordon-cel01/datasets/eval/heldout.txt";
+    var out_cel1: string = "/tmp/cel_out.cel1";
+    var out_cfnd: string = "";
+    var seq_len: i64 = 96;
+    var batch_size: i64 = 8;
+    var total_steps: i64 = 400;
+    var stop_at: i64 = -1;
+    var warmup: i64 = 30;
+    var eval_every: i64 = 100;
+    var curr_every: i64 = 50;
+    var lr: f32 = 0.0008;
+    var min_lr: f32 = 0.00008;
+    var wd: f32 = 0.05;
+    var dropout: f32 = 0.05;
+    var seed: i64 = 42;
+    var n_threads: i64 = 4;
+    var per_stage_train: i64 = 300;
+    var per_stage_val: i64 = 24;
+    var mastery_thr: f64 = 0.30;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--arm" && i + 1 < len(a) { arm_str = a[i + 1]; i = i + 2; }
+        else { if k == "--init" && i + 1 < len(a) { init_cfnd = a[i + 1]; i = i + 2; }
+        else { if k == "--resume" && i + 1 < len(a) { resume_cel1 = a[i + 1]; i = i + 2; }
+        else { if k == "--books" && i + 1 < len(a) { books_path = a[i + 1]; i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_cel1 = a[i + 1]; i = i + 2; }
+        else { if k == "--out-cfnd" && i + 1 < len(a) { out_cfnd = a[i + 1]; i = i + 2; }
+        else { if k == "--S" && i + 1 < len(a) { seq_len = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--batch" && i + 1 < len(a) { batch_size = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--steps" && i + 1 < len(a) { total_steps = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--stop-at" && i + 1 < len(a) { stop_at = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--warmup" && i + 1 < len(a) { warmup = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--eval-every" && i + 1 < len(a) { eval_every = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--curr-every" && i + 1 < len(a) { curr_every = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--lr" && i + 1 < len(a) { lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--min-lr" && i + 1 < len(a) { min_lr = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--wd" && i + 1 < len(a) { wd = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--dropout" && i + 1 < len(a) { dropout = to_f64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--threads" && i + 1 < len(a) { n_threads = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--per-stage" && i + 1 < len(a) { per_stage_train = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--mastery" && i + 1 < len(a) { mastery_thr = to_f64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } } } } } } } } } } } } } } }
+    }
+
+    if stop_at < 0 || stop_at > total_steps {
+        stop_at = total_steps;
+    }
+
+    var arm_id: i64 = cel_arm_from_str(arm_str);
+    var mdl: FndModel = FndModel {
+        cfg: FndConfig { V: 768, L: 1, D: 16, H: 2, MLP: 32, S_max: 128 },
+        tok: FndTok { ma: [], mb: [] },
+        wte: zeros_f32(1),
+        layers: [],
+        rms_final: zeros_f32(1),
+        rope_cos: zeros_f32(1),
+        rope_sin: zeros_f32(1)
+    };
+    var opt: FndAdamW = fnd_adamw_init(mdl.cfg);
+    var rng: FndRng = rng_make(seed * 1315423911 + 999);
+    var st: CelTrainState = cel_state_init(arm_id, seed);
+
+    if len(resume_cel1) > 0 {
+        let ck: CelCheckpoint = cel_load_ckpt(resume_cel1);
+        if !ck.ok {
+            eprint("ERROR: failed to resume CEL1 checkpoint " + resume_cel1 + ": " + ck.err);
+            exit(1);
+        }
+        mdl = ck.mdl;
+        opt = ck.opt;
+        rng = ck.rng;
+        st = ck.state;
+        arm_id = st.arm_id;
+        seed = st.seed;
+        print("RESUMED CEL1: " + resume_cel1 + " arm=" + cel_arm_name(arm_id) + " step_done=" + str_i64(st.step_done) + " cur_stage=" + str_i64(st.cur_stage) + " rng_s=" + str_i64(rng.state));
+    } else {
+        if len(init_cfnd) == 0 {
+            eprint("ERROR: must pass --init <cfnd> or --resume <cel1>");
+            exit(1);
+        }
+        mdl = fnd_load_cfnd(init_cfnd);
+        opt = fnd_adamw_init(mdl.cfg);
+        rng = rng_make(seed * 1315423911 + 999);
+        st = cel_state_init(arm_id, seed);
+        print("INIT CFND: " + init_cfnd + " params=" + str_i64(fnd_param_count(mdl.cfg)) + " arm=" + cel_arm_name(arm_id) + " seed=" + str_i64(seed));
+    }
+
+    // Encode language corpus & heldout eval
+    var books_ids: Array<i64> = fnd_tok_encode(mdl.tok, read_file(books_path));
+    var eval_ids: Array<i64> = fnd_tok_encode(mdl.tok, read_file(eval_path));
+    let book_span: i64 = len(books_ids) - seq_len - 1;
+
+    // Generate deterministic AKI-verified train & val CEL experiences (strictly split-isolated)
+    var train_exps: Array<CelExp> = cel_gen_dataset("train", per_stage_train, 10001 + seed);
+    var val_exps: Array<CelExp> = cel_gen_dataset("val", per_stage_val, 20002 + seed);
+
+    var stage_pools: Array<CelTokPool> = [];
+    var corr_pool: CelTokPool = cel_pool_empty();
+    if arm_id == 2 {
+        stage_pools = cel_build_stage_pools(train_exps, mdl.tok, 0, seq_len);
+    }
+    if arm_id == 3 {
+        stage_pools = cel_build_stage_pools(train_exps, mdl.tok, 1, seq_len);
+    }
+
+    var n_workers: i64 = n_threads;
+    if n_workers < 1 { n_workers = 1; }
+    if n_workers > batch_size { n_workers = batch_size; }
+    var bufs: Array<FndBuf> = [];
+    var bgrads: Array<FndGrads> = [];
+    for w in 0..n_workers {
+        push(bufs, fnd_alloc_buf(mdl.cfg, seq_len));
+        push(bgrads, fnd_alloc_grads(mdl.cfg));
+    }
+    var eval_buf: FndBuf = fnd_alloc_buf(mdl.cfg, mdl.cfg.S_max);
+    var total_grad: FndGrads = fnd_alloc_grads(mdl.cfg);
+    let stride: i64 = seq_len + 1;
+    var batch_seqs: Array<i64> = zeros_i64(batch_size * stride);
+    var batch_masks: Array<i64> = zeros_i64(batch_size);
+    var batch_eff: Array<i64> = zeros_i64(batch_size);
+    var batch_losses: Array<f32> = zeros_f32(batch_size);
+
+    let inv_batch: f32 = 1.0 / (batch_size * 1.0);
+    let t0: i64 = now_ms();
+    var last_loss: f64 = 0.0;
+    var steps_in_stage: i64 = 0;
+
+    print("CEL_TRAIN_START arm=" + cel_arm_name(arm_id) + " seed=" + str_i64(seed) + " start_step=" + str_i64(st.step_done + 1) + " stop_at=" + str_i64(stop_at) + " total_steps=" + str_i64(total_steps) + " batch=" + str_i64(batch_size) + " S=" + str_i64(seq_len) + " workers=" + str_i64(n_workers));
+
+    var step: i64 = st.step_done + 1;
+    while step <= stop_at {
+        // LR schedule
+        var cur_lr: f32 = lr;
+        if step <= warmup {
+            var w_den: i64 = warmup;
+            if w_den < 1 { w_den = 1; }
+            cur_lr = lr * ((step * 1.0) / (w_den * 1.0));
+        } else {
+            var den: i64 = total_steps - warmup;
+            if den < 1 { den = 1; }
+            let prog: f64 = ((step - warmup) * 1.0) / (den * 1.0);
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + cos(3.141592653589793 * prog));
+        }
+
+        // Fill batch according to arm
+        let half_b: i64 = batch_size / 2;
+        for b in 0..batch_size {
+            let boff: i64 = b * stride;
+            if arm_id == 1 || b >= half_b {
+                // Language window from english-books.txt
+                let s0: i64 = rng_int(rng, book_span);
+                for k in 0..stride {
+                    batch_seqs[boff + k] = books_ids[s0 + k];
+                }
+                batch_masks[b] = 0;
+                batch_eff[b] = seq_len;
+            } else {
+                if arm_id == 2 {
+                    // Arm B: uniform QA across all 5 stages, answer-masked, no traces
+                    let sidx: i64 = rng_int(rng, 5);
+                    let idx: i64 = rng_int(rng, stage_pools[sidx].count);
+                    cel_pack_pool_item(stage_pools[sidx], idx, batch_seqs, boff, seq_len, batch_masks, batch_eff, b);
+                } else {
+                    // Arm C: graduated curriculum + replay of mastered stages + AKI corrective lessons
+                    let rpick: i64 = rng_int(rng, 100);
+                    if corr_pool.count > 0 && rpick < 20 {
+                        let cidx: i64 = rng_int(rng, corr_pool.count);
+                        cel_pack_pool_item(corr_pool, cidx, batch_seqs, boff, seq_len, batch_masks, batch_eff, b);
+                        st.corrective_count = st.corrective_count + 1;
+                    } else {
+                        var sidx: i64 = st.cur_stage - 1;
+                        if st.cur_stage > 1 && rpick >= 20 && rpick < 55 {
+                            // Replay earlier mastered stages
+                            sidx = rng_int(rng, st.cur_stage - 1);
+                            st.replay_count = st.replay_count + 1;
+                        }
+                        if sidx < 0 { sidx = 0; }
+                        if sidx > 4 { sidx = 4; }
+                        let idx: i64 = rng_int(rng, stage_pools[sidx].count);
+                        cel_pack_pool_item(stage_pools[sidx], idx, batch_seqs, boff, seq_len, batch_masks, batch_eff, b);
+                    }
+                }
+            }
+        }
+
+        // Parallel forward + masked backward
+        parallel for w in 0..n_workers {
+            fnd_zero_grads(bgrads[w]);
+            var b: i64 = w;
+            while b < batch_size {
+                let boff: i64 = b * stride;
+                let dseed: i64 = step * 1000003 + b * 7919 + seed;
+                let l: f64 = cel_forward_backward_masked(
+                    mdl, batch_seqs, boff, boff + 1, seq_len,
+                    batch_masks[b], batch_eff[b],
+                    bufs[w], bgrads[w], inv_batch, dropout, dseed
+                );
+                let lf: f32 = l;
+                batch_losses[b] = lf;
+                b = b + n_workers;
+            }
+        }
+
+        var step_loss: f64 = 0.0;
+        for b in 0..batch_size {
+            step_loss = step_loss + (batch_losses[b] * 1.0);
+        }
+        step_loss = step_loss / (batch_size * 1.0);
+        last_loss = step_loss;
+
+        fnd_zero_grads(total_grad);
+        for w in 0..n_workers {
+            fnd_add_grads(total_grad, bgrads[w]);
+        }
+
+        let gnorm: f32 = fnd_adamw_step(opt, mdl, total_grad, cur_lr, wd, 1.0);
+        st.step_done = step;
+        st.total_tokens_seen = st.total_tokens_seen + batch_size * seq_len;
+        steps_in_stage = steps_in_stage + 1;
+
+        if step == 1 || step % 25 == 0 || step == stop_at {
+            let elapsed_ms: i64 = now_ms() - t0;
+            print("step=" + str_i64(step) + "/" + str_i64(total_steps) + " arm=" + cel_arm_name(arm_id) + " stage=" + str_i64(st.cur_stage) + " loss=" + str_f64(step_loss) + " lr=" + str_f64(cur_lr) + " gnorm=" + str_f64(gnorm) + " corr_pool=" + str_i64(corr_pool.count) + " elapsed_s=" + str_f64((elapsed_ms * 1.0) / 1000.0));
+        }
+
+        // Arm C: periodic independent val mastery check + AKI corrective lesson mining
+        if arm_id == 3 && curr_every > 0 && step % curr_every == 0 && step < stop_at {
+            let mined: i64 = cel_mine_corrective_lessons(mdl, train_exps, st.cur_stage, 10, corr_pool, seq_len, rng, eval_buf);
+            let mscore: f64 = cel_score_stage_mastery(mdl, val_exps, st.cur_stage, 1, 12, eval_buf);
+            let mf: f32 = mscore;
+            st.stage_mastery[st.cur_stage - 1] = mf;
+            let ret1: f64 = cel_score_stage_mastery(mdl, val_exps, 1, 1, 10, eval_buf);
+            var adv_msg: string = "HOLD";
+            if st.cur_stage < 5 && (mscore >= mastery_thr || steps_in_stage >= curr_every * 2) {
+                st.cur_stage = st.cur_stage + 1;
+                steps_in_stage = 0;
+                if mscore >= mastery_thr {
+                    adv_msg = "ADVANCE_MASTERY->S" + str_i64(st.cur_stage);
+                } else {
+                    adv_msg = "ADVANCE_BUDGET->S" + str_i64(st.cur_stage);
+                }
+            }
+            print("  [CURRICULUM step=" + str_i64(step) + "] stage_val_mastery=" + str_f64(mscore) + " s1_retention=" + str_f64(ret1) + " aki_mined=" + str_i64(mined) + " corr_total=" + str_i64(corr_pool.count) + " " + adv_msg);
+        }
+
+        if eval_every > 0 && (step % eval_every == 0 || step == stop_at) {
+            let e32: f64 = fnd_eval_windows(mdl, eval_ids, 32, 64);
+            print("  [EVAL step=" + str_i64(step) + "] heldout_32w=" + str_f64(e32));
+        }
+
+        step = step + 1;
+    }
+
+    let ok_s: bool = cel_save_ckpt(mdl, opt, rng, st, out_cel1);
+    if !ok_s {
+        eprint("ERROR: failed to save CEL1 checkpoint to " + out_cel1);
+        exit(1);
+    }
+    if len(out_cfnd) > 0 {
+        let ok_c: bool = fnd_save_cfnd(mdl, out_cfnd);
+        if !ok_c {
+            eprint("ERROR: failed to save CFND checkpoint to " + out_cfnd);
+            exit(1);
+        }
+    }
+    print("CEL_TRAIN_DONE arm=" + cel_arm_name(arm_id) + " step_done=" + str_i64(st.step_done) + " final_loss=" + str_f64(last_loss) + " cur_stage=" + str_i64(st.cur_stage) + " replay=" + str_i64(st.replay_count) + " corrective=" + str_i64(st.corrective_count) + " tokens=" + str_i64(st.total_tokens_seen) + " vmhwm_mb=" + str_f64(fnd_read_vmhwm_mb()) + " saved=" + out_cel1);
+}

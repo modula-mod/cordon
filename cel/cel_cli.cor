@@ -1,0 +1,210 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Main CLI Entrypoint
+// Subcommands:
+//   expand       --base <cfnd> --L <new_L> --seed <seed> --out <cfnd>
+//   train        --arm A|B|C ...
+//   gen-sealed   --out <tsv> --per-stage <N> --seed <seed>
+//   eval         --ckpt <cel1|cfnd> --mode qa|cel ...
+//   compare-ckpt --a <cel1> --b <cel1>
+//   self-test    (runs native CEL unit tests: world, AKI +/-, split, CEL1)
+// =========================================================================
+
+fn cel_cmd_expand(a: Array<string>) {
+    var base_path: string = "";
+    var out_path: string = "";
+    var new_L: i64 = 7;
+    var seed: i64 = 42;
+    var eval_path: string = "/workspace/cordon-cel01/datasets/eval/heldout.txt";
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--base" && i + 1 < len(a) { base_path = a[i + 1]; i = i + 2; }
+        else { if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--L" && i + 1 < len(a) { new_L = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { i = i + 1; } } } } }
+    }
+    var base: FndModel = fnd_load_cfnd(base_path);
+    var exp_m: FndModel = cel_expand_model_depth(base, new_L, seed);
+    var eval_ids: Array<i64> = fnd_tok_encode(base.tok, read_file(eval_path));
+    let e_base: f64 = fnd_eval_windows(base, eval_ids, 32, 64);
+    let e_exp: f64 = fnd_eval_windows(exp_m, eval_ids, 32, 64);
+    let ok: bool = fnd_save_cfnd(exp_m, out_path);
+    if !ok {
+        eprint("ERROR: failed to save expanded CFND to " + out_path);
+        exit(1);
+    }
+    print("EXPAND_OK base_params=" + str_i64(fnd_param_count(base.cfg)) + " expanded_params=" + str_i64(fnd_param_count(exp_m.cfg)) + " base_32w=" + str_f64(e_base) + " expanded_32w=" + str_f64(e_exp) + " diff=" + str_f64(abs(e_base - e_exp)) + " out=" + out_path);
+}
+
+fn cel_cmd_compare_ckpt(a: Array<string>) {
+    var pa: string = "";
+    var pb: string = "";
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--a" && i + 1 < len(a) { pa = a[i + 1]; i = i + 2; }
+        else { if k == "--b" && i + 1 < len(a) { pb = a[i + 1]; i = i + 2; }
+        else { i = i + 1; } }
+    }
+    let ca: CelCheckpoint = cel_load_ckpt(pa);
+    let cb: CelCheckpoint = cel_load_ckpt(pb);
+    if !ca.ok || !cb.ok {
+        eprint("ERROR: compare-ckpt load failed: a=" + ca.err + " b=" + cb.err);
+        exit(1);
+    }
+    let w_diff: f64 = cel_model_max_diff(ca.mdl, cb.mdl);
+    let m_diff: f64 = cel_grads_max_diff(ca.opt.m, cb.opt.m, ca.mdl.cfg.L);
+    let v_diff: f64 = cel_grads_max_diff(ca.opt.v, cb.opt.v, ca.mdl.cfg.L);
+    let exact: bool = (w_diff == 0.0) && (m_diff == 0.0) && (v_diff == 0.0)
+        && (ca.opt.step == cb.opt.step)
+        && (ca.rng.state == cb.rng.state)
+        && (ca.state.step_done == cb.state.step_done)
+        && (ca.state.cur_stage == cb.state.cur_stage)
+        && (ca.state.replay_count == cb.state.replay_count)
+        && (ca.state.corrective_count == cb.state.corrective_count)
+        && (ca.state.total_tokens_seen == cb.state.total_tokens_seen);
+    var ex_s: string = "0";
+    if exact { ex_s = "1"; }
+    var hm_s: string = "0";
+    if ca.hash_lo == cb.hash_lo && ca.hash_hi == cb.hash_hi { hm_s = "1"; }
+    print("COMPARE_CKPT exact=" + ex_s + " weight_max_diff=" + str_f64(w_diff) + " opt_m_max_diff=" + str_f64(m_diff) + " opt_v_max_diff=" + str_f64(v_diff) + " opt_step=" + str_i64(ca.opt.step) + "/" + str_i64(cb.opt.step) + " rng_s=" + str_i64(ca.rng.state) + "/" + str_i64(cb.rng.state) + " stage=" + str_i64(ca.state.cur_stage) + "/" + str_i64(cb.state.cur_stage) + " hash_match=" + hm_s);
+    if !exact {
+        exit(1);
+    }
+}
+
+fn cel_cmd_self_test() {
+    print("=== CEL-01 NATIVE SELF-TESTS ===");
+    // 1. Split isolation (ZERO overlap)
+    let iso: i64 = cel_audit_split_isolation();
+    if iso != 0 {
+        eprint("FAIL: split isolation overlap=" + str_i64(iso));
+        exit(1);
+    }
+    print("PASS [1/6] split_isolation: 0 overlaps across train/val/sealed");
+
+    // 2. Deterministic world generation + AKI positive verification across all 5 stages & 3 splits
+    var tr: Array<CelExp> = cel_gen_dataset("train", 30, 101);
+    var vl: Array<CelExp> = cel_gen_dataset("val", 20, 202);
+    var sl: Array<CelExp> = cel_gen_dataset("sealed", 20, 303);
+    var total_pos: i64 = 0;
+    for i in 0..len(tr) {
+        let r: CelAkiResult = cel_aki_verify_exp(tr[i]);
+        if !r.ok { eprint("FAIL: train AKI rejected id=" + str_i64(i) + " reason=" + r.reason); exit(1); }
+        total_pos = total_pos + 1;
+    }
+    for i in 0..len(vl) {
+        let r: CelAkiResult = cel_aki_verify_exp(vl[i]);
+        if !r.ok { eprint("FAIL: val AKI rejected id=" + str_i64(i) + " reason=" + r.reason); exit(1); }
+        total_pos = total_pos + 1;
+    }
+    for i in 0..len(sl) {
+        let r: CelAkiResult = cel_aki_verify_exp(sl[i]);
+        if !r.ok { eprint("FAIL: sealed AKI rejected id=" + str_i64(i) + " reason=" + r.reason); exit(1); }
+        total_pos = total_pos + 1;
+    }
+    print("PASS [2/6] world_gen_and_aki_positive: " + str_i64(total_pos) + "/" + str_i64(total_pos) + " verified");
+
+    // 3. AKI negative verification (must reject corrupted outcome, corrupted trace, malformed trace, bad spec)
+    var bad1: CelExp = tr[0];
+    bad1.verified_outcome = "WRONG_OUTCOME";
+    let r1: CelAkiResult = cel_aki_verify_exp(bad1);
+    if r1.ok { eprint("FAIL: AKI accepted wrong outcome"); exit(1); }
+
+    var bad2: CelExp = tr[1];
+    bad2.intermediate_states = "S1: fabricated_wrong_state";
+    let r2: CelAkiResult = cel_aki_verify_exp(bad2);
+    if r2.ok { eprint("FAIL: AKI accepted wrong intermediate state"); exit(1); }
+
+    var bad3: CelExp = tr[2];
+    bad3.intermediate_states = "malformed no step marker";
+    let r3: CelAkiResult = cel_aki_verify_exp(bad3);
+    if r3.ok { eprint("FAIL: AKI accepted malformed trace"); exit(1); }
+
+    var bad4: CelExp = tr[3];
+    bad4.spec = "UNKNOWN_OP|1|2";
+    let r4: CelAkiResult = cel_aki_verify_exp(bad4);
+    if r4.ok { eprint("FAIL: AKI accepted unknown spec"); exit(1); }
+    print("PASS [3/6] aki_negative_rejection: 4/4 malformed/corrupted traces rejected (" + r1.reason + ", " + r2.reason + ", " + r3.reason + ", " + r4.reason + ")");
+
+    // 4. Executable Cordon mini-program VM determinism
+    let mp0: MiniProgResult = cel_exec_cor_mini(0, 10, 15, 20, 4, 2);
+    let mp1: MiniProgResult = cel_exec_cor_mini(1, 7, 14, 0, 0, 3);
+    let mp2: MiniProgResult = cel_exec_cor_mini(2, 5, 10, 30, 3, 3);
+    if mp0.output != "21" || mp1.output != "49" || mp2.output != "32" {
+        eprint("FAIL: mini-VM wrong outputs: " + mp0.output + "," + mp1.output + "," + mp2.output);
+        exit(1);
+    }
+    print("PASS [4/6] cordon_mini_vm: outputs verified (" + mp0.output + ", " + mp1.output + ", " + mp2.output + ")");
+
+    // 5. Corrective lesson builder + AKI verification of corrective lesson
+    let corr: CelExp = cel_build_corrective_lesson(tr[5], "BAD_GUESS");
+    let rc: CelAkiResult = cel_aki_verify_exp(corr);
+    if !rc.ok || cel_find_substr(corr.prompt, "AKI_FIX", 0) < 0 {
+        eprint("FAIL: corrective lesson failed AKI");
+        exit(1);
+    }
+    print("PASS [5/6] corrective_lesson_builder: verified by AKI");
+
+    // 6. CEL1 checkpoint save/load round-trip + 1-bit corruption rejection
+    let cfg: FndConfig = FndConfig { V: 32, L: 2, D: 16, H: 2, MLP: 32, S_max: 16 };
+    let tok: FndTok = FndTok { ma: [65, 66], mb: [66, 67] };
+    var mdl: FndModel = fnd_init_random(cfg, tok, 77);
+    var opt: FndAdamW = fnd_adamw_init(cfg);
+    opt.step = 13;
+    opt.m.wte[3] = 0.125;
+    opt.v.wte[3] = 0.0625;
+    var rng: FndRng = rng_make(999);
+    let _u: i64 = rng_next_u64(rng);
+    var st: CelTrainState = cel_state_init(3, 42);
+    st.step_done = 13;
+    st.cur_stage = 2;
+    st.replay_count = 7;
+    st.corrective_count = 4;
+    st.total_tokens_seen = 12345;
+    st.stage_mastery[0] = 0.75;
+
+    let ckpath: string = "/tmp/cel01_selftest.cel1";
+    let ok_s: bool = cel_save_ckpt(mdl, opt, rng, st, ckpath);
+    if !ok_s { eprint("FAIL: cel_save_ckpt"); exit(1); }
+    let loaded: CelCheckpoint = cel_load_ckpt(ckpath);
+    if !loaded.ok { eprint("FAIL: cel_load_ckpt: " + loaded.err); exit(1); }
+    let wd: f64 = cel_model_max_diff(mdl, loaded.mdl);
+    let md: f64 = cel_grads_max_diff(opt.m, loaded.opt.m, cfg.L);
+    let vd: f64 = cel_grads_max_diff(opt.v, loaded.opt.v, cfg.L);
+    if wd != 0.0 || md != 0.0 || vd != 0.0 || loaded.rng.state != rng.state || loaded.state.cur_stage != 2 || loaded.opt.step != 13 {
+        eprint("FAIL: CEL1 round-trip mismatch");
+        exit(1);
+    }
+    // Flip 1 bit in the middle of the file and verify strict rejection
+    var raw_b: Array<u8> = read_bytes(ckpath);
+    raw_b[100] = raw_b[100] ^ 1;
+    let bad_path: string = "/tmp/cel01_selftest_corrupt.cel1";
+    let _wb: bool = write_bytes(bad_path, raw_b);
+    let bad_ck: CelCheckpoint = cel_load_ckpt(bad_path);
+    if bad_ck.ok {
+        eprint("FAIL: CEL1 accepted 1-bit corrupted checkpoint!");
+        exit(1);
+    }
+    print("PASS [6/6] cel1_integrity_and_corruption_reject: roundtrip_diff=0.0, 1-bit_flip_rejected=" + bad_ck.err);
+    print("ALL 6 CEL-01 NATIVE SELF-TESTS PASSED");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("usage: cel_cli <expand|train|gen-sealed|eval|compare-ckpt|self-test> ...");
+        exit(1);
+    }
+    let cmd: string = a[0];
+    if cmd == "expand" { cel_cmd_expand(a); return; }
+    if cmd == "train" { cel_cmd_train(a); return; }
+    if cmd == "gen-sealed" { cel_cmd_gen_sealed(a); return; }
+    if cmd == "eval" { cel_cmd_eval(a); return; }
+    if cmd == "compare-ckpt" { cel_cmd_compare_ckpt(a); return; }
+    if cmd == "self-test" { cel_cmd_self_test(); return; }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}

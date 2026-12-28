@@ -1,0 +1,208 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Post-Freeze Sealed Benchmark & Eval
+// 100% native .cor — generates sealed benchmark AFTER checkpoint freeze,
+// evaluates exact answer, valid intermediate state, executable Cordon
+// mini-program correctness, factual grounding/uncertainty, retention,
+// held-out language loss (32w), 100-token raw generations, and failures.
+// =========================================================================
+
+fn cel_serialize_exps(var exps: Array<CelExp>) -> string {
+    var lines: Array<string> = [];
+    for i in 0..len(exps) {
+        let e: CelExp = exps[i];
+        let row: string = str_i64(e.id) + "\t" + e.domain + "\t" + str_i64(e.stage) + "\t" + e.split + "\t" + e.template_id + "\t" + e.spec + "\t" + e.prompt + "\t" + e.intermediate_states + "\t" + e.verified_outcome + "\t" + e.explanation;
+        push(lines, row);
+    }
+    return join(lines, "\n") + "\n";
+}
+
+fn cel_cmd_gen_sealed(a: Array<string>) {
+    var out_path: string = "/workspace/cordon-cel01/runs/cel01/sealed_benchmark.tsv";
+    var per_stage: i64 = 20;
+    var seed: i64 = 20261227;
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--out" && i + 1 < len(a) { out_path = a[i + 1]; i = i + 2; }
+        else { if k == "--per-stage" && i + 1 < len(a) { per_stage = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--seed" && i + 1 < len(a) { seed = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } }
+    }
+    let iso_errs: i64 = cel_audit_split_isolation();
+    if iso_errs != 0 {
+        eprint("ERROR: split isolation audit failed with " + str_i64(iso_errs) + " overlaps!");
+        exit(1);
+    }
+    var exps: Array<CelExp> = cel_gen_dataset("sealed", per_stage, seed);
+    var aki_ok: i64 = 0;
+    for j in 0..len(exps) {
+        let r: CelAkiResult = cel_aki_verify_exp(exps[j]);
+        if r.ok { aki_ok = aki_ok + 1; }
+    }
+    if aki_ok != len(exps) {
+        eprint("ERROR: sealed benchmark AKI verification failed: " + str_i64(aki_ok) + "/" + str_i64(len(exps)));
+        exit(1);
+    }
+    let body: string = cel_serialize_exps(exps);
+    let ok_w: bool = write_file(out_path, body);
+    if !ok_w {
+        eprint("ERROR: failed to write sealed benchmark to " + out_path);
+        exit(1);
+    }
+    print("SEALED_BENCHMARK_GENERATED path=" + out_path + " count=" + str_i64(len(exps)) + " aki_verified=" + str_i64(aki_ok) + "/" + str_i64(len(exps)) + " split_overlaps=0 seed=" + str_i64(seed));
+}
+
+fn cel_domain_idx(d: string) -> i64 {
+    if d == "world" { return 0; }
+    if d == "arith" { return 1; }
+    if d == "causal" { return 2; }
+    if d == "compose" { return 3; }
+    if d == "prog" { return 4; }
+    return 5;
+}
+
+fn cel_domain_name(idx: i64) -> string {
+    if idx == 0 { return "world"; }
+    if idx == 1 { return "arith"; }
+    if idx == 2 { return "causal"; }
+    if idx == 3 { return "compose"; }
+    if idx == 4 { return "prog"; }
+    return "ground";
+}
+
+fn cel_cmd_eval(a: Array<string>) {
+    var ckpt_path: string = "";
+    var eval_path: string = "/workspace/cordon-cel01/datasets/eval/heldout.txt";
+    var mode_str: string = "qa";
+    var sealed_seed: i64 = 20261227;
+    var sealed_per_stage: i64 = 20;
+    var ret_seed: i64 = 10043;
+    var i: i64 = 1;
+    while i < len(a) {
+        let k: string = a[i];
+        if k == "--ckpt" && i + 1 < len(a) { ckpt_path = a[i + 1]; i = i + 2; }
+        else { if k == "--eval" && i + 1 < len(a) { eval_path = a[i + 1]; i = i + 2; }
+        else { if k == "--mode" && i + 1 < len(a) { mode_str = a[i + 1]; i = i + 2; }
+        else { if k == "--sealed-seed" && i + 1 < len(a) { sealed_seed = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--per-stage" && i + 1 < len(a) { sealed_per_stage = to_i64(a[i + 1]); i = i + 2; }
+        else { if k == "--ret-seed" && i + 1 < len(a) { ret_seed = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } }
+    }
+    if len(ckpt_path) == 0 {
+        eprint("ERROR: --ckpt <path> required");
+        exit(1);
+    }
+    var mdl: FndModel = FndModel {
+        cfg: FndConfig { V: 1, L: 0, D: 1, H: 1, MLP: 1, S_max: 1 },
+        tok: FndTok { ma: [], mb: [] },
+        wte: zeros_f32(1),
+        layers: [],
+        rms_final: zeros_f32(1),
+        rope_cos: zeros_f32(1),
+        rope_sin: zeros_f32(1)
+    };
+    var is_cel1: bool = false;
+    if len(ckpt_path) > 5 && substring(ckpt_path, len(ckpt_path) - 5, 5) == ".cel1" {
+        is_cel1 = true;
+    }
+    if is_cel1 {
+        let ck: CelCheckpoint = cel_load_ckpt(ckpt_path);
+        if !ck.ok {
+            eprint("ERROR: CEL1 load failed: " + ck.err);
+            exit(1);
+        }
+        mdl = ck.mdl;
+        print("EVAL_CKPT path=" + ckpt_path + " format=CEL1 arm=" + cel_arm_name(ck.state.arm_id) + " seed=" + str_i64(ck.state.seed) + " step_done=" + str_i64(ck.state.step_done) + " cur_stage=" + str_i64(ck.state.cur_stage) + " params=" + str_i64(fnd_param_count(mdl.cfg)));
+    } else {
+        mdl = fnd_load_cfnd(ckpt_path);
+        print("EVAL_CKPT path=" + ckpt_path + " format=CFND params=" + str_i64(fnd_param_count(mdl.cfg)));
+    }
+
+    var mode: i64 = 0;
+    if mode_str == "cel" { mode = 1; }
+    var buf: FndBuf = fnd_alloc_buf(mdl.cfg, mdl.cfg.S_max);
+
+    // 1. Held-out language loss (heldout.txt 8w and 32w)
+    var eval_ids: Array<i64> = fnd_tok_encode(mdl.tok, read_file(eval_path));
+    let e8: f64 = fnd_eval_windows(mdl, eval_ids, 8, 64);
+    let e32: f64 = fnd_eval_windows(mdl, eval_ids, 32, 64);
+    print("LANG_LOSS heldout_8w=" + str_f64(e8) + " heldout_32w=" + str_f64(e32));
+
+    // 2. Post-freeze Sealed Benchmark evaluation
+    var sealed: Array<CelExp> = cel_gen_dataset("sealed", sealed_per_stage, sealed_seed);
+    var dom_tot: Array<i64> = zeros_i64(6);
+    var dom_ex: Array<i64> = zeros_i64(6);
+    var dom_tr: Array<i64> = zeros_i64(6);
+    var tot_all: i64 = 0;
+    var ex_all: i64 = 0;
+    var tr_all: i64 = 0;
+    var fail_shown: i64 = 0;
+
+    for j in 0..len(sealed) {
+        let e: CelExp = sealed[j];
+        var pr: string = e.qa_mask_prefix;
+        var max_new: i64 = 18;
+        if mode == 1 {
+            pr = e.cel_mask_prefix;
+            max_new = 48;
+        }
+        let gen: string = fnd_generate(mdl, pr, max_new, 0.0, 1, 1.0, 7, "\n", buf);
+        let sc: CelGenScore = cel_aki_score_generation(e, gen, mode);
+        let di: i64 = cel_domain_idx(e.domain);
+        dom_tot[di] = dom_tot[di] + 1;
+        tot_all = tot_all + 1;
+        if sc.exact_ok {
+            dom_ex[di] = dom_ex[di] + 1;
+            ex_all = ex_all + 1;
+        } else {
+            if fail_shown < 6 {
+                print("FAILURE_CASE[" + str_i64(fail_shown) + "," + e.domain + ",S" + str_i64(e.stage) + "] prompt=" + e.prompt + " expected=" + e.verified_outcome + " got=" + sc.parsed_answer + " raw=" + cel_first_line(gen));
+                fail_shown = fail_shown + 1;
+            }
+        }
+        if sc.trace_ok {
+            dom_tr[di] = dom_tr[di] + 1;
+            tr_all = tr_all + 1;
+        }
+    }
+
+    print("SEALED_OVERALL exact=" + str_i64(ex_all) + "/" + str_i64(tot_all) + " (" + str_f64((ex_all * 100.0) / (tot_all * 1.0)) + "%) valid_trace=" + str_i64(tr_all) + "/" + str_i64(tot_all) + " (" + str_f64((tr_all * 100.0) / (tot_all * 1.0)) + "%)");
+    for d in 0..6 {
+        if dom_tot[d] > 0 {
+            print("  SEALED_DOMAIN[" + cel_domain_name(d) + "] exact=" + str_i64(dom_ex[d]) + "/" + str_i64(dom_tot[d]) + " (" + str_f64((dom_ex[d] * 100.0) / (dom_tot[d] * 1.0)) + "%) valid_trace=" + str_i64(dom_tr[d]) + "/" + str_i64(dom_tot[d]));
+        }
+    }
+
+    // 3. Retention of previously mastered Stage 1 & Stage 2 skills (val split)
+    var val_exps: Array<CelExp> = cel_gen_dataset("val", 20, ret_seed);
+    var ret_tot: i64 = 0;
+    var ret_ex: i64 = 0;
+    for j in 0..len(val_exps) {
+        let e: CelExp = val_exps[j];
+        if e.stage <= 2 {
+            var pr: string = e.qa_mask_prefix;
+            var max_new: i64 = 18;
+            if mode == 1 { pr = e.cel_mask_prefix; max_new = 48; }
+            let gen: string = fnd_generate(mdl, pr, max_new, 0.0, 1, 1.0, 7, "\n", buf);
+            let sc: CelGenScore = cel_aki_score_generation(e, gen, mode);
+            ret_tot = ret_tot + 1;
+            if sc.exact_ok { ret_ex = ret_ex + 1; }
+        }
+    }
+    print("RETENTION_S1_S2 exact=" + str_i64(ret_ex) + "/" + str_i64(ret_tot) + " (" + str_f64((ret_ex * 100.0) / (ret_tot * 1.0)) + "%)");
+
+    // 4. Coherent 100-token raw generations (3 prompts)
+    let p0: string = "In the morning, the traveler opened the heavy wooden door and";
+    let g0: string = fnd_generate(mdl, p0, 100, 0.7, 30, 1.1, 42, "", buf);
+    print("RAW_GEN_100[narrative]: " + p0 + g0);
+
+    let p1: string = "[CEL:world] Mona has orb. Mona gives orb to Nils. Who has orb? Trace:";
+    let g1: string = fnd_generate(mdl, p1, 100, 0.0, 1, 1.0, 42, "", buf);
+    print("RAW_GEN_100[cel_world]: " + p1 + g1);
+
+    let p2: string = "[CEL:prog] Execute Cordon: var s=7; for i in 0..3 { s=s+14; } print(s); Output? Trace:";
+    let g2: string = fnd_generate(mdl, p2, 100, 0.0, 1, 1.0, 42, "", buf);
+    print("RAW_GEN_100[cel_prog]: " + p2 + g2);
+
+    print("EVAL_DONE vmhwm_mb=" + str_f64(fnd_read_vmhwm_mb()));
+}

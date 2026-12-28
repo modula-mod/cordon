@@ -1,0 +1,630 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Deterministic Simulated Worlds
+// 100% native .cor — zero external LLM, zero Python/C++
+//
+// Five domains + factual grounding/uncertainty:
+//   1. world   : object properties, ownership, movement, containment
+//   2. arith   : arithmetic, comparisons, sequences, symbolic transforms
+//   3. causal  : cause/effect, temporal ordering, counterfactuals
+//   4. compose : multi-step cross-domain combinations
+//   5. prog    : instructions, dialogue, executable Cordon mini-programs
+//   6. ground  : factual grounding, contradiction detection, UNKNOWN abstention
+//
+// Strict split isolation by disjoint entities, objects, rooms, containers,
+// operands, and template IDs across "train", "val", and "sealed".
+// =========================================================================
+
+struct CelExp {
+    id: i64;
+    domain: string;
+    stage: i64;
+    split: string;
+    template_id: string;
+    initial_state: string;
+    action: string;
+    intermediate_states: string;
+    verified_outcome: string;
+    explanation: string;
+    spec: string;
+    prompt: string;
+    qa_text: string;
+    cel_text: string;
+    qa_mask_prefix: string;
+    cel_mask_prefix: string;
+}
+
+struct CelPools {
+    agents: Array<string>;
+    objs: Array<string>;
+    colors: Array<string>;
+    rooms: Array<string>;
+    conts: Array<string>;
+    nums: Array<i64>;
+    syms: Array<string>;
+    tpl_tag: string;
+}
+
+fn cel_pools_for_split(split: string) -> CelPools {
+    if split == "train" {
+        return CelPools {
+            agents: ["Alice", "Bob", "Cara", "Dan", "Eva", "Finn", "Gina", "Hugo"],
+            objs: ["key", "coin", "book", "gem", "cup", "pen"],
+            colors: ["red", "blue", "green", "gold"],
+            rooms: ["hall", "lab", "den", "loft"],
+            conts: ["box", "bag", "jar"],
+            nums: [2, 3, 4, 6, 8, 9, 11, 12, 13, 16, 17, 18, 19, 22, 23, 24, 26, 27],
+            syms: ["AB", "CD", "EF", "GH", "JK", "LM", "NP", "QR"],
+            tpl_tag: "TR"
+        };
+    }
+    if split == "val" {
+        return CelPools {
+            agents: ["Iris", "Jude", "Kira", "Liam"],
+            objs: ["ring", "map", "bell"],
+            colors: ["teal", "plum", "gray"],
+            rooms: ["yard", "pier"],
+            conts: ["crate", "pouch"],
+            nums: [5, 10, 15, 20, 25, 30, 40, 45, 50],
+            syms: ["ST", "UV", "WX"],
+            tpl_tag: "VL"
+        };
+    }
+    return CelPools {
+        agents: ["Mona", "Nils", "Orla", "Piotr", "Quinn", "Rosa"],
+        objs: ["orb", "scroll", "badge", "flute"],
+        colors: ["amber", "ivory", "cobalt", "onyx"],
+        rooms: ["vault", "tower", "crypt"],
+        conts: ["chest", "case"],
+        nums: [7, 14, 21, 28, 42, 49, 56, 63, 77, 84],
+        syms: ["YZ", "ZA", "XB", "YC"],
+        tpl_tag: "SL"
+    };
+}
+
+// =========================================================================
+// Deterministic Cordon Mini-Program Interpreter (executed inside .cor)
+// Supports mini-programs of form:
+//   kind=0: let x=A; var y=B; y=y+x; if y>C { y=y-D; } print(y);
+//   kind=1: var s=A; for i in 0..K { s=s+B; } print(s);
+//   kind=2: var x=A; for i in 0..K { x=x+B; } if x>T { x=x-C; } else { x=x+D; } print(x);
+// =========================================================================
+
+struct MiniProgResult {
+    code: string;
+    trace: string;
+    output: string;
+    explanation: string;
+}
+
+fn cel_exec_cor_mini(kind: i64, a: i64, b: i64, c: i64, d: i64, k: i64) -> MiniProgResult {
+    if kind == 0 {
+        let code: string = "let x=" + str_i64(a) + "; var y=" + str_i64(b) + "; y=y+x; if y>" + str_i64(c) + " { y=y-" + str_i64(d) + "; } print(y);";
+        let x: i64 = a;
+        var y: i64 = b;
+        let s1: string = "S1: x=" + str_i64(x) + ",y=" + str_i64(y);
+        y = y + x;
+        let s2: string = "S2: y=" + str_i64(y);
+        var br: string = "false";
+        if y > c {
+            y = y - d;
+            br = "true";
+        }
+        let s3: string = "S3: cond=" + br + ",y=" + str_i64(y);
+        let tr: string = s1 + " ; " + s2 + " ; " + s3;
+        let out: string = str_i64(y);
+        let exp: string = "Add x to y giving " + str_i64(a + b) + ", branch " + br + ", print " + out + ".";
+        return MiniProgResult { code: code, trace: tr, output: out, explanation: exp };
+    }
+    if kind == 1 {
+        let code: string = "var s=" + str_i64(a) + "; for i in 0.." + str_i64(k) + " { s=s+" + str_i64(b) + "; } print(s);";
+        var s: i64 = a;
+        var tr: string = "S0: s=" + str_i64(s);
+        for i in 0..k {
+            s = s + b;
+            tr = tr + " ; S" + str_i64(i + 1) + ": s=" + str_i64(s);
+        }
+        let out: string = str_i64(s);
+        let exp: string = "Start at " + str_i64(a) + " and add " + str_i64(b) + " " + str_i64(k) + " times to print " + out + ".";
+        return MiniProgResult { code: code, trace: tr, output: out, explanation: exp };
+    }
+    let code: string = "var x=" + str_i64(a) + "; for i in 0.." + str_i64(k) + " { x=x+" + str_i64(b) + "; } if x>" + str_i64(c) + " { x=x-" + str_i64(d) + "; } else { x=x+" + str_i64(d) + "; } print(x);";
+    var x: i64 = a;
+    for i in 0..k {
+        x = x + b;
+    }
+    let after_loop: i64 = x;
+    var br: string = "else";
+    if x > c {
+        x = x - d;
+        br = "then";
+    } else {
+        x = x + d;
+    }
+    let tr: string = "S1: loop=" + str_i64(after_loop) + " ; S2: branch=" + br + ",x=" + str_i64(x);
+    let out: string = str_i64(x);
+    let exp: string = "Loop yields " + str_i64(after_loop) + ", take " + br + " branch, print " + out + ".";
+    return MiniProgResult { code: code, trace: tr, output: out, explanation: exp };
+}
+
+// =========================================================================
+// Helper: Build CelExp with canonical QA & CEL formatting
+// =========================================================================
+
+fn cel_make_exp(
+    id: i64,
+    domain: string,
+    stage: i64,
+    split: string,
+    template_id: string,
+    initial_state: string,
+    action: string,
+    intermediate_states: string,
+    verified_outcome: string,
+    explanation: string,
+    spec: string,
+    prompt: string
+) -> CelExp {
+    let qa_prefix: string = prompt + " Answer:";
+    let cel_prefix: string = prompt + " Trace:";
+    let qa_text: string = qa_prefix + " " + verified_outcome + "\n";
+    let cel_text: string = cel_prefix + " " + intermediate_states + " | Answer: " + verified_outcome + " | Explain: " + explanation + "\n";
+    return CelExp {
+        id: id,
+        domain: domain,
+        stage: stage,
+        split: split,
+        template_id: template_id,
+        initial_state: initial_state,
+        action: action,
+        intermediate_states: intermediate_states,
+        verified_outcome: verified_outcome,
+        explanation: explanation,
+        spec: spec,
+        prompt: prompt,
+        qa_text: qa_text,
+        cel_text: cel_text,
+        qa_mask_prefix: qa_prefix,
+        cel_mask_prefix: cel_prefix
+    };
+}
+
+fn cel_str_rev2(s: string) -> string {
+    if len(s) == 2 {
+        return substring(s, 1, 1) + substring(s, 0, 1);
+    }
+    var out: string = "";
+    var i: i64 = len(s) - 1;
+    while i >= 0 {
+        out = out + substring(s, i, 1);
+        i = i - 1;
+    }
+    return out;
+}
+
+// =========================================================================
+// Stage & Domain Experience Generators (100% executed in .cor)
+// =========================================================================
+
+fn cel_gen_one(id: i64, stage: i64, split: string, var rng: FndRng) -> CelExp {
+    let p: CelPools = cel_pools_for_split(split);
+    let na: i64 = len(p.agents);
+    let no: i64 = len(p.objs);
+    let nc: i64 = len(p.colors);
+    let nr: i64 = len(p.rooms);
+    let nk: i64 = len(p.conts);
+    let nn: i64 = len(p.nums);
+    let ns: i64 = len(p.syms);
+
+    // ---- STAGE 1: Single-step facts (world, arith, causal) ----
+    if stage == 1 {
+        let kind: i64 = rng_int(rng, 3);
+        if kind == 0 {
+            // World: single ownership transfer or containment or paint
+            let sub: i64 = rng_int(rng, 3);
+            let a_idx: i64 = rng_int(rng, na);
+            let b_idx: i64 = (a_idx + 1 + rng_int(rng, na - 1)) % na;
+            let a: string = p.agents[a_idx];
+            let b: string = p.agents[b_idx];
+            let obj: string = p.objs[rng_int(rng, no)];
+            if sub == 0 {
+                let st: string = "owner(" + obj + ")=" + a;
+                let act: string = "give(" + a + "," + b + "," + obj + ")";
+                let tr: string = "S1: owner(" + obj + ")=" + b;
+                let out: string = b;
+                let exp: string = a + " gave the " + obj + " to " + b + ".";
+                let spec: string = "W1_GIVE|" + a + "|" + b + "|" + obj;
+                let pr: string = "[CEL:world] " + a + " has " + obj + ". " + a + " gives " + obj + " to " + b + ". Who has " + obj + "?";
+                return cel_make_exp(id, "world", 1, split, p.tpl_tag + "_W1_GIVE", st, act, tr, out, exp, spec, pr);
+            }
+            if sub == 1 {
+                let cont: string = p.conts[rng_int(rng, nk)];
+                let st: string = "loc(" + obj + ")=table";
+                let act: string = "put(" + obj + "," + cont + ")";
+                let tr: string = "S1: in(" + obj + ")=" + cont;
+                let out: string = cont;
+                let exp: string = "Putting " + obj + " inside " + cont + " places it in " + cont + ".";
+                let spec: string = "W1_PUT|" + obj + "|" + cont;
+                let pr: string = "[CEL:world] " + obj + " is on table. Put " + obj + " in " + cont + ". Where is " + obj + "?";
+                return cel_make_exp(id, "world", 1, split, p.tpl_tag + "_W1_PUT", st, act, tr, out, exp, spec, pr);
+            }
+            let c1_idx: i64 = rng_int(rng, nc);
+            let c2_idx: i64 = (c1_idx + 1 + rng_int(rng, nc - 1)) % nc;
+            let c1: string = p.colors[c1_idx];
+            let c2: string = p.colors[c2_idx];
+            let st: string = "color(" + obj + ")=" + c1;
+            let act: string = "paint(" + obj + "," + c2 + ")";
+            let tr: string = "S1: color(" + obj + ")=" + c2;
+            let out: string = c2;
+            let exp: string = "Painting " + obj + " changes its color from " + c1 + " to " + c2 + ".";
+            let spec: string = "W1_PAINT|" + obj + "|" + c1 + "|" + c2;
+            let pr: string = "[CEL:world] " + obj + " is " + c1 + ". Paint " + obj + " " + c2 + ". What color is " + obj + "?";
+            return cel_make_exp(id, "world", 1, split, p.tpl_tag + "_W1_PAINT", st, act, tr, out, exp, spec, pr);
+        }
+        if kind == 1 {
+            // Arith: single op (add, sub, max)
+            let sub: i64 = rng_int(rng, 3);
+            let x: i64 = p.nums[rng_int(rng, nn)];
+            let y: i64 = p.nums[rng_int(rng, nn)];
+            if sub == 0 {
+                let res: i64 = x + y;
+                let st: string = "x=" + str_i64(x) + ",y=" + str_i64(y);
+                let act: string = "add(x,y)";
+                let tr: string = "S1: " + str_i64(x) + "+" + str_i64(y) + "=" + str_i64(res);
+                let out: string = str_i64(res);
+                let exp: string = str_i64(x) + " plus " + str_i64(y) + " equals " + out + ".";
+                let spec: string = "A1_ADD|" + str_i64(x) + "|" + str_i64(y);
+                let pr: string = "[CEL:arith] Compute " + str_i64(x) + " + " + str_i64(y) + ".";
+                return cel_make_exp(id, "arith", 1, split, p.tpl_tag + "_A1_ADD", st, act, tr, out, exp, spec, pr);
+            }
+            if sub == 1 {
+                var hi: i64 = x;
+                var lo: i64 = y;
+                if lo > hi { hi = y; lo = x; }
+                let res: i64 = hi - lo;
+                let st: string = "x=" + str_i64(hi) + ",y=" + str_i64(lo);
+                let act: string = "sub(x,y)";
+                let tr: string = "S1: " + str_i64(hi) + "-" + str_i64(lo) + "=" + str_i64(res);
+                let out: string = str_i64(res);
+                let exp: string = str_i64(hi) + " minus " + str_i64(lo) + " equals " + out + ".";
+                let spec: string = "A1_SUB|" + str_i64(hi) + "|" + str_i64(lo);
+                let pr: string = "[CEL:arith] Compute " + str_i64(hi) + " - " + str_i64(lo) + ".";
+                return cel_make_exp(id, "arith", 1, split, p.tpl_tag + "_A1_SUB", st, act, tr, out, exp, spec, pr);
+            }
+            var mx: i64 = x;
+            if y > mx { mx = y; }
+            let st: string = "x=" + str_i64(x) + ",y=" + str_i64(y);
+            let act: string = "max(x,y)";
+            let tr: string = "S1: max(" + str_i64(x) + "," + str_i64(y) + ")=" + str_i64(mx);
+            let out: string = str_i64(mx);
+            let exp: string = "The larger of " + str_i64(x) + " and " + str_i64(y) + " is " + out + ".";
+            let spec: string = "A1_MAX|" + str_i64(x) + "|" + str_i64(y);
+            let pr: string = "[CEL:arith] What is max(" + str_i64(x) + ", " + str_i64(y) + ")?";
+            return cel_make_exp(id, "arith", 1, split, p.tpl_tag + "_A1_MAX", st, act, tr, out, exp, spec, pr);
+        }
+        // Causal S1: single switch/valve trigger
+        let sub: i64 = rng_int(rng, 2);
+        let rm: string = p.rooms[rng_int(rng, nr)];
+        if sub == 0 {
+            let st: string = "room=" + rm + ",switch=off,lamp=dark";
+            let act: string = "flip_switch";
+            let tr: string = "S1: switch=on,lamp=bright";
+            let out: string = "bright";
+            let exp: string = "Flipping the switch turns the lamp bright.";
+            let spec: string = "C1_LAMP|" + rm + "|1";
+            let pr: string = "[CEL:causal] In " + rm + ", switch is off and lamp is dark. Flipping switch makes lamp bright. Action: flip switch. Lamp state?";
+            return cel_make_exp(id, "causal", 1, split, p.tpl_tag + "_C1_LAMP", st, act, tr, out, exp, spec, pr);
+        }
+        let st: string = "room=" + rm + ",door=locked";
+        let act: string = "turn_key";
+        let tr: string = "S1: door=open";
+        let out: string = "open";
+        let exp: string = "Turning the key unlocks the door to open.";
+        let spec: string = "C1_DOOR|" + rm + "|1";
+        let pr: string = "[CEL:causal] In " + rm + ", door is locked. Turning key opens door. Action: turn key. Door state?";
+        return cel_make_exp(id, "causal", 1, split, p.tpl_tag + "_C1_DOOR", st, act, tr, out, exp, spec, pr);
+    }
+
+    // ---- STAGE 2: Two-step reasoning ----
+    if stage == 2 {
+        let kind: i64 = rng_int(rng, 3);
+        if kind == 0 {
+            // World 2-step: transfer chain A->B->C or move+transfer
+            let a_idx: i64 = rng_int(rng, na);
+            let b_idx: i64 = (a_idx + 1) % na;
+            let c_idx: i64 = (a_idx + 2) % na;
+            let a: string = p.agents[a_idx];
+            let b: string = p.agents[b_idx];
+            let c: string = p.agents[c_idx];
+            let obj: string = p.objs[rng_int(rng, no)];
+            let r1_idx: i64 = rng_int(rng, nr);
+            let r2_idx: i64 = (r1_idx + 1) % nr;
+            let r1: string = p.rooms[r1_idx];
+            let r2: string = p.rooms[r2_idx];
+            if rng_int(rng, 2) == 0 {
+                let st: string = "owner(" + obj + ")=" + a;
+                let act: string = "give(" + a + "," + b + "," + obj + "); give(" + b + "," + c + "," + obj + ")";
+                let tr: string = "S1: owner=" + b + " ; S2: owner=" + c;
+                let out: string = c;
+                let exp: string = obj + " passed from " + a + " to " + b + " and then to " + c + ".";
+                let spec: string = "W2_CHAIN|" + a + "|" + b + "|" + c + "|" + obj;
+                let pr: string = "[CEL:world] " + a + " has " + obj + ". " + a + " gives " + obj + " to " + b + ". " + b + " gives " + obj + " to " + c + ". Who has " + obj + "?";
+                return cel_make_exp(id, "world", 2, split, p.tpl_tag + "_W2_CHAIN", st, act, tr, out, exp, spec, pr);
+            }
+            let st: string = "at(" + a + ")=" + r1 + ",has(" + a + "," + obj + ")";
+            let act: string = "move(" + a + "," + r2 + "); drop(" + a + "," + obj + ")";
+            let tr: string = "S1: at(" + a + ")=" + r2 + ",at(" + obj + ")=" + r2 + " ; S2: loc(" + obj + ")=" + r2;
+            let out: string = r2;
+            let exp: string = a + " carried " + obj + " to " + r2 + " and dropped it there.";
+            let spec: string = "W2_MOVE|" + a + "|" + obj + "|" + r1 + "|" + r2;
+            let pr: string = "[CEL:world] " + a + " is in " + r1 + " holding " + obj + ". " + a + " moves to " + r2 + " and drops " + obj + ". Which room is " + obj + " in?";
+            return cel_make_exp(id, "world", 2, split, p.tpl_tag + "_W2_MOVE", st, act, tr, out, exp, spec, pr);
+        }
+        if kind == 1 {
+            // Arith 2-step: (x+y)-z, arithmetic sequence, or symbolic reverse
+            let sub: i64 = rng_int(rng, 3);
+            if sub == 0 {
+                let x: i64 = p.nums[rng_int(rng, nn)];
+                let y: i64 = p.nums[rng_int(rng, nn)];
+                let z: i64 = p.nums[rng_int(rng, nn)];
+                let s1: i64 = x + y;
+                let res: i64 = s1 - z;
+                let st: string = "x=" + str_i64(x) + ",y=" + str_i64(y) + ",z=" + str_i64(z);
+                let act: string = "add(x,y); sub(s1,z)";
+                let tr: string = "S1: " + str_i64(x) + "+" + str_i64(y) + "=" + str_i64(s1) + " ; S2: " + str_i64(s1) + "-" + str_i64(z) + "=" + str_i64(res);
+                let out: string = str_i64(res);
+                let exp: string = "First sum to " + str_i64(s1) + ", then subtract " + str_i64(z) + " to get " + out + ".";
+                let spec: string = "A2_ADDSUB|" + str_i64(x) + "|" + str_i64(y) + "|" + str_i64(z);
+                let pr: string = "[CEL:arith] Compute (" + str_i64(x) + " + " + str_i64(y) + ") - " + str_i64(z) + ".";
+                return cel_make_exp(id, "arith", 2, split, p.tpl_tag + "_A2_ADDSUB", st, act, tr, out, exp, spec, pr);
+            }
+            if sub == 1 {
+                let x0: i64 = p.nums[rng_int(rng, nn)];
+                let step: i64 = p.nums[rng_int(rng, nn / 2 + 1)];
+                let x1: i64 = x0 + step;
+                let x2: i64 = x1 + step;
+                let x3: i64 = x2 + step;
+                let st: string = "seq=" + str_i64(x0) + "," + str_i64(x1) + "," + str_i64(x2);
+                let act: string = "next_term";
+                let tr: string = "S1: diff=" + str_i64(step) + " ; S2: " + str_i64(x2) + "+" + str_i64(step) + "=" + str_i64(x3);
+                let out: string = str_i64(x3);
+                let exp: string = "Constant step is +" + str_i64(step) + ", so next term is " + out + ".";
+                let spec: string = "A2_SEQ|" + str_i64(x0) + "|" + str_i64(step);
+                let pr: string = "[CEL:arith] Next in sequence " + str_i64(x0) + ", " + str_i64(x1) + ", " + str_i64(x2) + ", ?";
+                return cel_make_exp(id, "arith", 2, split, p.tpl_tag + "_A2_SEQ", st, act, tr, out, exp, spec, pr);
+            }
+            let sym: string = p.syms[rng_int(rng, ns)];
+            let rev: string = cel_str_rev2(sym);
+            let out: string = rev + rev;
+            let st: string = "sym=" + sym;
+            let act: string = "reverse; repeat2";
+            let tr: string = "S1: rev=" + rev + " ; S2: dup=" + out;
+            let exp: string = "Reversing " + sym + " gives " + rev + ", repeating twice gives " + out + ".";
+            let spec: string = "A2_SYM|" + sym;
+            let pr: string = "[CEL:arith] Reverse " + sym + " then repeat it twice.";
+            return cel_make_exp(id, "arith", 2, split, p.tpl_tag + "_A2_SYM", st, act, tr, out, exp, spec, pr);
+        }
+        // Causal 2-step temporal ordering
+        let rm: string = p.rooms[rng_int(rng, nr)];
+        let flip2: i64 = rng_int(rng, 2);
+        if flip2 == 0 {
+            let st: string = "t0: lamp=dark,power=on";
+            let act: string = "t1: switch_on; t2: cut_power";
+            let tr: string = "S1: lamp=bright ; S2: power=off,lamp=dark";
+            let out: string = "dark";
+            let exp: string = "Cutting power at t2 turns the bright lamp back to dark.";
+            let spec: string = "C2_TEMP|" + rm + "|0";
+            let pr: string = "[CEL:causal] In " + rm + ", lamp is dark and power is on. At t1 switch turns on (lamp bright). At t2 power is cut (lamp dark). Final lamp state?";
+            return cel_make_exp(id, "causal", 2, split, p.tpl_tag + "_C2_TEMP0", st, act, tr, out, exp, spec, pr);
+        }
+        let st: string = "t0: lamp=dark,power=off";
+        let act: string = "t1: restore_power; t2: switch_on";
+        let tr: string = "S1: power=on,lamp=dark ; S2: lamp=bright";
+        let out: string = "bright";
+        let exp: string = "Power is restored at t1, then switch turns lamp bright at t2.";
+        let spec: string = "C2_TEMP|" + rm + "|1";
+        let pr: string = "[CEL:causal] In " + rm + ", lamp is dark and power is off. At t1 power is restored. At t2 switch turns on (needs power). Final lamp state?";
+        return cel_make_exp(id, "causal", 2, split, p.tpl_tag + "_C2_TEMP1", st, act, tr, out, exp, spec, pr);
+    }
+
+    // ---- STAGE 3: Multi-step composition & executable Cordon mini-programs ----
+    if stage == 3 {
+        let kind: i64 = rng_int(rng, 2);
+        if kind == 0 {
+            // Compose: container weight + add item + threshold causal latch
+            let cont: string = p.conts[rng_int(rng, nk)];
+            let obj: string = p.objs[rng_int(rng, no)];
+            let w1: i64 = p.nums[rng_int(rng, nn)];
+            let w2: i64 = p.nums[rng_int(rng, nn)];
+            let thr: i64 = p.nums[rng_int(rng, nn)] + p.nums[rng_int(rng, nn / 2 + 1)];
+            let tot: i64 = w1 + w2;
+            var latch: string = "closed";
+            if tot > thr { latch = "open"; }
+            let st: string = cont + "_w=" + str_i64(w1) + ",thr=" + str_i64(thr);
+            let act: string = "put(" + obj + ",w=" + str_i64(w2) + "," + cont + "); check_latch";
+            let tr: string = "S1: total=" + str_i64(tot) + " ; S2: " + str_i64(tot) + ">" + str_i64(thr) + "->" + latch;
+            let out: string = latch;
+            let exp: string = "Total weight is " + str_i64(tot) + " vs threshold " + str_i64(thr) + ", so latch is " + latch + ".";
+            let spec: string = "M3_LATCH|" + cont + "|" + obj + "|" + str_i64(w1) + "|" + str_i64(w2) + "|" + str_i64(thr);
+            let pr: string = "[CEL:compose] " + cont + " holds weight " + str_i64(w1) + ". Put " + obj + " of weight " + str_i64(w2) + " in " + cont + ". Latch opens if total>" + str_i64(thr) + ". Latch state?";
+            return cel_make_exp(id, "compose", 3, split, p.tpl_tag + "_M3_LATCH", st, act, tr, out, exp, spec, pr);
+        }
+        // Executable Cordon mini-program (kind 0 or 1)
+        let pk: i64 = rng_int(rng, 2);
+        let a: i64 = p.nums[rng_int(rng, nn)];
+        let b: i64 = p.nums[rng_int(rng, nn)];
+        let c: i64 = p.nums[rng_int(rng, nn)] + 5;
+        let d: i64 = p.nums[rng_int(rng, nn / 2 + 1)];
+        let loop_k: i64 = 2 + rng_int(rng, 2);
+        let mr: MiniProgResult = cel_exec_cor_mini(pk, a, b, c, d, loop_k);
+        let st: string = "cor_vm:init";
+        let spec: string = "P3_COR|" + str_i64(pk) + "|" + str_i64(a) + "|" + str_i64(b) + "|" + str_i64(c) + "|" + str_i64(d) + "|" + str_i64(loop_k);
+        let pr: string = "[CEL:prog] Execute Cordon: " + mr.code + " Output?";
+        return cel_make_exp(id, "prog", 3, split, p.tpl_tag + "_P3_COR" + str_i64(pk), st, mr.code, mr.trace, mr.output, mr.explanation, spec, pr);
+    }
+
+    // ---- STAGE 4: Counterfactuals & Factual Grounding / Uncertainty ----
+    if stage == 4 {
+        let kind: i64 = rng_int(rng, 2);
+        if kind == 0 {
+            // Counterfactual causal reasoning
+            let rm: string = p.rooms[rng_int(rng, nr)];
+            let sub: i64 = rng_int(rng, 2);
+            if sub == 0 {
+                let st: string = "actual: t1=switch_on,t2=cut_power->lamp=dark";
+                let act: string = "counterfactual: omit t2(cut_power)";
+                let tr: string = "S1: t1->lamp=bright ; S2: no_t2->lamp=bright";
+                let out: string = "bright";
+                let exp: string = "Without cutting power at t2, the lamp stays bright.";
+                let spec: string = "CF4_LAMP|" + rm + "|0";
+                let pr: string = "[CEL:causal] In " + rm + ", t1 turned lamp bright, then t2 cut power making it dark. If t2 had not happened, lamp state?";
+                return cel_make_exp(id, "causal", 4, split, p.tpl_tag + "_CF4_0", st, act, tr, out, exp, spec, pr);
+            }
+            let a_idx: i64 = rng_int(rng, na);
+            let b_idx: i64 = (a_idx + 1) % na;
+            let a: string = p.agents[a_idx];
+            let b: string = p.agents[b_idx];
+            let obj: string = p.objs[rng_int(rng, no)];
+            let st: string = "actual: " + a + " had " + obj + ", gave to " + b;
+            let act: string = "counterfactual: omit give";
+            let tr: string = "S1: owner(" + obj + ")=" + a + " ; S2: no_give->owner=" + a;
+            let out: string = a;
+            let exp: string = "If " + a + " had not given " + obj + " to " + b + ", " + a + " would still have it.";
+            let spec: string = "CF4_OWN|" + a + "|" + b + "|" + obj;
+            let pr: string = "[CEL:causal] " + a + " had " + obj + " and gave it to " + b + ". If " + a + " had kept it, who would have " + obj + "?";
+            return cel_make_exp(id, "causal", 4, split, p.tpl_tag + "_CF4_1", st, act, tr, out, exp, spec, pr);
+        }
+        // Factual grounding: UNKNOWN abstention vs CONTRADICTION vs CONSISTENT
+        let sub: i64 = rng_int(rng, 3);
+        let a: string = p.agents[rng_int(rng, na)];
+        let obj: string = p.objs[rng_int(rng, no)];
+        let rm: string = p.rooms[rng_int(rng, nr)];
+        if sub == 0 {
+            let st: string = "facts: owner(" + obj + ")=" + a + ",room=" + rm;
+            let act: string = "query: color(" + obj + ")";
+            let tr: string = "S1: check_facts(color)->missing ; S2: abstain=UNKNOWN";
+            let out: string = "UNKNOWN";
+            let exp: string = "The color of " + obj + " is not stated in the facts.";
+            let spec: string = "G4_UNK|" + a + "|" + obj + "|" + rm;
+            let pr: string = "[CEL:ground] Facts: " + a + " has " + obj + " in " + rm + ". Question: What color is " + obj + "?";
+            return cel_make_exp(id, "ground", 4, split, p.tpl_tag + "_G4_UNK", st, act, tr, out, exp, spec, pr);
+        }
+        let c1_idx: i64 = rng_int(rng, nc);
+        let c2_idx: i64 = (c1_idx + 1) % nc;
+        let c1: string = p.colors[c1_idx];
+        let c2: string = p.colors[c2_idx];
+        if sub == 1 {
+            let st: string = "fact: color(" + obj + ")=" + c1;
+            let act: string = "check_claim: color(" + obj + ")=" + c2;
+            let tr: string = "S1: fact=" + c1 + ",claim=" + c2 + " ; S2: mismatch->CONTRADICTION";
+            let out: string = "CONTRADICTION";
+            let exp: string = "Fact says " + c1 + " but claim says " + c2 + ", a contradiction.";
+            let spec: string = "G4_CONTRA|" + obj + "|" + c1 + "|" + c2;
+            let pr: string = "[CEL:ground] Fact: " + obj + " is " + c1 + ". Claim: " + obj + " is " + c2 + ". Verdict?";
+            return cel_make_exp(id, "ground", 4, split, p.tpl_tag + "_G4_CONTRA", st, act, tr, out, exp, spec, pr);
+        }
+        let st: string = "fact: color(" + obj + ")=" + c1;
+        let act: string = "check_claim: color(" + obj + ")=" + c1;
+        let tr: string = "S1: fact=" + c1 + ",claim=" + c1 + " ; S2: match->CONSISTENT";
+        let out: string = "CONSISTENT";
+        let exp: string = "Fact and claim both state " + obj + " is " + c1 + ".";
+        let spec: string = "G4_CONS|" + obj + "|" + c1;
+        let pr: string = "[CEL:ground] Fact: " + obj + " is " + c1 + ". Claim: " + obj + " is " + c1 + ". Verdict?";
+        return cel_make_exp(id, "ground", 4, split, p.tpl_tag + "_G4_CONS", st, act, tr, out, exp, spec, pr);
+    }
+
+    // ---- STAGE 5: Unfamiliar multi-step combinations ----
+    let kind: i64 = rng_int(rng, 2);
+    if kind == 0 {
+        // Dialogue/instruction + ownership + arithmetic composition
+        let a_idx: i64 = rng_int(rng, na);
+        let b_idx: i64 = (a_idx + 1) % na;
+        let a: string = p.agents[a_idx];
+        let b: string = p.agents[b_idx];
+        let obj: string = p.objs[rng_int(rng, no)];
+        let w1: i64 = p.nums[rng_int(rng, nn)];
+        let w2: i64 = p.nums[rng_int(rng, nn)];
+        let c_idx: i64 = rng_int(rng, nc);
+        let col: string = p.colors[c_idx];
+        let tot: i64 = w1 + w2;
+        let st: string = "reg_a=" + str_i64(w1) + ",reg_b=" + str_i64(w2) + ",owner(" + obj + ")=" + a;
+        let act: string = "paint(" + obj + "," + col + "); give(" + a + "," + b + "," + obj + "); sum(reg_a,reg_b)";
+        let tr: string = "S1: color=" + col + " ; S2: owner=" + b + " ; S3: sum=" + str_i64(tot);
+        let out: string = b + ":" + col + ":" + str_i64(tot);
+        let exp: string = b + " owns the " + col + " " + obj + " and the sum is " + str_i64(tot) + ".";
+        let spec: string = "M5_COMBO|" + a + "|" + b + "|" + obj + "|" + col + "|" + str_i64(w1) + "|" + str_i64(w2);
+        let pr: string = "[CEL:compose] User: " + a + " has " + obj + ", vals " + str_i64(w1) + " and " + str_i64(w2) + ". Paint " + obj + " " + col + ", give " + obj + " to " + b + ", sum vals. Report owner:color:sum?";
+        return cel_make_exp(id, "compose", 5, split, p.tpl_tag + "_M5_COMBO", st, act, tr, out, exp, spec, pr);
+    }
+    // Stage 5 executable Cordon mini-program with loop + if/else
+    let a: i64 = p.nums[rng_int(rng, nn)];
+    let b: i64 = p.nums[rng_int(rng, nn / 2 + 1)];
+    let c: i64 = a + b * 2 + 1;
+    let d: i64 = p.nums[rng_int(rng, nn / 2 + 1)];
+    let loop_k: i64 = 2 + rng_int(rng, 2);
+    let mr: MiniProgResult = cel_exec_cor_mini(2, a, b, c, d, loop_k);
+    let st: string = "cor_vm:loop_branch";
+    let spec: string = "P5_COR|" + str_i64(a) + "|" + str_i64(b) + "|" + str_i64(c) + "|" + str_i64(d) + "|" + str_i64(loop_k);
+    let pr: string = "[CEL:prog] Execute Cordon: " + mr.code + " Output?";
+    return cel_make_exp(id, "prog", 5, split, p.tpl_tag + "_P5_COR2", st, mr.code, mr.trace, mr.output, mr.explanation, spec, pr);
+}
+
+fn cel_gen_dataset(split: string, per_stage: i64, seed: i64) -> Array<CelExp> {
+    var rng: FndRng = rng_make(seed);
+    var out: Array<CelExp> = [];
+    var id: i64 = 0;
+    for st in 1..6 {
+        for i in 0..per_stage {
+            let e: CelExp = cel_gen_one(id, st, split, rng);
+            push(out, e);
+            id = id + 1;
+        }
+    }
+    return out;
+}
+
+// =========================================================================
+// Split Isolation Audit: proves ZERO overlap of entities, objects, rooms,
+// containers, operands, or template tags across train, val, and sealed.
+// =========================================================================
+
+fn cel_str_arr_overlap(a: Array<string>, b: Array<string>) -> i64 {
+    var hits: i64 = 0;
+    for i in 0..len(a) {
+        for j in 0..len(b) {
+            if a[i] == b[j] {
+                hits = hits + 1;
+            }
+        }
+    }
+    return hits;
+}
+
+fn cel_i64_arr_overlap(a: Array<i64>, b: Array<i64>) -> i64 {
+    var hits: i64 = 0;
+    for i in 0..len(a) {
+        for j in 0..len(b) {
+            if a[i] == b[j] {
+                hits = hits + 1;
+            }
+        }
+    }
+    return hits;
+}
+
+fn cel_audit_split_isolation() -> i64 {
+    let tr: CelPools = cel_pools_for_split("train");
+    let vl: CelPools = cel_pools_for_split("val");
+    let sl: CelPools = cel_pools_for_split("sealed");
+    var errs: i64 = 0;
+    errs = errs + cel_str_arr_overlap(tr.agents, vl.agents) + cel_str_arr_overlap(tr.agents, sl.agents) + cel_str_arr_overlap(vl.agents, sl.agents);
+    errs = errs + cel_str_arr_overlap(tr.objs, vl.objs) + cel_str_arr_overlap(tr.objs, sl.objs) + cel_str_arr_overlap(vl.objs, sl.objs);
+    errs = errs + cel_str_arr_overlap(tr.colors, vl.colors) + cel_str_arr_overlap(tr.colors, sl.colors) + cel_str_arr_overlap(vl.colors, sl.colors);
+    errs = errs + cel_str_arr_overlap(tr.rooms, vl.rooms) + cel_str_arr_overlap(tr.rooms, sl.rooms) + cel_str_arr_overlap(vl.rooms, sl.rooms);
+    errs = errs + cel_str_arr_overlap(tr.conts, vl.conts) + cel_str_arr_overlap(tr.conts, sl.conts) + cel_str_arr_overlap(vl.conts, sl.conts);
+    errs = errs + cel_str_arr_overlap(tr.syms, vl.syms) + cel_str_arr_overlap(tr.syms, sl.syms) + cel_str_arr_overlap(vl.syms, sl.syms);
+    errs = errs + cel_i64_arr_overlap(tr.nums, vl.nums) + cel_i64_arr_overlap(tr.nums, sl.nums) + cel_i64_arr_overlap(vl.nums, sl.nums);
+    if tr.tpl_tag == vl.tpl_tag || tr.tpl_tag == sl.tpl_tag || vl.tpl_tag == sl.tpl_tag {
+        errs = errs + 1;
+    }
+    return errs;
+}

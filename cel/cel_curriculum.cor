@@ -1,0 +1,236 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Masked CE + Graduated Curriculum
+// 100% native .cor — answer/trace-masked cross-entropy, AKI-filtered pools,
+// mastery-gated stage progression (Stages 1..5), replay & corrective lessons.
+// =========================================================================
+
+// Masked cross-entropy loss & backward over positions t in [mask_start, eff_T).
+// Positions outside [mask_start, eff_T) get exact 0 gradient in dlogits.
+fn cel_forward_backward_masked(
+    var m: FndModel,
+    var seq: Array<i64>,
+    tok_off: i64,
+    tgt_off: i64,
+    T: i64,
+    mask_start: i64,
+    eff_T: i64,
+    var buf: FndBuf,
+    var g: FndGrads,
+    inv_batch: f32,
+    dropout_p: f32,
+    drop_seed: i64
+) -> f64 {
+    let _unused: f64 = fnd_forward(m, seq, tok_off, tgt_off, 0, T, buf, dropout_p, drop_seed);
+    let V: i64 = m.cfg.V;
+    var active: i64 = eff_T - mask_start;
+    if active < 1 { active = 1; }
+    let loss_scale: f32 = inv_batch / (active * 1.0);
+    var tot_loss: f64 = 0.0;
+    for t in 0..T {
+        let loff: i64 = t * V;
+        if t < mask_start || t >= eff_T {
+            for v in 0..V {
+                buf.dlogits[loff + v] = 0.0;
+            }
+        } else {
+            var mx: f32 = buf.logits[loff];
+            for v in 1..V {
+                if buf.logits[loff + v] > mx {
+                    mx = buf.logits[loff + v];
+                }
+            }
+            var sm: f32 = 0.0;
+            for v in 0..V {
+                let e: f32 = exp(buf.logits[loff + v] - mx);
+                buf.dlogits[loff + v] = e;
+                sm = sm + e;
+            }
+            let tgt: i64 = seq[tgt_off + t];
+            let lval: f64 = (mx * 1.0) + ln(sm * 1.0) - (buf.logits[loff + tgt] * 1.0);
+            tot_loss = tot_loss + lval;
+            let inv_sm: f32 = 1.0 / sm;
+            for v in 0..V {
+                buf.dlogits[loff + v] = buf.dlogits[loff + v] * inv_sm * loss_scale;
+            }
+            buf.dlogits[loff + tgt] = buf.dlogits[loff + tgt] - loss_scale;
+        }
+    }
+    fnd_backward_from_dlogits(m, seq, tok_off, T, buf, g, dropout_p);
+    return tot_loss / (active * 1.0);
+}
+
+// Pre-tokenized experience example with exact mask_start and eff_len
+struct CelTokPool {
+    flat: Array<i64>;
+    starts: Array<i64>;
+    lens: Array<i64>;
+    masks: Array<i64>;
+    stages: Array<i64>;
+    count: i64;
+    aki_rejected: i64;
+}
+
+fn cel_pool_empty() -> CelTokPool {
+    return CelTokPool {
+        flat: [],
+        starts: [],
+        lens: [],
+        masks: [],
+        stages: [],
+        count: 0,
+        aki_rejected: 0
+    };
+}
+
+// Append one AKI-verified CelExp into a tokenized pool.
+// mode=0: QA (Arm B), mode=1: CEL trace+answer+explain (Arm C)
+fn cel_pool_add_exp(var pool: CelTokPool, var tok: FndTok, e: CelExp, mode: i64, seq_len: i64) -> bool {
+    let aki: CelAkiResult = cel_aki_verify_exp(e);
+    if !aki.ok {
+        pool.aki_rejected = pool.aki_rejected + 1;
+        return false;
+    }
+    var full_str: string = e.qa_text;
+    var pref_str: string = e.qa_mask_prefix;
+    if mode == 1 {
+        full_str = e.cel_text;
+        pref_str = e.cel_mask_prefix;
+    }
+    let full_ids: Array<i64> = fnd_tok_encode(tok, full_str);
+    let pref_ids: Array<i64> = fnd_tok_encode(tok, pref_str);
+    let n: i64 = len(full_ids);
+    if n < 3 {
+        return false;
+    }
+    var use_n: i64 = n;
+    if use_n > seq_len + 1 {
+        use_n = seq_len + 1;
+    }
+    var mstart: i64 = len(pref_ids) - 1;
+    if mstart < 0 { mstart = 0; }
+    if mstart >= use_n - 1 {
+        mstart = use_n - 2;
+    }
+    let off: i64 = len(pool.flat);
+    for i in 0..use_n {
+        push(pool.flat, full_ids[i]);
+    }
+    push(pool.starts, off);
+    push(pool.lens, use_n);
+    push(pool.masks, mstart);
+    push(pool.stages, e.stage);
+    pool.count = pool.count + 1;
+    return true;
+}
+
+// Build tokenized pools for all 5 stages (each stage gets its own pool).
+fn cel_build_stage_pools(var exps: Array<CelExp>, var tok: FndTok, mode: i64, seq_len: i64) -> Array<CelTokPool> {
+    var pools: Array<CelTokPool> = [];
+    for s in 0..5 {
+        push(pools, cel_pool_empty());
+    }
+    for i in 0..len(exps) {
+        let e: CelExp = exps[i];
+        let sidx: i64 = e.stage - 1;
+        if sidx >= 0 && sidx < 5 {
+            let _ok: bool = cel_pool_add_exp(pools[sidx], tok, e, mode, seq_len);
+        }
+    }
+    return pools;
+}
+
+// Pack one tokenized example from pool[idx] into batch_seqs[boff..boff+seq_len+1],
+// returning eff_T (number of active input->target pairs) and setting mask_out[b].
+fn cel_pack_pool_item(
+    var pool: CelTokPool,
+    idx: i64,
+    var batch_seqs: Array<i64>,
+    boff: i64,
+    seq_len: i64,
+    var batch_masks: Array<i64>,
+    var batch_eff: Array<i64>,
+    b: i64
+) {
+    let st: i64 = pool.starts[idx];
+    let ln_ex: i64 = pool.lens[idx];
+    let stride: i64 = seq_len + 1;
+    for k in 0..stride {
+        if k < ln_ex {
+            batch_seqs[boff + k] = pool.flat[st + k];
+        } else {
+            batch_seqs[boff + k] = 10;
+        }
+    }
+    batch_masks[b] = pool.masks[idx];
+    var eff_t: i64 = ln_ex - 1;
+    if eff_t > seq_len { eff_t = seq_len; }
+    if eff_t < 1 { eff_t = 1; }
+    batch_eff[b] = eff_t;
+}
+
+// Score mastery on a given stage's validation probes (never trained on).
+fn cel_score_stage_mastery(
+    var mdl: FndModel,
+    var val_exps: Array<CelExp>,
+    stage: i64,
+    mode: i64,
+    max_probes: i64,
+    var buf: FndBuf
+) -> f64 {
+    var total: i64 = 0;
+    var exact_hits: i64 = 0;
+    for i in 0..len(val_exps) {
+        if val_exps[i].stage == stage && total < max_probes {
+            let e: CelExp = val_exps[i];
+            var pr: string = e.qa_mask_prefix;
+            var max_new: i64 = 16;
+            if mode == 1 {
+                pr = e.cel_mask_prefix;
+                max_new = 48;
+            }
+            let gen: string = fnd_generate(mdl, pr, max_new, 0.0, 1, 1.0, 7, "\n", buf);
+            let sc: CelGenScore = cel_aki_score_generation(e, gen, mode);
+            if sc.exact_ok {
+                exact_hits = exact_hits + 1;
+            }
+            total = total + 1;
+        }
+    }
+    if total == 0 { return 0.0; }
+    return (exact_hits * 1.0) / (total * 1.0);
+}
+
+// Mine AKI corrective lessons from failed current-stage training probes.
+fn cel_mine_corrective_lessons(
+    var mdl: FndModel,
+    var train_exps: Array<CelExp>,
+    cur_stage: i64,
+    max_probes: i64,
+    var corr_pool: CelTokPool,
+    seq_len: i64,
+    var rng: FndRng,
+    var buf: FndBuf
+) -> i64 {
+    let n: i64 = len(train_exps);
+    var probed: i64 = 0;
+    var added: i64 = 0;
+    var tries: i64 = 0;
+    while probed < max_probes && tries < max_probes * 8 {
+        tries = tries + 1;
+        let idx: i64 = rng_int(rng, n);
+        let e: CelExp = train_exps[idx];
+        if e.stage <= cur_stage {
+            probed = probed + 1;
+            let gen: string = fnd_generate(mdl, e.cel_mask_prefix, 44, 0.0, 1, 1.0, 7, "\n", buf);
+            let sc: CelGenScore = cel_aki_score_generation(e, gen, 1);
+            if !sc.exact_ok || !sc.trace_ok {
+                let fix_exp: CelExp = cel_build_corrective_lesson(e, sc.parsed_answer);
+                let ok: bool = cel_pool_add_exp(corr_pool, mdl.tok, fix_exp, 1, seq_len);
+                if ok {
+                    added = added + 1;
+                }
+            }
+        }
+    }
+    return added;
+}

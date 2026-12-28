@@ -1,0 +1,362 @@
+// =========================================================================
+// Cordon Experience Learning (CEL-01): Durable Hash-Verified Checkpoint (CEL1)
+// Stores:
+//   - Magic "CEL1", version=1, FndConfig, BPE Tokenizer merges
+//   - Model weights (wte, layers[0..L-1], rms_final)
+//   - Full AdamW optimizer state (opt.step, opt.m, opt.v)
+//   - RNG state (rng.state)
+//   - Curriculum & training state (cur_stage, step_done, stage_mastery[5],
+//     replay_count, corrective_count, total_tokens_seen, arm_id, seed)
+//   - Dual 64-bit integrity digest (128-bit) over all preceding bytes,
+//     strictly verified on load (rejects corruption or truncation).
+// =========================================================================
+
+struct CelTrainState {
+    arm_id: i64;
+    seed: i64;
+    step_done: i64;
+    cur_stage: i64;
+    stage_mastery: Array<f32>;
+    replay_count: i64;
+    corrective_count: i64;
+    total_tokens_seen: i64;
+}
+
+struct CelCheckpoint {
+    ok: bool;
+    err: string;
+    mdl: FndModel;
+    opt: FndAdamW;
+    rng: FndRng;
+    state: CelTrainState;
+    hash_lo: i64;
+    hash_hi: i64;
+}
+
+fn cel_state_init(arm_id: i64, seed: i64) -> CelTrainState {
+    return CelTrainState {
+        arm_id: arm_id,
+        seed: seed,
+        step_done: 0,
+        cur_stage: 1,
+        stage_mastery: zeros_f32(5),
+        replay_count: 0,
+        corrective_count: 0,
+        total_tokens_seen: 0
+    };
+}
+
+fn io_put_i64(var b: Array<u8>, pos: i64, v: i64) {
+    io_put_u32(b, pos, v & 4294967295);
+    io_put_u32(b, pos + 4, (v >> 32) & 4294967295);
+}
+
+fn io_get_i64(var b: Array<u8>, pos: i64) -> i64 {
+    let lo: i64 = io_get_u32(b, pos) & 4294967295;
+    let hi: i64 = io_get_u32(b, pos + 4) & 4294967295;
+    return lo | (hi << 32);
+}
+
+// Dual 64-bit deterministic integrity digest (FNV-1a 64 + SplitMix-chained 64)
+fn cel_hash_bytes_lo(var b: Array<u8>, n: i64) -> i64 {
+    var h: i64 = -3750763034362895579;
+    for i in 0..n {
+        let bv: i64 = b[i];
+        h = (h ^ bv) * 1099511628211;
+    }
+    return h;
+}
+
+fn cel_hash_bytes_hi(var b: Array<u8>, n: i64) -> i64 {
+    var h: i64 = 7046029254386353131;
+    for i in 0..n {
+        let bv: i64 = b[i];
+        h = h + bv + 1 + (i & 255);
+        h = (h ^ (h >> 30)) * -4658895280553007687;
+        h = h ^ (h >> 27);
+    }
+    return h;
+}
+
+fn cel_put_grads(var b: Array<u8>, pos: i64, var g: FndGrads, L: i64) -> i64 {
+    var p: i64 = io_put_arr(b, pos, g.wte);
+    for l in 0..L {
+        p = io_put_arr(b, p, g.layers[l].rms_att);
+        p = io_put_arr(b, p, g.layers[l].wq);
+        p = io_put_arr(b, p, g.layers[l].wk);
+        p = io_put_arr(b, p, g.layers[l].wv);
+        p = io_put_arr(b, p, g.layers[l].wo);
+        p = io_put_arr(b, p, g.layers[l].rms_ffn);
+        p = io_put_arr(b, p, g.layers[l].w1);
+        p = io_put_arr(b, p, g.layers[l].w3);
+        p = io_put_arr(b, p, g.layers[l].w2);
+    }
+    p = io_put_arr(b, p, g.rms_final);
+    return p;
+}
+
+fn cel_get_grads(var b: Array<u8>, pos: i64, var g: FndGrads, L: i64) -> i64 {
+    var p: i64 = io_get_arr(b, pos, g.wte);
+    for l in 0..L {
+        p = io_get_arr(b, p, g.layers[l].rms_att);
+        p = io_get_arr(b, p, g.layers[l].wq);
+        p = io_get_arr(b, p, g.layers[l].wk);
+        p = io_get_arr(b, p, g.layers[l].wv);
+        p = io_get_arr(b, p, g.layers[l].wo);
+        p = io_get_arr(b, p, g.layers[l].rms_ffn);
+        p = io_get_arr(b, p, g.layers[l].w1);
+        p = io_get_arr(b, p, g.layers[l].w3);
+        p = io_get_arr(b, p, g.layers[l].w2);
+    }
+    p = io_get_arr(b, p, g.rms_final);
+    return p;
+}
+
+fn cel_save_ckpt(var mdl: FndModel, var opt: FndAdamW, var rng: FndRng, var st: CelTrainState, path: string) -> bool {
+    let nm: i64 = len(mdl.tok.ma);
+    let nparams: i64 = fnd_param_count(mdl.cfg);
+    // Header: 4 magic + 4 ver + 24 cfg + 4 nm = 36
+    // Merges: nm * 8
+    // Meta: 9 * 8 (opt.step, rng.state, arm_id, seed, step_done, cur_stage, replay_count, corrective_count, total_tokens_seen) + 5 * 4 (stage_mastery) = 92
+    // Tensors: 3 * nparams * 4 (weights + opt.m + opt.v)
+    // Trailer: 16 bytes (hash_lo, hash_hi)
+    let payload_bytes: i64 = 36 + nm * 8 + 92 + 3 * nparams * 4;
+    let total_bytes: i64 = payload_bytes + 16;
+    var b: Array<u8> = zeros_u8(total_bytes);
+    // Magic "CEL1"
+    b[0] = 67;
+    b[1] = 69;
+    b[2] = 76;
+    b[3] = 49;
+    io_put_u32(b, 4, 1);
+    io_put_u32(b, 8, mdl.cfg.V);
+    io_put_u32(b, 12, mdl.cfg.L);
+    io_put_u32(b, 16, mdl.cfg.D);
+    io_put_u32(b, 20, mdl.cfg.H);
+    io_put_u32(b, 24, mdl.cfg.MLP);
+    io_put_u32(b, 28, mdl.cfg.S_max);
+    io_put_u32(b, 32, nm);
+    var p: i64 = 36;
+    for i in 0..nm {
+        io_put_u32(b, p, mdl.tok.ma[i]);
+        io_put_u32(b, p + 4, mdl.tok.mb[i]);
+        p = p + 8;
+    }
+    io_put_i64(b, p, opt.step); p = p + 8;
+    io_put_i64(b, p, rng.state); p = p + 8;
+    io_put_i64(b, p, st.arm_id); p = p + 8;
+    io_put_i64(b, p, st.seed); p = p + 8;
+    io_put_i64(b, p, st.step_done); p = p + 8;
+    io_put_i64(b, p, st.cur_stage); p = p + 8;
+    io_put_i64(b, p, st.replay_count); p = p + 8;
+    io_put_i64(b, p, st.corrective_count); p = p + 8;
+    io_put_i64(b, p, st.total_tokens_seen); p = p + 8;
+    p = io_put_arr(b, p, st.stage_mastery);
+
+    // Model weights
+    p = io_put_arr(b, p, mdl.wte);
+    for l in 0..mdl.cfg.L {
+        p = io_put_arr(b, p, mdl.layers[l].rms_att);
+        p = io_put_arr(b, p, mdl.layers[l].wq);
+        p = io_put_arr(b, p, mdl.layers[l].wk);
+        p = io_put_arr(b, p, mdl.layers[l].wv);
+        p = io_put_arr(b, p, mdl.layers[l].wo);
+        p = io_put_arr(b, p, mdl.layers[l].rms_ffn);
+        p = io_put_arr(b, p, mdl.layers[l].w1);
+        p = io_put_arr(b, p, mdl.layers[l].w3);
+        p = io_put_arr(b, p, mdl.layers[l].w2);
+    }
+    p = io_put_arr(b, p, mdl.rms_final);
+
+    // Optimizer m and v
+    p = cel_put_grads(b, p, opt.m, mdl.cfg.L);
+    p = cel_put_grads(b, p, opt.v, mdl.cfg.L);
+
+    // Compute 128-bit integrity digest over [0..p)
+    let hlo: i64 = cel_hash_bytes_lo(b, p);
+    let hhi: i64 = cel_hash_bytes_hi(b, p);
+    io_put_i64(b, p, hlo);
+    io_put_i64(b, p + 8, hhi);
+    return write_bytes(path, b);
+}
+
+fn cel_empty_ckpt_err(msg: string) -> CelCheckpoint {
+    let c: FndConfig = FndConfig { V: 1, L: 0, D: 1, H: 1, MLP: 1, S_max: 1 };
+    let empty_m: FndModel = FndModel {
+        cfg: c,
+        tok: FndTok { ma: [], mb: [] },
+        wte: zeros_f32(1),
+        layers: [],
+        rms_final: zeros_f32(1),
+        rope_cos: zeros_f32(1),
+        rope_sin: zeros_f32(1)
+    };
+    return CelCheckpoint {
+        ok: false,
+        err: msg,
+        mdl: empty_m,
+        opt: fnd_adamw_init(c),
+        rng: rng_make(1),
+        state: cel_state_init(0, 0),
+        hash_lo: 0,
+        hash_hi: 0
+    };
+}
+
+fn cel_load_ckpt(path: string) -> CelCheckpoint {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = len(b);
+    if n < 52 {
+        return cel_empty_ckpt_err("truncated_header");
+    }
+    if b[0] != 67 || b[1] != 69 || b[2] != 76 || b[3] != 49 {
+        return cel_empty_ckpt_err("bad_magic");
+    }
+    let ver: i64 = io_get_u32(b, 4);
+    if ver != 1 {
+        return cel_empty_ckpt_err("unsupported_version");
+    }
+    let V: i64 = io_get_u32(b, 8);
+    let L: i64 = io_get_u32(b, 12);
+    let D: i64 = io_get_u32(b, 16);
+    let H: i64 = io_get_u32(b, 20);
+    let MLP: i64 = io_get_u32(b, 24);
+    let S_max: i64 = io_get_u32(b, 28);
+    let nm: i64 = io_get_u32(b, 32);
+    let cfg: FndConfig = FndConfig { V: V, L: L, D: D, H: H, MLP: MLP, S_max: S_max };
+    let nparams: i64 = fnd_param_count(cfg);
+    let expected_payload: i64 = 36 + nm * 8 + 92 + 3 * nparams * 4;
+    if n != expected_payload + 16 {
+        return cel_empty_ckpt_err("size_mismatch");
+    }
+
+    // Verify 128-bit integrity digest BEFORE trusting any payload
+    let stored_lo: i64 = io_get_i64(b, expected_payload);
+    let stored_hi: i64 = io_get_i64(b, expected_payload + 8);
+    let calc_lo: i64 = cel_hash_bytes_lo(b, expected_payload);
+    let calc_hi: i64 = cel_hash_bytes_hi(b, expected_payload);
+    if stored_lo != calc_lo || stored_hi != calc_hi {
+        return cel_empty_ckpt_err("integrity_hash_mismatch");
+    }
+
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 36;
+    for i in 0..nm {
+        ma[i] = io_get_u32(b, p);
+        mb[i] = io_get_u32(b, p + 4);
+        p = p + 8;
+    }
+
+    var opt: FndAdamW = fnd_adamw_init(cfg);
+    opt.step = io_get_i64(b, p); p = p + 8;
+    var rng: FndRng = FndRng { state: io_get_i64(b, p) }; p = p + 8;
+    var st: CelTrainState = cel_state_init(0, 0);
+    st.arm_id = io_get_i64(b, p); p = p + 8;
+    st.seed = io_get_i64(b, p); p = p + 8;
+    st.step_done = io_get_i64(b, p); p = p + 8;
+    st.cur_stage = io_get_i64(b, p); p = p + 8;
+    st.replay_count = io_get_i64(b, p); p = p + 8;
+    st.corrective_count = io_get_i64(b, p); p = p + 8;
+    st.total_tokens_seen = io_get_i64(b, p); p = p + 8;
+    p = io_get_arr(b, p, st.stage_mastery);
+
+    var layers: Array<FndLayer> = [];
+    for l in 0..L {
+        push(layers, fnd_alloc_layer(D, MLP, 0));
+    }
+    var mdl: FndModel = FndModel {
+        cfg: cfg,
+        tok: FndTok { ma: ma, mb: mb },
+        wte: zeros_f32(V * D),
+        layers: layers,
+        rms_final: zeros_f32(D),
+        rope_cos: zeros_f32(S_max * (D / H / 2)),
+        rope_sin: zeros_f32(S_max * (D / H / 2))
+    };
+    p = io_get_arr(b, p, mdl.wte);
+    for l in 0..L {
+        p = io_get_arr(b, p, mdl.layers[l].rms_att);
+        p = io_get_arr(b, p, mdl.layers[l].wq);
+        p = io_get_arr(b, p, mdl.layers[l].wk);
+        p = io_get_arr(b, p, mdl.layers[l].wv);
+        p = io_get_arr(b, p, mdl.layers[l].wo);
+        p = io_get_arr(b, p, mdl.layers[l].rms_ffn);
+        p = io_get_arr(b, p, mdl.layers[l].w1);
+        p = io_get_arr(b, p, mdl.layers[l].w3);
+        p = io_get_arr(b, p, mdl.layers[l].w2);
+    }
+    p = io_get_arr(b, p, mdl.rms_final);
+    fnd_build_rope(mdl);
+
+    p = cel_get_grads(b, p, opt.m, L);
+    p = cel_get_grads(b, p, opt.v, L);
+
+    return CelCheckpoint {
+        ok: true,
+        err: "",
+        mdl: mdl,
+        opt: opt,
+        rng: rng,
+        state: st,
+        hash_lo: calc_lo,
+        hash_hi: calc_hi
+    };
+}
+
+// Identity-preserving depth expansion: copy layers 0..oldL-1 from base model,
+// append extra layers with zero-initialized residual projections (wo=0, w2=0)
+// and small normal q/k/v/w1/w3 so step-0 output is bit-for-bit identical to base.
+fn cel_expand_model_depth(var base: FndModel, new_L: i64, seed: i64) -> FndModel {
+    let old_L: i64 = base.cfg.L;
+    let c: FndConfig = FndConfig {
+        V: base.cfg.V,
+        L: new_L,
+        D: base.cfg.D,
+        H: base.cfg.H,
+        MLP: base.cfg.MLP,
+        S_max: base.cfg.S_max
+    };
+    var rng: FndRng = rng_make(seed);
+    var layers: Array<FndLayer> = [];
+    for l in 0..new_L {
+        if l < old_L {
+            var lay: FndLayer = fnd_alloc_layer(c.D, c.MLP, 0);
+            for i in 0..len(lay.rms_att) { lay.rms_att[i] = base.layers[l].rms_att[i]; }
+            for i in 0..len(lay.wq) { lay.wq[i] = base.layers[l].wq[i]; }
+            for i in 0..len(lay.wk) { lay.wk[i] = base.layers[l].wk[i]; }
+            for i in 0..len(lay.wv) { lay.wv[i] = base.layers[l].wv[i]; }
+            for i in 0..len(lay.wo) { lay.wo[i] = base.layers[l].wo[i]; }
+            for i in 0..len(lay.rms_ffn) { lay.rms_ffn[i] = base.layers[l].rms_ffn[i]; }
+            for i in 0..len(lay.w1) { lay.w1[i] = base.layers[l].w1[i]; }
+            for i in 0..len(lay.w3) { lay.w3[i] = base.layers[l].w3[i]; }
+            for i in 0..len(lay.w2) { lay.w2[i] = base.layers[l].w2[i]; }
+            push(layers, lay);
+        } else {
+            var lay: FndLayer = fnd_alloc_layer(c.D, c.MLP, 1);
+            let s_d: f32 = 0.02;
+            fnd_fill_norm(lay.wq, s_d, rng);
+            fnd_fill_norm(lay.wk, s_d, rng);
+            fnd_fill_norm(lay.wv, s_d, rng);
+            fnd_fill_norm(lay.w1, s_d, rng);
+            fnd_fill_norm(lay.w3, s_d, rng);
+            // wo and w2 remain exact 0.0 for identity preservation at step 0
+            push(layers, lay);
+        }
+    }
+    var wte: Array<f32> = zeros_f32(len(base.wte));
+    for i in 0..len(base.wte) { wte[i] = base.wte[i]; }
+    var rms_f: Array<f32> = zeros_f32(len(base.rms_final));
+    for i in 0..len(base.rms_final) { rms_f[i] = base.rms_final[i]; }
+    var out: FndModel = FndModel {
+        cfg: c,
+        tok: base.tok,
+        wte: wte,
+        layers: layers,
+        rms_final: rms_f,
+        rope_cos: zeros_f32(c.S_max * (c.D / c.H / 2)),
+        rope_sin: zeros_f32(c.S_max * (c.D / c.H / 2))
+    };
+    fnd_build_rope(out);
+    return out;
+}
