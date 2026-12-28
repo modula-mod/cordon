@@ -1,0 +1,73 @@
+// Proof only. No weights or optimizers are loaded and no prompts are saved.
+fn main() {
+    var tok: InfTok = m01_tok();
+    var prose: CdsHashSet = cds_set_new(1048576);
+    let reference: string = read_file("datasets/eval/heldout.txt") + chr(0) + read_file("datasets/eval/audit.txt");
+    m01_require(len(reference) > 48, "missing reference");
+    cds_index_shingles(prose, reference, 1);
+    for off in 0..(len(reference) - 47) {
+        m01_require(cds_set_has(prose, cds_fnv1a_str(substring(reference, off, 48))), "index overflow");
+    }
+    var collisions: i64 = 0;
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    m01_require(len(dev) == 50 && prose.count > 0, "references");
+    var questions: CdsHashSet = cds_set_new(65536);
+    var types: Array<string> = ["division","remainder","fee","discount","logic_yes","logic_no",
+        "code_add","code_sub","fact_present","fact_missing"];
+    for split in 0..2 {
+        var pairs: i64 = 512;
+        if split == 1 { pairs = 32; }
+        var exs: Array<OneExample> = m01_curriculum(81013 + split, pairs, split == 1);
+        m01_require(len(exs) == 10 * pairs, "cardinality");
+        var data: Array<string> = [];
+        var tokens: i64 = 0;
+        var counts: Array<i64> = zeros_i64(20);
+        for i in 0..len(exs) {
+            let ex: OneExample = exs[i];
+            let row: string = ex.prompt + ex.completion;
+            let low: string = ep_trim_lower(row);
+            m01_require(cds_set_insert(questions, cds_fnv1a_str(ep_trim_lower(ex.query))), "repeated prompt");
+            // The import filter uses a 31-bit hash. Resolve candidate hits against
+            // the complete public reference before accepting even one example.
+            if len(row) >= 48 {
+                for off in 0..(len(row) - 47) {
+                    let piece: string = substring(row, off, 48);
+                    if cds_set_has(prose, cds_fnv1a_str(piece)) {
+                        m01_require(!cds_contains(reference, piece), "exact prose overlap " + str_i64(i));
+                        collisions = collisions + 1;
+                    }
+                }
+            }
+            for j in 0..len(dev) {
+                m01_require(ep_find_sub(low, ep_trim_lower(dev[j].prompt)) < 0, "dev overlap");
+            }
+            var k: i64 = 0;
+            while k < 10 && types[k] != ex.kind { k = k + 1; }
+            m01_require(k < 10, "unknown type");
+            let trace: bool = nodus_starts_with(ex.completion, "<|think|>");
+            m01_require(rc5_final_answer(ex.completion, trace) == ex.expected, "answer parse");
+            if k == 4 { m01_require(ex.expected == "Yes", "positive"); }
+            if k == 5 { m01_require(ex.expected == "No", "negative"); }
+            if k == 8 { m01_require(ep_find_sub(ex.query, "uses locker " + ex.expected + ".") >= 0, "grounded answer"); }
+            if k == 9 { m01_require(ex.expected == "I do not know.", "abstention"); }
+            let p: OneTokPack = one_tokenize_ex_eos(tok, ex.prompt, ex.completion, 224);
+            m01_require(p.valid && p.mask_start == len(inf_tok_encode(tok, ex.prompt)) - 1
+                && p.ids[len(p.ids) - 1] == inf_eos_id(), "missing mask, cap or EOS");
+            tokens = tokens + len(p.ids) - 1;
+            push(data, row);
+            if trace { k = k + 10; }
+            counts[k] = counts[k] + 1;
+            if i % 20 == 19 {
+                for j in 0..20 {
+                    m01_require(counts[j] == 1, "control imbalance " + str_i64(j));
+                    counts[j] = 0;
+                }
+            }
+        }
+        print("CURRICULUM split=" + str_i64(split) + " rows=" + str_i64(len(exs)) + " tokens=" + str_i64(tokens)
+            + " per_family=" + str_i64(2 * pairs) + " yes=" + str_i64(pairs) + " no=" + str_i64(pairs)
+            + " present=" + str_i64(pairs) + " missing=" + str_i64(pairs) + " sha256=" + sha256(join(data, chr(0))));
+    }
+    print("HASH_CANDIDATES_VERIFIED_DIFFERENT count=" + str_i64(collisions));
+    print("CURRICULUM_PROOF_PASS duplicate_prompts=0 dev_hits=0 public_prose_hits=0 cap_drops=0 trained=0");
+}
