@@ -494,14 +494,40 @@ fn inf_tok_decode(var tok: InfTok, ids: Array<i64>) -> string {
 // Fast Row-Major GEMM & GEMV Kernels
 // =========================================================================
 
-// C[M, N] = (add ? C : 0) + A[M, K] @ B[K, N]
+// C[M, N] = (add ? C : 0) + A[M, K] @ B[K, N] (4-row cache-tiled for AVX-512)
 fn inf_mm_nn(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, M: i64, K: i64, N: i64, add: i64) {
     if add == 0 {
         for idx in 0..(M * N) {
             C[idx] = 0.0;
         }
     }
-    for i in 0..M {
+    var i: i64 = 0;
+    while i + 3 < M {
+        let a0: i64 = i * K;
+        let a1: i64 = (i + 1) * K;
+        let a2: i64 = (i + 2) * K;
+        let a3: i64 = (i + 3) * K;
+        let c0: i64 = i * N;
+        let c1: i64 = (i + 1) * N;
+        let c2: i64 = (i + 2) * N;
+        let c3: i64 = (i + 3) * N;
+        for k in 0..K {
+            let v0: f32 = A[a0 + k];
+            let v1: f32 = A[a1 + k];
+            let v2: f32 = A[a2 + k];
+            let v3: f32 = A[a3 + k];
+            let b_off: i64 = k * N;
+            for j in 0..N {
+                let bv: f32 = B[b_off + j];
+                C[c0 + j] = C[c0 + j] + v0 * bv;
+                C[c1 + j] = C[c1 + j] + v1 * bv;
+                C[c2 + j] = C[c2 + j] + v2 * bv;
+                C[c3 + j] = C[c3 + j] + v3 * bv;
+            }
+        }
+        i = i + 4;
+    }
+    while i < M {
         let a_off: i64 = i * K;
         let c_off: i64 = i * N;
         for k in 0..K {
@@ -512,11 +538,35 @@ fn inf_mm_nn(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, M: i64, K:
                 C[c_off + j] = C[c_off + j] + av * B[b_off + j];
             }
         }
+        i = i + 1;
     }
 }
 
-// dX[M, K] += dY[M, N] @ W[K, N]^T
+// dX[M, K] += dY[M, N] @ W[K, N]^T (blocked transpose + 4-row AVX-512 GEMM for M >= 8)
 fn inf_mm_nt_add(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, M: i64, K: i64, N: i64) {
+    if M >= 8 && K >= 16 && N >= 16 {
+        var WT: Array<f32> = zeros_f32(N * K);
+        var kb: i64 = 0;
+        while kb < K {
+            var k_end: i64 = kb + 16;
+            if k_end > K { k_end = K; }
+            var nb: i64 = 0;
+            while nb < N {
+                var n_end: i64 = nb + 16;
+                if n_end > N { n_end = N; }
+                for k in kb..k_end {
+                    let w_off: i64 = k * N;
+                    for j in nb..n_end {
+                        WT[j * K + k] = W[w_off + j];
+                    }
+                }
+                nb = nb + 16;
+            }
+            kb = kb + 16;
+        }
+        inf_mm_nn(dY, WT, dX, M, N, K, 1);
+        return;
+    }
     for i in 0..M {
         let dy_off: i64 = i * N;
         let dx_off: i64 = i * K;
@@ -531,18 +581,41 @@ fn inf_mm_nt_add(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, M: i
     }
 }
 
-// dW[K, N] += X[M, K]^T @ dY[M, N]
+// dW[K, N] += X[M, K]^T @ dY[M, N] (4-row L1-resident k-outer tiling for AVX-512)
 fn inf_mm_tn_add(var X: Array<f32>, var dY: Array<f32>, var dW: Array<f32>, M: i64, K: i64, N: i64) {
-    for i in 0..M {
-        let x_off: i64 = i * K;
-        let dy_off: i64 = i * N;
-        for k in 0..K {
-            let xv: f32 = X[x_off + k];
-            let dw_off: i64 = k * N;
+    var k: i64 = 0;
+    while k + 3 < K {
+        let dw0: i64 = k * N;
+        let dw1: i64 = (k + 1) * N;
+        let dw2: i64 = (k + 2) * N;
+        let dw3: i64 = (k + 3) * N;
+        for i in 0..M {
+            let x_off: i64 = i * K;
+            let v0: f32 = X[x_off + k];
+            let v1: f32 = X[x_off + k + 1];
+            let v2: f32 = X[x_off + k + 2];
+            let v3: f32 = X[x_off + k + 3];
+            let dy_off: i64 = i * N;
+            for j in 0..N {
+                let dyv: f32 = dY[dy_off + j];
+                dW[dw0 + j] = dW[dw0 + j] + v0 * dyv;
+                dW[dw1 + j] = dW[dw1 + j] + v1 * dyv;
+                dW[dw2 + j] = dW[dw2 + j] + v2 * dyv;
+                dW[dw3 + j] = dW[dw3 + j] + v3 * dyv;
+            }
+        }
+        k = k + 4;
+    }
+    while k < K {
+        let dw_off: i64 = k * N;
+        for i in 0..M {
+            let xv: f32 = X[i * K + k];
+            let dy_off: i64 = i * N;
             for j in 0..N {
                 dW[dw_off + j] = dW[dw_off + j] + xv * dY[dy_off + j];
             }
         }
+        k = k + 1;
     }
 }
 
