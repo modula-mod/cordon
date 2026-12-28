@@ -1,0 +1,115 @@
+// Recompute the table from the frozen item logs. Never run inference, select an
+// architecture, or modify any checkpoint. Run from the isolated checkout root.
+fn receipt_check(ok: bool, what: string) {
+    if !ok { eprint("RECEIPT_FAIL " + what); exit(1); }
+}
+
+fn receipt_field(line: string, label: string) -> string {
+    let pos: i64 = ep_find_sub(line, label + "=");
+    receipt_check(pos >= 0, label);
+    let at: i64 = pos + len(label) + 1;
+    var end: i64 = at;
+    while end < len(line) && !ep_is_ws(ord_at(line, end)) { end = end + 1; }
+    receipt_check(end > at, "empty " + label);
+    return substring(line, at, end - at);
+}
+
+fn receipt_line(var lines: Array<string>, start: string) -> string {
+    var found: string = "";
+    for i in 0..len(lines) {
+        if ep_find_sub(lines[i], start) == 0 {
+            receipt_check(len(found) == 0, "duplicate " + start);
+            found = lines[i];
+        }
+    }
+    receipt_check(len(found) > 0, "missing " + start);
+    return found;
+}
+
+fn receipt_arm(tag: string, file_tag: string, bindings: string, var stream: Array<string>) {
+    let dir: string = "checkpoints/model01/" + tag + "/";
+    let prefix: string = "../cordon-model-01-evidence/" + file_tag;
+    var record_lines: Array<string> = collab_split_by(read_file(dir + "training.txt"), "\n");
+    receipt_check(len(record_lines) == 5 && read_file(dir + "training.txt") == record_lines[0] + "\n" + bindings, "input binding " + tag);
+    let tr: string = record_lines[0];
+    let hash: string = receipt_field(tr, "sha256");
+    let bytes: string = receipt_field(tr, "bytes");
+    receipt_check(read_file(dir + "SHA256SUMS.txt") == hash + "  " + dir + "model\n", "manifest");
+    receipt_check(sha256(read_file(dir + "model")) == hash && len(read_file(dir + "model")) == to_i64(bytes), "bytes and digest");
+    if ep_find_sub(tag, ".tokens") >= 0 {
+        if len(stream[0]) == 0 { stream[0] = receipt_field(tr, "stream"); }
+        receipt_check(receipt_field(tr, "train_tokens") == "61440" && receipt_field(tr, "stream") == stream[0], "prefix");
+    } else { receipt_check(to_f64(receipt_field(tr, "cpu_s")) >= 600.0, "CPU budget"); }
+    var lines: Array<string> = collab_split_by(read_file(prefix + ".metrics.log"), "\n");
+    receipt_check(receipt_line(lines, "COLD ") == "COLD tag=" + tag + " sha256=" + hash + " bytes=" + bytes, "cold load");
+    let cold: string = receipt_line(lines, "COLD_PASS tag=" + tag + " ");
+    if ep_find_sub(tag, "v11.") == 0 { receipt_line(lines, "PAD11_TAMPER_REJECTED"); }
+    let prose: string = receipt_line(lines, "HELDOUT tokens=76235 ");
+    let answer: string = receipt_line(lines, "ANSWER_NLL items=50 tokens=1098 ");
+    let gen: string = receipt_line(lines, "GENERATE ");
+    var items: Array<string> = collab_split_by(read_file(prefix + ".items.log"), "\n");
+    receipt_check(len(items) == 150, "item count");
+    var modes: Array<string> = ["neural","neural-think","full"];
+    var names: Array<string> = ["A_div","B_cmp","C_neg","D_cor","E_mem"];
+    var generated: i64 = 0;
+    for m in 0..3 {
+        var n: i64 = 0;
+        var caps: i64 = 0;
+        var execs: i64 = 0;
+        var nodus: i64 = 0;
+        var families: Array<i64> = zeros_i64(5);
+        for i in 0..50 {
+            let item: string = items[50 * m + i];
+            receipt_check(ep_find_sub(item, "ITEM mode=" + modes[m] + " id=" + str_i64(i + 1) + " pass=") == 0, "item identity");
+            let hit: string = receipt_field(item, "pass");
+            receipt_check(hit == "0" || hit == "1", "hit");
+            let route: string = receipt_field(item, "route");
+            let count: i64 = to_i64(receipt_field(item, "tokens"));
+            let stop: string = receipt_field(item, "stop");
+            var cap: i64 = 1024;
+            if i / 10 == 3 { cap = 2048; }
+            receipt_check(count >= 0 && count <= cap && ((stop == "0" && count == cap) || stop == "1" || stop == "2"), "budget");
+            if m < 2 { generated = generated + count; }
+            else {
+                receipt_check(receipt_field(item, "tokens") == receipt_field(items[i], "tokens")
+                    && stop == receipt_field(items[i], "stop"), "plain response reuse");
+            }
+            if stop == "0" { caps = caps + 1; }
+            if hit == "1" {
+                n = n + 1;
+                families[i / 10] = families[i / 10] + 1;
+                if route == "one_exec_aki" { execs = execs + 1; }
+                if ep_find_sub(route, "nodus") >= 0 { nodus = nodus + 1; }
+            }
+        }
+        let score: string = receipt_line(lines, "SCORE mode=" + modes[m] + " ");
+        receipt_check(receipt_field(score, "total") == str_i64(n) + "/50" && receipt_field(score, "gate0") == "0", "total or Gate 0");
+        var row: string = tag + "," + modes[m] + "," + str_i64(n);
+        for i in 0..5 {
+            receipt_check(receipt_field(score, names[i]) == str_i64(families[i]), "family mismatch");
+            row = row + "," + str_i64(families[i]);
+        }
+        print(row + ",0," + str_i64(caps) + "," + str_i64(nodus) + "," + str_i64(execs) + "," + receipt_field(tr, "train_tokens")
+            + "," + receipt_field(tr, "cpu_h") + "," + receipt_field(tr, "train_tok_s") + "," + receipt_field(gen, "aggregate_tok_s")
+            + "," + bytes + "," + receipt_field(tr, "train_peak_mib") + "," + receipt_field(cold, "peak_mib")
+            + "," + receipt_field(prose, "nll") + "," + receipt_field(answer, "nll") + "," + hash);
+    }
+    receipt_check(receipt_field(gen, "tokens") == str_i64(generated), "total generation");
+}
+
+fn main() {
+    var a: Array<string> = args();
+    let bindings: string = sha256(read_file("runs/cds/library.cds")) + "\n" + sha256(read_file("datasets/eval/heldout.txt"))
+        + "\n" + sha256(read_file("datasets/eval/audit.txt")) + "\n" + sha256(read_file("one/one_rc5_data.cor")) + "\n";
+    var tags: Array<string> = ["20M.tokens","50M.tokens","v11.tokens","20M.cpu","50M.cpu","v11.cpu"];
+    var stream: Array<string> = [""];
+    print("tag,mode,total_of_50,A_div,B_cmp,C_neg,D_cor,E_mem,unintended_writes,budget_exhaustions,nodus_hits,exec_hits,train_tokens,cpu_h,train_tok_s,aggregate_decode_tok_s,bytes,train_peak_mib,eval_peak_mib,heldout_nll,answer_nll,sha256");
+    if len(a) == 1 && a[0] == "probe" {
+        receipt_arm("v11.tokens", "v11.tokens.first", bindings, stream);
+        eprint("RECEIPT_PROBE_PASS");
+        return;
+    }
+    receipt_check(len(a) == 0, "arguments");
+    for i in 0..len(tags) { receipt_arm(tags[i], tags[i], bindings, stream); }
+    eprint("RECEIPTS_PASS checkpoints=6 scored_rows=900 independent_generations=600 stream=" + stream[0]);
+}
