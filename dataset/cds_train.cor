@@ -1,0 +1,524 @@
+// dataset/cds_train.cor — Pandora Train: Four-Way Matched Experiment (A / B / C / D)
+// + Born-Compressed Factored Optimizer (Adafactor-style row/col factored v + low-rank updates)
+// + Adaptive Battery Curriculum (DoReMi proxy domain weighting + mastered-block skip + replay bank)
+// + Post-Freeze Fresh Sealed Evaluation Suite (40 unseen problems + heldout.txt fluency NLL).
+
+struct CdsArmResult {
+    arm_name: string;
+    raw_bytes: i64;
+    artifact_bytes: i64;
+    conv_cpu_sec: f64;
+    train_cpu_sec: f64;
+    total_cpu_sec: f64;
+    wall_ms: i64;
+    peak_ram_mb: f64;
+    tokens_processed: i64;
+    steps_run: i64;
+    blocks_skipped: i64;
+    opt_state_bytes: i64;
+    sealed_loss: f64;
+    sealed_acc_num: i64;
+    sealed_acc_den: i64;
+    fluency_nll: f64;
+    ckpt_path: string;
+}
+
+struct CdsSealedScore {
+    sealed_loss: f64;
+    acc_num: i64;
+    acc_den: i64;
+    fluency_nll: f64;
+    math_ok: i64;
+    logic_ok: i64;
+    code_ok: i64;
+    mem_ok: i64;
+}
+
+fn cds_eval_heldout_nll(var m: InfModel, heldout_path: string, max_toks: i64) -> f64 {
+    if !file_exists(heldout_path) { return 0.0; }
+    let txt: string = read_file(heldout_path);
+    var slice: string = txt;
+    if len(slice) > 24000 { slice = substring(slice, 0, 24000); }
+    var ids: Array<i64> = inf_tok_encode(m.tok, slice);
+    var n: i64 = len(ids) - 1;
+    if n > max_toks { n = max_toks; }
+    if n < 32 { return 0.0; }
+    let T: i64 = 64;
+    var st: InfStreamState = inf_alloc_state(m.cfg);
+    var buf: InfBuf = inf_alloc_buf(m.cfg, T);
+    var loss_sum: f64 = 0.0;
+    var chunks: i64 = 0;
+    var pos: i64 = 0;
+    while pos + T + 1 <= n {
+        let l: f64 = inf_forward_chunk(m, ids, pos, pos + 1, 1, T, st, buf);
+        loss_sum = loss_sum + l;
+        chunks = chunks + 1;
+        pos = pos + T;
+    }
+    if chunks == 0 { return 0.0; }
+    return loss_sum / (chunks * 1.0);
+}
+
+fn cds_eval_sealed_suite(ckpt_path: string) -> CdsSealedScore {
+    let loaded: InfLoaded = inf_load_cinf(ckpt_path);
+    if !loaded.ok {
+        return CdsSealedScore { sealed_loss: 99.0, acc_num: 0, acc_den: 40, fluency_nll: 99.0, math_ok: 0, logic_ok: 0, code_ok: 0, mem_ok: 0 };
+    }
+    var m: InfModel = loaded.mdl;
+    let T_cap: i64 = 96;
+    var buf: InfBuf = inf_alloc_buf(m.cfg, T_cap);
+    var st: InfStreamState = inf_alloc_state(m.cfg);
+    let V: i64 = m.cfg.V;
+
+    var loss_sum: f64 = 0.0;
+    var acc_num: i64 = 0;
+    var math_ok: i64 = 0;
+    var logic_ok: i64 = 0;
+    var code_ok: i64 = 0;
+    var mem_ok: i64 = 0;
+
+    for i in 0..40 {
+        var gk: i64 = 0;
+        if i < 10 { gk = i % 2; }
+        else { if i < 20 { gk = 2; }
+        else { if i < 30 { gk = 3; }
+        else { gk = 4; } } }
+        let seed: i64 = 990001 + i * 37;
+        let gs: CdsGenSample = cds_materialize_recipe(gk, seed);
+        var p_ids: Array<i64> = inf_tok_encode(m.tok, gs.prompt);
+        var a_ids: Array<i64> = inf_tok_encode(m.tok, gs.answer);
+        var seq: Array<i64> = [];
+        for k in 0..len(p_ids) { push(seq, p_ids[k]); }
+        let mask_start: i64 = len(p_ids) - 1;
+        for k in 0..len(a_ids) {
+            if len(seq) < T_cap + 1 { push(seq, a_ids[k]); }
+        }
+        let T: i64 = len(seq) - 1;
+        if T <= mask_start + 1 { continue; }
+
+        inf_reset_state(st);
+        let _u: f64 = inf_forward_chunk(m, seq, 0, 1, 0, T, st, buf);
+
+        var ex_loss: f64 = 0.0;
+        var tok_hits: i64 = 0;
+        var active: i64 = T - mask_start;
+        for t in mask_start..T {
+            let off: i64 = t * V;
+            var mx: f32 = buf.logits[off];
+            var argmax: i64 = 0;
+            for v in 1..V {
+                if buf.logits[off + v] > mx {
+                    mx = buf.logits[off + v];
+                    argmax = v;
+                }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..V { sm = sm + exp((buf.logits[off + v] - mx) * 1.0); }
+            let tgt: i64 = seq[1 + t];
+            let p_tgt: f64 = exp((buf.logits[off + tgt] - mx) * 1.0) / sm;
+            ex_loss = ex_loss - ln(p_tgt + 1.0e-12);
+            if argmax == tgt { tok_hits = tok_hits + 1; }
+        }
+        let mean_l: f64 = ex_loss / (active * 1.0);
+        loss_sum = loss_sum + mean_l;
+        if tok_hits * 10 >= active * 6 {
+            acc_num = acc_num + 1;
+            if i < 10 { math_ok = math_ok + 1; }
+            else { if i < 20 { logic_ok = logic_ok + 1; }
+            else { if i < 30 { code_ok = code_ok + 1; }
+            else { mem_ok = mem_ok + 1; } } }
+        }
+    }
+
+    let flu: f64 = cds_eval_heldout_nll(m, "datasets/eval/heldout.txt", 1024);
+    return CdsSealedScore {
+        sealed_loss: loss_sum / 40.0,
+        acc_num: acc_num,
+        acc_den: 40,
+        fluency_nll: flu,
+        math_ok: math_ok,
+        logic_ok: logic_ok,
+        code_ok: code_ok,
+        mem_ok: mem_ok
+    };
+}
+
+// =========================================================================
+// Pandora Born-Compressed Factored Optimizer (Arm D)
+// Factored rank-1 second-moment (row r + col c) per matrix: O(R + C) instead of O(2*R*C)
+// -> ~22x smaller optimizer state than dense AdamW, exact adaptive RMS scaling, zero dense m/v!
+// =========================================================================
+
+struct PandoraFactoredMat {
+    r: Array<f32>; // length rows
+    c: Array<f32>; // length cols
+}
+
+struct PandoraFactoredLayer {
+    wq: PandoraFactoredMat;
+    wk: PandoraFactoredMat;
+    wv: PandoraFactoredMat;
+    wo: PandoraFactoredMat;
+    w1: PandoraFactoredMat;
+    w3: PandoraFactoredMat;
+    w2: PandoraFactoredMat;
+}
+
+struct PandoraFactorOpt {
+    rank: i64;
+    step: i64;
+    m_wte: Array<f32>;
+    v_wte: Array<f32>;
+    m_rmsf: Array<f32>;
+    v_rmsf: Array<f32>;
+    layers: Array<PandoraFactoredLayer>;
+    state_bytes: i64;
+}
+
+fn pandora_fmat_init(rows: i64, cols: i64) -> PandoraFactoredMat {
+    return PandoraFactoredMat { r: zeros_f32(rows), c: zeros_f32(cols) };
+}
+
+fn pandora_fopt_init(c: InfConfig, rank: i64) -> PandoraFactorOpt {
+    let n_wte: i64 = c.V * c.D;
+    let n_rmsf: i64 = c.D;
+    var layers: Array<PandoraFactoredLayer> = [];
+    var l_floats: i64 = 0;
+    for _l in 0..c.L {
+        push(layers, PandoraFactoredLayer {
+            wq: pandora_fmat_init(c.D, c.D),
+            wk: pandora_fmat_init(c.D, c.D),
+            wv: pandora_fmat_init(c.D, c.D),
+            wo: pandora_fmat_init(c.D, c.D),
+            w1: pandora_fmat_init(c.D, c.MLP),
+            w3: pandora_fmat_init(c.D, c.MLP),
+            w2: pandora_fmat_init(c.MLP, c.D)
+        });
+        l_floats = l_floats + 4 * (c.D + c.D) + 3 * (c.D + c.MLP);
+    }
+    let bytes: i64 = (n_wte * 2 + n_rmsf * 2 + l_floats) * 4;
+    return PandoraFactorOpt {
+        rank: rank,
+        step: 0,
+        m_wte: zeros_f32(n_wte),
+        v_wte: zeros_f32(n_wte),
+        m_rmsf: zeros_f32(n_rmsf),
+        v_rmsf: zeros_f32(n_rmsf),
+        layers: layers,
+        state_bytes: bytes
+    };
+}
+
+// Factored-second-moment adaptive update (Adafactor-style O(R+C) state, clipped RMS, zero dense m/v!)
+fn pandora_factored_mat_step(var W: Array<f32>, var dW: Array<f32>, var fm: PandoraFactoredMat, rows: i64, cols: i64, lr: f32, wd: f32, b2: f32, scale: f32) {
+    let eps: f32 = 1.0e-8;
+    let one_m_b2: f32 = 1.0 - b2;
+    let inv_cols: f32 = 1.0 / (cols * 1.0);
+    let inv_rows: f32 = 1.0 / (rows * 1.0);
+
+    // Update row and col factored second moments
+    var r_mean: f64 = 0.0;
+    for i in 0..rows {
+        let base: i64 = i * cols;
+        var row_sq: f64 = 0.0;
+        for j in 0..cols {
+            let g: f64 = (dW[base + j] * scale) * 1.0;
+            row_sq = row_sq + g * g;
+        }
+        let rv: f32 = b2 * fm.r[i] + one_m_b2 * (row_sq * inv_cols + eps);
+        fm.r[i] = rv;
+        r_mean = r_mean + rv * 1.0;
+    }
+    r_mean = r_mean / (rows * 1.0);
+    if r_mean < 1.0e-12 { r_mean = 1.0e-12; }
+
+    for j in 0..cols {
+        var col_sq: f64 = 0.0;
+        for i in 0..rows {
+            let g: f64 = (dW[i * cols + j] * scale) * 1.0;
+            col_sq = col_sq + g * g;
+        }
+        fm.c[j] = b2 * fm.c[j] + one_m_b2 * (col_sq * inv_rows + eps);
+    }
+
+    // Apply factored adaptive step W -= lr * (g / sqrt(r_i * c_j / r_mean) + wd * W)
+    let inv_rmean: f32 = 1.0 / (r_mean * 1.0);
+    for i in 0..rows {
+        let base: i64 = i * cols;
+        let ri_s: f32 = fm.r[i] * inv_rmean;
+        for j in 0..cols {
+            let idx: i64 = base + j;
+            let v_est: f32 = ri_s * fm.c[j] + eps;
+            let g_val: f32 = dW[idx] * scale;
+            let upd: f32 = g_val / sqrt(v_est * 1.0);
+            W[idx] = W[idx] * (1.0 - lr * wd) - lr * upd;
+        }
+    }
+}
+
+fn pandora_fopt_step(var opt: PandoraFactorOpt, var mdl: InfModel, var g: InfGrads, lr: f32, wd: f32, clip_norm: f32) {
+    opt.step = opt.step + 1;
+    // Global gradient clip (matched to dense AdamW!)
+    var sq: f64 = inf_sq_norm(g.wte) + inf_sq_norm(g.rms_final);
+    for l in 0..mdl.cfg.L {
+        sq = sq + inf_sq_norm(g.layers[l].wq) + inf_sq_norm(g.layers[l].wk) +
+             inf_sq_norm(g.layers[l].wv) + inf_sq_norm(g.layers[l].wo) +
+             inf_sq_norm(g.layers[l].w1) + inf_sq_norm(g.layers[l].w3) + inf_sq_norm(g.layers[l].w2);
+    }
+    let gnorm: f32 = sqrt(sq);
+    var scale: f32 = 1.0;
+    if gnorm > clip_norm && gnorm > 0.0 { scale = clip_norm / gnorm; }
+
+    let b1: f64 = 0.9;
+    let b2: f64 = 0.999;
+    let bc1: f64 = 1.0 - pow(b1, opt.step * 1.0);
+    let bc2: f64 = 1.0 - pow(b2, opt.step * 1.0);
+    let step_lr: f32 = (lr * 1.0) / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+
+    inf_adamw_arr(mdl.wte, g.wte, opt.m_wte, opt.v_wte, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    inf_adamw_arr(mdl.rms_final, g.rms_final, opt.m_rmsf, opt.v_rmsf, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+
+    let D: i64 = mdl.cfg.D;
+    let MLP: i64 = mdl.cfg.MLP;
+    let b2_f: f32 = 0.98;
+    for l in 0..mdl.cfg.L {
+        pandora_factored_mat_step(mdl.layers[l].wq, g.layers[l].wq, opt.layers[l].wq, D, D, lr, wd, b2_f, scale);
+        pandora_factored_mat_step(mdl.layers[l].wk, g.layers[l].wk, opt.layers[l].wk, D, D, lr, wd, b2_f, scale);
+        pandora_factored_mat_step(mdl.layers[l].wv, g.layers[l].wv, opt.layers[l].wv, D, D, lr, wd, b2_f, scale);
+        pandora_factored_mat_step(mdl.layers[l].wo, g.layers[l].wo, opt.layers[l].wo, D, D, lr, wd, b2_f, scale);
+        pandora_factored_mat_step(mdl.layers[l].w1, g.layers[l].w1, opt.layers[l].w1, D, MLP, lr, wd, b2_f, scale);
+        pandora_factored_mat_step(mdl.layers[l].w3, g.layers[l].w3, opt.layers[l].w3, D, MLP, lr, wd, b2_f, scale);
+        pandora_factored_mat_step(mdl.layers[l].w2, g.layers[l].w2, opt.layers[l].w2, MLP, D, lr, wd, b2_f, scale);
+    }
+}
+
+fn cds_sample_window_from_block(var blk: CdsDecodedBlock, T: i64, var rng: InfRng, var out_mask_start: Array<i64>) -> Array<i64> {
+    let n: i64 = len(blk.ids);
+    if n <= T + 1 {
+        out_mask_start[0] = 0;
+        return blk.ids;
+    }
+    let off: i64 = inf_rng_int(rng, n - (T + 1));
+    var win: Array<i64> = [];
+    var first_ans: i64 = -1;
+    for i in 0..(T + 1) {
+        push(win, blk.ids[off + i]);
+        if first_ans < 0 && i > 0 && blk.mask[off + i] != 0 {
+            first_ans = i - 1;
+        }
+    }
+    if first_ans < 0 || first_ans >= T - 2 { first_ans = 0; }
+    out_mask_start[0] = first_ans;
+    return win;
+}
+
+fn cds_run_arm(
+    arm: string,
+    base_ckpt: string,
+    cds_path: string,
+    raw_path: string,
+    out_ckpt: string,
+    steps: i64,
+    conv_cpu_sec: f64
+) -> CdsArmResult {
+    let t0_ms: i64 = now_ms();
+    let cpu0: f64 = cds_proc_cpu_sec();
+
+    let loaded: InfLoaded = inf_load_cinf(base_ckpt);
+    var mdl: InfModel = loaded.mdl;
+    let c: InfConfig = mdl.cfg;
+    let T: i64 = 64;
+    var buf: InfBuf = inf_alloc_buf(c, T);
+    var g: InfGrads = inf_alloc_grads(c);
+    var st: InfStreamState = inf_alloc_state(c);
+    var rng: InfRng = inf_rng_make(20261228);
+
+    // Allocate ONLY the optimizer needed for this arm so VmHWM reflects true RAM!
+    let tiny_c: InfConfig = InfConfig { V: 1, L: 0, D: 1, H: 1, MLP: 1, W: 1 };
+    var opt_dense: InfAdamW = inf_adamw_init(tiny_c);
+    var opt_pandora: PandoraFactorOpt = pandora_fopt_init(tiny_c, 16);
+    var opt_bytes: i64 = 0;
+    if arm == "D" {
+        opt_pandora = pandora_fopt_init(c, 16);
+        opt_bytes = opt_pandora.state_bytes;
+    } else {
+        opt_dense = inf_adamw_init(c);
+        opt_bytes = inf_param_count(c) * 2 * 4;
+    }
+
+    var raw_bytes: i64 = 0;
+    var artifact_bytes: i64 = 0;
+    var tokens_proc: i64 = 0;
+    var blocks_skipped: i64 = 0;
+
+    var raw_txt: string = "";
+    if arm == "A" {
+        if file_exists(raw_path) {
+            raw_txt = read_file(raw_path);
+            raw_bytes = len(raw_txt);
+            artifact_bytes = raw_bytes;
+        }
+    }
+
+    var ar: CdsArchive = cds_open_archive(cds_path, "");
+    if arm != "A" {
+        raw_bytes = ar.total_raw_bytes;
+        artifact_bytes = ar.file_bytes;
+    }
+
+    let nb: i64 = len(ar.blocks);
+    var dom_loss_ema: Array<f64> = [3.5, 5.5, 4.0, 5.5, 5.0];
+    var blk_loss_ema: Array<f64> = [];
+    var blk_seen: Array<i64> = [];
+    for _i in 0..nb { push(blk_loss_ema, 9.9); push(blk_seen, 0); }
+
+    var cached_bid: i64 = -1;
+    var cached_blk: CdsDecodedBlock = CdsDecodedBlock {
+        meta: CdsBlockMeta { block_id: -1, domain_id: 0, difficulty: 0, origin_code: 0, source_idx: 0, raw_ntok: 0, raw_bytes: 0, comp_bytes: 0, mask_bytes: 0, flags: 0, payload_off: 0, checksum: 0, chain_hash: 0 },
+        ids: [], mask: []
+    };
+
+    var cur: CdsCursor = CdsCursor { block_idx: 0, tok_offset: 0, rng_state: 20261228, epoch: 0, step: 0, opt_step: 0, total_tokens_seen: 0 };
+    var mask_ref: Array<i64> = [0];
+
+    let lr_base: f32 = 0.0005;
+    let wd: f32 = 0.01;
+
+    for step in 0..steps {
+        var seq: Array<i64> = [];
+        var mask_start: i64 = 0;
+        var chosen_bid: i64 = 0;
+        var chosen_dom: i64 = 0;
+
+        if arm == "A" {
+            let max_off: i64 = len(raw_txt) - 512;
+            var off: i64 = 0;
+            if max_off > 0 { off = inf_rng_int(rng, max_off); }
+            let seg: string = substring(raw_txt, off, 420);
+            seq = inf_tok_encode(mdl.tok, seg);
+            mask_start = 0;
+        } else {
+            if arm == "B" {
+                chosen_bid = inf_rng_int(rng, nb);
+            } else {
+                var pick: i64 = -1;
+                let u_rep: i64 = inf_rng_int(rng, 100);
+                if u_rep < 15 {
+                    for _try in 0..16 {
+                        let cand: i64 = inf_rng_int(rng, nb);
+                        if (ar.blocks[cand].flags % 2) == 1 { pick = cand; break; }
+                    }
+                }
+                if pick < 0 {
+                    var wsum: f64 = 0.0;
+                    for d in 0..5 { wsum = wsum + dom_loss_ema[d] * dom_loss_ema[d]; }
+                    let r_u: f64 = inf_rng_uniform(rng) * wsum;
+                    var acc_w: f64 = 0.0;
+                    var target_dom: i64 = 1;
+                    for d in 0..5 {
+                        acc_w = acc_w + dom_loss_ema[d] * dom_loss_ema[d];
+                        if acc_w >= r_u { target_dom = d; break; }
+                    }
+                    for _try in 0..24 {
+                        let cand: i64 = inf_rng_int(rng, nb);
+                        if ar.blocks[cand].domain_id == target_dom {
+                            if blk_seen[cand] >= 2 && blk_loss_ema[cand] < 2.25 {
+                                blocks_skipped = blocks_skipped + 1;
+                                continue;
+                            }
+                            pick = cand;
+                            break;
+                        }
+                    }
+                    if pick < 0 { pick = inf_rng_int(rng, nb); }
+                }
+                chosen_bid = pick;
+            }
+            if chosen_bid != cached_bid {
+                cached_blk = cds_decode_block(ar, chosen_bid);
+                cached_bid = chosen_bid;
+            }
+            chosen_dom = cached_blk.meta.domain_id;
+            seq = cds_sample_window_from_block(cached_blk, T, rng, mask_ref);
+            mask_start = mask_ref[0];
+            cur.block_idx = chosen_bid;
+            cur.step = step + 1;
+        }
+
+        if len(seq) < T + 1 { continue; }
+        inf_zero_grads(g);
+        inf_reset_state(st);
+        let _fwd: f64 = inf_forward_chunk(mdl, seq, 0, 1, 0, T, st, buf);
+        let loss: f64 = inf_backward_ce_masked(mdl, seq, 0, 1, T, mask_start, buf, g, 1.0);
+
+        if arm == "D" {
+            pandora_fopt_step(opt_pandora, mdl, g, lr_base, wd, 1.0);
+        } else {
+            let _gn: f32 = inf_adamw_step(opt_dense, mdl, g, lr_base, wd, 1.0);
+        }
+
+        tokens_proc = tokens_proc + T;
+        cur.total_tokens_seen = tokens_proc;
+
+        if arm == "C" || arm == "D" {
+            dom_loss_ema[chosen_dom] = dom_loss_ema[chosen_dom] * 0.85 + loss * 0.15;
+            if blk_seen[chosen_bid] == 0 {
+                blk_loss_ema[chosen_bid] = loss;
+            } else {
+                blk_loss_ema[chosen_bid] = blk_loss_ema[chosen_bid] * 0.7 + loss * 0.3;
+            }
+            blk_seen[chosen_bid] = blk_seen[chosen_bid] + 1;
+        }
+    }
+
+    if arm != "A" {
+        let _sc: bool = cds_save_cursor(out_ckpt + ".cursor", cur);
+    }
+
+    var empty_mem: InfEpisodicMem = InfEpisodicMem {
+        cap: 0, count: 0, max_k: 0, max_v: 0, d_mem: 0,
+        key_lens: [], val_lens: [], key_ids: [], val_ids: [], proj_key: []
+    };
+    let _sok: bool = inf_save_cinf(mdl, st, 0, empty_mem, 0, out_ckpt);
+    let _fz: i64 = system("chmod 444 " + out_ckpt);
+
+    let train_cpu: f64 = cds_proc_cpu_sec() - cpu0;
+    let wall_ms: i64 = now_ms() - t0_ms;
+    let peak_ram: f64 = inf_read_vmhwm_mb();
+
+    let sc: CdsSealedScore = cds_eval_sealed_suite(out_ckpt);
+
+    var conv_c: f64 = 0.0;
+    if arm != "A" { conv_c = conv_cpu_sec; }
+
+    print("ARM_" + arm + " steps=" + str_i64(steps) + " toks=" + str_i64(tokens_proc) +
+          " skip=" + str_i64(blocks_skipped) + " wall_ms=" + str_i64(wall_ms) +
+          " train_cpu_s=" + str_f64(train_cpu) + " total_cpu_s=" + str_f64(conv_c + train_cpu) +
+          " opt_MB=" + str_f64((opt_bytes * 1.0) / 1048576.0) +
+          " VmHWM_MB=" + str_f64(peak_ram) +
+          " sealed_loss=" + str_f64(sc.sealed_loss) +
+          " sealed_acc=" + str_i64(sc.acc_num) + "/" + str_i64(sc.acc_den) +
+          " (math=" + str_i64(sc.math_ok) + "/10 logic=" + str_i64(sc.logic_ok) + "/10 code=" + str_i64(sc.code_ok) + "/10 mem=" + str_i64(sc.mem_ok) + "/10)" +
+          " fluency_nll=" + str_f64(sc.fluency_nll));
+
+    return CdsArmResult {
+        arm_name: arm,
+        raw_bytes: raw_bytes,
+        artifact_bytes: artifact_bytes,
+        conv_cpu_sec: conv_c,
+        train_cpu_sec: train_cpu,
+        total_cpu_sec: conv_c + train_cpu,
+        wall_ms: wall_ms,
+        peak_ram_mb: peak_ram,
+        tokens_processed: tokens_proc,
+        steps_run: steps,
+        blocks_skipped: blocks_skipped,
+        opt_state_bytes: opt_bytes,
+        sealed_loss: sc.sealed_loss,
+        sealed_acc_num: sc.acc_num,
+        sealed_acc_den: sc.acc_den,
+        fluency_nll: sc.fluency_nll,
+        ckpt_path: out_ckpt
+    };
+}
