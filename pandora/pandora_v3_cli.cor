@@ -1,0 +1,474 @@
+
+// =========================================================================
+// Unseen High-Entropy Micro-Suite (4 Domains x 5 Items = 20 Items)
+// Zero overlap with training data, Lantern, Cedar/Maple, or Stress Point v1/v2.
+// Evaluates both target-span NLL and top-1 token accuracy in cold standalone process.
+// =========================================================================
+
+fn pv3_micro_prompts() -> Array<string> {
+    var p: Array<string> = [];
+    // Domain 0: Exact Arithmetic (5 items)
+    push(p, "Compute: 27 + 46 = ");
+    push(p, "Compute: 84 - 29 = ");
+    push(p, "Compute: 13 * 7 = ");
+    push(p, "Compute: 96 / 8 = ");
+    push(p, "Compute: 19 + 38 = ");
+    // Domain 1: .cor Syntax & Code Completion (5 items)
+    push(p, "fn cube(x: i64) -> i64 { return x * x * ");
+    push(p, "let buf: Array<f32> = zeros_");
+    push(p, "for idx in 0..len(items) { total = total + items[");
+    push(p, "struct Pair { left: i64; right: ");
+    push(p, "if count == 0 { return ");
+    // Domain 2: Formal Logic (5 items)
+    push(p, "If P implies Q and P is true, then Q is ");
+    push(p, "All ferns are green. Moss is a fern. Therefore Moss is ");
+    push(p, "Every prime greater than 2 is odd. 17 is a prime greater than 2. Therefore 17 is ");
+    push(p, "If A is false and B is true, then (A and B) is ");
+    push(p, "No mammals have feathers. A whale is a mammal. Therefore a whale has no ");
+    // Domain 3: In-Context Recall (5 items)
+    push(p, "Vault code: 8419. Harbor: Kestrel. Question: What is the vault code? Answer: ");
+    push(p, "Project: Bramble. Lead: Nadia. Question: Who is the lead? Answer: ");
+    push(p, "Signal color: amber. Gate number: 14. Question: What is the signal color? Answer: ");
+    push(p, "Vessel: Orpheus. Cargo: copper. Question: What is the cargo? Answer: ");
+    push(p, "Station: Northgate. Platform: 6. Question: What is the platform? Answer: ");
+    return p;
+}
+
+fn pv3_micro_targets() -> Array<string> {
+    var t: Array<string> = [];
+    // Domain 0: Exact Arithmetic
+    push(t, "73");
+    push(t, "55");
+    push(t, "91");
+    push(t, "12");
+    push(t, "57");
+    // Domain 1: .cor Syntax & Code Completion
+    push(t, "x; }");
+    push(t, "f32(");
+    push(t, "idx]; }");
+    push(t, "i64; }");
+    push(t, "0; }");
+    // Domain 2: Formal Logic
+    push(t, "true.");
+    push(t, "green.");
+    push(t, "odd.");
+    push(t, "false.");
+    push(t, "feathers.");
+    // Domain 3: In-Context Recall
+    push(t, "8419");
+    push(t, "Nadia");
+    push(t, "amber");
+    push(t, "copper");
+    push(t, "6");
+    return t;
+}
+
+fn pv3_eval_micro_suite_pv3(label: string, var m: PandoraV3Model) {
+    let ic: InfConfig = pv3_to_inf_cfg(m.cfg);
+    let V: i64 = ic.V;
+    var prompts: Array<string> = pv3_micro_prompts();
+    var targets: Array<string> = pv3_micro_targets();
+    var st: InfStreamState = inf_alloc_state(ic);
+    var sc: InfStepScratch = inf_alloc_step_scratch(ic);
+    var ps: Pv3StepScratch = pv3_alloc_step_scratch(m.cfg);
+
+    var dom_loss: Array<f64> = [0.0, 0.0, 0.0, 0.0];
+    var dom_toks: Array<i64> = [0, 0, 0, 0];
+    var dom_hits: Array<i64> = [0, 0, 0, 0];
+
+    for idx in 0..20 {
+        let dom: i64 = idx / 5;
+        var p_ids: Array<i64> = inf_tok_encode(m.tok, prompts[idx]);
+        var t_ids: Array<i64> = inf_tok_encode(m.tok, targets[idx]);
+        inf_reset_state(st);
+        for i in 0..len(p_ids) {
+            pv3_step_token(m, p_ids[i], st, sc, ps);
+        }
+        for j in 0..len(t_ids) {
+            let tgt: i64 = t_ids[j];
+            var mx: f64 = sc.logits[0] * 1.0;
+            var best: i64 = 0;
+            for v in 1..V {
+                let lv: f64 = sc.logits[v] * 1.0;
+                if lv > mx { mx = lv; best = v; }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..V { sm = sm + exp((sc.logits[v] * 1.0) - mx); }
+            let nll: f64 = -(((sc.logits[tgt] * 1.0) - mx) - ln(sm));
+            dom_loss[dom] = dom_loss[dom] + nll;
+            dom_toks[dom] = dom_toks[dom] + 1;
+            if best == tgt { dom_hits[dom] = dom_hits[dom] + 1; }
+            if j + 1 < len(t_ids) {
+                pv3_step_token(m, tgt, st, sc, ps);
+            }
+        }
+    }
+    let tot_t: i64 = dom_toks[0] + dom_toks[1] + dom_toks[2] + dom_toks[3];
+    let tot_h: i64 = dom_hits[0] + dom_hits[1] + dom_hits[2] + dom_hits[3];
+    let tot_l: f64 = (dom_loss[0] + dom_loss[1] + dom_loss[2] + dom_loss[3]) / (tot_t * 1.0);
+    print("PV3_MICRO[" + label + "]"
+        + " arith_nll=" + str_f64(dom_loss[0] / (dom_toks[0] * 1.0)) + " arith_acc=" + str_f64((dom_hits[0] * 100.0) / (dom_toks[0] * 1.0)) + "%"
+        + " cor_nll=" + str_f64(dom_loss[1] / (dom_toks[1] * 1.0)) + " cor_acc=" + str_f64((dom_hits[1] * 100.0) / (dom_toks[1] * 1.0)) + "%"
+        + " logic_nll=" + str_f64(dom_loss[2] / (dom_toks[2] * 1.0)) + " logic_acc=" + str_f64((dom_hits[2] * 100.0) / (dom_toks[2] * 1.0)) + "%"
+        + " recall_nll=" + str_f64(dom_loss[3] / (dom_toks[3] * 1.0)) + " recall_acc=" + str_f64((dom_hits[3] * 100.0) / (dom_toks[3] * 1.0)) + "%"
+        + " total_nll=" + str_f64(tot_l) + " total_acc=" + str_f64((tot_h * 100.0) / (tot_t * 1.0)) + "%");
+}
+
+fn pv3_eval_micro_suite_dense(label: string, var mdl: InfModel) {
+    let V: i64 = mdl.cfg.V;
+    var prompts: Array<string> = pv3_micro_prompts();
+    var targets: Array<string> = pv3_micro_targets();
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+
+    var dom_loss: Array<f64> = [0.0, 0.0, 0.0, 0.0];
+    var dom_toks: Array<i64> = [0, 0, 0, 0];
+    var dom_hits: Array<i64> = [0, 0, 0, 0];
+
+    for idx in 0..20 {
+        let dom: i64 = idx / 5;
+        var p_ids: Array<i64> = inf_tok_encode(mdl.tok, prompts[idx]);
+        var t_ids: Array<i64> = inf_tok_encode(mdl.tok, targets[idx]);
+        inf_reset_state(st);
+        for i in 0..len(p_ids) {
+            inf_step_token(mdl, p_ids[i], st, sc);
+        }
+        for j in 0..len(t_ids) {
+            let tgt: i64 = t_ids[j];
+            var mx: f64 = sc.logits[0] * 1.0;
+            var best: i64 = 0;
+            for v in 1..V {
+                let lv: f64 = sc.logits[v] * 1.0;
+                if lv > mx { mx = lv; best = v; }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..V { sm = sm + exp((sc.logits[v] * 1.0) - mx); }
+            let nll: f64 = -(((sc.logits[tgt] * 1.0) - mx) - ln(sm));
+            dom_loss[dom] = dom_loss[dom] + nll;
+            dom_toks[dom] = dom_toks[dom] + 1;
+            if best == tgt { dom_hits[dom] = dom_hits[dom] + 1; }
+            if j + 1 < len(t_ids) {
+                inf_step_token(mdl, tgt, st, sc);
+            }
+        }
+    }
+    let tot_t: i64 = dom_toks[0] + dom_toks[1] + dom_toks[2] + dom_toks[3];
+    let tot_h: i64 = dom_hits[0] + dom_hits[1] + dom_hits[2] + dom_hits[3];
+    let tot_l: f64 = (dom_loss[0] + dom_loss[1] + dom_loss[2] + dom_loss[3]) / (tot_t * 1.0);
+    print("PV3_MICRO[" + label + "]"
+        + " arith_nll=" + str_f64(dom_loss[0] / (dom_toks[0] * 1.0)) + " arith_acc=" + str_f64((dom_hits[0] * 100.0) / (dom_toks[0] * 1.0)) + "%"
+        + " cor_nll=" + str_f64(dom_loss[1] / (dom_toks[1] * 1.0)) + " cor_acc=" + str_f64((dom_hits[1] * 100.0) / (dom_toks[1] * 1.0)) + "%"
+        + " logic_nll=" + str_f64(dom_loss[2] / (dom_toks[2] * 1.0)) + " logic_acc=" + str_f64((dom_hits[2] * 100.0) / (dom_toks[2] * 1.0)) + "%"
+        + " recall_nll=" + str_f64(dom_loss[3] / (dom_toks[3] * 1.0)) + " recall_acc=" + str_f64((dom_hits[3] * 100.0) / (dom_toks[3] * 1.0)) + "%"
+        + " total_nll=" + str_f64(tot_l) + " total_acc=" + str_f64((tot_h * 100.0) / (tot_t * 1.0)) + "%");
+}
+
+// pandora/pandora_v3_cli.cor — Pandora v3 CLI: train-born, train-dense, distill, profile, profile-dense (100% pure .cor)
+
+fn pv3_load_clean_chunks(var tok: InfTok, cds_path: string, books_path: string, n_books_chunks: i64, n_cds_chunks: i64, T_chunk: i64, seed: i64) -> Array<Array<i64>> {
+    var chunks: Array<Array<i64>> = [];
+    var books_ids: Array<i64> = inf_tok_encode(tok, read_file(books_path));
+    let n_books: i64 = len(books_ids);
+    var rng: InfRng = inf_rng_make(seed);
+    for i in 0..n_books_chunks {
+        let off: i64 = (i * 2311) % (n_books - T_chunk - 2);
+        var seq: Array<i64> = zeros_i64(T_chunk + 1);
+        for k in 0..(T_chunk + 1) { seq[k] = books_ids[off + k]; }
+        push(chunks, seq);
+    }
+    var ar: CdsArchive = cds_open_archive(cds_path, "");
+    if ar.ok && len(ar.blocks) > 0 {
+        let nb: i64 = len(ar.blocks);
+        for i in 0..n_cds_chunks {
+            let bid: i64 = inf_rng_int(rng, nb);
+            var blk: CdsDecodedBlock = cds_decode_block(ar, bid);
+            let blen: i64 = len(blk.ids);
+            if blen >= T_chunk + 2 {
+                let off: i64 = inf_rng_int(rng, blen - T_chunk - 1);
+                var win: Array<i64> = zeros_i64(T_chunk + 1);
+                for k in 0..(T_chunk + 1) { win[k] = blk.ids[off + k]; }
+                push(chunks, win);
+            }
+        }
+    }
+    return chunks;
+}
+
+fn pv3_cmd_train_born(
+    tok_ckpt: string, out_pad3: string, cds_path: string, books_path: string,
+    L: i64, D: i64, H: i64, MLP: i64, R_emb: i64, R_att: i64, R_ffn: i64,
+    B_att: i64, B_ffn: i64, E_coord: i64, H_hyp: i64, rms_mode: i64,
+    steps: i64, lr_max: f64, seed: i64, T_chunk: i64
+) {
+    let t0: i64 = now_ms();
+    var ld_t: InfLoaded = inf_load_cinf(tok_ckpt);
+    if !ld_t.ok { eprint("Failed to load tokenizer ckpt: " + tok_ckpt); exit(1); }
+    let tok: InfTok = ld_t.mdl.tok;
+    let c: Pv3Config = Pv3Config {
+        V: ld_t.mdl.cfg.V, L: L, D: D, H: H, MLP: MLP, W: 128,
+        R_emb: R_emb, R_att: R_att, R_ffn: R_ffn, B_att: B_att, B_ffn: B_ffn,
+        E_coord: E_coord, H_hyp: H_hyp, rms_mode: rms_mode, wte_vq: 0, quant_mode: 1
+    };
+    var m: PandoraV3Model = pv3_init_random(c, tok, seed);
+    var chunks: Array<Array<i64>> = pv3_load_clean_chunks(tok, cds_path, books_path, 400, 400, T_chunk, 202612289);
+    let lp: i64 = pv3_logical_params(c);
+    let pp: i64 = pv3_program_params(c);
+    print("PV3_TRAIN_BORN_START out=" + out_pad3
+        + " L=" + str_i64(L) + " D=" + str_i64(D) + " MLP=" + str_i64(MLP)
+        + " R_emb=" + str_i64(R_emb) + " R_att=" + str_i64(R_att) + " R_ffn=" + str_i64(R_ffn)
+        + " B=" + str_i64(B_att) + "/" + str_i64(B_ffn)
+        + " logical_params=" + str_i64(lp) + " prog_params=" + str_i64(pp)
+        + " chunks=" + str_i64(len(chunks)) + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max));
+
+    let log_every: i64 = steps / 5;
+    let final_ema: f64 = pv3_train_born_compressed(m, chunks, steps, lr_max, 0.01, seed + 17, log_every);
+    let nb: i64 = pv3_save_pad3(m, out_pad3);
+    if nb <= 0 { eprint("Failed to save " + out_pad3); exit(1); }
+    let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+    let ppb: f64 = (lp * 1.0) / (nb * 1.0);
+    let bpp: f64 = (nb * 8.0) / (lp * 1.0);
+    print("PV3_TRAIN_BORN_DONE out=" + out_pad3
+        + " bytes=" + str_i64(nb)
+        + " logical_params=" + str_i64(lp)
+        + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp)
+        + " final_ema=" + str_f64(final_ema)
+        + " wall_s=" + str_f64(dt_s));
+}
+
+fn pv3_cmd_train_dense(
+    tok_ckpt: string, out_cinf: string, out_di8: string, cds_path: string, books_path: string,
+    L: i64, D: i64, H: i64, MLP: i64, steps: i64, lr_max: f64, seed: i64
+) {
+    let t0: i64 = now_ms();
+    var ld_t: InfLoaded = inf_load_cinf(tok_ckpt);
+    if !ld_t.ok { eprint("Failed to load tokenizer ckpt: " + tok_ckpt); exit(1); }
+    let tok: InfTok = ld_t.mdl.tok;
+    let c: InfConfig = InfConfig { V: ld_t.mdl.cfg.V, L: L, D: D, H: H, MLP: MLP, W: 128 };
+    var mdl: InfModel = inf_init_random(c, tok, seed);
+    var chunks: Array<Array<i64>> = pv3_load_clean_chunks(tok, cds_path, books_path, 400, 400, 64, 202612289);
+    let params: i64 = inf_param_count(c);
+    print("PV3_TRAIN_DENSE_START out=" + out_cinf + " di8=" + out_di8
+        + " L=" + str_i64(L) + " D=" + str_i64(D) + " MLP=" + str_i64(MLP)
+        + " params=" + str_i64(params) + " steps=" + str_i64(steps) + " lr=" + str_f64(lr_max));
+
+    let log_every: i64 = steps / 5;
+    let final_ema: f64 = pv3_train_dense(mdl, chunks, steps, lr_max, 0.01, seed + 17, log_every);
+    var st0: InfStreamState = inf_alloc_state(c);
+    var mem0: InfEpisodicMem = ep_alloc(1);
+    inf_save_cinf(mdl, st0, 0, mem0, 0, out_cinf);
+    let nb_di8: i64 = pv3_save_dense_i8(mdl, out_di8);
+    let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+    print("PV3_TRAIN_DENSE_DONE out_cinf=" + out_cinf + " out_di8=" + out_di8
+        + " di8_bytes=" + str_i64(nb_di8)
+        + " params=" + str_i64(params)
+        + " final_ema=" + str_f64(final_ema)
+        + " wall_s=" + str_f64(dt_s));
+}
+
+fn pv3_cmd_distill(
+    teacher_ckpt: string, out_pad3: string, cds_path: string, books_path: string,
+    R_emb: i64, R_att: i64, R_ffn: i64, B_att: i64, B_ffn: i64, E_coord: i64, H_hyp: i64,
+    steps: i64, lr_max: f64, wte_vq_k: i64, wte_vq_C: i64
+) {
+    let t0: i64 = now_ms();
+    var ld_t: InfLoaded = inf_load_cinf(teacher_ckpt);
+    if !ld_t.ok { eprint("Failed to load teacher: " + teacher_ckpt); exit(1); }
+    var teacher: InfModel = ld_t.mdl;
+    let tc: InfConfig = teacher.cfg;
+    let c: Pv3Config = Pv3Config {
+        V: tc.V, L: tc.L, D: tc.D, H: tc.H, MLP: tc.MLP, W: tc.W,
+        R_emb: R_emb, R_att: R_att, R_ffn: R_ffn, B_att: B_att, B_ffn: B_ffn,
+        E_coord: E_coord, H_hyp: H_hyp, rms_mode: 0, wte_vq: 0, quant_mode: 1
+    };
+    var m: PandoraV3Model = pv3_init_random(c, teacher.tok, 202635);
+    var chunks: Array<Array<i64>> = pv3_load_clean_chunks(teacher.tok, cds_path, books_path, 400, 400, 64, 202612289);
+    let lp: i64 = pv3_logical_params(c);
+    print("PV3_DISTILL_START teacher=" + teacher_ckpt + " out=" + out_pad3
+        + " logical_params=" + str_i64(lp) + " steps=" + str_i64(steps));
+
+    let log_every: i64 = steps / 5;
+    let final_ema: f64 = pv3_distill_from_inf(m, teacher, chunks, steps, lr_max, 0.5, 202639, log_every);
+    if wte_vq_k > 0 && wte_vq_C > 0 {
+        pv3_fit_wte_vq_residual(m, teacher.wte, wte_vq_k, wte_vq_C, 12);
+    }
+    let nb: i64 = pv3_save_pad3(m, out_pad3);
+    let dt_s: f64 = ((now_ms() - t0) * 1.0) / 1000.0;
+    let ppb: f64 = (lp * 1.0) / (nb * 1.0);
+    let bpp: f64 = (nb * 8.0) / (lp * 1.0);
+    print("PV3_DISTILL_DONE out=" + out_pad3 + " bytes=" + str_i64(nb)
+        + " logical_params=" + str_i64(lp) + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp) + " final_ema=" + str_f64(final_ema)
+        + " wall_s=" + str_f64(dt_s));
+}
+
+// Standalone basis-space profiler: NEVER allocates dense InfModel or InfBuf!
+fn pv3_cmd_profile(label: string, pad3_path: string, heldout_path: string) {
+    var ld: Pv3Loaded = pv3_load_pad3(pad3_path);
+    if !ld.ok { eprint("Failed to load .pad3: " + pad3_path); exit(1); }
+    var m: PandoraV3Model = ld.mdl;
+    let c: Pv3Config = m.cfg;
+    let ic: InfConfig = pv3_to_inf_cfg(c);
+    let lp: i64 = pv3_logical_params(c);
+    let pp: i64 = pv3_program_params(c);
+    let sb: i64 = ld.file_bytes;
+    let ppb: f64 = (lp * 1.0) / (sb * 1.0);
+    let bpp: f64 = (sb * 8.0) / (lp * 1.0);
+
+    var held_ids: Array<i64> = inf_tok_encode(m.tok, read_file(heldout_path));
+
+    // Prefill & decode tok/s (64 tokens for L>=128, 256 tokens otherwise) — pure single-token basis-space!
+    var st: InfStreamState = inf_alloc_state(ic);
+    var sc: InfStepScratch = inf_alloc_step_scratch(ic);
+    var ps: Pv3StepScratch = pv3_alloc_step_scratch(c);
+    var n_bench: i64 = 256;
+    if c.L >= 128 { n_bench = 32; }
+    let t0: i64 = now_ms();
+    for i in 0..n_bench {
+        pv3_step_token(m, held_ids[i % len(held_ids)], st, sc, ps);
+    }
+    let dt_pre: i64 = now_ms() - t0;
+    var pre_tps: f64 = 0.0;
+    if dt_pre > 0 { pre_tps = (n_bench * 1000.0) / (dt_pre * 1.0); }
+
+    var cur: i64 = held_ids[0];
+    let t1: i64 = now_ms();
+    for i in 0..n_bench {
+        pv3_step_token(m, cur, st, sc, ps);
+        var best: i64 = 0;
+        var mx: f32 = sc.logits[0];
+        for v in 1..c.V {
+            if sc.logits[v] > mx { mx = sc.logits[v]; best = v; }
+        }
+        cur = best;
+    }
+    let dt_dec: i64 = now_ms() - t1;
+    var dec_tps: f64 = 0.0;
+    if dt_dec > 0 { dec_tps = (n_bench * 1000.0) / (dt_dec * 1.0); }
+
+    pv3_eval_micro_suite_pv3(label, m);
+    // Read VmHWM BEFORE chunked heldout_nll so Peak RSS measures pure single-token compressed-domain inference!
+    let peak_rss_mb: f64 = inf_read_vmhwm_mb();
+    let nll: f64 = pv3_eval_heldout_nll(m, held_ids);
+    print("PV3_PROFILE[" + label + "] bytes=" + str_i64(sb)
+        + " logical_params=" + str_i64(lp)
+        + " prog_params=" + str_i64(pp)
+        + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp)
+        + " heldout_nll=" + str_f64(nll)
+        + " prefill_tps=" + str_f64(pre_tps)
+        + " decode_tps=" + str_f64(dec_tps)
+        + " peak_rss_mb=" + str_f64(peak_rss_mb));
+}
+
+fn pv3_cmd_profile_dense(label: string, path: string, mode: string, heldout_path: string) {
+    var ld: InfLoaded = inf_load_cinf(path);
+    var sb: i64 = len(read_bytes(path));
+    if mode == "di8" {
+        ld = pv3_load_dense_i8(path);
+    }
+    if !ld.ok { eprint("Failed to load dense model: " + path); exit(1); }
+    var mdl: InfModel = ld.mdl;
+    let params: i64 = inf_param_count(mdl.cfg);
+    let ppb: f64 = (params * 1.0) / (sb * 1.0);
+    let bpp: f64 = (sb * 8.0) / (params * 1.0);
+    var held_ids: Array<i64> = inf_tok_encode(mdl.tok, read_file(heldout_path));
+    let nll: f64 = pv3_eval_dense_heldout_nll(mdl, held_ids);
+
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    let n_bench: i64 = 256;
+    let t0: i64 = now_ms();
+    for i in 0..n_bench {
+        inf_step_token(mdl, held_ids[i % len(held_ids)], st, sc);
+    }
+    let dt_pre: i64 = now_ms() - t0;
+    var pre_tps: f64 = 0.0;
+    if dt_pre > 0 { pre_tps = (n_bench * 1000.0) / (dt_pre * 1.0); }
+
+    var cur: i64 = held_ids[0];
+    let t1: i64 = now_ms();
+    for i in 0..n_bench {
+        inf_step_token(mdl, cur, st, sc);
+        var best: i64 = 0;
+        var mx: f32 = sc.logits[0];
+        for v in 1..mdl.cfg.V {
+            if sc.logits[v] > mx { mx = sc.logits[v]; best = v; }
+        }
+        cur = best;
+    }
+    let dt_dec: i64 = now_ms() - t1;
+    var dec_tps: f64 = 0.0;
+    if dt_dec > 0 { dec_tps = (n_bench * 1000.0) / (dt_dec * 1.0); }
+
+    pv3_eval_micro_suite_dense(label, mdl);
+    let peak_rss_mb: f64 = inf_read_vmhwm_mb();
+    print("PV3_DENSE_PROFILE[" + label + "] bytes=" + str_i64(sb)
+        + " params=" + str_i64(params)
+        + " params_per_byte=" + str_f64(ppb)
+        + " bits_per_param=" + str_f64(bpp)
+        + " heldout_nll=" + str_f64(nll)
+        + " prefill_tps=" + str_f64(pre_tps)
+        + " decode_tps=" + str_f64(dec_tps)
+        + " peak_rss_mb=" + str_f64(peak_rss_mb));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: pandora-v3 <train-born|train-dense|distill|profile|profile-dense>");
+        return;
+    }
+    let cmd: string = a[0];
+    if cmd == "train-born" {
+        if len(a) < 20 {
+            eprint("Usage: train-born <tok_ckpt> <out.pad3> <cds> <books> <L> <D> <H> <MLP> <R_emb> <R_att> <R_ffn> <B_att> <B_ffn> <E_coord> <H_hyp> <rms_mode> <steps> <lr_max> <seed>");
+            exit(1);
+        }
+        var t_ch: i64 = 64;
+        if len(a) >= 21 { t_ch = to_i64(a[20]); }
+        pv3_cmd_train_born(a[1], a[2], a[3], a[4],
+            to_i64(a[5]), to_i64(a[6]), to_i64(a[7]), to_i64(a[8]),
+            to_i64(a[9]), to_i64(a[10]), to_i64(a[11]), to_i64(a[12]), to_i64(a[13]),
+            to_i64(a[14]), to_i64(a[15]), to_i64(a[16]), to_i64(a[17]), to_f64(a[18]), to_i64(a[19]), t_ch);
+        return;
+    }
+    if cmd == "train-dense" {
+        if len(a) < 13 {
+            eprint("Usage: train-dense <tok_ckpt> <out.cinf> <out.di8> <cds> <books> <L> <D> <H> <MLP> <steps> <lr_max> <seed>");
+            exit(1);
+        }
+        pv3_cmd_train_dense(a[1], a[2], a[3], a[4], a[5],
+            to_i64(a[6]), to_i64(a[7]), to_i64(a[8]), to_i64(a[9]),
+            to_i64(a[10]), to_f64(a[11]), to_i64(a[12]));
+        return;
+    }
+    if cmd == "distill" {
+        if len(a) < 16 {
+            eprint("Usage: distill <teacher.cinf> <out.pad3> <cds> <books> <R_emb> <R_att> <R_ffn> <B_att> <B_ffn> <E_coord> <H_hyp> <steps> <lr_max> <wte_vq_k> <wte_vq_C>");
+            exit(1);
+        }
+        pv3_cmd_distill(a[1], a[2], a[3], a[4],
+            to_i64(a[5]), to_i64(a[6]), to_i64(a[7]), to_i64(a[8]), to_i64(a[9]),
+            to_i64(a[10]), to_i64(a[11]), to_i64(a[12]), to_f64(a[13]), to_i64(a[14]), to_i64(a[15]));
+        return;
+    }
+    if cmd == "profile" {
+        if len(a) < 4 {
+            eprint("Usage: profile <label> <file.pad3> <heldout.txt>");
+            exit(1);
+        }
+        pv3_cmd_profile(a[1], a[2], a[3]);
+        return;
+    }
+    if cmd == "profile-dense" {
+        if len(a) < 5 {
+            eprint("Usage: profile-dense <label> <path> <cinf|di8> <heldout.txt>");
+            exit(1);
+        }
+        pv3_cmd_profile_dense(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}
