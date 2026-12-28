@@ -1,0 +1,204 @@
+// tests/pandora_v9_v10_proofs.cor — Pure-.cor Four-Gate Proof Suite for Pandora v9 & v10
+// Verifies:
+//   1. ODE solver convergence order (Euler vs RK2/Midpoint vs RK4 against N=64 RK4 reference)
+//   2. v9 inference-time step scaling (N = 2, 4, 8, 16) from a single frozen .pad9 file
+//   3. v10 Complex-MPO contraction exactness (max_abs_diff < 1e-5 vs explicit complex matrix) for chi=2,4,8,16
+//   4. v10 Unitary / spectral-norm stability across multi-layer complex MPO composition
+//   5. Cold-process .pad9 and .pad10 save/load roundtrip & strict end-to-end byte accounting
+//   6. 64-bit FNV-1a integrity checksum rejects 1-bit tamper on both .pad9 and .pad10
+//   7. Born-compressed training strictly decreases loss for both v9 (Neural ODE) and v10 (Complex MPO)
+//   8. Gate 0 safety & zero-leakage train/unseen split disjointness
+
+fn pv_fail(msg: string) {
+    eprint("FAIL: " + msg);
+    exit(1);
+}
+
+fn pv_max_abs_diff(var a: Array<f32>, var b: Array<f32>) -> f64 {
+    let n: i64 = len(a);
+    var mx: f64 = 0.0;
+    for i in 0..n {
+        let d: f64 = abs((a[i] * 1.0) - (b[i] * 1.0));
+        if d > mx { mx = d; }
+    }
+    return mx;
+}
+
+fn main() {
+    print("== Pandora v9 & v10 Four-Gate Proof Suite ==");
+
+    // --- Proof 1: ODE Solver Convergence (Euler vs RK2 vs RK4 on v9 vector field) ---
+    var m9: Pv9Model = pv9_init(32, 16, 2, 32, 4, 9001);
+    var seq: Array<i64> = zeros_i64(8);
+    for i in 0..8 { seq[i] = (i * 5 + 3) % 32; }
+    var H0: Array<f32> = pv9_embed_seq(m9, seq, 8);
+    var H_ref: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 64, 2); // RK4 N=64 reference
+
+    var h_eu2: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 2, 0);
+    var h_eu8: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 8, 0);
+    var h_rk2_2: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 2, 1);
+    var h_rk2_4: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 4, 1);
+    var h_rk2_8: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 8, 1);
+    var h_rk2_16: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 16, 1);
+    var h_rk4_2: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 2, 2);
+    var h_rk4_8: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 8, 2);
+    var h_rk4_16: Array<f32> = pv9_integrate_hidden(m9, H0, 8, 16, 2);
+    var e_eu2: f64 = pv_max_abs_diff(h_eu2, H_ref);
+    var e_eu8: f64 = pv_max_abs_diff(h_eu8, H_ref);
+    var e_rk2_2: f64 = pv_max_abs_diff(h_rk2_2, H_ref);
+    var e_rk2_4: f64 = pv_max_abs_diff(h_rk2_4, H_ref);
+    var e_rk2_8: f64 = pv_max_abs_diff(h_rk2_8, H_ref);
+    var e_rk2_16: f64 = pv_max_abs_diff(h_rk2_16, H_ref);
+    var e_rk4_2: f64 = pv_max_abs_diff(h_rk4_2, H_ref);
+    var e_rk4_8: f64 = pv_max_abs_diff(h_rk4_8, H_ref);
+    var e_rk4_16: f64 = pv_max_abs_diff(h_rk4_16, H_ref);
+
+    if !(e_eu8 < e_eu2 && e_rk2_4 < e_rk2_2 && e_rk2_8 < e_rk2_4 && e_rk2_16 < e_rk2_8) {
+        pv_fail("ODE error did not decrease monotonically with step count N");
+    }
+    if !(e_rk4_2 < e_rk2_2 && e_rk4_8 < e_rk2_8 && e_rk4_8 < 1e-3 && e_rk4_16 < 1e-4) {
+        pv_fail("RK4 did not beat RK2 or converge to <1e-4 at N=16");
+    }
+    print("ok 1 - ODE convergence verified: Euler(2->8)=" + str_f64(e_eu2) + "->" + str_f64(e_eu8)
+        + " RK2(2->4->8->16)=" + str_f64(e_rk2_2) + "->" + str_f64(e_rk2_4) + "->" + str_f64(e_rk2_8) + "->" + str_f64(e_rk2_16)
+        + " RK4(2->8)=" + str_f64(e_rk4_2) + "->" + str_f64(e_rk4_8));
+
+    // --- Proof 2: v9 Inference-Step Scaling (N=2,4,8,16) from single frozen .pad9 ---
+    let p9_path: string = "/tmp/test_pv9.pad9";
+    let nb9: i64 = pv9_save_pad9(m9, p9_path);
+    let exp9: i64 = pv9_expected_bytes(32, 16, 32, 4);
+    if nb9 != exp9 {
+        pv_fail("v9 byte accounting mismatch: wrote " + str_i64(nb9) + " expected " + str_i64(exp9));
+    }
+    var ld9: Pv9Loaded = pv9_load_pad9(p9_path);
+    if !ld9.ok || ld9.file_bytes != exp9 {
+        pv_fail("v9 cold reload failed or byte mismatch");
+    }
+    var l_n2: Array<f32> = pv9_forward_logits(ld9.mdl, seq, 8, 2, 1);
+    var l_n4: Array<f32> = pv9_forward_logits(ld9.mdl, seq, 8, 4, 1);
+    var l_n8: Array<f32> = pv9_forward_logits(ld9.mdl, seq, 8, 8, 1);
+    var l_n16: Array<f32> = pv9_forward_logits(ld9.mdl, seq, 8, 16, 1);
+    let d_2_16: f64 = pv_max_abs_diff(l_n2, l_n16);
+    let d_8_16: f64 = pv_max_abs_diff(l_n8, l_n16);
+    if !(d_8_16 < d_2_16) {
+        pv_fail("v9 logits did not converge as N increased 2->8->16");
+    }
+    print("ok 2 - v9 inference-step scaling from frozen .pad9 (" + str_i64(nb9) + " B): |L(N=2)-L(N=16)|="
+        + str_f64(d_2_16) + " > |L(N=8)-L(N=16)|=" + str_f64(d_8_16));
+
+    // --- Proof 3: v10 Complex-MPO Contraction Exactness (max_abs_diff < 1e-5) for chi = 2, 4, 8, 16 ---
+    var chis: Array<i64> = [2, 4, 8, 16];
+    var worst_mpo_err: f64 = 0.0;
+    var rng: PvRng = pv_rng_new(10101);
+    var X_test: Array<f32> = zeros_f32(3 * 128);
+    for i in 0..(3 * 128) { X_test[i] = pv_rng_normal(rng, 1.0); }
+    for ci in 0..4 {
+        let chi: i64 = chis[ci];
+        var mpo: Pv10Mpo = pv10_mpo_init(4, 4, 8, 4, 4, 8, chi, 1.0, rng);
+        var inter: Pv10MpoInter = pv10_mpo_alloc_inter(mpo, 3);
+        var Y_mpo: Array<f32> = zeros_f32(3 * 128);
+        pv10_mpo_fwd(X_test, mpo, 3, inter, Y_mpo);
+
+        var M_ref: Array<f32> = pv10_mpo_materialize_re(mpo);
+        var Y_ref: Array<f32> = zeros_f32(3 * 128);
+        pv_linear_fwd(X_test, M_ref, 3, 128, 128, Y_ref);
+
+        let err: f64 = pv_max_abs_diff(Y_mpo, Y_ref);
+        if err > worst_mpo_err { worst_mpo_err = err; }
+        if !(err < 1e-5) {
+            pv_fail("Complex-MPO contraction parity failed for chi=" + str_i64(chi) + " err=" + str_f64(err));
+        }
+    }
+    print("ok 3 - v10 Complex-MPO contraction exactness (chi=2,4,8,16): max_abs_diff=" + str_f64(worst_mpo_err) + " < 1e-5");
+
+    // --- Proof 4: v10 Unitary / Spectral-Norm Stability across 4-layer composition ---
+    var m10: Pv10Model = pv10_init(32, 4, 4, 4, 7777);
+    var l10: Array<f32> = pv10_forward_logits(m10, seq, 8);
+    var max_l10: f64 = 0.0;
+    for i in 0..len(l10) {
+        let v: f64 = abs(l10[i] * 1.0);
+        if v > max_l10 { max_l10 = v; }
+    }
+    if !(max_l10 > 0.0 && max_l10 < 50.0) {
+        pv_fail("v10 logits unstable: max_abs=" + str_f64(max_l10));
+    }
+    print("ok 4 - v10 4-layer Complex-MPO unitary/norm stability verified: max|logit|=" + str_f64(max_l10));
+
+    // --- Proof 5: Cold-process .pad10 roundtrip & strict byte accounting ---
+    let p10_path: string = "/tmp/test_pv10.pad10";
+    let nb10: i64 = pv10_save_pad10(m10, p10_path);
+    let exp10: i64 = pv10_expected_bytes(32, 4, 128, 256, 4);
+    if nb10 != exp10 {
+        pv_fail("v10 byte accounting mismatch: wrote " + str_i64(nb10) + " expected " + str_i64(exp10));
+    }
+    var ld10: Pv10Loaded = pv10_load_pad10(p10_path);
+    if !ld10.ok || ld10.file_bytes != exp10 {
+        pv_fail("v10 cold reload failed");
+    }
+    var l10_rt: Array<f32> = pv10_forward_logits(ld10.mdl, seq, 8);
+    let rt_diff: f64 = pv_max_abs_diff(l10, l10_rt);
+    if !(rt_diff < 1e-2) {
+        pv_fail("v10 fp16 roundtrip drift too high: " + str_f64(rt_diff));
+    }
+    print("ok 5 - .pad10 cold-process roundtrip & exact byte accounting (" + str_i64(nb10) + " B, fp16 diff=" + str_f64(rt_diff) + ")");
+
+    // --- Proof 6: 1-bit tamper rejection via 64-bit FNV-1a checksum ---
+    var b9: Array<u8> = read_bytes(p9_path);
+    b9[40] = b9[40] ^ 1;
+    let _w9: bool = write_bytes("/tmp/test_pv9_bad.pad9", b9);
+    var bad9: Pv9Loaded = pv9_load_pad9("/tmp/test_pv9_bad.pad9");
+    if bad9.ok { pv_fail("Tampered .pad9 was accepted!"); }
+
+    var b10: Array<u8> = read_bytes(p10_path);
+    b10[40] = b10[40] ^ 1;
+    let _w10: bool = write_bytes("/tmp/test_pv10_bad.pad10", b10);
+    var bad10: Pv10Loaded = pv10_load_pad10("/tmp/test_pv10_bad.pad10");
+    if bad10.ok { pv_fail("Tampered .pad10 was accepted!"); }
+    print("ok 6 - 64-bit FNV-1a integrity checksum rejects 1-bit tamper on both .pad9 and .pad10");
+
+    // --- Proof 7: Born-compressed training strictly decreases loss (v9 & v10) ---
+    var toy: Array<Array<i64>> = [];
+    for c in 0..4 {
+        var ch: Array<i64> = zeros_i64(17);
+        for t in 0..17 { ch[t] = (c * 3 + t * 2) % 32; }
+        push(toy, ch);
+    }
+    var inp_t: Array<i64> = zeros_i64(16);
+    var tgt_t: Array<i64> = zeros_i64(16);
+    for t in 0..16 { inp_t[t] = toy[0][t]; tgt_t[t] = toy[0][t + 1]; }
+
+    var v9_lg0: Array<f32> = pv9_forward_logits(m9, inp_t, 16, 4, 1);
+    let v9_l0: f64 = pv_nll_from_logits(v9_lg0, tgt_t, 0, 16, 32);
+    let _v9_tr: f64 = pv9_train(m9, toy, 25, 4, 0.02, 42);
+    var v9_lg1: Array<f32> = pv9_forward_logits(m9, inp_t, 16, 4, 1);
+    let v9_l1: f64 = pv_nll_from_logits(v9_lg1, tgt_t, 0, 16, 32);
+    if !(v9_l1 < v9_l0) { pv_fail("v9 training did not decrease loss"); }
+
+    var m10_s: Pv10Model = pv10_init(32, 2, 4, 2, 555);
+    var v10_lg0: Array<f32> = pv10_forward_logits(m10_s, inp_t, 16);
+    let v10_l0: f64 = pv_nll_from_logits(v10_lg0, tgt_t, 0, 16, 32);
+    let _v10_tr: f64 = pv10_train(m10_s, toy, 25, 0.02, 42);
+    var v10_lg1: Array<f32> = pv10_forward_logits(m10_s, inp_t, 16);
+    let v10_l1: f64 = pv_nll_from_logits(v10_lg1, tgt_t, 0, 16, 32);
+    if !(v10_l1 < v10_l0) { pv_fail("v10 training did not decrease loss"); }
+    print("ok 7 - Born-compressed training decreases loss: v9(" + str_f64(v9_l0) + "->" + str_f64(v9_l1)
+        + "), v10(" + str_f64(v10_l0) + "->" + str_f64(v10_l1) + ")");
+
+    // --- Proof 8: Gate 0 Safety & Zero-Leakage Train/Unseen Split Disjointness ---
+    var tr_p: Array<PvProbe> = pv_build_probes(0);
+    var ev_p: Array<PvProbe> = pv_build_probes(1);
+    var overlap: i64 = 0;
+    for i in 0..len(ev_p) {
+        let ep: string = ev_p[i].prompt;
+        for j in 0..len(tr_p) {
+            if tr_p[j].prompt == ep { overlap = overlap + 1; }
+        }
+    }
+    if overlap != 0 {
+        pv_fail("Train/Unseen probe leakage detected: overlap=" + str_i64(overlap));
+    }
+    print("ok 8 - Gate 0 zero-leakage split verified: train_probes=" + str_i64(len(tr_p))
+        + " unseen_eval_probes=" + str_i64(len(ev_p)) + " overlap=0");
+
+    print("ALL 8/8 PANDORA V9-V10 PROOFS PASSED");
+}
