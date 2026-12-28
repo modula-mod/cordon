@@ -1,0 +1,1643 @@
+// pandora/pandora_v8.cor — Pandora v8 (Era II: Conditional Field Mixture-of-Experts)
+// 100% pure .cor:
+//   - Shared compact Astral TT-3 tensor field (G0_base, G1_base, G2_base) per layer
+//   - Lightweight token router selecting top-K virtual experts per token
+//   - Per-expert micro-seed cores z_e modulating the shared TT-3 middle core:
+//       W_e = contract(G0_base, G1_base + z_e, G2_base)  (NEVER materialised!)
+//   - Decouples total logical parameter capacity (E virtual experts) from active compute (K_top)
+//   - Exact analytical gradients through router, active micro-seeds, and shared Astral field
+//     plus Switch/GShard auxiliary load-balancing loss
+//   - Self-contained .pad8 binary format with strict end-to-end byte accounting & FNV-1a checksum
+
+// =========================================================================
+// 1. TT-3 Expert-Modulated Zero-Materialisation Kernels
+//    Effective G1 is G1_base + z_slice (at offset z_off).
+// =========================================================================
+
+fn pv8_tt3_stage1(var tt: Pv7TT3, var x: Array<f32>, x_off: i64, var s1: Array<f32>) {
+    for j0 in 0..tt.n0 {
+        for j1 in 0..tt.n1 {
+            let x_base: i64 = x_off + (j0 * tt.n1 + j1) * tt.n2;
+            let s1_j: i64 = (j0 * tt.n1 + j1) * tt.r2 * tt.m2;
+            for a1 in 0..tt.r2 {
+                let g2_a: i64 = a1 * tt.m2 * tt.n2;
+                let s1_a: i64 = s1_j + a1 * tt.m2;
+                for i2 in 0..tt.m2 {
+                    let g2_row: i64 = g2_a + i2 * tt.n2;
+                    var acc: f32 = 0.0;
+                    for j2 in 0..tt.n2 {
+                        acc = acc + tt.G2[g2_row + j2] * x[x_base + j2];
+                    }
+                    s1[s1_a + i2] = acc;
+                }
+            }
+        }
+    }
+}
+
+// Forward stages 2 & 3 using precomputed s1 and G1_eff = tt.G1 + z_arr[z_off..]
+fn pv8_tt3_stage23_mod(
+    var tt: Pv7TT3,
+    var z_arr: Array<f32>, z_off: i64,
+    var s1: Array<f32>,
+    var s2: Array<f32>,
+    var y: Array<f32>, y_off: i64,
+    add: i64
+) {
+    let M: i64 = tt.m0 * tt.m1 * tt.m2;
+    let m1m2: i64 = tt.m1 * tt.m2;
+    if add == 0 {
+        for i in 0..M { y[y_off + i] = 0.0; }
+    }
+    let s2_len: i64 = tt.n0 * tt.r1 * m1m2;
+    for i in 0..s2_len { s2[i] = 0.0; }
+    for j0 in 0..tt.n0 {
+        let s2_j0: i64 = j0 * tt.r1 * m1m2;
+        for a0 in 0..tt.r1 {
+            let s2_a0: i64 = s2_j0 + a0 * m1m2;
+            for i1 in 0..tt.m1 {
+                let s2_i1: i64 = s2_a0 + i1 * tt.m2;
+                let g1_base: i64 = (a0 * tt.m1 + i1) * tt.n1 * tt.r2;
+                for j1 in 0..tt.n1 {
+                    let s1_j: i64 = (j0 * tt.n1 + j1) * tt.r2 * tt.m2;
+                    let g1_j1: i64 = g1_base + j1 * tt.r2;
+                    for a1 in 0..tt.r2 {
+                        let g1v: f32 = tt.G1[g1_j1 + a1] + z_arr[z_off + g1_j1 + a1];
+                        let s1_a: i64 = s1_j + a1 * tt.m2;
+                        for i2 in 0..tt.m2 {
+                            s2[s2_i1 + i2] = s2[s2_i1 + i2] + g1v * s1[s1_a + i2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i0 in 0..tt.m0 {
+        let y_i0: i64 = y_off + i0 * m1m2;
+        for j0 in 0..tt.n0 {
+            let g0_base: i64 = (i0 * tt.n0 + j0) * tt.r1;
+            let s2_j0: i64 = j0 * tt.r1 * m1m2;
+            for a0 in 0..tt.r1 {
+                let g0v: f32 = tt.G0[g0_base + a0];
+                let s2_a0: i64 = s2_j0 + a0 * m1m2;
+                for k in 0..m1m2 {
+                    y[y_i0 + k] = y[y_i0 + k] + g0v * s2[s2_a0 + k];
+                }
+            }
+        }
+    }
+}
+
+fn pv8_tt3_fwd_mod(
+    var tt: Pv7TT3,
+    var z_arr: Array<f32>, z_off: i64,
+    var x: Array<f32>, x_off: i64,
+    var y: Array<f32>, y_off: i64,
+    var s1: Array<f32>,
+    var s2: Array<f32>,
+    add: i64
+) {
+    pv8_tt3_stage1(tt, x, x_off, s1);
+    pv8_tt3_stage23_mod(tt, z_arr, z_off, s1, s2, y, y_off, add);
+}
+
+// Explicit materialisation of expert e's matrix — ONLY for verification proofs!
+fn pv8_tt3_materialize_mod(var tt: Pv7TT3, var z_arr: Array<f32>, z_off: i64) -> Array<f32> {
+    let M: i64 = tt.m0 * tt.m1 * tt.m2;
+    let N: i64 = tt.n0 * tt.n1 * tt.n2;
+    var W: Array<f32> = zeros_f32(M * N);
+    for i0 in 0..tt.m0 {
+        for j0 in 0..tt.n0 {
+            for i1 in 0..tt.m1 {
+                for j1 in 0..tt.n1 {
+                    for i2 in 0..tt.m2 {
+                        let row: i64 = ((i0 * tt.m1 + i1) * tt.m2 + i2) * N;
+                        for j2 in 0..tt.n2 {
+                            let col: i64 = (j0 * tt.n1 + j1) * tt.n2 + j2;
+                            var acc: f32 = 0.0;
+                            for a0 in 0..tt.r1 {
+                                let g0v: f32 = tt.G0[(i0 * tt.n0 + j0) * tt.r1 + a0];
+                                for a1 in 0..tt.r2 {
+                                    let idx1: i64 = ((a0 * tt.m1 + i1) * tt.n1 + j1) * tt.r2 + a1;
+                                    let g1v: f32 = tt.G1[idx1] + z_arr[z_off + idx1];
+                                    let g2v: f32 = tt.G2[(a1 * tt.m2 + i2) * tt.n2 + j2];
+                                    acc = acc + g0v * g1v * g2v;
+                                }
+                            }
+                            W[row + col] = acc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return W;
+}
+
+// Exact analytical backward for expert-modulated TT-3:
+// Accumulates into dx, g.dG0, g.dG1, g.dG2, AND dz_arr[z_off..].
+fn pv8_tt3_bwd_mod(
+    var tt: Pv7TT3,
+    var z_arr: Array<f32>, z_off: i64,
+    var x: Array<f32>, x_off: i64,
+    var dy: Array<f32>, dy_off: i64,
+    var dx: Array<f32>, dx_off: i64,
+    var g: Pv7TT3Grad,
+    var dz_arr: Array<f32>,
+    var s1: Array<f32>,
+    var s2: Array<f32>,
+    var ds1: Array<f32>,
+    var ds2: Array<f32>
+) {
+    let m1m2: i64 = tt.m1 * tt.m2;
+    let s1_len: i64 = tt.n0 * tt.n1 * tt.r2 * tt.m2;
+    let s2_len: i64 = tt.n0 * tt.r1 * m1m2;
+
+    // Recompute S1, S2
+    pv8_tt3_stage1(tt, x, x_off, s1);
+    for i in 0..s2_len { s2[i] = 0.0; }
+    for j0 in 0..tt.n0 {
+        let s2_j0: i64 = j0 * tt.r1 * m1m2;
+        for a0 in 0..tt.r1 {
+            let s2_a0: i64 = s2_j0 + a0 * m1m2;
+            for i1 in 0..tt.m1 {
+                let s2_i1: i64 = s2_a0 + i1 * tt.m2;
+                let g1_base: i64 = (a0 * tt.m1 + i1) * tt.n1 * tt.r2;
+                for j1 in 0..tt.n1 {
+                    let s1_j: i64 = (j0 * tt.n1 + j1) * tt.r2 * tt.m2;
+                    let g1_j1: i64 = g1_base + j1 * tt.r2;
+                    for a1 in 0..tt.r2 {
+                        let g1v: f32 = tt.G1[g1_j1 + a1] + z_arr[z_off + g1_j1 + a1];
+                        let s1_a: i64 = s1_j + a1 * tt.m2;
+                        for i2 in 0..tt.m2 {
+                            s2[s2_i1 + i2] = s2[s2_i1 + i2] + g1v * s1[s1_a + i2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward Stage 3 -> dG0, dS2
+    for i in 0..s2_len { ds2[i] = 0.0; }
+    for i0 in 0..tt.m0 {
+        let dy_i0: i64 = dy_off + i0 * m1m2;
+        for j0 in 0..tt.n0 {
+            let g0_base: i64 = (i0 * tt.n0 + j0) * tt.r1;
+            let s2_j0: i64 = j0 * tt.r1 * m1m2;
+            for a0 in 0..tt.r1 {
+                let g0v: f32 = tt.G0[g0_base + a0];
+                let s2_a0: i64 = s2_j0 + a0 * m1m2;
+                var acc: f32 = 0.0;
+                for k in 0..m1m2 {
+                    let dyk: f32 = dy[dy_i0 + k];
+                    acc = acc + dyk * s2[s2_a0 + k];
+                    ds2[s2_a0 + k] = ds2[s2_a0 + k] + g0v * dyk;
+                }
+                g.dG0[g0_base + a0] = g.dG0[g0_base + a0] + acc;
+            }
+        }
+    }
+
+    // Backward Stage 2 -> dG1, dz_arr, dS1
+    for i in 0..s1_len { ds1[i] = 0.0; }
+    for j0 in 0..tt.n0 {
+        let s2_j0: i64 = j0 * tt.r1 * m1m2;
+        for a0 in 0..tt.r1 {
+            let s2_a0: i64 = s2_j0 + a0 * m1m2;
+            for i1 in 0..tt.m1 {
+                let s2_i1: i64 = s2_a0 + i1 * tt.m2;
+                let g1_base: i64 = (a0 * tt.m1 + i1) * tt.n1 * tt.r2;
+                for j1 in 0..tt.n1 {
+                    let s1_j: i64 = (j0 * tt.n1 + j1) * tt.r2 * tt.m2;
+                    let g1_j1: i64 = g1_base + j1 * tt.r2;
+                    for a1 in 0..tt.r2 {
+                        let g1v: f32 = tt.G1[g1_j1 + a1] + z_arr[z_off + g1_j1 + a1];
+                        let s1_a: i64 = s1_j + a1 * tt.m2;
+                        var acc: f32 = 0.0;
+                        for i2 in 0..tt.m2 {
+                            let d2v: f32 = ds2[s2_i1 + i2];
+                            acc = acc + d2v * s1[s1_a + i2];
+                            ds1[s1_a + i2] = ds1[s1_a + i2] + g1v * d2v;
+                        }
+                        g.dG1[g1_j1 + a1] = g.dG1[g1_j1 + a1] + acc;
+                        dz_arr[z_off + g1_j1 + a1] = dz_arr[z_off + g1_j1 + a1] + acc;
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward Stage 1 -> dG2, dx
+    for j0 in 0..tt.n0 {
+        for j1 in 0..tt.n1 {
+            let x_base: i64 = x_off + (j0 * tt.n1 + j1) * tt.n2;
+            let dx_base: i64 = dx_off + (j0 * tt.n1 + j1) * tt.n2;
+            let s1_j: i64 = (j0 * tt.n1 + j1) * tt.r2 * tt.m2;
+            for a1 in 0..tt.r2 {
+                let g2_a: i64 = a1 * tt.m2 * tt.n2;
+                let s1_a: i64 = s1_j + a1 * tt.m2;
+                for i2 in 0..tt.m2 {
+                    let d1v: f32 = ds1[s1_a + i2];
+                    let g2_row: i64 = g2_a + i2 * tt.n2;
+                    for j2 in 0..tt.n2 {
+                        g.dG2[g2_row + j2] = g.dG2[g2_row + j2] + d1v * x[x_base + j2];
+                        dx[dx_base + j2] = dx[dx_base + j2] + tt.G2[g2_row + j2] * d1v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 2. Pandora v8 Conditional Field MoE Model (.pad8)
+// =========================================================================
+
+struct Pv8Config {
+    V: i64;
+    L: i64;
+    D: i64;
+    H: i64;
+    MLP: i64;
+    W: i64;
+    R_attn: i64;
+    r_tt: i64;
+    r_emb: i64;
+    E: i64;
+    K_top: i64;
+}
+
+struct Pv8Layer {
+    kind: i64;
+    rms_mix: Array<f32>;
+    wq: Pv7Kron;
+    wk: Pv7Kron;
+    wv: Pv7Kron;
+    wo: Pv7Kron;
+    w_decay: Array<f32>;
+    b_decay: Array<f32>;
+    w_beta: Array<f32>;
+    b_beta: Array<f32>;
+    rms_ffn: Array<f32>;
+    // Conditional Field MoE:
+    w_router: Array<f32>; // E * D
+    w1: Pv7TT3;           // Shared outer + base middle core (D -> MLP)
+    w3: Pv7TT3;           // Shared outer + base middle core (D -> MLP)
+    w2: Pv7TT3;           // Shared outer + base middle core (MLP -> D)
+    z1: Array<f32>;       // E * len(w1.G1) per-expert micro-seeds
+    z3: Array<f32>;       // E * len(w3.G1)
+    z2: Array<f32>;       // E * len(w2.G1)
+}
+
+struct Pv8Model {
+    cfg: Pv8Config;
+    u_emb: Array<f32>;
+    v_emb: Array<f32>;
+    layers: Array<Pv8Layer>;
+    rms_final: Array<f32>;
+    rope_inv_freq: Array<f32>;
+}
+
+struct Pv8RouterStats {
+    E: i64;
+    counts: Array<i64>;
+    total_routes: i64;
+}
+
+struct Pv8Scratch {
+    x: Array<f32>;
+    xn: Array<f32>;
+    q: Array<f32>;
+    k: Array<f32>;
+    v: Array<f32>;
+    y: Array<f32>;
+    out: Array<f32>;
+    exp_out: Array<f32>;
+    h1: Array<f32>;
+    h3: Array<f32>;
+    h_act: Array<f32>;
+    att_scores: Array<f32>;
+    v_pred: Array<f32>;
+    emb_mid: Array<f32>;
+    logits: Array<f32>;
+    r_logits: Array<f32>;
+    r_probs: Array<f32>;
+    top_idx: Array<i64>;
+    top_w: Array<f32>;
+    kron_tmp: Array<f32>;
+    kron_tmp2: Array<f32>;
+    tt_s1: Array<f32>;
+    tt_s1_b: Array<f32>;
+    tt_s2: Array<f32>;
+    tt_ds1: Array<f32>;
+    tt_ds2: Array<f32>;
+}
+
+fn pv8_to_inf_cfg(c: Pv8Config) -> InfConfig {
+    return InfConfig { V: c.V, L: c.L, D: c.D, H: c.H, MLP: c.MLP, W: c.W };
+}
+
+fn pv8_total_logical_params(c: Pv8Config) -> i64 {
+    // Base non-FFN params + E virtual FFN experts per layer + routers
+    let base_non_ffn: i64 = c.V * c.D + c.D;
+    var tot: i64 = base_non_ffn;
+    for l in 0..c.L {
+        tot = tot + 2 * c.D + 4 * c.D * c.D;
+        if inf_layer_kind(l) == 0 {
+            tot = tot + 2 * (c.H * c.D + c.H);
+        }
+        tot = tot + c.E * c.D; // router
+        tot = tot + c.E * 3 * c.D * c.MLP; // E distinct virtual FFN experts
+    }
+    return tot;
+}
+
+fn pv8_active_logical_params(c: Pv8Config) -> i64 {
+    let base_non_ffn: i64 = c.V * c.D + c.D;
+    var tot: i64 = base_non_ffn;
+    for l in 0..c.L {
+        tot = tot + 2 * c.D + 4 * c.D * c.D;
+        if inf_layer_kind(l) == 0 {
+            tot = tot + 2 * (c.H * c.D + c.H);
+        }
+        tot = tot + c.E * c.D; // router
+        tot = tot + c.K_top * 3 * c.D * c.MLP; // K_top active experts per token
+    }
+    return tot;
+}
+
+fn pv8_stored_params(var m: Pv8Model) -> i64 {
+    var tot: i64 = len(m.u_emb) + len(m.v_emb) + len(m.rms_final);
+    for l in 0..len(m.layers) {
+        tot = tot + len(m.layers[l].rms_mix) + len(m.layers[l].rms_ffn);
+        tot = tot + pv7_kron_stored_params(m.layers[l].wq);
+        tot = tot + pv7_kron_stored_params(m.layers[l].wk);
+        tot = tot + pv7_kron_stored_params(m.layers[l].wv);
+        tot = tot + pv7_kron_stored_params(m.layers[l].wo);
+        if m.layers[l].kind == 0 {
+            tot = tot + len(m.layers[l].w_decay) + len(m.layers[l].b_decay) + len(m.layers[l].w_beta) + len(m.layers[l].b_beta);
+        }
+        tot = tot + len(m.layers[l].w_router);
+        tot = tot + pv7_tt3_stored_params(m.layers[l].w1);
+        tot = tot + pv7_tt3_stored_params(m.layers[l].w3);
+        tot = tot + pv7_tt3_stored_params(m.layers[l].w2);
+        tot = tot + len(m.layers[l].z1) + len(m.layers[l].z3) + len(m.layers[l].z2);
+    }
+    return tot;
+}
+
+fn pv8_token_macs(var m: Pv8Model) -> i64 {
+    let c: Pv8Config = m.cfg;
+    var macs: i64 = c.V * c.r_emb + c.r_emb * c.D;
+    for l in 0..c.L {
+        macs = macs + pv7_kron_macs(m.layers[l].wq);
+        macs = macs + pv7_kron_macs(m.layers[l].wk);
+        macs = macs + pv7_kron_macs(m.layers[l].wv);
+        macs = macs + pv7_kron_macs(m.layers[l].wo);
+        if m.layers[l].kind == 0 {
+            macs = macs + 2 * c.H * c.D;
+        }
+        macs = macs + c.E * c.D; // router
+        // Stage 1 shared for w1, w3; Stage 2+3 per active expert; full w2 per active expert
+        let s1_1: i64 = m.layers[l].w1.n0 * m.layers[l].w1.n1 * m.layers[l].w1.r2 * m.layers[l].w1.m2 * m.layers[l].w1.n2;
+        let s23_1: i64 = pv7_tt3_macs(m.layers[l].w1) - s1_1;
+        macs = macs + 2 * s1_1 + c.K_top * (2 * s23_1 + pv7_tt3_macs(m.layers[l].w2));
+    }
+    return macs;
+}
+
+fn pv8_alloc_router_stats(E: i64) -> Pv8RouterStats {
+    return Pv8RouterStats { E: E, counts: zeros_i64(E), total_routes: 0 };
+}
+
+fn pv8_router_entropy_norm(var rs: Pv8RouterStats) -> f64 {
+    if rs.total_routes <= 0 || rs.E <= 1 { return 0.0; }
+    var H: f64 = 0.0;
+    let tot: f64 = rs.total_routes * 1.0;
+    for e in 0..rs.E {
+        if rs.counts[e] > 0 {
+            let p: f64 = (rs.counts[e] * 1.0) / tot;
+            H = H - p * ln(p);
+        }
+    }
+    return H / ln(rs.E * 1.0);
+}
+
+fn pv8_router_max_to_mean(var rs: Pv8RouterStats) -> f64 {
+    if rs.total_routes <= 0 { return 0.0; }
+    var mx: i64 = 0;
+    for e in 0..rs.E {
+        if rs.counts[e] > mx { mx = rs.counts[e]; }
+    }
+    let mean: f64 = (rs.total_routes * 1.0) / (rs.E * 1.0);
+    return (mx * 1.0) / mean;
+}
+
+fn pv8_init_model(c: Pv8Config, seed: i64) -> Pv8Model {
+    var rng: InfRng = inf_rng_make(seed);
+    var u_emb: Array<f32> = zeros_f32(c.V * c.r_emb);
+    var v_emb: Array<f32> = zeros_f32(c.r_emb * c.D);
+    let emb_std: f32 = 0.08 / sqrt(c.r_emb * 1.0);
+    inf_fill_norm(u_emb, 0.25, rng);
+    inf_fill_norm(v_emb, emb_std, rng);
+
+    let d1: i64 = pv7_factor2_a(c.D);
+    let d2: i64 = c.D / d1;
+    let df3: Array<i64> = pv7_factor3(c.D);
+    let mf3: Array<i64> = pv7_factor3(c.MLP);
+    let sc_out: f32 = 1.0 / sqrt((2 * c.L) * 1.0);
+    let r_std: f32 = 0.05 / sqrt(c.D * 1.0);
+
+    var layers: Array<Pv8Layer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var rm: Array<f32> = zeros_f32(c.D);
+        var rf: Array<f32> = zeros_f32(c.D);
+        inf_fill_val(rm, 1.0);
+        inf_fill_val(rf, 1.0);
+
+        var wq: Pv7Kron = pv7_kron_init(d1, d2, d1, d2, c.R_attn, rng, 1.0);
+        var wk: Pv7Kron = pv7_kron_init(d1, d2, d1, d2, c.R_attn, rng, 1.0);
+        var wv: Pv7Kron = pv7_kron_init(d1, d2, d1, d2, c.R_attn, rng, 1.0);
+        var wo: Pv7Kron = pv7_kron_init(d1, d2, d1, d2, c.R_attn, rng, sc_out);
+
+        var wd: Array<f32> = zeros_f32(1);
+        var bd: Array<f32> = zeros_f32(1);
+        var wb: Array<f32> = zeros_f32(1);
+        var bb: Array<f32> = zeros_f32(1);
+        if knd == 0 {
+            wd = zeros_f32(c.H * c.D);
+            bd = zeros_f32(c.H);
+            wb = zeros_f32(c.H * c.D);
+            bb = zeros_f32(c.H);
+            let gstd: f32 = 0.05 / sqrt(c.D * 1.0);
+            inf_fill_norm(wd, gstd, rng);
+            inf_fill_norm(wb, gstd, rng);
+            inf_fill_val(bd, 2.0);
+            inf_fill_val(bb, -1.0);
+        }
+
+        var w_router: Array<f32> = zeros_f32(c.E * c.D);
+        inf_fill_norm(w_router, r_std, rng);
+
+        var w1: Pv7TT3 = pv7_tt3_init(mf3[0], mf3[1], mf3[2], df3[0], df3[1], df3[2], c.r_tt, c.r_tt, rng, 1.0);
+        var w3: Pv7TT3 = pv7_tt3_init(mf3[0], mf3[1], mf3[2], df3[0], df3[1], df3[2], c.r_tt, c.r_tt, rng, 1.0);
+        var w2: Pv7TT3 = pv7_tt3_init(df3[0], df3[1], df3[2], mf3[0], mf3[1], mf3[2], c.r_tt, c.r_tt, rng, sc_out);
+
+        var z1: Array<f32> = zeros_f32(c.E * len(w1.G1));
+        var z3: Array<f32> = zeros_f32(c.E * len(w3.G1));
+        var z2: Array<f32> = zeros_f32(c.E * len(w2.G1));
+        // Small symmetry-breaking micro-seed init (25% of G1 scale)
+        inf_fill_norm(z1, 0.04, rng);
+        inf_fill_norm(z3, 0.04, rng);
+        inf_fill_norm(z2, 0.04, rng);
+
+        push(layers, Pv8Layer {
+            kind: knd,
+            rms_mix: rm,
+            wq: wq, wk: wk, wv: wv, wo: wo,
+            w_decay: wd, b_decay: bd, w_beta: wb, b_beta: bb,
+            rms_ffn: rf,
+            w_router: w_router,
+            w1: w1, w3: w3, w2: w2,
+            z1: z1, z3: z3, z2: z2
+        });
+    }
+
+    var rf_final: Array<f32> = zeros_f32(c.D);
+    inf_fill_val(rf_final, 1.0);
+    let HD: i64 = c.D / c.H;
+    var rope: Array<f32> = inf_build_rope_inv_freq(HD);
+
+    return Pv8Model {
+        cfg: c,
+        u_emb: u_emb,
+        v_emb: v_emb,
+        layers: layers,
+        rms_final: rf_final,
+        rope_inv_freq: rope
+    };
+}
+
+fn pv8_alloc_scratch(c: Pv8Config) -> Pv8Scratch {
+    let HD: i64 = c.D / c.H;
+    let df3: Array<i64> = pv7_factor3(c.D);
+    let mf3: Array<i64> = pv7_factor3(c.MLP);
+    let s1_a: i64 = df3[0] * df3[1] * c.r_tt * mf3[2];
+    let s1_b: i64 = mf3[0] * mf3[1] * c.r_tt * df3[2];
+    var s1_max: i64 = s1_a;
+    if s1_b > s1_max { s1_max = s1_b; }
+    let s2_a: i64 = df3[0] * c.r_tt * mf3[1] * mf3[2];
+    let s2_b: i64 = mf3[0] * c.r_tt * df3[1] * df3[2];
+    var s2_max: i64 = s2_a;
+    if s2_b > s2_max { s2_max = s2_b; }
+    var k_max: i64 = c.D;
+    if c.MLP > k_max { k_max = c.MLP; }
+    return Pv8Scratch {
+        x: zeros_f32(c.D),
+        xn: zeros_f32(c.D),
+        q: zeros_f32(c.D),
+        k: zeros_f32(c.D),
+        v: zeros_f32(c.D),
+        y: zeros_f32(c.D),
+        out: zeros_f32(c.D),
+        exp_out: zeros_f32(c.D),
+        h1: zeros_f32(c.MLP),
+        h3: zeros_f32(c.MLP),
+        h_act: zeros_f32(c.MLP),
+        att_scores: zeros_f32(c.W),
+        v_pred: zeros_f32(HD),
+        emb_mid: zeros_f32(c.r_emb),
+        logits: zeros_f32(c.V),
+        r_logits: zeros_f32(c.E),
+        r_probs: zeros_f32(c.E),
+        top_idx: zeros_i64(c.K_top),
+        top_w: zeros_f32(c.K_top),
+        kron_tmp: zeros_f32(k_max),
+        kron_tmp2: zeros_f32(k_max),
+        tt_s1: zeros_f32(s1_max),
+        tt_s1_b: zeros_f32(s1_max),
+        tt_s2: zeros_f32(s2_max),
+        tt_ds1: zeros_f32(s1_max),
+        tt_ds2: zeros_f32(s2_max)
+    };
+}
+
+// Route token x[x_off..x_off+D] through w_router (E x D), selecting top-K_top experts
+fn pv8_route_token(
+    var w_router: Array<f32>,
+    var x: Array<f32>, x_off: i64,
+    D: i64, E: i64, K_top: i64,
+    var r_logits: Array<f32>,
+    var r_probs: Array<f32>,
+    var top_idx: Array<i64>,
+    var top_w: Array<f32>
+) {
+    var mx: f32 = -1000000000.0;
+    for e in 0..E {
+        let ro: i64 = e * D;
+        var acc: f32 = 0.0;
+        for d in 0..D { acc = acc + w_router[ro + d] * x[x_off + d]; }
+        r_logits[e] = acc;
+        if acc > mx { mx = acc; }
+    }
+    var se: f64 = 0.0;
+    for e in 0..E {
+        let ev: f64 = exp((r_logits[e] - mx) * 1.0);
+        r_probs[e] = ev;
+        se = se + ev;
+    }
+    let inv_se: f32 = 1.0 / se;
+    for e in 0..E { r_probs[e] = r_probs[e] * inv_se; }
+
+    // Select top-K_top distinct experts
+    var used: Array<u8> = zeros_u8(E);
+    var mx_k: f32 = -1000000000.0;
+    for k in 0..K_top {
+        var best_e: i64 = 0;
+        var best_v: f32 = -1000000000.0;
+        for e in 0..E {
+            if used[e] == 0 && r_logits[e] > best_v {
+                best_v = r_logits[e];
+                best_e = e;
+            }
+        }
+        used[best_e] = 1;
+        top_idx[k] = best_e;
+        if best_v > mx_k { mx_k = best_v; }
+    }
+    var se_k: f64 = 0.0;
+    for k in 0..K_top {
+        let ev: f64 = exp((r_logits[top_idx[k]] - mx_k) * 1.0);
+        top_w[k] = ev;
+        se_k = se_k + ev;
+    }
+    let inv_sek: f32 = 1.0 / se_k;
+    for k in 0..K_top { top_w[k] = top_w[k] * inv_sek; }
+}
+
+// Single-token streaming inference with Conditional Field MoE (zero materialisation)
+fn pv8_step_token(var m: Pv8Model, tok_id: i64, var st: InfStreamState, var sc: Pv8Scratch, var rs: Pv8RouterStats) {
+    let c: Pv8Config = m.cfg;
+    let D: i64 = c.D;
+    let H: i64 = c.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = c.MLP;
+    let W: i64 = c.W;
+    let V: i64 = c.V;
+    let re: i64 = c.r_emb;
+    let invD: f32 = 1.0 / (D * 1.0);
+    let eps: f32 = 0.00001;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    // Factored embedding lookup
+    let u_off: i64 = tok_id * re;
+    for d in 0..D { sc.x[d] = 0.0; }
+    for r in 0..re {
+        let uv: f32 = m.u_emb[u_off + r];
+        let v_off: i64 = r * D;
+        for d in 0..D { sc.x[d] = sc.x[d] + uv * m.v_emb[v_off + d]; }
+    }
+
+    let pos: i64 = st.stream_pos;
+    for l in 0..c.L {
+        // Pre-RMSNorm 1
+        var ss1: f32 = 0.0;
+        for d in 0..D { ss1 = ss1 + sc.x[d] * sc.x[d]; }
+        let inv1: f32 = 1.0 / sqrt(ss1 * invD + eps);
+        for d in 0..D { sc.xn[d] = sc.x[d] * inv1 * m.layers[l].rms_mix[d]; }
+
+        pv7_kron_fwd(m.layers[l].wq, sc.xn, 0, sc.q, 0, sc.kron_tmp, 0);
+        pv7_kron_fwd(m.layers[l].wk, sc.xn, 0, sc.k, 0, sc.kron_tmp, 0);
+        pv7_kron_fwd(m.layers[l].wv, sc.xn, 0, sc.v, 0, sc.kron_tmp, 0);
+
+        if m.layers[l].kind == 0 {
+            for h in 0..H {
+                let ho: i64 = h * HD;
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    qss = qss + sc.q[ho + i] * sc.q[ho + i];
+                    kss = kss + sc.k[ho + i] * sc.k[ho + i];
+                }
+                let inv_q: f32 = 1.0 / sqrt(qss + eps);
+                let inv_k: f32 = 1.0 / sqrt(kss + eps);
+                for i in 0..HD {
+                    sc.q[ho + i] = sc.q[ho + i] * inv_q;
+                    sc.k[ho + i] = sc.k[ho + i] * inv_k;
+                }
+                var zd: f32 = m.layers[l].b_decay[h];
+                var zb: f32 = m.layers[l].b_beta[h];
+                let go: i64 = h * D;
+                for d in 0..D {
+                    zd = zd + m.layers[l].w_decay[go + d] * sc.xn[d];
+                    zb = zb + m.layers[l].w_beta[go + d] * sc.xn[d];
+                }
+                let dec: f32 = inf_sigmoid(zd);
+                let bet: f32 = inf_sigmoid(zb);
+                let s_off: i64 = h * HD * HD;
+                for j in 0..HD { sc.v_pred[j] = 0.0; }
+                for i in 0..HD {
+                    let ki: f32 = sc.k[ho + i];
+                    let sr: i64 = s_off + i * HD;
+                    for j in 0..HD { sc.v_pred[j] = sc.v_pred[j] + st.layers[l].S[sr + j] * ki; }
+                }
+                for j in 0..HD { sc.y[ho + j] = 0.0; }
+                for i in 0..HD {
+                    let ki: f32 = sc.k[ho + i];
+                    let qi: f32 = sc.q[ho + i];
+                    let sr: i64 = s_off + i * HD;
+                    for j in 0..HD {
+                        let err_j: f32 = sc.v[ho + j] - sc.v_pred[j];
+                        let s_new: f32 = dec * st.layers[l].S[sr + j] + bet * ki * err_j;
+                        st.layers[l].S[sr + j] = s_new;
+                        sc.y[ho + j] = sc.y[ho + j] + s_new * qi;
+                    }
+                }
+            }
+        } else {
+            inf_rope_apply_pos(sc.q, 0, pos, m.rope_inv_freq, H, HD, 1.0);
+            inf_rope_apply_pos(sc.k, 0, pos, m.rope_inv_freq, H, HD, 1.0);
+            let slot: i64 = pos % W;
+            let kvo: i64 = slot * D;
+            for d in 0..D {
+                st.layers[l].kv_k[kvo + d] = sc.k[d];
+                st.layers[l].kv_v[kvo + d] = sc.v[d];
+            }
+            if st.layers[l].kv_len < W { st.layers[l].kv_len = st.layers[l].kv_len + 1; }
+            let n_slots: i64 = st.layers[l].kv_len;
+            for h in 0..H {
+                let ho: i64 = h * HD;
+                var mx: f32 = -1000000000.0;
+                for s in 0..n_slots {
+                    let so: i64 = s * D + ho;
+                    var dot: f32 = 0.0;
+                    for i in 0..HD { dot = dot + sc.q[ho + i] * st.layers[l].kv_k[so + i]; }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    sc.att_scores[s] = scv;
+                    if scv > mx { mx = scv; }
+                }
+                var sum_e: f32 = 0.0;
+                for s in 0..n_slots {
+                    let ev: f32 = exp((sc.att_scores[s] - mx) * 1.0);
+                    sc.att_scores[s] = ev;
+                    sum_e = sum_e + ev;
+                }
+                let inv_se: f32 = 1.0 / sum_e;
+                for i in 0..HD { sc.y[ho + i] = 0.0; }
+                for s in 0..n_slots {
+                    let p: f32 = sc.att_scores[s] * inv_se;
+                    let so: i64 = s * D + ho;
+                    for i in 0..HD { sc.y[ho + i] = sc.y[ho + i] + p * st.layers[l].kv_v[so + i]; }
+                }
+            }
+        }
+
+        pv7_kron_fwd(m.layers[l].wo, sc.y, 0, sc.out, 0, sc.kron_tmp, 0);
+        for d in 0..D { sc.x[d] = sc.x[d] + sc.out[d]; }
+
+        // Pre-RMSNorm 2
+        var ss2: f32 = 0.0;
+        for d in 0..D { ss2 = ss2 + sc.x[d] * sc.x[d]; }
+        let inv2: f32 = 1.0 / sqrt(ss2 * invD + eps);
+        for d in 0..D { sc.xn[d] = sc.x[d] * inv2 * m.layers[l].rms_ffn[d]; }
+
+        // Conditional Field MoE FFN: route -> shared stage1 -> top-K expert contractions
+        pv8_route_token(m.layers[l].w_router, sc.xn, 0, D, c.E, c.K_top, sc.r_logits, sc.r_probs, sc.top_idx, sc.top_w);
+        pv8_tt3_stage1(m.layers[l].w1, sc.xn, 0, sc.tt_s1);
+        pv8_tt3_stage1(m.layers[l].w3, sc.xn, 0, sc.tt_s1_b);
+        let z1_sz: i64 = len(m.layers[l].w1.G1);
+        let z3_sz: i64 = len(m.layers[l].w3.G1);
+        let z2_sz: i64 = len(m.layers[l].w2.G1);
+
+        for d in 0..D { sc.out[d] = 0.0; }
+        for k in 0..c.K_top {
+            let e: i64 = sc.top_idx[k];
+            let pw: f32 = sc.top_w[k];
+            rs.counts[e] = rs.counts[e] + 1;
+            rs.total_routes = rs.total_routes + 1;
+            pv8_tt3_stage23_mod(m.layers[l].w1, m.layers[l].z1, e * z1_sz, sc.tt_s1, sc.tt_s2, sc.h1, 0, 0);
+            pv8_tt3_stage23_mod(m.layers[l].w3, m.layers[l].z3, e * z3_sz, sc.tt_s1_b, sc.tt_s2, sc.h3, 0, 0);
+            for j in 0..MLP { sc.h_act[j] = pv7_silu(sc.h1[j]) * sc.h3[j]; }
+            pv8_tt3_fwd_mod(m.layers[l].w2, m.layers[l].z2, e * z2_sz, sc.h_act, 0, sc.exp_out, 0, sc.tt_ds1, sc.tt_s2, 0);
+            for d in 0..D { sc.out[d] = sc.out[d] + pw * sc.exp_out[d]; }
+        }
+        for d in 0..D { sc.x[d] = sc.x[d] + sc.out[d]; }
+    }
+
+    // Final RMSNorm + Factored LM head
+    var ssf: f32 = 0.0;
+    for d in 0..D { ssf = ssf + sc.x[d] * sc.x[d]; }
+    let invf: f32 = 1.0 / sqrt(ssf * invD + eps);
+    for d in 0..D { sc.xn[d] = sc.x[d] * invf * m.rms_final[d]; }
+    for r in 0..re {
+        let v_off: i64 = r * D;
+        var acc: f32 = 0.0;
+        for d in 0..D { acc = acc + m.v_emb[v_off + d] * sc.xn[d]; }
+        sc.emb_mid[r] = acc;
+    }
+    for v in 0..V {
+        let u_off: i64 = v * re;
+        var acc: f32 = 0.0;
+        for r in 0..re { acc = acc + m.u_emb[u_off + r] * sc.emb_mid[r]; }
+        sc.logits[v] = acc;
+    }
+    st.stream_pos = pos + 1;
+}
+
+// =========================================================================
+// 3. Pandora v8 Born-Compressed Analytical Training (Router + Micro-Seeds + Field)
+// =========================================================================
+
+struct Pv8LayerGrad {
+    d_rms_mix: Array<f32>;
+    dwq: Pv7KronGrad; dwk: Pv7KronGrad; dwv: Pv7KronGrad; dwo: Pv7KronGrad;
+    d_w_decay: Array<f32>; d_b_decay: Array<f32>;
+    d_w_beta: Array<f32>; d_b_beta: Array<f32>;
+    d_rms_ffn: Array<f32>;
+    dw_router: Array<f32>;
+    dw1: Pv7TT3Grad; dw3: Pv7TT3Grad; dw2: Pv7TT3Grad;
+    dz1: Array<f32>; dz3: Array<f32>; dz2: Array<f32>;
+}
+
+struct Pv8Grads {
+    du_emb: Array<f32>;
+    dv_emb: Array<f32>;
+    layers: Array<Pv8LayerGrad>;
+    d_rms_final: Array<f32>;
+}
+
+struct Pv8LayerAdam {
+    m_rm: Array<f32>; v_rm: Array<f32>;
+    wq: Pv7KronAdam; wk: Pv7KronAdam; wv: Pv7KronAdam; wo: Pv7KronAdam;
+    m_wd: Array<f32>; v_wd: Array<f32>;
+    m_bd: Array<f32>; v_bd: Array<f32>;
+    m_wb: Array<f32>; v_wb: Array<f32>;
+    m_bb: Array<f32>; v_bb: Array<f32>;
+    m_rf: Array<f32>; v_rf: Array<f32>;
+    m_wr: Array<f32>; v_wr: Array<f32>;
+    w1: Pv7TT3Adam; w3: Pv7TT3Adam; w2: Pv7TT3Adam;
+    m_z1: Array<f32>; v_z1: Array<f32>;
+    m_z3: Array<f32>; v_z3: Array<f32>;
+    m_z2: Array<f32>; v_z2: Array<f32>;
+}
+
+struct Pv8AdamW {
+    step: i64;
+    m_u: Array<f32>; v_u: Array<f32>;
+    m_v: Array<f32>; v_v: Array<f32>;
+    layers: Array<Pv8LayerAdam>;
+    m_rf: Array<f32>; v_rf: Array<f32>;
+}
+
+fn pv8_alloc_grads(var m: Pv8Model) -> Pv8Grads {
+    var ls: Array<Pv8LayerGrad> = [];
+    for l in 0..len(m.layers) {
+        push(ls, Pv8LayerGrad {
+            d_rms_mix: zeros_f32(len(m.layers[l].rms_mix)),
+            dwq: pv7_kron_alloc_grad(m.layers[l].wq),
+            dwk: pv7_kron_alloc_grad(m.layers[l].wk),
+            dwv: pv7_kron_alloc_grad(m.layers[l].wv),
+            dwo: pv7_kron_alloc_grad(m.layers[l].wo),
+            d_w_decay: zeros_f32(len(m.layers[l].w_decay)),
+            d_b_decay: zeros_f32(len(m.layers[l].b_decay)),
+            d_w_beta: zeros_f32(len(m.layers[l].w_beta)),
+            d_b_beta: zeros_f32(len(m.layers[l].b_beta)),
+            d_rms_ffn: zeros_f32(len(m.layers[l].rms_ffn)),
+            dw_router: zeros_f32(len(m.layers[l].w_router)),
+            dw1: pv7_tt3_alloc_grad(m.layers[l].w1),
+            dw3: pv7_tt3_alloc_grad(m.layers[l].w3),
+            dw2: pv7_tt3_alloc_grad(m.layers[l].w2),
+            dz1: zeros_f32(len(m.layers[l].z1)),
+            dz3: zeros_f32(len(m.layers[l].z3)),
+            dz2: zeros_f32(len(m.layers[l].z2))
+        });
+    }
+    return Pv8Grads {
+        du_emb: zeros_f32(len(m.u_emb)),
+        dv_emb: zeros_f32(len(m.v_emb)),
+        layers: ls,
+        d_rms_final: zeros_f32(len(m.rms_final))
+    };
+}
+
+fn pv8_zero_grads(var g: Pv8Grads) {
+    inf_fill_val(g.du_emb, 0.0);
+    inf_fill_val(g.dv_emb, 0.0);
+    inf_fill_val(g.d_rms_final, 0.0);
+    for l in 0..len(g.layers) {
+        inf_fill_val(g.layers[l].d_rms_mix, 0.0);
+        pv7_kron_zero_grad(g.layers[l].dwq);
+        pv7_kron_zero_grad(g.layers[l].dwk);
+        pv7_kron_zero_grad(g.layers[l].dwv);
+        pv7_kron_zero_grad(g.layers[l].dwo);
+        inf_fill_val(g.layers[l].d_w_decay, 0.0);
+        inf_fill_val(g.layers[l].d_b_decay, 0.0);
+        inf_fill_val(g.layers[l].d_w_beta, 0.0);
+        inf_fill_val(g.layers[l].d_b_beta, 0.0);
+        inf_fill_val(g.layers[l].d_rms_ffn, 0.0);
+        inf_fill_val(g.layers[l].dw_router, 0.0);
+        pv7_tt3_zero_grad(g.layers[l].dw1);
+        pv7_tt3_zero_grad(g.layers[l].dw3);
+        pv7_tt3_zero_grad(g.layers[l].dw2);
+        inf_fill_val(g.layers[l].dz1, 0.0);
+        inf_fill_val(g.layers[l].dz3, 0.0);
+        inf_fill_val(g.layers[l].dz2, 0.0);
+    }
+}
+
+fn pv8_adamw_init(var m: Pv8Model) -> Pv8AdamW {
+    var ls: Array<Pv8LayerAdam> = [];
+    for l in 0..len(m.layers) {
+        push(ls, Pv8LayerAdam {
+            m_rm: zeros_f32(len(m.layers[l].rms_mix)), v_rm: zeros_f32(len(m.layers[l].rms_mix)),
+            wq: pv7_kron_alloc_adam(m.layers[l].wq),
+            wk: pv7_kron_alloc_adam(m.layers[l].wk),
+            wv: pv7_kron_alloc_adam(m.layers[l].wv),
+            wo: pv7_kron_alloc_adam(m.layers[l].wo),
+            m_wd: zeros_f32(len(m.layers[l].w_decay)), v_wd: zeros_f32(len(m.layers[l].w_decay)),
+            m_bd: zeros_f32(len(m.layers[l].b_decay)), v_bd: zeros_f32(len(m.layers[l].b_decay)),
+            m_wb: zeros_f32(len(m.layers[l].w_beta)), v_wb: zeros_f32(len(m.layers[l].w_beta)),
+            m_bb: zeros_f32(len(m.layers[l].b_beta)), v_bb: zeros_f32(len(m.layers[l].b_beta)),
+            m_rf: zeros_f32(len(m.layers[l].rms_ffn)), v_rf: zeros_f32(len(m.layers[l].rms_ffn)),
+            m_wr: zeros_f32(len(m.layers[l].w_router)), v_wr: zeros_f32(len(m.layers[l].w_router)),
+            w1: pv7_tt3_alloc_adam(m.layers[l].w1),
+            w3: pv7_tt3_alloc_adam(m.layers[l].w3),
+            w2: pv7_tt3_alloc_adam(m.layers[l].w2),
+            m_z1: zeros_f32(len(m.layers[l].z1)), v_z1: zeros_f32(len(m.layers[l].z1)),
+            m_z3: zeros_f32(len(m.layers[l].z3)), v_z3: zeros_f32(len(m.layers[l].z3)),
+            m_z2: zeros_f32(len(m.layers[l].z2)), v_z2: zeros_f32(len(m.layers[l].z2))
+        });
+    }
+    return Pv8AdamW {
+        step: 0,
+        m_u: zeros_f32(len(m.u_emb)), v_u: zeros_f32(len(m.u_emb)),
+        m_v: zeros_f32(len(m.v_emb)), v_v: zeros_f32(len(m.v_emb)),
+        layers: ls,
+        m_rf: zeros_f32(len(m.rms_final)), v_rf: zeros_f32(len(m.rms_final))
+    };
+}
+
+fn pv8_adamw_step(var opt: Pv8AdamW, var m: Pv8Model, var g: Pv8Grads, lr: f32, wd: f32, clip_norm: f32) -> f32 {
+    opt.step = opt.step + 1;
+    var gss: f64 = inf_sq_norm(g.du_emb) + inf_sq_norm(g.dv_emb) + inf_sq_norm(g.d_rms_final);
+    for l in 0..len(m.layers) {
+        gss = gss + inf_sq_norm(g.layers[l].d_rms_mix) + inf_sq_norm(g.layers[l].d_rms_ffn);
+        gss = gss + inf_sq_norm(g.layers[l].dwq.dA) + inf_sq_norm(g.layers[l].dwq.dB);
+        gss = gss + inf_sq_norm(g.layers[l].dwk.dA) + inf_sq_norm(g.layers[l].dwk.dB);
+        gss = gss + inf_sq_norm(g.layers[l].dwv.dA) + inf_sq_norm(g.layers[l].dwv.dB);
+        gss = gss + inf_sq_norm(g.layers[l].dwo.dA) + inf_sq_norm(g.layers[l].dwo.dB);
+        if m.layers[l].kind == 0 {
+            gss = gss + inf_sq_norm(g.layers[l].d_w_decay) + inf_sq_norm(g.layers[l].d_b_decay);
+            gss = gss + inf_sq_norm(g.layers[l].d_w_beta) + inf_sq_norm(g.layers[l].d_b_beta);
+        }
+        gss = gss + inf_sq_norm(g.layers[l].dw_router);
+        gss = gss + inf_sq_norm(g.layers[l].dw1.dG0) + inf_sq_norm(g.layers[l].dw1.dG1) + inf_sq_norm(g.layers[l].dw1.dG2);
+        gss = gss + inf_sq_norm(g.layers[l].dw3.dG0) + inf_sq_norm(g.layers[l].dw3.dG1) + inf_sq_norm(g.layers[l].dw3.dG2);
+        gss = gss + inf_sq_norm(g.layers[l].dw2.dG0) + inf_sq_norm(g.layers[l].dw2.dG1) + inf_sq_norm(g.layers[l].dw2.dG2);
+        gss = gss + inf_sq_norm(g.layers[l].dz1) + inf_sq_norm(g.layers[l].dz3) + inf_sq_norm(g.layers[l].dz2);
+    }
+    let gn: f32 = sqrt(gss);
+    var scale: f32 = 1.0;
+    if gn > clip_norm && clip_norm > 0.0 { scale = clip_norm / gn; }
+    let bc1: f64 = 1.0 - exp(opt.step * ln(0.9));
+    let bc2: f64 = 1.0 - exp(opt.step * ln(0.999));
+    let step_lr: f32 = (lr * 1.0) / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+
+    inf_adamw_arr(m.u_emb, g.du_emb, opt.m_u, opt.v_u, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    inf_adamw_arr(m.v_emb, g.dv_emb, opt.m_v, opt.v_v, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    inf_adamw_arr(m.rms_final, g.d_rms_final, opt.m_rf, opt.v_rf, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+
+    for l in 0..len(m.layers) {
+        inf_adamw_arr(m.layers[l].rms_mix, g.layers[l].d_rms_mix, opt.layers[l].m_rm, opt.layers[l].v_rm, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        inf_adamw_arr(m.layers[l].wq.A, g.layers[l].dwq.dA, opt.layers[l].wq.mA, opt.layers[l].wq.vA, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wq.B, g.layers[l].dwq.dB, opt.layers[l].wq.mB, opt.layers[l].wq.vB, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wk.A, g.layers[l].dwk.dA, opt.layers[l].wk.mA, opt.layers[l].wk.vA, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wk.B, g.layers[l].dwk.dB, opt.layers[l].wk.mB, opt.layers[l].wk.vB, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wv.A, g.layers[l].dwv.dA, opt.layers[l].wv.mA, opt.layers[l].wv.vA, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wv.B, g.layers[l].dwv.dB, opt.layers[l].wv.mB, opt.layers[l].wv.vB, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wo.A, g.layers[l].dwo.dA, opt.layers[l].wo.mA, opt.layers[l].wo.vA, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].wo.B, g.layers[l].dwo.dB, opt.layers[l].wo.mB, opt.layers[l].wo.vB, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        if m.layers[l].kind == 0 {
+            inf_adamw_arr(m.layers[l].w_decay, g.layers[l].d_w_decay, opt.layers[l].m_wd, opt.layers[l].v_wd, scale, lr, step_lr, inv_sqrt_bc2, wd);
+            inf_adamw_arr(m.layers[l].b_decay, g.layers[l].d_b_decay, opt.layers[l].m_bd, opt.layers[l].v_bd, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+            inf_adamw_arr(m.layers[l].w_beta, g.layers[l].d_w_beta, opt.layers[l].m_wb, opt.layers[l].v_wb, scale, lr, step_lr, inv_sqrt_bc2, wd);
+            inf_adamw_arr(m.layers[l].b_beta, g.layers[l].d_b_beta, opt.layers[l].m_bb, opt.layers[l].v_bb, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        }
+        inf_adamw_arr(m.layers[l].rms_ffn, g.layers[l].d_rms_ffn, opt.layers[l].m_rf, opt.layers[l].v_rf, scale, lr, step_lr, inv_sqrt_bc2, 0.0);
+        inf_adamw_arr(m.layers[l].w_router, g.layers[l].dw_router, opt.layers[l].m_wr, opt.layers[l].v_wr, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w1.G0, g.layers[l].dw1.dG0, opt.layers[l].w1.mG0, opt.layers[l].w1.vG0, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w1.G1, g.layers[l].dw1.dG1, opt.layers[l].w1.mG1, opt.layers[l].w1.vG1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w1.G2, g.layers[l].dw1.dG2, opt.layers[l].w1.mG2, opt.layers[l].w1.vG2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w3.G0, g.layers[l].dw3.dG0, opt.layers[l].w3.mG0, opt.layers[l].w3.vG0, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w3.G1, g.layers[l].dw3.dG1, opt.layers[l].w3.mG1, opt.layers[l].w3.vG1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w3.G2, g.layers[l].dw3.dG2, opt.layers[l].w3.mG2, opt.layers[l].w3.vG2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w2.G0, g.layers[l].dw2.dG0, opt.layers[l].w2.mG0, opt.layers[l].w2.vG0, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w2.G1, g.layers[l].dw2.dG1, opt.layers[l].w2.mG1, opt.layers[l].w2.vG1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].w2.G2, g.layers[l].dw2.dG2, opt.layers[l].w2.mG2, opt.layers[l].w2.vG2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].z1, g.layers[l].dz1, opt.layers[l].m_z1, opt.layers[l].v_z1, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].z3, g.layers[l].dz3, opt.layers[l].m_z3, opt.layers[l].v_z3, scale, lr, step_lr, inv_sqrt_bc2, wd);
+        inf_adamw_arr(m.layers[l].z2, g.layers[l].dz2, opt.layers[l].m_z2, opt.layers[l].v_z2, scale, lr, step_lr, inv_sqrt_bc2, wd);
+    }
+    return gn;
+}
+
+// Chunk forward + backward for Pandora v8 Conditional Field MoE
+// Includes exact Switch/GShard auxiliary load-balancing loss (alpha_bal).
+fn pv8_forward_backward_chunk(
+    var m: Pv8Model,
+    var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64,
+    alpha_bal: f32,
+    var buf: InfBuf,
+    var sc: Pv8Scratch,
+    var g: Pv8Grads,
+    var rs: Pv8RouterStats
+) -> f64 {
+    let c: Pv8Config = m.cfg;
+    let D: i64 = c.D;
+    let H: i64 = c.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = c.MLP;
+    let V: i64 = c.V;
+    let re: i64 = c.r_emb;
+    let E: i64 = c.E;
+    let K_top: i64 = c.K_top;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let eps: f32 = 0.00001;
+
+    // Save per-layer routing decisions for backward
+    var saved_top_idx: Array<i64> = zeros_i64(c.L * T * K_top);
+    var saved_top_w: Array<f32> = zeros_f32(c.L * T * K_top);
+    var saved_r_probs: Array<f32> = zeros_f32(c.L * T * E);
+
+    var att_probs_all: Array<f32> = zeros_f32(c.L * H * T * T);
+    var att_dp_row: Array<f32> = zeros_f32(T);
+
+    // 1. Factored embedding lookup
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        let u_off: i64 = tid * re;
+        let x_off: i64 = t * D;
+        for d in 0..D { buf.layers[0].x_in[x_off + d] = 0.0; }
+        for r in 0..re {
+            let uv: f32 = m.u_emb[u_off + r];
+            let v_off: i64 = r * D;
+            for d in 0..D {
+                buf.layers[0].x_in[x_off + d] = buf.layers[0].x_in[x_off + d] + uv * m.v_emb[v_off + d];
+            }
+        }
+    }
+
+    // 2. Forward through layers
+    for l in 0..c.L {
+        inf_rmsnorm_fwd(buf.layers[l].x_in, m.layers[l].rms_mix, buf.layers[l].xn1, buf.layers[l].inv_rms1, T, D);
+        for t in 0..T {
+            let to: i64 = t * D;
+            pv7_kron_fwd(m.layers[l].wq, buf.layers[l].xn1, to, buf.layers[l].q, to, sc.kron_tmp, 0);
+            pv7_kron_fwd(m.layers[l].wk, buf.layers[l].xn1, to, buf.layers[l].k, to, sc.kron_tmp, 0);
+            pv7_kron_fwd(m.layers[l].wv, buf.layers[l].xn1, to, buf.layers[l].v, to, sc.kron_tmp, 0);
+        }
+
+        if m.layers[l].kind == 0 {
+            let s_sz: i64 = H * HD * HD;
+            var S_cur: Array<f32> = zeros_f32(s_sz);
+            for t in 0..T {
+                let to: i64 = t * D;
+                let s_hist_off: i64 = t * s_sz;
+                for idx in 0..s_sz { buf.layers[l].S_prev_hist[s_hist_off + idx] = S_cur[idx]; }
+                for h in 0..H {
+                    let ho: i64 = to + h * HD;
+                    var qss: f32 = 0.0;
+                    var kss: f32 = 0.0;
+                    for i in 0..HD {
+                        qss = qss + buf.layers[l].q[ho + i] * buf.layers[l].q[ho + i];
+                        kss = kss + buf.layers[l].k[ho + i] * buf.layers[l].k[ho + i];
+                    }
+                    let qr: f32 = sqrt(qss + eps);
+                    let kr: f32 = sqrt(kss + eps);
+                    buf.layers[l].q_r[t * H + h] = qr;
+                    buf.layers[l].k_r[t * H + h] = kr;
+                    let inv_q: f32 = 1.0 / qr;
+                    let inv_k: f32 = 1.0 / kr;
+                    for i in 0..HD {
+                        buf.layers[l].q_unit[ho + i] = buf.layers[l].q[ho + i] * inv_q;
+                        buf.layers[l].k_unit[ho + i] = buf.layers[l].k[ho + i] * inv_k;
+                    }
+                    var zd: f32 = m.layers[l].b_decay[h];
+                    var zb: f32 = m.layers[l].b_beta[h];
+                    let go: i64 = h * D;
+                    for d in 0..D {
+                        zd = zd + m.layers[l].w_decay[go + d] * buf.layers[l].xn1[to + d];
+                        zb = zb + m.layers[l].w_beta[go + d] * buf.layers[l].xn1[to + d];
+                    }
+                    let dec: f32 = inf_sigmoid(zd);
+                    let bet: f32 = inf_sigmoid(zb);
+                    buf.layers[l].decay[t * H + h] = dec;
+                    buf.layers[l].beta[t * H + h] = bet;
+                    let s_off: i64 = h * HD * HD;
+                    for j in 0..HD { sc.v_pred[j] = 0.0; }
+                    for i in 0..HD {
+                        let ki: f32 = buf.layers[l].k_unit[ho + i];
+                        let sr: i64 = s_off + i * HD;
+                        for j in 0..HD { sc.v_pred[j] = sc.v_pred[j] + S_cur[sr + j] * ki; }
+                    }
+                    for j in 0..HD {
+                        buf.layers[l].err[ho + j] = buf.layers[l].v[ho + j] - sc.v_pred[j];
+                        buf.layers[l].mix_out[ho + j] = 0.0;
+                    }
+                    for i in 0..HD {
+                        let ki: f32 = buf.layers[l].k_unit[ho + i];
+                        let qi: f32 = buf.layers[l].q_unit[ho + i];
+                        let sr: i64 = s_off + i * HD;
+                        for j in 0..HD {
+                            let s_new: f32 = dec * S_cur[sr + j] + bet * ki * buf.layers[l].err[ho + j];
+                            S_cur[sr + j] = s_new;
+                            buf.layers[l].mix_out[ho + j] = buf.layers[l].mix_out[ho + j] + s_new * qi;
+                        }
+                    }
+                }
+            }
+        } else {
+            for t in 0..T {
+                inf_rope_apply_pos(buf.layers[l].q, t * D, t, m.rope_inv_freq, H, HD, 1.0);
+                inf_rope_apply_pos(buf.layers[l].k, t * D, t, m.rope_inv_freq, H, HD, 1.0);
+            }
+            for t in 0..T {
+                let to: i64 = t * D;
+                for h in 0..H {
+                    let ho: i64 = to + h * HD;
+                    let p_base: i64 = ((l * H + h) * T + t) * T;
+                    var mx: f32 = -1000000000.0;
+                    for s in 0..(t + 1) {
+                        let so: i64 = s * D + h * HD;
+                        var dot: f32 = 0.0;
+                        for i in 0..HD { dot = dot + buf.layers[l].q[ho + i] * buf.layers[l].k[so + i]; }
+                        let scv: f32 = dot * inv_sqrt_hd;
+                        att_probs_all[p_base + s] = scv;
+                        if scv > mx { mx = scv; }
+                    }
+                    var sum_e: f32 = 0.0;
+                    for s in 0..(t + 1) {
+                        let ev: f32 = exp((att_probs_all[p_base + s] - mx) * 1.0);
+                        att_probs_all[p_base + s] = ev;
+                        sum_e = sum_e + ev;
+                    }
+                    let inv_se: f32 = 1.0 / sum_e;
+                    for i in 0..HD { buf.layers[l].mix_out[ho + i] = 0.0; }
+                    for s in 0..(t + 1) {
+                        let pv: f32 = att_probs_all[p_base + s] * inv_se;
+                        att_probs_all[p_base + s] = pv;
+                        let so: i64 = s * D + h * HD;
+                        for i in 0..HD {
+                            buf.layers[l].mix_out[ho + i] = buf.layers[l].mix_out[ho + i] + pv * buf.layers[l].v[so + i];
+                        }
+                    }
+                }
+            }
+        }
+
+        for t in 0..T {
+            let to: i64 = t * D;
+            pv7_kron_fwd(m.layers[l].wo, buf.layers[l].mix_out, to, buf.layers[l].x_mid, to, sc.kron_tmp, 0);
+            for d in 0..D { buf.layers[l].x_mid[to + d] = buf.layers[l].x_mid[to + d] + buf.layers[l].x_in[to + d]; }
+        }
+
+        // RMSNorm 2 + Conditional Field MoE FFN
+        inf_rmsnorm_fwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].xn2, buf.layers[l].inv_rms2, T, D);
+        let z1_sz: i64 = len(m.layers[l].w1.G1);
+        let z3_sz: i64 = len(m.layers[l].w3.G1);
+        let z2_sz: i64 = len(m.layers[l].w2.G1);
+        for t in 0..T {
+            let to: i64 = t * D;
+            pv8_route_token(m.layers[l].w_router, buf.layers[l].xn2, to, D, E, K_top, sc.r_logits, sc.r_probs, sc.top_idx, sc.top_w);
+            let rp_off: i64 = (l * T + t) * E;
+            for e in 0..E { saved_r_probs[rp_off + e] = sc.r_probs[e]; }
+            let tk_off: i64 = (l * T + t) * K_top;
+            for k in 0..K_top {
+                saved_top_idx[tk_off + k] = sc.top_idx[k];
+                saved_top_w[tk_off + k] = sc.top_w[k];
+                rs.counts[sc.top_idx[k]] = rs.counts[sc.top_idx[k]] + 1;
+                rs.total_routes = rs.total_routes + 1;
+            }
+            pv8_tt3_stage1(m.layers[l].w1, buf.layers[l].xn2, to, sc.tt_s1);
+            pv8_tt3_stage1(m.layers[l].w3, buf.layers[l].xn2, to, sc.tt_s1_b);
+            for d in 0..D { sc.out[d] = 0.0; }
+            for k in 0..K_top {
+                let e: i64 = sc.top_idx[k];
+                let pw: f32 = sc.top_w[k];
+                pv8_tt3_stage23_mod(m.layers[l].w1, m.layers[l].z1, e * z1_sz, sc.tt_s1, sc.tt_s2, sc.h1, 0, 0);
+                pv8_tt3_stage23_mod(m.layers[l].w3, m.layers[l].z3, e * z3_sz, sc.tt_s1_b, sc.tt_s2, sc.h3, 0, 0);
+                for j in 0..MLP { sc.h_act[j] = pv7_silu(sc.h1[j]) * sc.h3[j]; }
+                pv8_tt3_fwd_mod(m.layers[l].w2, m.layers[l].z2, e * z2_sz, sc.h_act, 0, sc.exp_out, 0, sc.tt_ds1, sc.tt_s2, 0);
+                for d in 0..D { sc.out[d] = sc.out[d] + pw * sc.exp_out[d]; }
+            }
+            if l + 1 < c.L {
+                for d in 0..D { buf.layers[l + 1].x_in[to + d] = buf.layers[l].x_mid[to + d] + sc.out[d]; }
+            } else {
+                for d in 0..D { buf.x_final[to + d] = buf.layers[l].x_mid[to + d] + sc.out[d]; }
+            }
+        }
+    }
+
+    // 3. Final RMSNorm + Factored LM head + CE Loss
+    inf_rmsnorm_fwd(buf.x_final, m.rms_final, buf.x_norm_f, buf.inv_rms_f, T, D);
+    var loss_sum: f64 = 0.0;
+    let inv_T: f32 = 1.0 / (T * 1.0);
+    var dx_cur: Array<f32> = zeros_f32(T * D);
+    var dx_norm_f: Array<f32> = zeros_f32(T * D);
+    var d_emb_mid: Array<f32> = zeros_f32(re);
+
+    for t in 0..T {
+        let to: i64 = t * D;
+        for r in 0..re {
+            let v_off: i64 = r * D;
+            var acc: f32 = 0.0;
+            for d in 0..D { acc = acc + m.v_emb[v_off + d] * buf.x_norm_f[to + d]; }
+            sc.emb_mid[r] = acc;
+        }
+        var mx: f32 = -1000000000.0;
+        for v in 0..V {
+            let u_off: i64 = v * re;
+            var acc: f32 = 0.0;
+            for r in 0..re { acc = acc + m.u_emb[u_off + r] * sc.emb_mid[r]; }
+            sc.logits[v] = acc;
+            if acc > mx { mx = acc; }
+        }
+        var se: f64 = 0.0;
+        for v in 0..V { se = se + exp((sc.logits[v] - mx) * 1.0); }
+        let log_se: f64 = (mx * 1.0) + ln(se);
+        let tgt: i64 = seq[tgt_off + t];
+        loss_sum = loss_sum + (log_se - (sc.logits[tgt] * 1.0));
+
+        for r in 0..re { d_emb_mid[r] = 0.0; }
+        for v in 0..V {
+            var p: f32 = exp((sc.logits[v] - mx) * 1.0) / se;
+            if v == tgt { p = p - 1.0; }
+            let dl: f32 = p * inv_T;
+            let u_off: i64 = v * re;
+            for r in 0..re {
+                g.du_emb[u_off + r] = g.du_emb[u_off + r] + dl * sc.emb_mid[r];
+                d_emb_mid[r] = d_emb_mid[r] + dl * m.u_emb[u_off + r];
+            }
+        }
+        for r in 0..re {
+            let dm: f32 = d_emb_mid[r];
+            let v_off: i64 = r * D;
+            for d in 0..D {
+                g.dv_emb[v_off + d] = g.dv_emb[v_off + d] + dm * buf.x_norm_f[to + d];
+                dx_norm_f[to + d] = dx_norm_f[to + d] + dm * m.v_emb[v_off + d];
+            }
+        }
+    }
+    inf_rmsnorm_bwd(buf.x_final, m.rms_final, buf.inv_rms_f, dx_norm_f, dx_cur, g.d_rms_final, T, D);
+
+    // 4. Backward through layers
+    var dh_act: Array<f32> = zeros_f32(MLP);
+    var dh1: Array<f32> = zeros_f32(MLP);
+    var dh3: Array<f32> = zeros_f32(MLP);
+    var d_exp_y: Array<f32> = zeros_f32(D);
+    var d_top_w: Array<f32> = zeros_f32(K_top);
+    var d_r_logits: Array<f32> = zeros_f32(E);
+    var f_frac: Array<f32> = zeros_f32(E);
+    var dxn: Array<f32> = zeros_f32(T * D);
+    var dmix: Array<f32> = zeros_f32(T * D);
+    var dq: Array<f32> = zeros_f32(T * D);
+    var dk: Array<f32> = zeros_f32(T * D);
+    var dv: Array<f32> = zeros_f32(T * D);
+
+    var l: i64 = c.L - 1;
+    while l >= 0 {
+        let z1_sz: i64 = len(m.layers[l].w1.G1);
+        let z3_sz: i64 = len(m.layers[l].w3.G1);
+        let z2_sz: i64 = len(m.layers[l].w2.G1);
+
+        // Compute per-expert selection fraction f_e over chunk for Switch auxiliary loss
+        for e in 0..E { f_frac[e] = 0.0; }
+        let inv_tk: f32 = 1.0 / ((T * K_top) * 1.0);
+        for t in 0..T {
+            let tk_off: i64 = (l * T + t) * K_top;
+            for k in 0..K_top {
+                let e: i64 = saved_top_idx[tk_off + k];
+                f_frac[e] = f_frac[e] + inv_tk;
+            }
+        }
+
+        inf_fill_val(dxn, 0.0);
+        for t in 0..T {
+            let to: i64 = t * D;
+            let tk_off: i64 = (l * T + t) * K_top;
+            let rp_off: i64 = (l * T + t) * E;
+            for e in 0..E { d_r_logits[e] = 0.0; }
+
+            // Recompute per-expert forward and backprop through active experts
+            for k in 0..K_top {
+                let e: i64 = saved_top_idx[tk_off + k];
+                let pw: f32 = saved_top_w[tk_off + k];
+                pv8_tt3_fwd_mod(m.layers[l].w1, m.layers[l].z1, e * z1_sz, buf.layers[l].xn2, to, sc.h1, 0, sc.tt_s1, sc.tt_s2, 0);
+                pv8_tt3_fwd_mod(m.layers[l].w3, m.layers[l].z3, e * z3_sz, buf.layers[l].xn2, to, sc.h3, 0, sc.tt_s1, sc.tt_s2, 0);
+                for j in 0..MLP { sc.h_act[j] = pv7_silu(sc.h1[j]) * sc.h3[j]; }
+                pv8_tt3_fwd_mod(m.layers[l].w2, m.layers[l].z2, e * z2_sz, sc.h_act, 0, sc.exp_out, 0, sc.tt_s1, sc.tt_s2, 0);
+
+                // d_pw = dot(dx_cur[to..], exp_out)
+                var dpw: f32 = 0.0;
+                for d in 0..D {
+                    dpw = dpw + dx_cur[to + d] * sc.exp_out[d];
+                    d_exp_y[d] = pw * dx_cur[to + d];
+                }
+                d_top_w[k] = dpw;
+
+                inf_fill_val(dh_act, 0.0);
+                pv8_tt3_bwd_mod(m.layers[l].w2, m.layers[l].z2, e * z2_sz, sc.h_act, 0, d_exp_y, 0, dh_act, 0, g.layers[l].dw2, g.layers[l].dz2, sc.tt_s1, sc.tt_s2, sc.tt_ds1, sc.tt_ds2);
+                for j in 0..MLP {
+                    let h1v: f32 = sc.h1[j];
+                    let h3v: f32 = sc.h3[j];
+                    let da: f32 = dh_act[j];
+                    dh1[j] = da * h3v * pv7_silu_grad(h1v);
+                    dh3[j] = da * pv7_silu(h1v);
+                }
+                pv8_tt3_bwd_mod(m.layers[l].w1, m.layers[l].z1, e * z1_sz, buf.layers[l].xn2, to, dh1, 0, dxn, to, g.layers[l].dw1, g.layers[l].dz1, sc.tt_s1, sc.tt_s2, sc.tt_ds1, sc.tt_ds2);
+                pv8_tt3_bwd_mod(m.layers[l].w3, m.layers[l].z3, e * z3_sz, buf.layers[l].xn2, to, dh3, 0, dxn, to, g.layers[l].dw3, g.layers[l].dz3, sc.tt_s1, sc.tt_s2, sc.tt_ds1, sc.tt_ds2);
+            }
+
+            // Task gradient through top-K softmax router weights
+            var dot_kw: f32 = 0.0;
+            for k in 0..K_top { dot_kw = dot_kw + saved_top_w[tk_off + k] * d_top_w[k]; }
+            for k in 0..K_top {
+                let e: i64 = saved_top_idx[tk_off + k];
+                let pw: f32 = saved_top_w[tk_off + k];
+                d_r_logits[e] = d_r_logits[e] + pw * (d_top_w[k] - dot_kw);
+            }
+
+            // Switch auxiliary load-balancing loss gradient:
+            // L_bal = alpha_bal * E * sum_e f_e * (1/T sum_t P_{t,e})
+            // dL_bal / dP_{t,e} = alpha_bal * E * f_e / T
+            if alpha_bal > 0.0 {
+                let bal_scale: f32 = alpha_bal * (E * 1.0) * inv_T;
+                var dot_p: f32 = 0.0;
+                for e in 0..E {
+                    let pe: f32 = saved_r_probs[rp_off + e];
+                    dot_p = dot_p + pe * (bal_scale * f_frac[e]);
+                }
+                for e in 0..E {
+                    let pe: f32 = saved_r_probs[rp_off + e];
+                    d_r_logits[e] = d_r_logits[e] + pe * (bal_scale * f_frac[e] - dot_p);
+                }
+            }
+
+            // Backprop d_r_logits -> dw_router and dxn
+            for e in 0..E {
+                let dr: f32 = d_r_logits[e];
+                if dr != 0.0 {
+                    let ro: i64 = e * D;
+                    for d in 0..D {
+                        g.layers[l].dw_router[ro + d] = g.layers[l].dw_router[ro + d] + dr * buf.layers[l].xn2[to + d];
+                        dxn[to + d] = dxn[to + d] + dr * m.layers[l].w_router[ro + d];
+                    }
+                }
+            }
+        }
+
+        // RMSNorm 2 backward
+        inf_rmsnorm_bwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].inv_rms2, dxn, dx_cur, g.layers[l].d_rms_ffn, T, D);
+
+        // Wo backward
+        inf_fill_val(dmix, 0.0);
+        for t in 0..T {
+            let to: i64 = t * D;
+            pv7_kron_bwd(m.layers[l].wo, buf.layers[l].mix_out, to, dx_cur, to, dmix, to, g.layers[l].dwo, sc.kron_tmp, sc.kron_tmp2);
+        }
+
+        inf_fill_val(dq, 0.0);
+        inf_fill_val(dk, 0.0);
+        inf_fill_val(dv, 0.0);
+        inf_fill_val(dxn, 0.0);
+
+        if m.layers[l].kind == 0 {
+            let s_sz: i64 = H * HD * HD;
+            var dS: Array<f32> = zeros_f32(s_sz);
+            var t_idx: i64 = T - 1;
+            while t_idx >= 0 {
+                let to: i64 = t_idx * D;
+                let s_hist_off: i64 = t_idx * s_sz;
+                for h in 0..H {
+                    let ho: i64 = to + h * HD;
+                    let s_off: i64 = h * HD * HD;
+                    let dec: f32 = buf.layers[l].decay[t_idx * H + h];
+                    let bet: f32 = buf.layers[l].beta[t_idx * H + h];
+                    var d_dec: f32 = 0.0;
+                    var d_bet: f32 = 0.0;
+                    var d_qu: Array<f32> = zeros_f32(HD);
+                    var d_ku: Array<f32> = zeros_f32(HD);
+                    var d_err: Array<f32> = zeros_f32(HD);
+                    for i in 0..HD {
+                        let qi: f32 = buf.layers[l].q_unit[ho + i];
+                        let ki: f32 = buf.layers[l].k_unit[ho + i];
+                        let sr: i64 = s_off + i * HD;
+                        var q_acc: f32 = 0.0;
+                        var k_acc: f32 = 0.0;
+                        for j in 0..HD {
+                            let s_prev: f32 = buf.layers[l].S_prev_hist[s_hist_off + sr + j];
+                            let ej: f32 = buf.layers[l].err[ho + j];
+                            let s_new: f32 = dec * s_prev + bet * ki * ej;
+                            let dmy: f32 = dmix[ho + j];
+                            q_acc = q_acc + s_new * dmy;
+                            let ds_cur: f32 = dS[sr + j] + qi * dmy;
+                            d_dec = d_dec + ds_cur * s_prev;
+                            d_bet = d_bet + ds_cur * ki * ej;
+                            k_acc = k_acc + ds_cur * bet * ej;
+                            d_err[j] = d_err[j] + ds_cur * bet * ki;
+                            dS[sr + j] = ds_cur * dec;
+                        }
+                        d_qu[i] = q_acc;
+                        d_ku[i] = k_acc;
+                    }
+                    for j in 0..HD { dv[ho + j] = dv[ho + j] + d_err[j]; }
+                    for i in 0..HD {
+                        let ki: f32 = buf.layers[l].k_unit[ho + i];
+                        let sr: i64 = s_off + i * HD;
+                        var k_acc2: f32 = 0.0;
+                        for j in 0..HD {
+                            let de: f32 = d_err[j];
+                            let s_prev: f32 = buf.layers[l].S_prev_hist[s_hist_off + sr + j];
+                            k_acc2 = k_acc2 - de * s_prev;
+                            dS[sr + j] = dS[sr + j] - de * ki;
+                        }
+                        d_ku[i] = d_ku[i] + k_acc2;
+                    }
+                    let inv_qr: f32 = 1.0 / buf.layers[l].q_r[t_idx * H + h];
+                    let inv_kr: f32 = 1.0 / buf.layers[l].k_r[t_idx * H + h];
+                    var qdot: f32 = 0.0;
+                    var kdot: f32 = 0.0;
+                    for i in 0..HD {
+                        qdot = qdot + d_qu[i] * buf.layers[l].q_unit[ho + i];
+                        kdot = kdot + d_ku[i] * buf.layers[l].k_unit[ho + i];
+                    }
+                    for i in 0..HD {
+                        dq[ho + i] = (d_qu[i] - qdot * buf.layers[l].q_unit[ho + i]) * inv_qr;
+                        dk[ho + i] = (d_ku[i] - kdot * buf.layers[l].k_unit[ho + i]) * inv_kr;
+                    }
+                    let dzd: f32 = d_dec * dec * (1.0 - dec);
+                    let dzb: f32 = d_bet * bet * (1.0 - bet);
+                    g.layers[l].d_b_decay[h] = g.layers[l].d_b_decay[h] + dzd;
+                    g.layers[l].d_b_beta[h] = g.layers[l].d_b_beta[h] + dzb;
+                    let go: i64 = h * D;
+                    for d in 0..D {
+                        let xnd: f32 = buf.layers[l].xn1[to + d];
+                        g.layers[l].d_w_decay[go + d] = g.layers[l].d_w_decay[go + d] + dzd * xnd;
+                        g.layers[l].d_w_beta[go + d] = g.layers[l].d_w_beta[go + d] + dzb * xnd;
+                        dxn[to + d] = dxn[to + d] + dzd * m.layers[l].w_decay[go + d] + dzb * m.layers[l].w_beta[go + d];
+                    }
+                }
+                t_idx = t_idx - 1;
+            }
+        } else {
+            for t in 0..T {
+                let to: i64 = t * D;
+                for h in 0..H {
+                    let ho: i64 = to + h * HD;
+                    let p_base: i64 = ((l * H + h) * T + t) * T;
+                    var dp_dot: f32 = 0.0;
+                    for s in 0..(t + 1) {
+                        let pv: f32 = att_probs_all[p_base + s];
+                        let so: i64 = s * D + h * HD;
+                        var dp: f32 = 0.0;
+                        for i in 0..HD {
+                            dp = dp + dmix[ho + i] * buf.layers[l].v[so + i];
+                            dv[so + i] = dv[so + i] + pv * dmix[ho + i];
+                        }
+                        att_dp_row[s] = dp;
+                        dp_dot = dp_dot + pv * dp;
+                    }
+                    for s in 0..(t + 1) {
+                        let pv: f32 = att_probs_all[p_base + s];
+                        let dsc: f32 = pv * (att_dp_row[s] - dp_dot) * inv_sqrt_hd;
+                        let so: i64 = s * D + h * HD;
+                        for i in 0..HD {
+                            dq[ho + i] = dq[ho + i] + dsc * buf.layers[l].k[so + i];
+                            dk[so + i] = dk[so + i] + dsc * buf.layers[l].q[ho + i];
+                        }
+                    }
+                }
+            }
+            for t in 0..T {
+                inf_rope_apply_pos(dq, t * D, t, m.rope_inv_freq, H, HD, -1.0);
+                inf_rope_apply_pos(dk, t * D, t, m.rope_inv_freq, H, HD, -1.0);
+            }
+        }
+
+        for t in 0..T {
+            let to: i64 = t * D;
+            pv7_kron_bwd(m.layers[l].wq, buf.layers[l].xn1, to, dq, to, dxn, to, g.layers[l].dwq, sc.kron_tmp, sc.kron_tmp2);
+            pv7_kron_bwd(m.layers[l].wk, buf.layers[l].xn1, to, dk, to, dxn, to, g.layers[l].dwk, sc.kron_tmp, sc.kron_tmp2);
+            pv7_kron_bwd(m.layers[l].wv, buf.layers[l].xn1, to, dv, to, dxn, to, g.layers[l].dwv, sc.kron_tmp, sc.kron_tmp2);
+        }
+        inf_rmsnorm_bwd(buf.layers[l].x_in, m.layers[l].rms_mix, buf.layers[l].inv_rms1, dxn, dx_cur, g.layers[l].d_rms_mix, T, D);
+        l = l - 1;
+    }
+
+    // 5. Factored embedding backward
+    for t in 0..T {
+        let tid: i64 = seq[tok_off + t];
+        let u_off: i64 = tid * re;
+        let to: i64 = t * D;
+        for r in 0..re {
+            let uv: f32 = m.u_emb[u_off + r];
+            let v_off: i64 = r * D;
+            var acc: f32 = 0.0;
+            for d in 0..D {
+                let dxd: f32 = dx_cur[to + d];
+                acc = acc + dxd * m.v_emb[v_off + d];
+                g.dv_emb[v_off + d] = g.dv_emb[v_off + d] + uv * dxd;
+            }
+            g.du_emb[u_off + r] = g.du_emb[u_off + r] + acc;
+        }
+    }
+
+    return loss_sum / (T * 1.0);
+}
+
+// =========================================================================
+// 4. Self-Contained .pad8 Binary Format (Strict End-to-End Byte Accounting)
+//    Header (52 bytes): magic "PAD8", version=1, V, L, D, H, MLP, W, R_attn, r_tt, r_emb, E, K_top
+//    Payload: all fp16 arrays
+//    Trailer (8 bytes): 64-bit FNV-1a checksum
+// =========================================================================
+
+struct Pv8Loaded {
+    ok: bool;
+    file_bytes: i64;
+    mdl: Pv8Model;
+}
+
+fn pv8_save_pad8(var m: Pv8Model, path: string) -> i64 {
+    let sp: i64 = pv8_stored_params(m);
+    let total_bytes: i64 = 52 + sp * 2 + 8;
+    var b: Array<u8> = zeros_u8(total_bytes);
+    // Magic "PAD8"
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 56;
+    cinf_put_u32(b, 4, 1);
+    cinf_put_u32(b, 8, m.cfg.V);
+    cinf_put_u32(b, 12, m.cfg.L);
+    cinf_put_u32(b, 16, m.cfg.D);
+    cinf_put_u32(b, 20, m.cfg.H);
+    cinf_put_u32(b, 24, m.cfg.MLP);
+    cinf_put_u32(b, 28, m.cfg.W);
+    cinf_put_u32(b, 32, m.cfg.R_attn);
+    cinf_put_u32(b, 36, m.cfg.r_tt);
+    cinf_put_u32(b, 40, m.cfg.r_emb);
+    cinf_put_u32(b, 44, m.cfg.E);
+    cinf_put_u32(b, 48, m.cfg.K_top);
+
+    var p: i64 = 52;
+    p = pv7_put_f16_arr(b, p, m.u_emb);
+    p = pv7_put_f16_arr(b, p, m.v_emb);
+    p = pv7_put_f16_arr(b, p, m.rms_final);
+    for l in 0..m.cfg.L {
+        p = pv7_put_f16_arr(b, p, m.layers[l].rms_mix);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wq.A);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wq.B);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wk.A);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wk.B);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wv.A);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wv.B);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wo.A);
+        p = pv7_put_f16_arr(b, p, m.layers[l].wo.B);
+        if m.layers[l].kind == 0 {
+            p = pv7_put_f16_arr(b, p, m.layers[l].w_decay);
+            p = pv7_put_f16_arr(b, p, m.layers[l].b_decay);
+            p = pv7_put_f16_arr(b, p, m.layers[l].w_beta);
+            p = pv7_put_f16_arr(b, p, m.layers[l].b_beta);
+        }
+        p = pv7_put_f16_arr(b, p, m.layers[l].rms_ffn);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w_router);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w1.G0);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w1.G1);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w1.G2);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w3.G0);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w3.G1);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w3.G2);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w2.G0);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w2.G1);
+        p = pv7_put_f16_arr(b, p, m.layers[l].w2.G2);
+        p = pv7_put_f16_arr(b, p, m.layers[l].z1);
+        p = pv7_put_f16_arr(b, p, m.layers[l].z3);
+        p = pv7_put_f16_arr(b, p, m.layers[l].z2);
+    }
+    let h: i64 = cinf_fnv1a_bytes(b, p);
+    cinf_put_i64(b, p, h);
+    let ok: bool = write_bytes(path, b);
+    if !ok { return -1; }
+    return total_bytes;
+}
+
+fn pv8_load_pad8(path: string) -> Pv8Loaded {
+    let empty_cfg: Pv8Config = Pv8Config { V: 0, L: 0, D: 0, H: 1, MLP: 0, W: 1, R_attn: 1, r_tt: 1, r_emb: 1, E: 1, K_top: 1 };
+    var empty_m: Pv8Model = Pv8Model { cfg: empty_cfg, u_emb: [], v_emb: [], layers: [], rms_final: [], rope_inv_freq: [] };
+    var b: Array<u8> = read_bytes(path);
+    let nb: i64 = len(b);
+    if nb < 60 { return Pv8Loaded { ok: false, file_bytes: 0, mdl: empty_m }; }
+    if b[0] != 80 || b[1] != 65 || b[2] != 68 || b[3] != 56 {
+        return Pv8Loaded { ok: false, file_bytes: 0, mdl: empty_m };
+    }
+    let ver: i64 = cinf_get_u32(b, 4);
+    if ver != 1 { return Pv8Loaded { ok: false, file_bytes: 0, mdl: empty_m }; }
+    let expect_h: i64 = cinf_get_i64(b, nb - 8);
+    let actual_h: i64 = cinf_fnv1a_bytes(b, nb - 8);
+    if expect_h != actual_h { return Pv8Loaded { ok: false, file_bytes: 0, mdl: empty_m }; }
+
+    let c: Pv8Config = Pv8Config {
+        V: cinf_get_u32(b, 8),
+        L: cinf_get_u32(b, 12),
+        D: cinf_get_u32(b, 16),
+        H: cinf_get_u32(b, 20),
+        MLP: cinf_get_u32(b, 24),
+        W: cinf_get_u32(b, 28),
+        R_attn: cinf_get_u32(b, 32),
+        r_tt: cinf_get_u32(b, 36),
+        r_emb: cinf_get_u32(b, 40),
+        E: cinf_get_u32(b, 44),
+        K_top: cinf_get_u32(b, 48)
+    };
+    var m: Pv8Model = pv8_init_model(c, 1);
+    let expect_nb: i64 = 52 + pv8_stored_params(m) * 2 + 8;
+    if nb != expect_nb { return Pv8Loaded { ok: false, file_bytes: 0, mdl: empty_m }; }
+
+    var p: i64 = 52;
+    p = pv7_get_f16_arr(b, p, m.u_emb);
+    p = pv7_get_f16_arr(b, p, m.v_emb);
+    p = pv7_get_f16_arr(b, p, m.rms_final);
+    for l in 0..c.L {
+        p = pv7_get_f16_arr(b, p, m.layers[l].rms_mix);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wq.A);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wq.B);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wk.A);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wk.B);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wv.A);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wv.B);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wo.A);
+        p = pv7_get_f16_arr(b, p, m.layers[l].wo.B);
+        if m.layers[l].kind == 0 {
+            p = pv7_get_f16_arr(b, p, m.layers[l].w_decay);
+            p = pv7_get_f16_arr(b, p, m.layers[l].b_decay);
+            p = pv7_get_f16_arr(b, p, m.layers[l].w_beta);
+            p = pv7_get_f16_arr(b, p, m.layers[l].b_beta);
+        }
+        p = pv7_get_f16_arr(b, p, m.layers[l].rms_ffn);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w_router);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w1.G0);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w1.G1);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w1.G2);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w3.G0);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w3.G1);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w3.G2);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w2.G0);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w2.G1);
+        p = pv7_get_f16_arr(b, p, m.layers[l].w2.G2);
+        p = pv7_get_f16_arr(b, p, m.layers[l].z1);
+        p = pv7_get_f16_arr(b, p, m.layers[l].z3);
+        p = pv7_get_f16_arr(b, p, m.layers[l].z2);
+    }
+    return Pv8Loaded { ok: true, file_bytes: nb, mdl: m };
+}
