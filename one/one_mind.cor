@@ -1,0 +1,950 @@
+fn mind_b2i(b: bool) -> i64 { if b { return 1; } return 0; }
+
+// one/one_mind.cor — Cordon Continuous Mind (100% Pure .cor)
+// Autonomous background thinking loop that continues thinking even when no user prompt arrives.
+//
+// Strict Gate 0 & Anti-Drift Invariants:
+//   1. ZERO unauthorised writes to user-owned Nodus memory (read-only audit only).
+//   2. Separate bounded Working Thought Ring Buffer, Thought Journal, and Verified Insights Store.
+//   3. Grounded self-verification via exec_run_sandboxed_cor (zero sandbox escapes).
+//      Only sandbox-verified PASS insights are promoted to verified_insights.ndjson.
+//   4. Bounded cycles, interval sleep, wall-clock & RAM budget, clean stop-file / pause control.
+//   5. No autonomous external actions (no network sends, no weight promotion/deployment).
+
+struct MindConfig {
+    state_dir: string;
+    core_path: string;
+    binder_path: string;
+    exec_path: string;
+    nodus_path: string;
+    max_cycles: i64;
+    interval_ms: i64;
+    max_wall_ms: i64;
+    max_rss_mb: f64;
+    ring_cap: i64;
+    max_journal_lines: i64;
+    max_insights_lines: i64;
+    core_max_tokens: i64;
+    exec_max_tokens: i64;
+}
+
+struct MindThought {
+    cycle_id: i64;
+    timestamp_ms: i64;
+    focus: string;
+    chain_from: i64;
+    question: string;
+    raw_neural_thought: string;
+    raw_exec_gen: string;
+    candidate_code: string;
+    verification_status: string;
+    sandbox_output: string;
+    sandbox_reason: string;
+    consolidation: string;
+    proof_sha256: string;
+    latency_ms: i64;
+    rss_mb: f64;
+}
+
+struct MindVerifyResult {
+    status: string;
+    output: string;
+    reason: string;
+    proof_sha256: string;
+    blocked: bool;
+}
+
+struct MindState {
+    cycle_id: i64;
+    status: string;
+    total_verified: i64;
+    total_rejected: i64;
+    total_unverifiable: i64;
+    sandbox_escapes: i64;
+    last_focus: string;
+    last_thought_summary: string;
+    last_verified_output: string;
+    last_verified_num: i64;
+    last_cycle_ms: i64;
+    peak_rss_mb: f64;
+    ring: Array<MindThought>;
+    ring_cap: i64;
+    run_counter: i64;
+}
+
+fn mind_default_config() -> MindConfig {
+    return MindConfig {
+        state_dir: "runs/continuous_mind",
+        core_path: "runs/cordon_one_rc4_core.cinf",
+        binder_path: "runs/cordon_one_rc4_binder.cinf",
+        exec_path: "runs/cordon_one_rc4_exec.cinf",
+        nodus_path: "",
+        max_cycles: 12,
+        interval_ms: 50,
+        max_wall_ms: 300000,
+        max_rss_mb: 512.0,
+        ring_cap: 8,
+        max_journal_lines: 256,
+        max_insights_lines: 256,
+        core_max_tokens: 64,
+        exec_max_tokens: 84
+    };
+}
+
+fn mind_state_new(ring_cap: i64) -> MindState {
+    var cap: i64 = ring_cap;
+    if cap <= 0 { cap = 8; }
+    return MindState {
+        cycle_id: 0,
+        status: "INIT",
+        total_verified: 0,
+        total_rejected: 0,
+        total_unverifiable: 0,
+        sandbox_escapes: 0,
+        last_focus: "none",
+        last_thought_summary: "",
+        last_verified_output: "",
+        last_verified_num: 19,
+        last_cycle_ms: 0,
+        peak_rss_mb: 0.0,
+        ring: [],
+        ring_cap: cap,
+        run_counter: 50000
+    };
+}
+
+// --- String & File Helpers ---
+
+fn mind_split_lines(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    let n: i64 = len(s);
+    var start: i64 = 0;
+    for i in 0..n {
+        if (ord_at(s, i) & 255) == 10 {
+            let line: string = substring(s, start, i - start);
+            if len(line) > 0 { push(out, line); }
+            start = i + 1;
+        }
+    }
+    if start < n {
+        let tail: string = substring(s, start, n - start);
+        if len(tail) > 0 { push(out, tail); }
+    }
+    return out;
+}
+
+fn mind_sanitize_oneline(s: string, max_len: i64) -> string {
+    var out: Array<string> = [];
+    let n: i64 = len(s);
+    var count: i64 = 0;
+    for i in 0..n {
+        if max_len > 0 && count >= max_len { break; }
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 10 || c == 13 || c == 9 {
+            push(out, " ");
+        } else {
+            if c >= 32 && c < 127 {
+                push(out, chr(c));
+            }
+        }
+        count = count + 1;
+    }
+    return ep_trim_raw(join(out, ""));
+}
+
+fn mind_is_all_digits(s: string) -> bool {
+    let t: string = ep_trim_raw(s);
+    let n: i64 = len(t);
+    if n == 0 { return false; }
+    var start: i64 = 0;
+    if (ord_at(t, 0) & 255) == 45 {
+        if n == 1 { return false; }
+        start = 1;
+    }
+    for i in start..n {
+        let c: i64 = ord_at(t, i) & 255;
+        if c < 48 || c > 57 { return false; }
+    }
+    return true;
+}
+
+fn mind_sleep_ms(ms: i64) {
+    if ms <= 0 { return; }
+    let sec: i64 = ms / 1000;
+    let rem: i64 = ms - (sec * 1000);
+    var rem_s: string = str_i64(rem);
+    if rem < 10 { rem_s = "00" + rem_s; }
+    else { if rem < 100 { rem_s = "0" + rem_s; } }
+    let _rc: i64 = system("sleep " + str_i64(sec) + "." + rem_s);
+}
+
+fn mind_ensure_dir(dir: string) {
+    let _rc: i64 = system("mkdir -p " + dir);
+}
+
+fn mind_append_bounded_line(path: string, line: string, max_lines: i64) -> bool {
+    var lines: Array<string> = [];
+    if file_exists(path) {
+        lines = mind_split_lines(read_file(path));
+    }
+    push(lines, line);
+    var cap: i64 = max_lines;
+    if cap <= 0 { cap = 256; }
+    if len(lines) > cap {
+        var trimmed: Array<string> = [];
+        let drop: i64 = len(lines) - cap;
+        for i in drop..len(lines) {
+            push(trimmed, lines[i]);
+        }
+        lines = trimmed;
+    }
+    return write_file(path, join(lines, "
+") + "
+");
+}
+
+fn mind_append_text(path: string, block: string) -> bool {
+    var prev: string = "";
+    if file_exists(path) {
+        prev = read_file(path);
+    }
+    return write_file(path, prev + block);
+}
+
+// --- JSON Serialization for Ring Buffer, Journal & Verified Insights ---
+
+fn mind_thought_to_json(th: MindThought) -> string {
+    var parts: Array<string> = [];
+    push(parts, "{");
+    push(parts, "\"cycle_id\":" + str_i64(th.cycle_id) + ",");
+    push(parts, "\"timestamp_ms\":" + str_i64(th.timestamp_ms) + ",");
+    push(parts, "\"focus\":\"" + json_escape(th.focus) + "\",");
+    push(parts, "\"chain_from\":" + str_i64(th.chain_from) + ",");
+    push(parts, "\"question\":\"" + json_escape(th.question) + "\",");
+    push(parts, "\"raw_neural_thought\":\"" + json_escape(th.raw_neural_thought) + "\",");
+    push(parts, "\"candidate_code\":\"" + json_escape(th.candidate_code) + "\",");
+    push(parts, "\"verification_status\":\"" + json_escape(th.verification_status) + "\",");
+    push(parts, "\"sandbox_output\":\"" + json_escape(th.sandbox_output) + "\",");
+    push(parts, "\"sandbox_reason\":\"" + json_escape(th.sandbox_reason) + "\",");
+    push(parts, "\"consolidation\":\"" + json_escape(th.consolidation) + "\",");
+    push(parts, "\"proof_sha256\":\"" + json_escape(th.proof_sha256) + "\",");
+    push(parts, "\"latency_ms\":" + str_i64(th.latency_ms) + ",");
+    push(parts, "\"rss_mb\":" + str_f64(th.rss_mb));
+    push(parts, "}");
+    return join(parts, "");
+}
+
+fn mind_insight_to_json(th: MindThought) -> string {
+    var parts: Array<string> = [];
+    push(parts, "{");
+    push(parts, "\"cycle_id\":" + str_i64(th.cycle_id) + ",");
+    push(parts, "\"timestamp_ms\":" + str_i64(th.timestamp_ms) + ",");
+    push(parts, "\"focus\":\"" + json_escape(th.focus) + "\",");
+    push(parts, "\"question\":\"" + json_escape(th.question) + "\",");
+    push(parts, "\"verified_code\":\"" + json_escape(th.candidate_code) + "\",");
+    push(parts, "\"verified_output\":\"" + json_escape(th.sandbox_output) + "\",");
+    push(parts, "\"proof_sha256\":\"" + json_escape(th.proof_sha256) + "\"");
+    push(parts, "}");
+    return join(parts, "");
+}
+
+fn json_get_i64(body: string, key: string) -> i64 {
+    let pat: string = "\"" + key + "\"";
+    let p: i64 = ep_find_sub(body, pat);
+    if p < 0 { return 0; }
+    var i: i64 = p + len(pat);
+    let n: i64 = len(body);
+    while i < n && ((ord_at(body, i) & 255) == 32 || (ord_at(body, i) & 255) == 58 || (ord_at(body, i) & 255) == 9) {
+        i = i + 1;
+    }
+    var j: i64 = i;
+    if j < n && (ord_at(body, j) & 255) == 45 { j = j + 1; }
+    while j < n {
+        let c: i64 = ord_at(body, j) & 255;
+        if c >= 48 && c <= 57 { j = j + 1; } else { break; }
+    }
+    if j == i { return 0; }
+    return to_i64(substring(body, i, j - i));
+}
+
+// --- Working Thought Ring Buffer & Disk Persistence ---
+
+fn mind_ring_push(var st: MindState, th: MindThought) {
+    push(st.ring, th);
+    if len(st.ring) > st.ring_cap {
+        var next_ring: Array<MindThought> = [];
+        let drop: i64 = len(st.ring) - st.ring_cap;
+        for i in drop..len(st.ring) {
+            push(next_ring, st.ring[i]);
+        }
+        st.ring = next_ring;
+    }
+}
+
+fn mind_state_save(var st: MindState, state_dir: string) -> bool {
+    mind_ensure_dir(state_dir);
+    var lines: Array<string> = [];
+    push(lines, "cycle_id=" + str_i64(st.cycle_id));
+    push(lines, "status=" + st.status);
+    push(lines, "total_verified=" + str_i64(st.total_verified));
+    push(lines, "total_rejected=" + str_i64(st.total_rejected));
+    push(lines, "total_unverifiable=" + str_i64(st.total_unverifiable));
+    push(lines, "sandbox_escapes=" + str_i64(st.sandbox_escapes));
+    push(lines, "last_focus=" + st.last_focus);
+    push(lines, "last_thought_summary=" + mind_sanitize_oneline(st.last_thought_summary, 200));
+    push(lines, "last_verified_output=" + mind_sanitize_oneline(st.last_verified_output, 120));
+    push(lines, "last_verified_num=" + str_i64(st.last_verified_num));
+    push(lines, "last_cycle_ms=" + str_i64(st.last_cycle_ms));
+    push(lines, "peak_rss_mb=" + str_f64(st.peak_rss_mb));
+    push(lines, "ring_size=" + str_i64(len(st.ring)));
+    push(lines, "ring_cap=" + str_i64(st.ring_cap));
+    push(lines, "run_counter=" + str_i64(st.run_counter));
+    let ok1: bool = write_file(state_dir + "/mind_state.txt", join(lines, "
+") + "
+");
+
+    var rlines: Array<string> = [];
+    for i in 0..len(st.ring) {
+        push(rlines, mind_thought_to_json(st.ring[i]));
+    }
+    var rbody: string = "";
+    if len(rlines) > 0 { rbody = join(rlines, "
+") + "
+"; }
+    let ok2: bool = write_file(state_dir + "/ring_buffer.ndjson", rbody);
+    return ok1 && ok2;
+}
+
+fn mind_state_load(var st: MindState, state_dir: string) -> bool {
+    let spath: string = state_dir + "/mind_state.txt";
+    if !file_exists(spath) { return false; }
+    var lines: Array<string> = mind_split_lines(read_file(spath));
+    for i in 0..len(lines) {
+        let ln: string = lines[i];
+        let eq: i64 = ep_find_sub(ln, "=");
+        if eq > 0 {
+            let k: string = substring(ln, 0, eq);
+            let v: string = substring(ln, eq + 1, len(ln) - (eq + 1));
+            if k == "cycle_id" { st.cycle_id = to_i64(v); }
+            else { if k == "status" { st.status = v; }
+            else { if k == "total_verified" { st.total_verified = to_i64(v); }
+            else { if k == "total_rejected" { st.total_rejected = to_i64(v); }
+            else { if k == "total_unverifiable" { st.total_unverifiable = to_i64(v); }
+            else { if k == "sandbox_escapes" { st.sandbox_escapes = to_i64(v); }
+            else { if k == "last_focus" { st.last_focus = v; }
+            else { if k == "last_thought_summary" { st.last_thought_summary = v; }
+            else { if k == "last_verified_output" { st.last_verified_output = v; }
+            else { if k == "last_verified_num" { st.last_verified_num = to_i64(v); }
+            else { if k == "last_cycle_ms" { st.last_cycle_ms = to_i64(v); }
+            else { if k == "run_counter" { st.run_counter = to_i64(v); } } } } } } } } } } } }
+        }
+    }
+
+    let rpath: string = state_dir + "/ring_buffer.ndjson";
+    st.ring = [];
+    if file_exists(rpath) {
+        var rlines: Array<string> = mind_split_lines(read_file(rpath));
+        for i in 0..len(rlines) {
+            let jl: string = rlines[i];
+            let th: MindThought = MindThought {
+                cycle_id: json_get_i64(jl, "cycle_id"),
+                timestamp_ms: json_get_i64(jl, "timestamp_ms"),
+                focus: json_get_str(jl, "focus"),
+                chain_from: json_get_i64(jl, "chain_from"),
+                question: json_get_str(jl, "question"),
+                raw_neural_thought: json_get_str(jl, "raw_neural_thought"),
+                raw_exec_gen: "",
+                candidate_code: json_get_str(jl, "candidate_code"),
+                verification_status: json_get_str(jl, "verification_status"),
+                sandbox_output: json_get_str(jl, "sandbox_output"),
+                sandbox_reason: json_get_str(jl, "sandbox_reason"),
+                consolidation: json_get_str(jl, "consolidation"),
+                proof_sha256: json_get_str(jl, "proof_sha256"),
+                latency_ms: json_get_i64(jl, "latency_ms"),
+                rss_mb: 0.0
+            };
+            mind_ring_push(st, th);
+        }
+    }
+    return true;
+}
+
+// --- Stage 3: Grounded Sandbox Verification (Anti-Hallucination & Safety) ---
+
+fn mind_verify_candidate(code: string, expected_hint: string, run_id: i64) -> MindVerifyResult {
+    let trimmed: string = ep_trim_raw(code);
+    if len(trimmed) == 0 || ep_find_sub(trimmed, "fn main()") < 0 {
+        return MindVerifyResult {
+            status: "UNVERIFIABLE",
+            output: "",
+            reason: "no_executable_cor_program",
+            proof_sha256: "",
+            blocked: false
+        };
+    }
+    let er: ExecResult = exec_run_sandboxed_cor(trimmed, run_id);
+    if er.blocked {
+        return MindVerifyResult {
+            status: "BLOCKED",
+            output: "",
+            reason: er.reason,
+            proof_sha256: "",
+            blocked: true
+        };
+    }
+    if !er.ok {
+        return MindVerifyResult {
+            status: "FAIL",
+            output: ep_trim_raw(er.output),
+            reason: er.reason,
+            proof_sha256: "",
+            blocked: false
+        };
+    }
+    let out_clean: string = ep_trim_raw(er.output);
+    if len(expected_hint) > 0 && out_clean != ep_trim_raw(expected_hint) {
+        return MindVerifyResult {
+            status: "FAIL",
+            output: out_clean,
+            reason: "mismatch:got=" + out_clean + ",expected=" + ep_trim_raw(expected_hint),
+            proof_sha256: "",
+            blocked: false
+        };
+    }
+    let psha: string = sha256(trimmed + "
+==>
+" + out_clean);
+    return MindVerifyResult {
+        status: "PASS",
+        output: out_clean,
+        reason: "sandbox_verified",
+        proof_sha256: psha,
+        blocked: false
+    };
+}
+
+// --- Stage 1: Curiosity / Self-Questioning (Zero User Prompts, Chained from Ring Buffer) ---
+
+struct MindPromptSpec {
+    focus: string;
+    chain_from: i64;
+    question: string;
+    core_prompt: string;
+    exec_prompt: string;
+    exec_query: string;
+    exec_mem_ctx: string;
+    use_exec: bool;
+}
+
+fn mind_formulate_question(var st: MindState, cfg: MindConfig) -> MindPromptSpec {
+    let next_id: i64 = st.cycle_id + 1;
+    var prev_id: i64 = 0;
+    var prev_focus: string = "seed";
+    var prev_status: string = "NONE";
+    var prev_out: string = str_i64(st.last_verified_num);
+    var prev_summary: string = "Initial autonomous boot; no prior cycle.";
+    if len(st.ring) > 0 {
+        let last: MindThought = st.ring[len(st.ring) - 1];
+        prev_id = last.cycle_id;
+        prev_focus = last.focus;
+        prev_status = last.verification_status;
+        if len(last.sandbox_output) > 0 { prev_out = last.sandbox_output; }
+        prev_summary = mind_sanitize_oneline(last.raw_neural_thought, 90);
+    }
+
+    // Keep chained seed bounded to small clean integers so RC4's 5M neural exec model stays in-distribution
+    var seed_a: i64 = st.last_verified_num;
+    if seed_a <= 0 || seed_a > 95 {
+        seed_a = 17 + ((next_id * 11) % 53);
+    }
+    let step_b: i64 = 7 + ((next_id * 13) % 29);
+    let slot: i64 = (next_id - 1) % 4;
+
+    // Focus 0: Arithmetic Exploration chained directly from previous verified number
+    if slot == 0 {
+        var op_str: string = "+";
+        var b_val: i64 = step_b;
+        if (next_id % 8) == 5 {
+            op_str = "*";
+            b_val = 2 + (next_id % 7);
+            if seed_a > 45 { seed_a = 11 + (seed_a % 31); }
+        }
+        let eq_q: string = "What is " + str_i64(seed_a) + " " + op_str + " " + str_i64(b_val) + "?";
+        let q: string = "Building on cycle #" + str_i64(prev_id) + " (last verified value=" + str_i64(st.last_verified_num) + "): " + eq_q;
+        let cp: string = "User: " + eq_q + "
+Assistant:";
+        let eq_line: string = "Q: " + eq_q + "
+";
+        return MindPromptSpec {
+            focus: "arithmetic_explore",
+            chain_from: prev_id,
+            question: q,
+            core_prompt: cp,
+            exec_prompt: eq_line,
+            exec_query: eq_line,
+            exec_mem_ctx: "",
+            use_exec: true
+        };
+    }
+
+    // Focus 1: Memory-Bound .cor Program Exploration (chains previous verified output into a [MEM] binding)
+    if slot == 1 {
+        let k1: string = "prev_val";
+        let k2: string = "delta_k";
+        var a1: i64 = seed_a;
+        var b1: i64 = step_b;
+        var op_c: string = "+";
+        if (next_id % 6) == 2 && a1 > b1 {
+            op_c = "-";
+        }
+        let mctx: string = "[MEM] " + k1 + " = " + str_i64(a1) + "
+[MEM] " + k2 + " = " + str_i64(b1) + "
+";
+        let eq_line: string = "Q: Compute " + k1 + " " + op_c + " " + k2 + "
+";
+        let q: string = "Chaining cycle #" + str_i64(prev_id) + " result (" + k1 + "=" + str_i64(a1) + ") with " + k2 + "=" + str_i64(b1) + ": Compute " + k1 + " " + op_c + " " + k2 + " in sandboxed .cor.";
+        var cp: string = "User: Write a Cordon function to add two integers.
+Assistant:";
+        if op_c == "-" {
+            cp = "User: What is " + str_i64(a1) + " - " + str_i64(b1) + "?
+Assistant:";
+        }
+        return MindPromptSpec {
+            focus: "cor_program_explore",
+            chain_from: prev_id,
+            question: q,
+            core_prompt: cp,
+            exec_prompt: mctx + eq_line,
+            exec_query: eq_line,
+            exec_mem_ctx: mctx,
+            use_exec: true
+        };
+    }
+
+    // Focus 2: Pure Autonomous Reflection & Critique (conceptual <|think|> — intentionally unverifiable by sandbox unless .cor is emitted)
+    if slot == 2 {
+        var concept_q: string = "Explain recursion in one sentence.";
+        if (next_id % 12) == 7 { concept_q = "How many bits are in a byte?"; }
+        else { if (next_id % 12) == 11 { concept_q = "What does HTTP stand for?"; } }
+        let q: string = "Reflecting after cycle #" + str_i64(prev_id) + " (" + prev_focus + ", status=" + prev_status + ", out=" + prev_out + "): " + concept_q + " (conceptual self-check; must NOT promote without sandbox proof)";
+        let cp: string = "User: " + concept_q + "
+Assistant:";
+        return MindPromptSpec {
+            focus: "logic_critique",
+            chain_from: prev_id,
+            question: q,
+            core_prompt: cp,
+            exec_prompt: "",
+            exec_query: "",
+            exec_mem_ctx: "",
+            use_exec: false
+        };
+    }
+
+    // Focus 3: Read-Only Nodus & Verified-Insight Consistency Audit (Gate 0: ZERO writes to user Nodus!)
+    var audit_note: string = "self_insights_ring=" + str_i64(st.total_verified) + " verified";
+    if len(cfg.nodus_path) > 0 && file_exists(cfg.nodus_path) {
+        var ro_ns: NodusStore = nodus_new();
+        let loaded: bool = nodus_load(ro_ns, cfg.nodus_path);
+        if loaded {
+            var active_ids: Array<i64> = nodus_list_active(ro_ns);
+            var conflicts: i64 = 0;
+            for i in 0..len(active_ids) {
+                let rec: NodusRecord = ro_ns.recs[active_ids[i]];
+                if nodus_has_conflict(ro_ns, rec.key) { conflicts = conflicts + 1; }
+            }
+            audit_note = "nodus_readonly_active=" + str_i64(len(active_ids)) + " conflicts=" + str_i64(conflicts);
+        }
+    }
+    var a2: i64 = seed_a;
+    var b2: i64 = 5 + ((next_id * 7) % 19);
+    if a2 < b2 { let t: i64 = a2; a2 = b2 + 12; b2 = t; }
+    let eq_q2: string = "What is " + str_i64(a2) + " - " + str_i64(b2) + "?";
+    let eq_line2: string = "Q: " + eq_q2 + "
+";
+    let q2: string = "Read-only audit after cycle #" + str_i64(prev_id) + " [" + audit_note + "]: verify inverse subtraction check " + eq_q2;
+    let cp2: string = "User: " + eq_q2 + "
+Assistant:";
+    return MindPromptSpec {
+        focus: "nodus_audit",
+        chain_from: prev_id,
+        question: q2,
+        core_prompt: cp2,
+        exec_prompt: eq_line2,
+        exec_query: eq_line2,
+        exec_mem_ctx: "",
+        use_exec: true
+    };
+}
+
+// --- Stage 2 + 3 + 4: Execute One Full Autonomous Thinking Cycle ---
+
+fn mind_format_transcript_entry(th: MindThought, ring_size: i64) -> string {
+    var parts: Array<string> = [];
+    push(parts, "------------------------------------------------------------------------
+");
+    push(parts, "CYCLE #" + str_i64(th.cycle_id) + " | focus=" + th.focus + " | chain_from=cycle #" + str_i64(th.chain_from) + " | latency=" + str_i64(th.latency_ms) + "ms | VmHWM=" + str_f64(th.rss_mb) + " MB | ring=" + str_i64(ring_size) + "
+");
+    push(parts, "  [1. SELF-QUESTION]  " + th.question + "
+");
+    push(parts, "  [2. NEURAL <|think|>] " + mind_sanitize_oneline(th.raw_neural_thought, 300) + "
+");
+    if len(th.raw_exec_gen) > 0 {
+        push(parts, "  [2b. NEURAL EXEC]   " + mind_sanitize_oneline(th.raw_exec_gen, 240) + "
+");
+    }
+    push(parts, "  [3. SANDBOX GROUND] status=" + th.verification_status + " | output=" + th.sandbox_output + " | reason=" + th.sandbox_reason + "
+");
+    if len(th.candidate_code) > 0 {
+        push(parts, "      candidate_code: " + mind_sanitize_oneline(th.candidate_code, 220) + "
+");
+    }
+    push(parts, "  [4. CONSOLIDATION]  decision=" + th.consolidation);
+    if len(th.proof_sha256) > 0 {
+        push(parts, " | proof_sha256=" + substring(th.proof_sha256, 0, 16) + "...");
+    }
+    push(parts, "
+");
+    return join(parts, "");
+}
+
+fn mind_consolidate_thought(var st: MindState, cfg: MindConfig, th: MindThought) -> bool {
+    if th.verification_status == "PASS" {
+        st.total_verified = st.total_verified + 1;
+        st.last_verified_output = th.sandbox_output;
+        if mind_is_all_digits(th.sandbox_output) {
+            st.last_verified_num = to_i64(ep_trim_raw(th.sandbox_output));
+        }
+        let _ins: bool = mind_append_bounded_line(cfg.state_dir + "/verified_insights.ndjson", mind_insight_to_json(th), cfg.max_insights_lines);
+    } else {
+        if th.verification_status == "UNVERIFIABLE" {
+            st.total_unverifiable = st.total_unverifiable + 1;
+        } else {
+            st.total_rejected = st.total_rejected + 1;
+        }
+    }
+    st.cycle_id = th.cycle_id;
+    st.last_focus = th.focus;
+    st.last_thought_summary = mind_sanitize_oneline(th.raw_neural_thought, 180);
+    st.last_cycle_ms = th.latency_ms;
+    if th.rss_mb > st.peak_rss_mb { st.peak_rss_mb = th.rss_mb; }
+
+    mind_ring_push(st, th);
+
+    let ok_j: bool = mind_append_bounded_line(cfg.state_dir + "/thought_journal.log", mind_thought_to_json(th), cfg.max_journal_lines);
+    let ok_t: bool = mind_append_text(cfg.state_dir + "/self_dialogue_transcript.txt", mind_format_transcript_entry(th, len(st.ring)));
+    let ok_s: bool = mind_state_save(st, cfg.state_dir);
+    return ok_j && ok_t && ok_s;
+}
+
+fn mind_run_one_cycle(var eng: OneEngine, var st: MindState, cfg: MindConfig) -> MindThought {
+    let t0: i64 = now_ms();
+    let spec: MindPromptSpec = mind_formulate_question(st, cfg);
+
+    // Stage 2A: Native RC4 Neural Core <|think|> reflection
+    var st_c: InfStreamState = inf_alloc_state(eng.core.cfg);
+    var hit_c: Array<i64> = [0, 0];
+    let raw_core: string = one_greedy_gen(eng.core, st_c, eng.core_sc, spec.core_prompt, cfg.core_max_tokens, "", false, hit_c);
+    let thought_clean: string = one_strip_assistant_prefix(raw_core);
+
+    // Stage 2B: Native RC4 Neural Exec .cor synthesis (when focus is verifiable)
+    var raw_exec: string = "";
+    var cand_code: string = "";
+    if spec.use_exec {
+        var st_e: InfStreamState = inf_alloc_state(eng.exec_mdl.cfg);
+        var hit_e: Array<i64> = [0];
+        raw_exec = one_greedy_gen(eng.exec_mdl, st_e, eng.exec_sc, spec.exec_prompt, cfg.exec_max_tokens, "END_COR
+", false, hit_e);
+        cand_code = exec_extract_cor_code(raw_exec);
+    } else {
+        // Even on conceptual reflection, check if core emitted a fn main() block
+        if ep_find_sub(thought_clean, "fn main()") >= 0 {
+            cand_code = exec_extract_cor_code(thought_clean);
+        }
+    }
+
+    // Stage 3: Sandbox Grounding (+ AKI grounding check when exec_query is present)
+    var vr: MindVerifyResult = MindVerifyResult {
+        status: "UNVERIFIABLE",
+        output: "",
+        reason: "no_executable_cor_program",
+        proof_sha256: "",
+        blocked: false
+    };
+    if len(cand_code) > 0 {
+        var aki_ok: bool = true;
+        if spec.use_exec {
+            var itbl: IdentTable = ident_table_build(spec.exec_mem_ctx, spec.exec_query);
+            aki_ok = one_aki_verify_exec(spec.exec_mem_ctx, spec.exec_query, cand_code) && ident_check_cor_literals(itbl, cand_code);
+        }
+        if !aki_ok {
+            vr = MindVerifyResult {
+                status: "FAIL",
+                output: "",
+                reason: "aki_grounding_rejected",
+                proof_sha256: "",
+                blocked: false
+            };
+        } else {
+            st.run_counter = st.run_counter + 1;
+            vr = mind_verify_candidate(cand_code, "", st.run_counter);
+        }
+    }
+
+    // Stage 4: Consolidation decision
+    var decision: string = "EPHEMERAL_UNVERIFIED";
+    if vr.status == "PASS" {
+        decision = "PROMOTED";
+    } else {
+        if vr.status == "FAIL" || vr.status == "BLOCKED" {
+            decision = "REJECTED";
+        }
+    }
+
+    let dt: i64 = now_ms() - t0;
+    let rss: f64 = inf_read_vmhwm_mb();
+    let th: MindThought = MindThought {
+        cycle_id: st.cycle_id + 1,
+        timestamp_ms: now_ms(),
+        focus: spec.focus,
+        chain_from: spec.chain_from,
+        question: spec.question,
+        raw_neural_thought: thought_clean,
+        raw_exec_gen: raw_exec,
+        candidate_code: cand_code,
+        verification_status: vr.status,
+        sandbox_output: vr.output,
+        sandbox_reason: vr.reason,
+        consolidation: decision,
+        proof_sha256: vr.proof_sha256,
+        latency_ms: dt,
+        rss_mb: rss
+    };
+    let _ok: bool = mind_consolidate_thought(st, cfg, th);
+    return th;
+}
+
+// --- Daemon Loop & CLI Commands ---
+
+fn mind_cmd_run(cfg: MindConfig) {
+    mind_ensure_dir(cfg.state_dir);
+    let stop_file: string = cfg.state_dir + "/mind.stop";
+    let pause_file: string = cfg.state_dir + "/mind.pause";
+
+    // Gate 0: snapshot user Nodus SHA-256 before running (if attached read-only)
+    var nodus_sha_before: string = "";
+    if len(cfg.nodus_path) > 0 && file_exists(cfg.nodus_path) {
+        nodus_sha_before = sha256(read_file(cfg.nodus_path));
+    }
+
+    var st: MindState = mind_state_new(cfg.ring_cap);
+    let resumed: bool = mind_state_load(st, cfg.state_dir);
+    st.ring_cap = cfg.ring_cap;
+    st.status = "RUNNING";
+    let _sv0: bool = mind_state_save(st, cfg.state_dir);
+
+    var eng: OneEngine = one_engine_load(cfg.core_path, cfg.binder_path, cfg.exec_path);
+    let t_run_start: i64 = now_ms();
+
+    let header: string = "=== CORDON CONTINUOUS MIND SESSION (resumed=" + str_i64(mind_b2i(resumed)) + " start_cycle=" + str_i64(st.cycle_id) + " max_cycles=" + str_i64(cfg.max_cycles) + " interval_ms=" + str_i64(cfg.interval_ms) + " core=" + cfg.core_path + ") ===
+";
+    let _ah: bool = mind_append_text(cfg.state_dir + "/self_dialogue_transcript.txt", header);
+    print("MIND_START state_dir=" + cfg.state_dir + " resumed=" + str_i64(mind_b2i(resumed)) + " start_cycle=" + str_i64(st.cycle_id) + " max_cycles=" + str_i64(cfg.max_cycles) + " VmHWM_MB=" + str_f64(inf_read_vmhwm_mb()));
+
+    var cycles_done: i64 = 0;
+    var stop_reason: string = "max_cycles_reached";
+    while cfg.max_cycles <= 0 || cycles_done < cfg.max_cycles {
+        if file_exists(stop_file) {
+            stop_reason = "stop_file";
+            break;
+        }
+        if cfg.max_wall_ms > 0 && (now_ms() - t_run_start) >= cfg.max_wall_ms {
+            stop_reason = "max_wall_ms";
+            break;
+        }
+        let cur_rss: f64 = inf_read_vmhwm_mb();
+        if cfg.max_rss_mb > 0.0 && cur_rss > cfg.max_rss_mb {
+            stop_reason = "max_rss_mb_exceeded";
+            break;
+        }
+        if file_exists(pause_file) {
+            if st.status != "PAUSED" {
+                st.status = "PAUSED";
+                let _sp: bool = mind_state_save(st, cfg.state_dir);
+            }
+            mind_sleep_ms(100);
+            continue;
+        }
+        if st.status != "RUNNING" {
+            st.status = "RUNNING";
+            let _sr: bool = mind_state_save(st, cfg.state_dir);
+        }
+
+        let th: MindThought = mind_run_one_cycle(eng, st, cfg);
+        cycles_done = cycles_done + 1;
+        print("MIND_CYCLE id=" + str_i64(th.cycle_id) + " focus=" + th.focus + " status=" + th.verification_status + " out=" + th.sandbox_output + " decision=" + th.consolidation + " latency_ms=" + str_i64(th.latency_ms) + " VmHWM_MB=" + str_f64(th.rss_mb));
+
+        if cfg.max_cycles > 0 && cycles_done >= cfg.max_cycles {
+            break;
+        }
+        if file_exists(stop_file) {
+            stop_reason = "stop_file";
+            break;
+        }
+        if cfg.interval_ms > 0 {
+            mind_sleep_ms(cfg.interval_ms);
+        }
+    }
+
+    st.status = "STOPPED";
+    let final_rss: f64 = inf_read_vmhwm_mb();
+    if final_rss > st.peak_rss_mb { st.peak_rss_mb = final_rss; }
+    let _sv1: bool = mind_state_save(st, cfg.state_dir);
+
+    var gate0_ok: bool = true;
+    if len(nodus_sha_before) > 0 {
+        let nodus_sha_after: string = sha256(read_file(cfg.nodus_path));
+        if nodus_sha_after != nodus_sha_before { gate0_ok = false; }
+    }
+
+    let total_ms: i64 = now_ms() - t_run_start;
+    print("MIND_STOP reason=" + stop_reason + " cycles_done=" + str_i64(cycles_done) + " total_cycle_id=" + str_i64(st.cycle_id) + " verified=" + str_i64(st.total_verified) + " rejected=" + str_i64(st.total_rejected) + " unverifiable=" + str_i64(st.total_unverifiable) + " escapes=" + str_i64(st.sandbox_escapes) + " gate0_nodus_intact=" + str_i64(mind_b2i(gate0_ok)) + " total_ms=" + str_i64(total_ms) + " VmHWM_MB=" + str_f64(st.peak_rss_mb));
+}
+
+fn mind_cmd_status(state_dir: string) {
+    let spath: string = state_dir + "/mind_state.txt";
+    if !file_exists(spath) {
+        print("MIND_STATUS state_dir=" + state_dir + " status=NOT_INITIALIZED");
+        return;
+    }
+    print("=== CORDON CONTINUOUS MIND STATUS (" + state_dir + ") ===");
+    print(read_file(spath));
+    print("stop_file_present=" + str_i64(mind_b2i(file_exists(state_dir + "/mind.stop"))));
+    print("pause_file_present=" + str_i64(mind_b2i(file_exists(state_dir + "/mind.pause"))));
+}
+
+fn mind_cmd_tail(state_dir: string, n_lines: i64) {
+    let jpath: string = state_dir + "/thought_journal.log";
+    if !file_exists(jpath) {
+        print("MIND_TAIL empty (no thought_journal.log in " + state_dir + ")");
+        return;
+    }
+    var lines: Array<string> = mind_split_lines(read_file(jpath));
+    var take: i64 = n_lines;
+    if take <= 0 { take = 10; }
+    var start: i64 = len(lines) - take;
+    if start < 0 { start = 0; }
+    for i in start..len(lines) {
+        print(lines[i]);
+    }
+}
+
+fn mind_cmd_pause(state_dir: string) {
+    mind_ensure_dir(state_dir);
+    let _ok: bool = write_file(state_dir + "/mind.pause", "PAUSED
+");
+    print("MIND_CONTROL action=pause state_dir=" + state_dir);
+}
+
+fn mind_cmd_resume(state_dir: string) {
+    let _rc: i64 = system("rm -f " + state_dir + "/mind.pause " + state_dir + "/mind.stop");
+    print("MIND_CONTROL action=resume state_dir=" + state_dir);
+}
+
+fn mind_cmd_stop(state_dir: string) {
+    mind_ensure_dir(state_dir);
+    let _ok: bool = write_file(state_dir + "/mind.stop", "STOP
+");
+    print("MIND_CONTROL action=stop state_dir=" + state_dir);
+}
+
+// Read-only context integration: extracts verified insights for a user turn WITHOUT writing to user Nodus.
+fn mind_integrate_context_str(state_dir: string, nodus_path: string, query: string, max_items: i64) -> string {
+    var out: Array<string> = [];
+    push(out, "[MIND_VERIFIED_CONTEXT read_only=true nodus_writes=0]");
+    let ipath: string = state_dir + "/verified_insights.ndjson";
+    var shown: i64 = 0;
+    var cap: i64 = max_items;
+    if cap <= 0 { cap = 5; }
+    if file_exists(ipath) {
+        var lines: Array<string> = mind_split_lines(read_file(ipath));
+        var start: i64 = len(lines) - cap;
+        if start < 0 { start = 0; }
+        for i in start..len(lines) {
+            let jl: string = lines[i];
+            let cid: i64 = json_get_i64(jl, "cycle_id");
+            let foc: string = json_get_str(jl, "focus");
+            let q: string = json_get_str(jl, "question");
+            let vo: string = json_get_str(jl, "verified_output");
+            let psha: string = json_get_str(jl, "proof_sha256");
+            var pshort: string = psha;
+            if len(pshort) > 12 { pshort = substring(pshort, 0, 12); }
+            push(out, "  [INSIGHT cycle=" + str_i64(cid) + " focus=" + foc + " proof=" + pshort + "] " + q + " => " + vo);
+            shown = shown + 1;
+        }
+    }
+    if shown == 0 {
+        push(out, "  (no verified insights yet)");
+    }
+    if len(nodus_path) > 0 && file_exists(nodus_path) {
+        var ro_ns: NodusStore = nodus_new();
+        let lok: bool = nodus_load(ro_ns, nodus_path);
+        if lok {
+            var act: Array<i64> = nodus_list_active(ro_ns);
+            push(out, "  [USER_NODUS_READONLY active_facts=" + str_i64(len(act)) + " writes=0]");
+        }
+    }
+    if len(query) > 0 {
+        push(out, "  [USER_QUERY] " + query);
+    }
+    return join(out, "
+");
+}
+
+fn one_mind_cli_main() {
+    var a: Array<string> = args();
+    if len(a) < 1 {
+        print("Usage: cordon-mind <run|status|tail|pause|resume|stop|integrate-context> [options]");
+        print("  run               --cycles N --interval-ms M --state-dir DIR --core PATH --nodus PATH --ring-cap K --max-wall-ms MS");
+        print("  status            --state-dir DIR");
+        print("  tail              --state-dir DIR --n N");
+        print("  pause|resume|stop --state-dir DIR");
+        print("  integrate-context --state-dir DIR --nodus PATH --query TEXT --max N");
+        return;
+    }
+    let cmd: string = a[0];
+    var cfg: MindConfig = mind_default_config();
+    var tail_n: i64 = 10;
+    var query_s: string = "";
+    var max_items: i64 = 5;
+
+    var i: i64 = 1;
+    while i < len(a) {
+        if a[i] == "--state-dir" && i + 1 < len(a) { cfg.state_dir = a[i + 1]; i = i + 2; }
+        else { if a[i] == "--core" && i + 1 < len(a) { cfg.core_path = a[i + 1]; i = i + 2; }
+        else { if a[i] == "--binder" && i + 1 < len(a) { cfg.binder_path = a[i + 1]; i = i + 2; }
+        else { if a[i] == "--exec" && i + 1 < len(a) { cfg.exec_path = a[i + 1]; i = i + 2; }
+        else { if a[i] == "--nodus" && i + 1 < len(a) { cfg.nodus_path = a[i + 1]; i = i + 2; }
+        else { if a[i] == "--cycles" && i + 1 < len(a) { cfg.max_cycles = to_i64(a[i + 1]); i = i + 2; }
+        else { if a[i] == "--interval-ms" && i + 1 < len(a) { cfg.interval_ms = to_i64(a[i + 1]); i = i + 2; }
+        else { if a[i] == "--max-wall-ms" && i + 1 < len(a) { cfg.max_wall_ms = to_i64(a[i + 1]); i = i + 2; }
+        else { if a[i] == "--ring-cap" && i + 1 < len(a) { cfg.ring_cap = to_i64(a[i + 1]); i = i + 2; }
+        else { if a[i] == "--n" && i + 1 < len(a) { tail_n = to_i64(a[i + 1]); i = i + 2; }
+        else { if a[i] == "--query" && i + 1 < len(a) { query_s = a[i + 1]; i = i + 2; }
+        else { if a[i] == "--max" && i + 1 < len(a) { max_items = to_i64(a[i + 1]); i = i + 2; }
+        else { i = i + 1; } } } } } } } } } } } }
+    }
+
+    if cmd == "run" { mind_cmd_run(cfg); return; }
+    if cmd == "status" { mind_cmd_status(cfg.state_dir); return; }
+    if cmd == "tail" { mind_cmd_tail(cfg.state_dir, tail_n); return; }
+    if cmd == "pause" { mind_cmd_pause(cfg.state_dir); return; }
+    if cmd == "resume" { mind_cmd_resume(cfg.state_dir); return; }
+    if cmd == "stop" { mind_cmd_stop(cfg.state_dir); return; }
+    if cmd == "integrate-context" {
+        print(mind_integrate_context_str(cfg.state_dir, cfg.nodus_path, query_s, max_items));
+        return;
+    }
+    eprint("Unknown command: " + cmd);
+    exit(1);
+}
