@@ -1,0 +1,1754 @@
+// pandora/pandora_adaptive.cor — Pandora Adaptive Compression Engine (100% pure .cor)
+//
+// Six integrated intelligence-preserving compression mechanisms:
+//   1. Intelligence Heatmap (activation x gradient Taylor/Fisher sensitivity across 4 capability axes)
+//   2. Progressive Weight Reconstruction (shared Kronecker base + adaptive-rank + additive residual tiers)
+//   3. Adaptive Rank (non-uniform per-layer rank & bit allocation within exact artifact byte budgets)
+//   4. Native Compressed Learning (in pandora_train.cor: STE low-rank + teacher logit distillation)
+//   5. Intelligence Patches (ACID Intelligence Transaction commit/rollback on boundary probes)
+//   6. Streaming-State Compression (separated working recurrent state vs recall-gated episodic memory)
+
+// =========================================================================
+// Data Structures
+// =========================================================================
+
+struct PandoraMatrixSpec {
+    id: i64;
+    name: string;
+    layer: i64;      // -1 for wte, 0..L-1 for layers
+    role: i64;       // 0=wte, 1=wq, 2=wk, 3=wv, 4=wo, 5=w1, 6=w3, 7=w2
+    rows: i64;
+    cols: i64;
+    importance: f64;
+    group_imp: Array<f64>;  // 4 factor-group sensitivity scores
+    act_scale: Array<f32>;  // per-column activation RMS (length = cols)
+    rank: i64;
+    res_bits: i64;   // 0, 1, 2, 4, 6, or 8
+    group_size: i64; // 32 or 64 for residual quantization
+}
+
+struct PandoraHeatmap {
+    specs: Array<PandoraMatrixSpec>;
+    total_imp: f64;
+    axis_scores: Array<f64>; // [reasoning, binding, fluency, memory]
+}
+
+// Rank-2 Kronecker base: W_base = A1 (x) B1 + A2 (x) B2, stored as int8 + 4 f32 scales
+struct PandoraKronBase {
+    r1: i64;
+    c1: i64;
+    r2: i64;
+    c2: i64;
+    a1_q: Array<i64>;
+    b1_q: Array<i64>;
+    a2_q: Array<i64>;
+    b2_q: Array<i64>;
+    s_a1: f32;
+    s_b1: f32;
+    s_a2: f32;
+    s_b2: f32;
+}
+
+// Adaptive-Rank ASVD factor: U (rows x rank), V (rank x cols) in int8 + per-row f32 scales
+// Float shadows u_f / v_f are used during Mechanism 4 Native Compressed Learning (STE)
+struct PandoraRankFactor {
+    rows: i64;
+    cols: i64;
+    rank: i64;
+    u_f: Array<f32>;
+    v_f: Array<f32>;
+    u_q: Array<i64>;
+    v_q: Array<i64>;
+    u_scale: Array<f32>;
+    v_scale: Array<f32>;
+}
+
+// Progressive group-wise additive residual tier (0, 1, 2, 4, 6, or 8 bits per element)
+struct PandoraResTier {
+    rows: i64;
+    cols: i64;
+    bits: i64;
+    group_size: i64;
+    scales: Array<f32>;
+    scales2: Array<f32>; // second additive codebook scale for 6-bit (4+2)
+    q_bytes: Array<u8>;
+}
+
+// Mechanism 5: Tiny specialist residual patch admitted via Intelligence Transaction
+struct PandoraPatch {
+    active: bool;
+    mat_id: i64;
+    rows: i64;
+    cols: i64;
+    rank: i64;
+    pu_f: Array<f32>;
+    pv_f: Array<f32>;
+    pu_q: Array<i64>;
+    pv_q: Array<i64>;
+    pu_scale: Array<f32>;
+    pv_scale: Array<f32>;
+    skill_tag: string;
+}
+
+// Complete Pandora Adaptive compressed model (.padp)
+struct PandoraModel {
+    cfg: InfConfig;
+    tok: InfTok;
+    target_bytes: i64;
+    // Small 1D / gate tensors stored in int8 + per-tensor f32 scale
+    rms_mix_q: Array<i64>;
+    rms_mix_s: Array<f32>;
+    rms_ffn_q: Array<i64>;
+    rms_ffn_s: Array<f32>;
+    w_decay_q: Array<i64>;
+    w_decay_s: Array<f32>;
+    b_decay_f: Array<f32>;
+    w_beta_q: Array<i64>;
+    w_beta_s: Array<f32>;
+    b_beta_f: Array<f32>;
+    rms_final_q: Array<i64>;
+    rms_final_s: f32;
+    // 2D matrices (1 + 7*L = 43 for L=6)
+    specs: Array<PandoraMatrixSpec>;
+    krons: Array<PandoraKronBase>;
+    ranks: Array<PandoraRankFactor>;
+    residuals: Array<PandoraResTier>;
+    patches: Array<PandoraPatch>;
+}
+
+// Mechanism 6: Separated Compressed Working Recurrent State + Gated Episodic Precision
+struct PandoraCompressedLayerState {
+    kind: i64;
+    bits: i64;
+    kv_len: i64;
+    s_q: Array<i64>;
+    s_scale: Array<f32>;
+    kv_k_q: Array<i64>;
+    kv_k_scale: Array<f32>;
+    kv_v_q: Array<i64>;
+    kv_v_scale: Array<f32>;
+}
+
+struct PandoraCompressedStream {
+    stream_pos: i64;
+    work_bits: i64;
+    ep_bits: i64;
+    ep_compression_admitted: bool;
+    layers: Array<PandoraCompressedLayerState>;
+    raw_bytes: i64;
+    compressed_bytes: i64;
+}
+
+// =========================================================================
+// Helpers: Matrix Indexing & Int8 Quantization
+// =========================================================================
+
+fn pandora_num_matrices(c: InfConfig) -> i64 {
+    return 1 + c.L * 7;
+}
+
+fn pandora_matrix_name(layer: i64, role: i64) -> string {
+    if role == 0 { return "wte"; }
+    let p: string = "L" + str_i64(layer) + ".";
+    if role == 1 { return p + "wq"; }
+    if role == 2 { return p + "wk"; }
+    if role == 3 { return p + "wv"; }
+    if role == 4 { return p + "wo"; }
+    if role == 5 { return p + "w1"; }
+    if role == 6 { return p + "w3"; }
+    return p + "w2";
+}
+
+fn pandora_get_model_matrix(var m: InfModel, layer: i64, role: i64) -> Array<f32> {
+    if role == 0 { return m.wte; }
+    if role == 1 { return m.layers[layer].wq; }
+    if role == 2 { return m.layers[layer].wk; }
+    if role == 3 { return m.layers[layer].wv; }
+    if role == 4 { return m.layers[layer].wo; }
+    if role == 5 { return m.layers[layer].w1; }
+    if role == 6 { return m.layers[layer].w3; }
+    return m.layers[layer].w2;
+}
+
+fn pandora_get_grad_matrix(var g: InfGrads, layer: i64, role: i64) -> Array<f32> {
+    if role == 0 { return g.wte; }
+    if role == 1 { return g.layers[layer].wq; }
+    if role == 2 { return g.layers[layer].wk; }
+    if role == 3 { return g.layers[layer].wv; }
+    if role == 4 { return g.layers[layer].wo; }
+    if role == 5 { return g.layers[layer].w1; }
+    if role == 6 { return g.layers[layer].w3; }
+    return g.layers[layer].w2;
+}
+
+fn pandora_set_model_matrix(var m: InfModel, layer: i64, role: i64, var src: Array<f32>) {
+    var dst: Array<f32> = pandora_get_model_matrix(m, layer, role);
+    let n: i64 = len(dst);
+    for i in 0..n { dst[i] = src[i]; }
+}
+
+fn pandora_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    return x;
+}
+
+fn pandora_round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        let v: i64 = x + 0.5;
+        return v;
+    }
+    let v: i64 = x - 0.5;
+    return v;
+}
+
+// Quantize a 1D f32 array to symmetric int8 [-127, 127] and return scale
+fn pandora_quant_i8_vec(var src: Array<f32>, var dst_q: Array<i64>) -> f32 {
+    let n: i64 = len(src);
+    var mx: f64 = 0.0;
+    for i in 0..n {
+        let a: f64 = abs(src[i] * 1.0);
+        if a > mx { mx = a; }
+    }
+    if mx < 1e-12 {
+        for i in 0..n { dst_q[i] = 0; }
+        let z: f32 = 0.0;
+        return z;
+    }
+    let sc64: f64 = mx / 127.0;
+    let inv: f64 = 127.0 / mx;
+    for i in 0..n {
+        let q: i64 = pandora_round_i64((src[i] * 1.0) * inv);
+        dst_q[i] = pandora_clamp_i64(q, -127, 127);
+    }
+    let sc: f32 = sc64;
+    return sc;
+}
+
+// Quantize row-major (rows x cols) matrix to int8 with per-row scales
+fn pandora_quant_i8_rows(var src: Array<f32>, rows: i64, cols: i64, var dst_q: Array<i64>, var scales: Array<f32>) {
+    for r in 0..rows {
+        let off: i64 = r * cols;
+        var mx: f64 = 0.0;
+        for c in 0..cols {
+            let a: f64 = abs(src[off + c] * 1.0);
+            if a > mx { mx = a; }
+        }
+        if mx < 1e-12 {
+            scales[r] = 0.0;
+            for c in 0..cols { dst_q[off + c] = 0; }
+        } else {
+            let sc: f32 = mx / 127.0;
+            let inv: f64 = 127.0 / mx;
+            scales[r] = sc;
+            for c in 0..cols {
+                let q: i64 = pandora_round_i64((src[off + c] * 1.0) * inv);
+                dst_q[off + c] = pandora_clamp_i64(q, -127, 127);
+            }
+        }
+    }
+}
+
+fn pandora_dequant_i8_rows(var src_q: Array<i64>, var scales: Array<f32>, rows: i64, cols: i64, var dst: Array<f32>) {
+    for r in 0..rows {
+        let off: i64 = r * cols;
+        let sc: f32 = scales[r];
+        for c in 0..cols {
+            dst[off + c] = (src_q[off + c] * 1.0) * sc;
+        }
+    }
+}
+
+// =========================================================================
+// Mechanism 1: Intelligence Heatmap (Activation x Gradient Sensitivity)
+// =========================================================================
+
+fn pandora_init_specs(c: InfConfig) -> Array<PandoraMatrixSpec> {
+    var specs: Array<PandoraMatrixSpec> = [];
+    // id=0: wte (V x D)
+    var wte_act: Array<f32> = zeros_f32(c.D);
+    for j in 0..c.D { wte_act[j] = 1.0; }
+    push(specs, PandoraMatrixSpec {
+        id: 0, name: "wte", layer: -1, role: 0, rows: c.V, cols: c.D,
+        importance: 1.0, group_imp: [0.25, 0.25, 0.25, 0.25], act_scale: wte_act,
+        rank: 16, res_bits: 0, group_size: 32
+    });
+    var mid: i64 = 1;
+    for l in 0..c.L {
+        for role in 1..8 {
+            var r: i64 = c.D;
+            var cl: i64 = c.D;
+            if role == 5 || role == 6 { r = c.D; cl = c.MLP; }
+            if role == 7 { r = c.MLP; cl = c.D; }
+            var act: Array<f32> = zeros_f32(cl);
+            for j in 0..cl { act[j] = 1.0; }
+            push(specs, PandoraMatrixSpec {
+                id: mid, name: pandora_matrix_name(l, role), layer: l, role: role,
+                rows: r, cols: cl, importance: 0.0, group_imp: [0.0, 0.0, 0.0, 0.0],
+                act_scale: act, rank: 8, res_bits: 0, group_size: 32
+            });
+            mid = mid + 1;
+        }
+    }
+    return specs;
+}
+
+// Compute Intelligence Heatmap on frozen teacher across 4 capability probe axes:
+//   axis 0: reasoning / .cor syntax
+//   axis 1: variable binding / copying
+//   axis 2: language fluency (calibration text, never heldout.txt)
+//   axis 3: episodic memory / retrieval
+fn pandora_build_heatmap(var teacher: InfModel, var probes: Array<string>, var probe_axes: Array<i64>) -> PandoraHeatmap {
+    let c: InfConfig = teacher.cfg;
+    var specs: Array<PandoraMatrixSpec> = pandora_init_specs(c);
+    let n_mat: i64 = len(specs);
+    let T_cap: i64 = 64;
+    var buf: InfBuf = inf_alloc_buf(c, T_cap);
+    var g: InfGrads = inf_alloc_grads(c);
+    var axis_scores: Array<f64> = [0.0, 0.0, 0.0, 0.0];
+    var axis_counts: Array<i64> = [0, 0, 0, 0];
+
+    // Accumulators for per-column activation energy (for ASVD scaling)
+    var col_sq: Array<Array<f64>> = [];
+    var col_cnt: Array<i64> = zeros_i64(n_mat);
+    for m in 0..n_mat {
+        var arr: Array<f64> = [];
+        for j in 0..specs[m].cols { push(arr, 0.0); }
+        push(col_sq, arr);
+    }
+
+    let n_probes: i64 = len(probes);
+    for p in 0..n_probes {
+        var ids: Array<i64> = inf_tok_encode(teacher.tok, probes[p]);
+        if len(ids) < 4 { continue; }
+        var T: i64 = len(ids) - 1;
+        if T > T_cap { T = T_cap; }
+        var st: InfStreamState = inf_alloc_state(c);
+        let loss: f64 = inf_forward_chunk(teacher, ids, 0, 1, 1, T, st, buf);
+        inf_zero_grads(g);
+        inf_backward_ce(teacher, ids, 0, 1, T, buf, g, 1.0);
+
+        let ax: i64 = probe_axes[p];
+        if ax >= 0 && ax < 4 {
+            axis_scores[ax] = axis_scores[ax] + loss;
+            axis_counts[ax] = axis_counts[ax] + 1;
+        }
+
+        // Accumulate Taylor/Fisher importance |W * dL/dW| per matrix and per 4 factor groups
+        for m in 0..n_mat {
+            var W: Array<f32> = pandora_get_model_matrix(teacher, specs[m].layer, specs[m].role);
+            var dW: Array<f32> = pandora_get_grad_matrix(g, specs[m].layer, specs[m].role);
+            let n: i64 = len(W);
+            let g_sz: i64 = (n + 3) / 4;
+            var mat_sum: f64 = 0.0;
+            for idx in 0..n {
+                let imp_i: f64 = abs((W[idx] * 1.0) * (dW[idx] * 1.0));
+                mat_sum = mat_sum + imp_i;
+                let grp: i64 = idx / g_sz;
+                if grp < 4 {
+                    specs[m].group_imp[grp] = specs[m].group_imp[grp] + imp_i;
+                }
+            }
+            specs[m].importance = specs[m].importance + (mat_sum / (n * 1.0));
+
+            // Accumulate input column activation RMS for ASVD
+            let l: i64 = specs[m].layer;
+            let role: i64 = specs[m].role;
+            if role == 0 {
+                // wte columns correspond to x_norm_f (D)
+                for t in 0..T {
+                    for j in 0..c.D {
+                        let v: f64 = buf.x_norm_f[t * c.D + j] * 1.0;
+                        col_sq[m][j] = col_sq[m][j] + v * v;
+                    }
+                }
+                col_cnt[m] = col_cnt[m] + T;
+            }
+            if role >= 1 && role <= 3 {
+                // wq, wk, wv receive xn1 (T x D)
+                for t in 0..T {
+                    for j in 0..c.D {
+                        let v: f64 = buf.layers[l].xn1[t * c.D + j] * 1.0;
+                        col_sq[m][j] = col_sq[m][j] + v * v;
+                    }
+                }
+                col_cnt[m] = col_cnt[m] + T;
+            }
+            if role == 4 {
+                // wo receives mix_out (T x D)
+                for t in 0..T {
+                    for j in 0..c.D {
+                        let v: f64 = buf.layers[l].mix_out[t * c.D + j] * 1.0;
+                        col_sq[m][j] = col_sq[m][j] + v * v;
+                    }
+                }
+                col_cnt[m] = col_cnt[m] + T;
+            }
+            if role == 5 || role == 6 {
+                // w1, w3 receive xn2 (T x D)
+                for t in 0..T {
+                    for j in 0..c.D {
+                        let v: f64 = buf.layers[l].xn2[t * c.D + j] * 1.0;
+                        col_sq[m][j] = col_sq[m][j] + v * v;
+                    }
+                }
+                col_cnt[m] = col_cnt[m] + T;
+            }
+            if role == 7 {
+                // w2 receives h_act (T x MLP) -> rows=MLP, cols=D, scale rows/cols
+                for t in 0..T {
+                    for j in 0..c.D {
+                        let v: f64 = buf.layers[l].x_mid[t * c.D + j] * 1.0;
+                        col_sq[m][j] = col_sq[m][j] + v * v;
+                    }
+                }
+                col_cnt[m] = col_cnt[m] + T;
+            }
+        }
+    }
+
+    for ax in 0..4 {
+        if axis_counts[ax] > 0 {
+            axis_scores[ax] = axis_scores[ax] / (axis_counts[ax] * 1.0);
+        }
+    }
+
+    // Normalize importance & compute smooth ASVD activation scale s_j = rms_j^0.5 (alpha=0.5)
+    var tot: f64 = 0.0;
+    for m in 0..n_mat {
+        // wte is tied input embedding + output LM head: structural 2.5x priority multiplier
+        if specs[m].role == 0 {
+            specs[m].importance = specs[m].importance * 2.5 + 1e-6;
+        } else {
+            specs[m].importance = specs[m].importance + 1e-7;
+        }
+        tot = tot + specs[m].importance;
+
+        let cnt: i64 = col_cnt[m];
+        if cnt > 0 {
+            var mean_rms: f64 = 0.0;
+            for j in 0..specs[m].cols {
+                let rms: f64 = sqrt(col_sq[m][j] / (cnt * 1.0) + 1e-6);
+                mean_rms = mean_rms + rms;
+                let s: f32 = sqrt(rms);
+                specs[m].act_scale[j] = s;
+            }
+            mean_rms = mean_rms / (specs[m].cols * 1.0);
+            let norm_f: f64 = sqrt(mean_rms + 1e-6);
+            for j in 0..specs[m].cols {
+                var v: f64 = (specs[m].act_scale[j] * 1.0) / norm_f;
+                if v < 0.25 { v = 0.25; }
+                if v > 4.0 { v = 4.0; }
+                let vf: f32 = v;
+                specs[m].act_scale[j] = vf;
+            }
+        }
+    }
+
+    return PandoraHeatmap { specs: specs, total_imp: tot, axis_scores: axis_scores };
+}
+
+// =========================================================================
+// Mechanism 2: Progressive Weight Reconstruction
+//   Tier 0: Rank-2 Kronecker Base A1 (x) B1 + A2 (x) B2
+//   Tier 1: + Adaptive-Rank ASVD Low-Rank Factors U @ V
+//   Tier 2: + Group-Wise Progressive Additive Residual (1/2/4/6/8-bit)
+//   Tier 3: + Intelligence Patch (if active)
+// =========================================================================
+
+fn pandora_kron_dims(R: i64, C: i64) -> Array<i64> {
+    // Choose clean integer factorizations r1*r2 = R, c1*c2 = C
+    var r1: i64 = 1;
+    if R % 2 == 0 { r1 = 2; }
+    if R % 4 == 0 { r1 = 4; }
+    if R % 8 == 0 { r1 = 8; }
+    if R % 16 == 0 { r1 = 16; }
+    if R == 768 { r1 = 24; }
+    if R == 640 { r1 = 20; }
+    var c1: i64 = 1;
+    if C % 2 == 0 { c1 = 2; }
+    if C % 4 == 0 { c1 = 4; }
+    if C % 8 == 0 { c1 = 8; }
+    if C % 16 == 0 { c1 = 16; }
+    if C == 768 { c1 = 24; }
+    if C == 640 { c1 = 20; }
+    return [r1, c1, R / r1, C / c1];
+}
+
+// Fit a single Kronecker rank-1 term A (r1 x c1) (x) B (r2 x c2) to target M (R x C) via ALS
+fn pandora_fit_kron1(var M: Array<f32>, R: i64, C: i64, r1: i64, c1: i64, r2: i64, c2: i64, var A: Array<f32>, var B: Array<f32>) {
+    let nA: i64 = r1 * c1;
+    let nB: i64 = r2 * c2;
+    // Initialize B with deterministic alternating pattern
+    for i in 0..nB {
+        if (i % 2) == 0 { B[i] = 1.0 / sqrt(nB * 1.0); } else { B[i] = -0.5 / sqrt(nB * 1.0); }
+    }
+    for it in 0..4 {
+        // Update A = <M, B> / ||B||^2
+        var b2: f64 = 1e-12;
+        for i in 0..nB { b2 = b2 + (B[i] * 1.0) * (B[i] * 1.0); }
+        for i1 in 0..r1 {
+            for j1 in 0..c1 {
+                var acc: f64 = 0.0;
+                for i2 in 0..r2 {
+                    let row_off: i64 = (i1 * r2 + i2) * C + j1 * c2;
+                    let b_off: i64 = i2 * c2;
+                    for j2 in 0..c2 {
+                        acc = acc + (M[row_off + j2] * 1.0) * (B[b_off + j2] * 1.0);
+                    }
+                }
+                let av: f32 = acc / b2;
+                A[i1 * c1 + j1] = av;
+            }
+        }
+        // Update B = <M, A> / ||A||^2
+        var a2: f64 = 1e-12;
+        for i in 0..nA { a2 = a2 + (A[i] * 1.0) * (A[i] * 1.0); }
+        for i2 in 0..r2 {
+            for j2 in 0..c2 {
+                var acc: f64 = 0.0;
+                for i1 in 0..r1 {
+                    let row_off: i64 = (i1 * r2 + i2) * C + j2;
+                    let a_off: i64 = i1 * c1;
+                    for j1 in 0..c1 {
+                        acc = acc + (M[row_off + j1 * c2] * 1.0) * (A[a_off + j1] * 1.0);
+                    }
+                }
+                let bv: f32 = acc / a2;
+                B[i2 * c2 + j2] = bv;
+            }
+        }
+    }
+}
+
+fn pandora_add_kron1(var dst: Array<f32>, R: i64, C: i64, r1: i64, c1: i64, r2: i64, c2: i64, var Aq: Array<i64>, sA: f32, var Bq: Array<i64>, sB: f32, sign: f32) {
+    let sc: f32 = sA * sB * sign;
+    if sc == 0.0 { return; }
+    for i1 in 0..r1 {
+        for j1 in 0..c1 {
+            let av: f32 = (Aq[i1 * c1 + j1] * 1.0) * sc;
+            if av == 0.0 { continue; }
+            for i2 in 0..r2 {
+                let row_off: i64 = (i1 * r2 + i2) * C + j1 * c2;
+                let b_off: i64 = i2 * c2;
+                for j2 in 0..c2 {
+                    dst[row_off + j2] = dst[row_off + j2] + av * (Bq[b_off + j2] * 1.0);
+                }
+            }
+        }
+    }
+}
+
+fn pandora_fit_kronecker(var W: Array<f32>, R: i64, C: i64) -> PandoraKronBase {
+    var d: Array<i64> = pandora_kron_dims(R, C);
+    let r1: i64 = d[0]; let c1: i64 = d[1]; let r2: i64 = d[2]; let c2: i64 = d[3];
+    let nA: i64 = r1 * c1;
+    let nB: i64 = r2 * c2;
+
+    var a1: Array<f32> = zeros_f32(nA);
+    var b1: Array<f32> = zeros_f32(nB);
+    pandora_fit_kron1(W, R, C, r1, c1, r2, c2, a1, b1);
+    var a1_q: Array<i64> = zeros_i64(nA);
+    var b1_q: Array<i64> = zeros_i64(nB);
+    let s_a1: f32 = pandora_quant_i8_vec(a1, a1_q);
+    let s_b1: f32 = pandora_quant_i8_vec(b1, b1_q);
+
+    // Compute residual W - A1 (x) B1 and fit second Kronecker term
+    var rem: Array<f32> = zeros_f32(R * C);
+    for i in 0..(R * C) { rem[i] = W[i]; }
+    pandora_add_kron1(rem, R, C, r1, c1, r2, c2, a1_q, s_a1, b1_q, s_b1, -1.0);
+
+    var a2: Array<f32> = zeros_f32(nA);
+    var b2: Array<f32> = zeros_f32(nB);
+    pandora_fit_kron1(rem, R, C, r1, c1, r2, c2, a2, b2);
+    var a2_q: Array<i64> = zeros_i64(nA);
+    var b2_q: Array<i64> = zeros_i64(nB);
+    let s_a2: f32 = pandora_quant_i8_vec(a2, a2_q);
+    let s_b2: f32 = pandora_quant_i8_vec(b2, b2_q);
+
+    return PandoraKronBase {
+        r1: r1, c1: c1, r2: r2, c2: c2,
+        a1_q: a1_q, b1_q: b1_q, a2_q: a2_q, b2_q: b2_q,
+        s_a1: s_a1, s_b1: s_b1, s_a2: s_a2, s_b2: s_b2
+    };
+}
+
+// Orthonormalize columns of Q (rows x rank) via Modified Gram-Schmidt
+fn pandora_mgs_cols(var Q: Array<f32>, rows: i64, rank: i64) {
+    for k in 0..rank {
+        for j in 0..k {
+            var dot: f64 = 0.0;
+            for r in 0..rows {
+                dot = dot + (Q[r * rank + j] * 1.0) * (Q[r * rank + k] * 1.0);
+            }
+            let d32: f32 = dot;
+            for r in 0..rows {
+                Q[r * rank + k] = Q[r * rank + k] - d32 * Q[r * rank + j];
+            }
+        }
+        var n2: f64 = 0.0;
+        for r in 0..rows {
+            let v: f64 = Q[r * rank + k] * 1.0;
+            n2 = n2 + v * v;
+        }
+        if n2 > 1e-12 {
+            let inv: f32 = 1.0 / sqrt(n2);
+            for r in 0..rows {
+                Q[r * rank + k] = Q[r * rank + k] * inv;
+            }
+        }
+    }
+}
+
+// Fit Activation-Aware Low-Rank Factor (ASVD-inspired) to residual E (R x C)
+// Scales columns by act_scale, runs subspace power iteration, unscales V, quantizes U & V to int8
+fn pandora_fit_asvd_rank(var E: Array<f32>, R: i64, C: i64, rank: i64, var act_scale: Array<f32>, seed: i64) -> PandoraRankFactor {
+    if rank <= 0 {
+        return PandoraRankFactor {
+            rows: R, cols: C, rank: 0,
+            u_f: [], v_f: [], u_q: [], v_q: [], u_scale: [], v_scale: []
+        };
+    }
+    var r_eff: i64 = rank;
+    if r_eff > R { r_eff = R; }
+    if r_eff > C { r_eff = C; }
+
+    // Apply ASVD column scaling: Es[r, c] = E[r, c] * act_scale[c]
+    var Es: Array<f32> = zeros_f32(R * C);
+    for r in 0..R {
+        let off: i64 = r * C;
+        for c in 0..C {
+            Es[off + c] = E[off + c] * act_scale[c];
+        }
+    }
+
+    // Randomized subspace iteration: Omega (C x r_eff) -> Y = Es @ Omega -> Q = orth(Y)
+    var rng: InfRng = inf_rng_make(seed + 1337);
+    var Omega: Array<f32> = zeros_f32(C * r_eff);
+    inf_fill_norm(Omega, 1.0 / sqrt(C * 1.0), rng);
+
+    var Q: Array<f32> = zeros_f32(R * r_eff);
+    inf_mm_nn(Es, Omega, Q, R, C, r_eff, 0);
+    pandora_mgs_cols(Q, R, r_eff);
+
+    // 2 power iterations for sharp singular subspace: B = Q^T @ Es (r_eff x C), Q = orth(Es @ B^T)
+    var B: Array<f32> = zeros_f32(r_eff * C);
+    for it in 0..2 {
+        inf_fill_val(B, 0.0);
+        inf_mm_tn_add(Q, Es, B, R, r_eff, C);
+        // Q = Es @ B^T (R x r_eff)
+        inf_fill_val(Q, 0.0);
+        inf_mm_nt_add(Es, B, Q, R, r_eff, C);
+        pandora_mgs_cols(Q, R, r_eff);
+    }
+
+    // Final projection: B = Q^T @ Es (r_eff x C)
+    inf_fill_val(B, 0.0);
+    inf_mm_tn_add(Q, Es, B, R, r_eff, C);
+
+    // Unscale B columns by 1 / act_scale[c] so Q @ B approximates E directly!
+    for k in 0..r_eff {
+        let off: i64 = k * C;
+        for c in 0..C {
+            let sc: f32 = act_scale[c];
+            if sc > 1e-6 {
+                B[off + c] = B[off + c] / sc;
+            }
+        }
+    }
+
+    // Balance norms between U (Q) and V (B) for optimal int8 dynamic range
+    for k in 0..r_eff {
+        var nb: f64 = 0.0;
+        for c in 0..C {
+            let v: f64 = B[k * C + c] * 1.0;
+            nb = nb + v * v;
+        }
+        let s: f64 = sqrt(sqrt(nb + 1e-12));
+        if s > 1e-6 {
+            let sf: f32 = s;
+            let inv_s: f32 = 1.0 / s;
+            for r in 0..R { Q[r * r_eff + k] = Q[r * r_eff + k] * sf; }
+            for c in 0..C { B[k * C + c] = B[k * C + c] * inv_s; }
+        }
+    }
+
+    var u_q: Array<i64> = zeros_i64(R * r_eff);
+    var v_q: Array<i64> = zeros_i64(r_eff * C);
+    var u_sc: Array<f32> = zeros_f32(R);
+    var v_sc: Array<f32> = zeros_f32(r_eff);
+    pandora_quant_i8_rows(Q, R, r_eff, u_q, u_sc);
+    pandora_quant_i8_rows(B, r_eff, C, v_q, v_sc);
+
+    return PandoraRankFactor {
+        rows: R, cols: C, rank: r_eff,
+        u_f: Q, v_f: B, u_q: u_q, v_q: v_q, u_scale: u_sc, v_scale: v_sc
+    };
+}
+
+// =========================================================================
+// Progressive Group-Wise Additive Residual Quantizer (0, 1, 2, 4, 6, 8 bits)
+// =========================================================================
+
+fn pandora_res_qbytes_len(n: i64, bits: i64) -> i64 {
+    if bits <= 0 { return 0; }
+    if bits == 1 { return (n + 7) / 8; }
+    if bits == 2 { return (n + 3) / 4; }
+    if bits == 4 { return (n + 1) / 2; }
+    if bits == 6 { return (n + 1) / 2 + (n + 3) / 4; } // 4-bit base + 2-bit additive codebook!
+    return n; // 8-bit
+}
+
+fn pandora_fit_residual(var E: Array<f32>, R: i64, C: i64, bits: i64, group_size: i64) -> PandoraResTier {
+    let n: i64 = R * C;
+    if bits <= 0 {
+        return PandoraResTier { rows: R, cols: C, bits: 0, group_size: group_size, scales: [], scales2: [], q_bytes: [] };
+    }
+    let n_groups: i64 = (n + group_size - 1) / group_size;
+    var scales: Array<f32> = zeros_f32(n_groups);
+    var scales2: Array<f32> = [];
+    if bits == 6 { scales2 = zeros_f32(n_groups); }
+    let qb_len: i64 = pandora_res_qbytes_len(n, bits);
+    var qb: Array<u8> = zeros_u8(qb_len);
+
+    if bits == 1 {
+        // 1-bit mean(|w|) scaling (outlier-resistant, proven in PANDORA-SCALE.md)
+        for g in 0..n_groups {
+            let s0: i64 = g * group_size;
+            var s1: i64 = s0 + group_size;
+            if s1 > n { s1 = n; }
+            var acc: f64 = 0.0;
+            for i in s0..s1 { acc = acc + abs(E[i] * 1.0); }
+            let sc: f32 = acc / ((s1 - s0) * 1.0);
+            scales[g] = sc;
+            for i in s0..s1 {
+                if E[i] >= 0.0 {
+                    let bi: i64 = i / 8;
+                    let bt: i64 = i % 8;
+                    let cur: i64 = qb[bi];
+                    qb[bi] = cur | (1 << bt);
+                }
+            }
+        }
+    }
+    if bits == 2 {
+        // 2-bit symmetric 4-level Lloyd-Max-style {-1.5, -0.5, +0.5, +1.5} * alpha
+        // alpha = mean(|w|) * 0.95 (outlier-immune!)
+        for g in 0..n_groups {
+            let s0: i64 = g * group_size;
+            var s1: i64 = s0 + group_size;
+            if s1 > n { s1 = n; }
+            var acc: f64 = 0.0;
+            for i in s0..s1 { acc = acc + abs(E[i] * 1.0); }
+            let mean_a: f64 = acc / ((s1 - s0) * 1.0);
+            let alpha: f64 = mean_a * 0.95 + 1e-12;
+            let sc: f32 = alpha;
+            scales[g] = sc;
+            for i in s0..s1 {
+                let v: f64 = (E[i] * 1.0) / alpha;
+                var code: i64 = 0; // -1.5
+                if v >= -1.0 { code = 1; } // -0.5
+                if v >= 0.0 { code = 2; }  // +0.5
+                if v >= 1.0 { code = 3; }  // +1.5
+                let bi: i64 = i / 4;
+                let sh: i64 = (i % 4) * 2;
+                let cur: i64 = qb[bi];
+                qb[bi] = cur | (code << sh);
+            }
+        }
+    }
+    if bits == 4 {
+        // 4-bit symmetric [-7, +7] group-wise with 99%-safe maxabs
+        for g in 0..n_groups {
+            let s0: i64 = g * group_size;
+            var s1: i64 = s0 + group_size;
+            if s1 > n { s1 = n; }
+            var mx: f64 = 0.0;
+            for i in s0..s1 {
+                let a: f64 = abs(E[i] * 1.0);
+                if a > mx { mx = a; }
+            }
+            let alpha: f64 = mx / 7.0 + 1e-12;
+            let sc: f32 = alpha;
+            scales[g] = sc;
+            for i in s0..s1 {
+                var q: i64 = pandora_round_i64((E[i] * 1.0) / alpha);
+                q = pandora_clamp_i64(q, -7, 7);
+                let code: i64 = q + 7; // 0..14
+                let bi: i64 = i / 2;
+                let sh: i64 = (i % 2) * 4;
+                let cur: i64 = qb[bi];
+                qb[bi] = cur | (code << sh);
+            }
+        }
+    }
+    if bits == 6 {
+        // 6-bit AQLM-style 2-stage additive residual: 4-bit coarse + 2-bit fine residual!
+        let off2: i64 = (n + 1) / 2;
+        for g in 0..n_groups {
+            let s0: i64 = g * group_size;
+            var s1: i64 = s0 + group_size;
+            if s1 > n { s1 = n; }
+            var mx: f64 = 0.0;
+            for i in s0..s1 {
+                let a: f64 = abs(E[i] * 1.0);
+                if a > mx { mx = a; }
+            }
+            let a1: f64 = mx / 7.0 + 1e-12;
+            let sc1: f32 = a1;
+            scales[g] = sc1;
+            var rem_acc: f64 = 0.0;
+            for i in s0..s1 {
+                var q1: i64 = pandora_round_i64((E[i] * 1.0) / a1);
+                q1 = pandora_clamp_i64(q1, -7, 7);
+                let code1: i64 = q1 + 7;
+                let bi: i64 = i / 2;
+                let sh: i64 = (i % 2) * 4;
+                let cur: i64 = qb[bi];
+                qb[bi] = cur | (code1 << sh);
+                rem_acc = rem_acc + abs((E[i] * 1.0) - (q1 * 1.0) * a1);
+            }
+            let a2: f64 = (rem_acc / ((s1 - s0) * 1.0)) * 0.95 + 1e-12;
+            let sc2: f32 = a2;
+            scales2[g] = sc2;
+            for i in s0..s1 {
+                let bi: i64 = i / 2;
+                let sh: i64 = (i % 2) * 4;
+                let q1: i64 = (((qb[bi] >> sh) & 15) - 7);
+                let rem_i: f64 = (E[i] * 1.0) - (q1 * 1.0) * a1;
+                let v: f64 = rem_i / a2;
+                var code2: i64 = 0;
+                if v >= -1.0 { code2 = 1; }
+                if v >= 0.0 { code2 = 2; }
+                if v >= 1.0 { code2 = 3; }
+                let b2: i64 = off2 + i / 4;
+                let sh2: i64 = (i % 4) * 2;
+                let cur2: i64 = qb[b2];
+                qb[b2] = cur2 | (code2 << sh2);
+            }
+        }
+    }
+    if bits == 8 {
+        // 8-bit group-wise symmetric [-127, 127]
+        for g in 0..n_groups {
+            let s0: i64 = g * group_size;
+            var s1: i64 = s0 + group_size;
+            if s1 > n { s1 = n; }
+            var mx: f64 = 0.0;
+            for i in s0..s1 {
+                let a: f64 = abs(E[i] * 1.0);
+                if a > mx { mx = a; }
+            }
+            let alpha: f64 = mx / 127.0 + 1e-12;
+            let sc: f32 = alpha;
+            scales[g] = sc;
+            for i in s0..s1 {
+                var q: i64 = pandora_round_i64((E[i] * 1.0) / alpha);
+                q = pandora_clamp_i64(q, -127, 127);
+                qb[i] = q + 128;
+            }
+        }
+    }
+
+    return PandoraResTier {
+        rows: R, cols: C, bits: bits, group_size: group_size,
+        scales: scales, scales2: scales2, q_bytes: qb
+    };
+}
+
+fn pandora_add_residual(var dst: Array<f32>, var res: PandoraResTier) {
+    let bits: i64 = res.bits;
+    if bits <= 0 { return; }
+    let n: i64 = res.rows * res.cols;
+    let gs: i64 = res.group_size;
+    let n_groups: i64 = len(res.scales);
+
+    if bits == 1 {
+        for g in 0..n_groups {
+            let sc: f32 = res.scales[g];
+            let s0: i64 = g * gs;
+            var s1: i64 = s0 + gs;
+            if s1 > n { s1 = n; }
+            for i in s0..s1 {
+                let bv: i64 = res.q_bytes[i / 8];
+                if ((bv >> (i % 8)) & 1) == 1 { dst[i] = dst[i] + sc; } else { dst[i] = dst[i] - sc; }
+            }
+        }
+    }
+    if bits == 2 {
+        for g in 0..n_groups {
+            let sc: f32 = res.scales[g];
+            let s0: i64 = g * gs;
+            var s1: i64 = s0 + gs;
+            if s1 > n { s1 = n; }
+            for i in s0..s1 {
+                let bv: i64 = res.q_bytes[i / 4];
+                let code: i64 = (bv >> ((i % 4) * 2)) & 3;
+                var mult: f32 = -1.5;
+                if code == 1 { mult = -0.5; }
+                if code == 2 { mult = 0.5; }
+                if code == 3 { mult = 1.5; }
+                dst[i] = dst[i] + mult * sc;
+            }
+        }
+    }
+    if bits == 4 {
+        for g in 0..n_groups {
+            let sc: f32 = res.scales[g];
+            let s0: i64 = g * gs;
+            var s1: i64 = s0 + gs;
+            if s1 > n { s1 = n; }
+            for i in s0..s1 {
+                let bv: i64 = res.q_bytes[i / 2];
+                let code: i64 = (bv >> ((i % 2) * 4)) & 15;
+                dst[i] = dst[i] + ((code - 7) * 1.0) * sc;
+            }
+        }
+    }
+    if bits == 6 {
+        let off2: i64 = (n + 1) / 2;
+        for g in 0..n_groups {
+            let sc1: f32 = res.scales[g];
+            let sc2: f32 = res.scales2[g];
+            let s0: i64 = g * gs;
+            var s1: i64 = s0 + gs;
+            if s1 > n { s1 = n; }
+            for i in s0..s1 {
+                let bv1: i64 = res.q_bytes[i / 2];
+                let q1: i64 = ((bv1 >> ((i % 2) * 4)) & 15) - 7;
+                let bv2: i64 = res.q_bytes[off2 + i / 4];
+                let c2: i64 = (bv2 >> ((i % 4) * 2)) & 3;
+                var m2: f32 = -1.5;
+                if c2 == 1 { m2 = -0.5; }
+                if c2 == 2 { m2 = 0.5; }
+                if c2 == 3 { m2 = 1.5; }
+                dst[i] = dst[i] + ((q1 * 1.0) * sc1) + (m2 * sc2);
+            }
+        }
+    }
+    if bits == 8 {
+        for g in 0..n_groups {
+            let sc: f32 = res.scales[g];
+            let s0: i64 = g * gs;
+            var s1: i64 = s0 + gs;
+            if s1 > n { s1 = n; }
+            for i in s0..s1 {
+                let bv: i64 = res.q_bytes[i];
+                dst[i] = dst[i] + ((bv - 128) * 1.0) * sc;
+            }
+        }
+    }
+}
+
+// Reconstruct a single matrix up to progressive max_tier:
+//   0 = Kronecker base only
+//   1 = Kronecker + Adaptive-Rank ASVD (U @ V)
+//   2 = Kronecker + Adaptive-Rank + Progressive Additive Residual
+//   3 = Full (+ Intelligence Patch if active)
+fn pandora_reconstruct_matrix_tier(var pm: PandoraModel, mid: i64, max_tier: i64, var out: Array<f32>) {
+    let R: i64 = pm.specs[mid].rows;
+    let C: i64 = pm.specs[mid].cols;
+    inf_fill_val(out, 0.0);
+
+    // Tier 0: Kronecker base
+    let kb: PandoraKronBase = pm.krons[mid];
+    pandora_add_kron1(out, R, C, kb.r1, kb.c1, kb.r2, kb.c2, kb.a1_q, kb.s_a1, kb.b1_q, kb.s_b1, 1.0);
+    pandora_add_kron1(out, R, C, kb.r1, kb.c1, kb.r2, kb.c2, kb.a2_q, kb.s_a2, kb.b2_q, kb.s_b2, 1.0);
+    if max_tier <= 0 { return; }
+
+    // Tier 1: Adaptive-Rank ASVD factor
+    let rf: PandoraRankFactor = pm.ranks[mid];
+    if rf.rank > 0 {
+        var u_d: Array<f32> = zeros_f32(R * rf.rank);
+        var v_d: Array<f32> = zeros_f32(rf.rank * C);
+        pandora_dequant_i8_rows(rf.u_q, rf.u_scale, R, rf.rank, u_d);
+        pandora_dequant_i8_rows(rf.v_q, rf.v_scale, rf.rank, C, v_d);
+        inf_mm_nn(u_d, v_d, out, R, rf.rank, C, 1);
+    }
+    if max_tier <= 1 { return; }
+
+    // Tier 2: Progressive Additive Residual
+    if pm.residuals[mid].bits > 0 {
+        pandora_add_residual(out, pm.residuals[mid]);
+    }
+    if max_tier <= 2 { return; }
+
+    // Tier 3: Intelligence Patch(es) targeting this matrix
+    for p in 0..len(pm.patches) {
+        if pm.patches[p].active && pm.patches[p].mat_id == mid && pm.patches[p].rank > 0 {
+            let pr: i64 = pm.patches[p].rank;
+            var pu_d: Array<f32> = zeros_f32(R * pr);
+            var pv_d: Array<f32> = zeros_f32(pr * C);
+            pandora_dequant_i8_rows(pm.patches[p].pu_q, pm.patches[p].pu_scale, R, pr, pu_d);
+            pandora_dequant_i8_rows(pm.patches[p].pv_q, pm.patches[p].pv_scale, pr, C, pv_d);
+            inf_mm_nn(pu_d, pv_d, out, R, pr, C, 1);
+        }
+    }
+}
+
+// Reconstruct a full runnable InfModel from PandoraModel at progressive max_tier (0..3)
+fn pandora_reconstruct_inf_model(var pm: PandoraModel, max_tier: i64) -> InfModel {
+    let c: InfConfig = pm.cfg;
+    var wte: Array<f32> = zeros_f32(c.V * c.D);
+    pandora_reconstruct_matrix_tier(pm, 0, max_tier, wte);
+
+    var ls: Array<InfLayer> = [];
+    var even_idx: i64 = 0;
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var lw: InfLayer = inf_alloc_layer(knd, c.D, c.H, c.MLP, 0);
+        // Unpack small 1D/gate tensors
+        let s_rm: f32 = pm.rms_mix_s[l];
+        let s_rf: f32 = pm.rms_ffn_s[l];
+        for i in 0..c.D {
+            lw.rms_mix[i] = (pm.rms_mix_q[l * c.D + i] * 1.0) * s_rm;
+            lw.rms_ffn[i] = (pm.rms_ffn_q[l * c.D + i] * 1.0) * s_rf;
+        }
+        if knd == 0 {
+            let s_wd: f32 = pm.w_decay_s[even_idx];
+            let s_wb: f32 = pm.w_beta_s[even_idx];
+            let dh: i64 = c.D * c.H;
+            for i in 0..dh {
+                lw.w_decay[i] = (pm.w_decay_q[even_idx * dh + i] * 1.0) * s_wd;
+                lw.w_beta[i] = (pm.w_beta_q[even_idx * dh + i] * 1.0) * s_wb;
+            }
+            for h in 0..c.H {
+                lw.b_decay[h] = pm.b_decay_f[even_idx * c.H + h];
+                lw.b_beta[h] = pm.b_beta_f[even_idx * c.H + h];
+            }
+            even_idx = even_idx + 1;
+        }
+        let base_mid: i64 = 1 + l * 7;
+        pandora_reconstruct_matrix_tier(pm, base_mid + 0, max_tier, lw.wq);
+        pandora_reconstruct_matrix_tier(pm, base_mid + 1, max_tier, lw.wk);
+        pandora_reconstruct_matrix_tier(pm, base_mid + 2, max_tier, lw.wv);
+        pandora_reconstruct_matrix_tier(pm, base_mid + 3, max_tier, lw.wo);
+        pandora_reconstruct_matrix_tier(pm, base_mid + 4, max_tier, lw.w1);
+        pandora_reconstruct_matrix_tier(pm, base_mid + 5, max_tier, lw.w3);
+        pandora_reconstruct_matrix_tier(pm, base_mid + 6, max_tier, lw.w2);
+        push(ls, lw);
+    }
+
+    var rf: Array<f32> = zeros_f32(c.D);
+    for i in 0..c.D { rf[i] = (pm.rms_final_q[i] * 1.0) * pm.rms_final_s; }
+
+    return InfModel {
+        cfg: c, tok: pm.tok, wte: wte, layers: ls, rms_final: rf,
+        rope_inv_freq: inf_build_rope_inv_freq(c.D / c.H)
+    };
+}
+
+// =========================================================================
+// Mechanism 3: Adaptive Rank & Exact Byte-Budget Accounting
+// =========================================================================
+
+// Exact byte size of one matrix's .padp encoding (zero hidden bytes!)
+fn pandora_matrix_bytes(R: i64, C: i64, rank: i64, res_bits: i64, group_size: i64) -> i64 {
+    var d: Array<i64> = pandora_kron_dims(R, C);
+    let nA: i64 = d[0] * d[1];
+    let nB: i64 = d[2] * d[3];
+    // Matrix header: 16 bytes (rank, res_bits, group_size, reserved)
+    // Kronecker: 16 bytes (4 scales) + 2*(nA + nB) bytes (int8)
+    var b: i64 = 16 + 16 + 2 * (nA + nB);
+    // Adaptive rank factor: (R + rank)*4 bytes scales + (R*rank + rank*C) bytes int8
+    if rank > 0 {
+        b = b + (R + rank) * 4 + (R + C) * rank;
+    }
+    // Progressive residual: n_groups*4 bytes scales (+ n_groups*4 for 6-bit) + packed q_bytes
+    if res_bits > 0 {
+        let n: i64 = R * C;
+        let ng: i64 = (n + group_size - 1) / group_size;
+        b = b + ng * 4 + pandora_res_qbytes_len(n, res_bits);
+        if res_bits == 6 { b = b + ng * 4; }
+    }
+    return b;
+}
+
+fn pandora_patch_bytes(var p: PandoraPatch) -> i64 {
+    if !p.active || p.rank <= 0 { return 0; }
+    // Patch header: 16 bytes (mat_id, rows, cols, rank) + scales (rows+rank)*4 + int8 (rows+cols)*rank
+    return 16 + (p.rows + p.rank) * 4 + (p.rows + p.cols) * p.rank;
+}
+
+fn pandora_fixed_overhead_bytes(c: InfConfig, nm: i64) -> i64 {
+    let n_even: i64 = (c.L + 1) / 2;
+    // Header (44 bytes) + BPE merges (nm * 8)
+    // Small tensors: rms_mix (L*D + L*4) + rms_ffn (L*D + L*4) + w_decay (n_even*D*H + n_even*4)
+    //   + b_decay (n_even*H*4) + w_beta (n_even*D*H + n_even*4) + b_beta (n_even*H*4) + rms_final (D + 4)
+    // Trailing checksum: 8 bytes
+    let small_b: i64 = c.L * (2 * c.D + 8) + n_even * (2 * c.D * c.H + 8 + 2 * c.H * 4) + (c.D + 4);
+    return 44 + nm * 8 + small_b + 8;
+}
+
+fn pandora_estimate_total_bytes(c: InfConfig, nm: i64, var specs: Array<PandoraMatrixSpec>, var patches: Array<PandoraPatch>) -> i64 {
+    var tot: i64 = pandora_fixed_overhead_bytes(c, nm);
+    for m in 0..len(specs) {
+        tot = tot + pandora_matrix_bytes(specs[m].rows, specs[m].cols, specs[m].rank, specs[m].res_bits, specs[m].group_size);
+    }
+    for p in 0..len(patches) {
+        tot = tot + pandora_patch_bytes(patches[p]);
+    }
+    return tot;
+}
+
+// Allocate per-matrix Adaptive Rank and Progressive Residual Bits strictly within target_bytes
+// using the Intelligence Heatmap importance ranking (higher importance => strictly more bits/rank)
+fn pandora_allocate_budget(c: InfConfig, nm: i64, var hm: PandoraHeatmap, target_bytes: i64, reserve_patch_bytes: i64) -> Array<PandoraMatrixSpec> {
+    let n_mat: i64 = len(hm.specs);
+    var specs: Array<PandoraMatrixSpec> = [];
+    for m in 0..n_mat {
+        var gs: i64 = 64;
+        if target_bytes >= 4194304 { gs = 32; }
+        push(specs, PandoraMatrixSpec {
+            id: hm.specs[m].id, name: hm.specs[m].name, layer: hm.specs[m].layer, role: hm.specs[m].role,
+            rows: hm.specs[m].rows, cols: hm.specs[m].cols, importance: hm.specs[m].importance,
+            group_imp: hm.specs[m].group_imp, act_scale: hm.specs[m].act_scale,
+            rank: 0, res_bits: 0, group_size: gs
+        });
+    }
+
+    // Sort matrix indices by descending importance (insertion sort, n_mat <= 64)
+    var order: Array<i64> = zeros_i64(n_mat);
+    for i in 0..n_mat { order[i] = i; }
+    for i in 1..n_mat {
+        let key: i64 = order[i];
+        var j: i64 = i - 1;
+        while j >= 0 && specs[order[j]].importance < specs[key].importance {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = key;
+    }
+
+    let budget: i64 = target_bytes - reserve_patch_bytes;
+    var empty_patches: Array<PandoraPatch> = [];
+
+    // Phase 1: Base minimum rank (rank=2 on every matrix so every circuit has a trainable native factor)
+    for k in 0..n_mat {
+        let idx: i64 = order[k];
+        specs[idx].rank = 2;
+        if pandora_estimate_total_bytes(c, nm, specs, empty_patches) > budget {
+            specs[idx].rank = 0;
+        }
+    }
+
+    // Phase 2: Heatmap-driven progressive residual bit allocation
+    // First protect top-importance circuits (e.g. tied wte embedding/LM-head) with priority bits,
+    // then upgrade remaining matrices in descending Intelligence Heatmap order!
+    var max_res_share: f64 = 0.20;
+    if target_bytes >= 480000 { max_res_share = 0.55; }
+    if target_bytes >= 900000 { max_res_share = 0.78; }
+    if target_bytes >= 1800000 { max_res_share = 0.86; }
+    if target_bytes >= 3500000 { max_res_share = 0.90; }
+    let res_budget: i64 = (budget * 1.0) * max_res_share;
+
+    // Priority allocation for top-1 critical circuit (typically wte)
+    let top0: i64 = order[0];
+    var top0_bits: i64 = 1;
+    if target_bytes >= 480000 { top0_bits = 2; }
+    if target_bytes >= 900000 { top0_bits = 4; }
+    if target_bytes >= 1800000 { top0_bits = 6; }
+    if target_bytes >= 3500000 { top0_bits = 8; }
+    specs[top0].res_bits = top0_bits;
+    if pandora_estimate_total_bytes(c, nm, specs, empty_patches) > res_budget {
+        specs[top0].res_bits = 0;
+    }
+
+    // Progressive bit ladder across remaining matrices in strict heatmap order
+    var bit_ladder: Array<i64> = [1, 2, 4, 6, 8];
+    for stage in 0..len(bit_ladder) {
+        let nb: i64 = bit_ladder[stage];
+        for k in 0..n_mat {
+            let idx: i64 = order[k];
+            if specs[idx].res_bits >= nb { continue; }
+            if target_bytes < 480000 && k > 0 { continue; }
+            if target_bytes < 900000 && nb > 2 && k > 8 { continue; }
+            if target_bytes < 1800000 && nb > 4 && k > 6 { continue; }
+            if target_bytes < 3500000 && nb > 4 && k > 16 { continue; }
+            let old_b: i64 = specs[idx].res_bits;
+            specs[idx].res_bits = nb;
+            let cur: i64 = pandora_estimate_total_bytes(c, nm, specs, empty_patches);
+            if cur > res_budget {
+                specs[idx].res_bits = old_b;
+            }
+        }
+    }
+
+    // Phase 3: Adaptive Rank expansion — allocate remaining byte budget to per-matrix ranks
+    // strictly weighted by Intelligence Heatmap priority!
+    var changed: bool = true;
+    var step_sz: i64 = 4;
+    while changed {
+        changed = false;
+        for k in 0..n_mat {
+            let idx: i64 = order[k];
+            // Higher-importance matrices get larger rank caps; redundant matrices stay compact
+            var max_r: i64 = 96;
+            if k >= n_mat / 3 { max_r = 48; }
+            if k >= (n_mat * 2) / 3 { max_r = 24; }
+            if specs[idx].rank + step_sz <= max_r {
+                specs[idx].rank = specs[idx].rank + step_sz;
+                if pandora_estimate_total_bytes(c, nm, specs, empty_patches) <= budget {
+                    changed = true;
+                } else {
+                    specs[idx].rank = specs[idx].rank - step_sz;
+                }
+            }
+        }
+        if !changed && step_sz > 1 {
+            step_sz = step_sz / 2;
+            changed = true;
+        }
+    }
+
+    return specs;
+}
+
+// Compress a frozen teacher InfModel into a PandoraModel at exact target_bytes
+fn pandora_compress_teacher(var teacher: InfModel, var hm: PandoraHeatmap, target_bytes: i64, reserve_patch_bytes: i64) -> PandoraModel {
+    let c: InfConfig = teacher.cfg;
+    let nm: i64 = len(teacher.tok.ma);
+    var specs: Array<PandoraMatrixSpec> = pandora_allocate_budget(c, nm, hm, target_bytes, reserve_patch_bytes);
+
+    // Pack small 1D/gate tensors
+    let n_even: i64 = (c.L + 1) / 2;
+    let dh: i64 = c.D * c.H;
+    var rms_mix_q: Array<i64> = zeros_i64(c.L * c.D);
+    var rms_mix_s: Array<f32> = zeros_f32(c.L);
+    var rms_ffn_q: Array<i64> = zeros_i64(c.L * c.D);
+    var rms_ffn_s: Array<f32> = zeros_f32(c.L);
+    var w_decay_q: Array<i64> = zeros_i64(n_even * dh);
+    var w_decay_s: Array<f32> = zeros_f32(n_even);
+    var b_decay_f: Array<f32> = zeros_f32(n_even * c.H);
+    var w_beta_q: Array<i64> = zeros_i64(n_even * dh);
+    var w_beta_s: Array<f32> = zeros_f32(n_even);
+    var b_beta_f: Array<f32> = zeros_f32(n_even * c.H);
+
+    var even_idx: i64 = 0;
+    for l in 0..c.L {
+        var tmp_q: Array<i64> = zeros_i64(c.D);
+        rms_mix_s[l] = pandora_quant_i8_vec(teacher.layers[l].rms_mix, tmp_q);
+        for i in 0..c.D { rms_mix_q[l * c.D + i] = tmp_q[i]; }
+        rms_ffn_s[l] = pandora_quant_i8_vec(teacher.layers[l].rms_ffn, tmp_q);
+        for i in 0..c.D { rms_ffn_q[l * c.D + i] = tmp_q[i]; }
+        if teacher.layers[l].kind == 0 {
+            var tmp_dh: Array<i64> = zeros_i64(dh);
+            w_decay_s[even_idx] = pandora_quant_i8_vec(teacher.layers[l].w_decay, tmp_dh);
+            for i in 0..dh { w_decay_q[even_idx * dh + i] = tmp_dh[i]; }
+            w_beta_s[even_idx] = pandora_quant_i8_vec(teacher.layers[l].w_beta, tmp_dh);
+            for i in 0..dh { w_beta_q[even_idx * dh + i] = tmp_dh[i]; }
+            for h in 0..c.H {
+                b_decay_f[even_idx * c.H + h] = teacher.layers[l].b_decay[h];
+                b_beta_f[even_idx * c.H + h] = teacher.layers[l].b_beta[h];
+            }
+            even_idx = even_idx + 1;
+        }
+    }
+    var rms_final_q: Array<i64> = zeros_i64(c.D);
+    let rms_final_s: f32 = pandora_quant_i8_vec(teacher.rms_final, rms_final_q);
+
+    // Compress all 2D matrices progressively: Kronecker -> ASVD Adaptive Rank -> Additive Residual
+    var krons: Array<PandoraKronBase> = [];
+    var ranks: Array<PandoraRankFactor> = [];
+    var residuals: Array<PandoraResTier> = [];
+    let n_mat: i64 = len(specs);
+    for m in 0..n_mat {
+        let R: i64 = specs[m].rows;
+        let C: i64 = specs[m].cols;
+        var W: Array<f32> = pandora_get_model_matrix(teacher, specs[m].layer, specs[m].role);
+
+        // Tier 0: Kronecker base
+        var kb: PandoraKronBase = pandora_fit_kronecker(W, R, C);
+        var E1: Array<f32> = zeros_f32(R * C);
+        for i in 0..(R * C) { E1[i] = W[i]; }
+        pandora_add_kron1(E1, R, C, kb.r1, kb.c1, kb.r2, kb.c2, kb.a1_q, kb.s_a1, kb.b1_q, kb.s_b1, -1.0);
+        pandora_add_kron1(E1, R, C, kb.r1, kb.c1, kb.r2, kb.c2, kb.a2_q, kb.s_a2, kb.b2_q, kb.s_b2, -1.0);
+
+        // Tier 1: Adaptive-Rank ASVD factor
+        var rf: PandoraRankFactor = pandora_fit_asvd_rank(E1, R, C, specs[m].rank, specs[m].act_scale, 7000 + m * 31);
+        var E2: Array<f32> = zeros_f32(R * C);
+        for i in 0..(R * C) { E2[i] = E1[i]; }
+        if rf.rank > 0 {
+            var u_d: Array<f32> = zeros_f32(R * rf.rank);
+            var v_d: Array<f32> = zeros_f32(rf.rank * C);
+            pandora_dequant_i8_rows(rf.u_q, rf.u_scale, R, rf.rank, u_d);
+            pandora_dequant_i8_rows(rf.v_q, rf.v_scale, rf.rank, C, v_d);
+            var uv: Array<f32> = zeros_f32(R * C);
+            inf_mm_nn(u_d, v_d, uv, R, rf.rank, C, 0);
+            for i in 0..(R * C) { E2[i] = E2[i] - uv[i]; }
+        }
+
+        // Tier 2: Progressive Group-Wise Additive Residual
+        var rt: PandoraResTier = pandora_fit_residual(E2, R, C, specs[m].res_bits, specs[m].group_size);
+
+        push(krons, kb);
+        push(ranks, rf);
+        push(residuals, rt);
+    }
+
+    var patches: Array<PandoraPatch> = [];
+    return PandoraModel {
+        cfg: c, tok: teacher.tok, target_bytes: target_bytes,
+        rms_mix_q: rms_mix_q, rms_mix_s: rms_mix_s,
+        rms_ffn_q: rms_ffn_q, rms_ffn_s: rms_ffn_s,
+        w_decay_q: w_decay_q, w_decay_s: w_decay_s, b_decay_f: b_decay_f,
+        w_beta_q: w_beta_q, w_beta_s: w_beta_s, b_beta_f: b_beta_f,
+        rms_final_q: rms_final_q, rms_final_s: rms_final_s,
+        specs: specs, krons: krons, ranks: ranks, residuals: residuals, patches: patches
+    };
+}
+
+// =========================================================================
+// Binary Serialization: .padp Format (Exact Bytes + 64-bit FNV-1a Checksum)
+// =========================================================================
+
+fn padp_put_i8_arr(var b: Array<u8>, pos: i64, var a: Array<i64>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        b[p] = (a[i] + 128) & 255;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn padp_get_i8_arr(var b: Array<u8>, pos: i64, var a: Array<i64>) -> i64 {
+    let n: i64 = len(a);
+    var p: i64 = pos;
+    for i in 0..n {
+        let bv: i64 = b[p];
+        a[i] = bv - 128;
+        p = p + 1;
+    }
+    return p;
+}
+
+fn pandora_save_padp(var pm: PandoraModel, path: string) -> i64 {
+    let c: InfConfig = pm.cfg;
+    let nm: i64 = len(pm.tok.ma);
+    let total_bytes: i64 = pandora_estimate_total_bytes(c, nm, pm.specs, pm.patches);
+    var b: Array<u8> = zeros_u8(total_bytes);
+
+    // Header (44 bytes): Magic "PADP"
+    b[0] = 80; b[1] = 65; b[2] = 68; b[3] = 80;
+    cinf_put_u32(b, 4, 1); // version 1
+    cinf_put_u32(b, 8, c.V);
+    cinf_put_u32(b, 12, c.L);
+    cinf_put_u32(b, 16, c.D);
+    cinf_put_u32(b, 20, c.H);
+    cinf_put_u32(b, 24, c.MLP);
+    cinf_put_u32(b, 28, c.W);
+    cinf_put_u32(b, 32, nm);
+    cinf_put_u32(b, 36, pm.target_bytes);
+    var n_act_patches: i64 = 0;
+    for i in 0..len(pm.patches) {
+        if pm.patches[i].active && pm.patches[i].rank > 0 { n_act_patches = n_act_patches + 1; }
+    }
+    cinf_put_u32(b, 40, n_act_patches);
+
+    var p: i64 = 44;
+    for i in 0..nm {
+        cinf_put_u32(b, p, pm.tok.ma[i]);
+        cinf_put_u32(b, p + 4, pm.tok.mb[i]);
+        p = p + 8;
+    }
+
+    // Small 1D/gate tensors
+    p = cinf_put_arr(b, p, pm.rms_mix_s);
+    p = padp_put_i8_arr(b, p, pm.rms_mix_q);
+    p = cinf_put_arr(b, p, pm.rms_ffn_s);
+    p = padp_put_i8_arr(b, p, pm.rms_ffn_q);
+    p = cinf_put_arr(b, p, pm.w_decay_s);
+    p = padp_put_i8_arr(b, p, pm.w_decay_q);
+    p = cinf_put_arr(b, p, pm.b_decay_f);
+    p = cinf_put_arr(b, p, pm.w_beta_s);
+    p = padp_put_i8_arr(b, p, pm.w_beta_q);
+    p = cinf_put_arr(b, p, pm.b_beta_f);
+    cinf_put_u32(b, p, cinf_f32_to_u32(pm.rms_final_s)); p = p + 4;
+    p = padp_put_i8_arr(b, p, pm.rms_final_q);
+
+    // 2D Matrices (progressive layout: Kronecker -> Adaptive Rank -> Additive Residual)
+    for m in 0..len(pm.specs) {
+        let sp: PandoraMatrixSpec = pm.specs[m];
+        cinf_put_u32(b, p, sp.rank); p = p + 4;
+        cinf_put_u32(b, p, sp.res_bits); p = p + 4;
+        cinf_put_u32(b, p, sp.group_size); p = p + 4;
+        cinf_put_u32(b, p, m); p = p + 4;
+
+        let kb: PandoraKronBase = pm.krons[m];
+        cinf_put_u32(b, p, cinf_f32_to_u32(kb.s_a1)); p = p + 4;
+        cinf_put_u32(b, p, cinf_f32_to_u32(kb.s_b1)); p = p + 4;
+        cinf_put_u32(b, p, cinf_f32_to_u32(kb.s_a2)); p = p + 4;
+        cinf_put_u32(b, p, cinf_f32_to_u32(kb.s_b2)); p = p + 4;
+        p = padp_put_i8_arr(b, p, kb.a1_q);
+        p = padp_put_i8_arr(b, p, kb.b1_q);
+        p = padp_put_i8_arr(b, p, kb.a2_q);
+        p = padp_put_i8_arr(b, p, kb.b2_q);
+
+        if sp.rank > 0 {
+            p = cinf_put_arr(b, p, pm.ranks[m].u_scale);
+            p = cinf_put_arr(b, p, pm.ranks[m].v_scale);
+            p = padp_put_i8_arr(b, p, pm.ranks[m].u_q);
+            p = padp_put_i8_arr(b, p, pm.ranks[m].v_q);
+        }
+        if sp.res_bits > 0 {
+            p = cinf_put_arr(b, p, pm.residuals[m].scales);
+            if sp.res_bits == 6 {
+                p = cinf_put_arr(b, p, pm.residuals[m].scales2);
+            }
+            let qb_n: i64 = len(pm.residuals[m].q_bytes);
+            for i in 0..qb_n {
+                b[p] = pm.residuals[m].q_bytes[i];
+                p = p + 1;
+            }
+        }
+    }
+
+    // Active Intelligence Patches
+    for i in 0..len(pm.patches) {
+        if pm.patches[i].active && pm.patches[i].rank > 0 {
+            cinf_put_u32(b, p, pm.patches[i].mat_id); p = p + 4;
+            cinf_put_u32(b, p, pm.patches[i].rows); p = p + 4;
+            cinf_put_u32(b, p, pm.patches[i].cols); p = p + 4;
+            cinf_put_u32(b, p, pm.patches[i].rank); p = p + 4;
+            p = cinf_put_arr(b, p, pm.patches[i].pu_scale);
+            p = cinf_put_arr(b, p, pm.patches[i].pv_scale);
+            p = padp_put_i8_arr(b, p, pm.patches[i].pu_q);
+            p = padp_put_i8_arr(b, p, pm.patches[i].pv_q);
+        }
+    }
+
+    // 64-bit FNV-1a integrity checksum
+    let cksum: i64 = cinf_fnv1a_bytes(b, total_bytes - 8);
+    cinf_put_i64(b, total_bytes - 8, cksum);
+    write_bytes(path, b);
+    return total_bytes;
+}
+
+fn pandora_load_padp(path: string) -> PandoraModel {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = len(b);
+    if n < 52 || b[0] != 80 || b[1] != 65 || b[2] != 68 || b[3] != 80 {
+        print("PADP_LOAD_ERR bad magic: " + path);
+        exit(1);
+    }
+    let want_ck: i64 = cinf_get_i64(b, n - 8);
+    let got_ck: i64 = cinf_fnv1a_bytes(b, n - 8);
+    if want_ck != got_ck {
+        print("PADP_LOAD_ERR checksum mismatch: " + path);
+        exit(1);
+    }
+    let c: InfConfig = InfConfig {
+        V: cinf_get_u32(b, 8), L: cinf_get_u32(b, 12), D: cinf_get_u32(b, 16),
+        H: cinf_get_u32(b, 20), MLP: cinf_get_u32(b, 24), W: cinf_get_u32(b, 28)
+    };
+    let nm: i64 = cinf_get_u32(b, 32);
+    let target_bytes: i64 = cinf_get_u32(b, 36);
+    let n_patches: i64 = cinf_get_u32(b, 40);
+
+    var ma: Array<i64> = zeros_i64(nm);
+    var mb: Array<i64> = zeros_i64(nm);
+    var p: i64 = 44;
+    for i in 0..nm {
+        ma[i] = cinf_get_u32(b, p);
+        mb[i] = cinf_get_u32(b, p + 4);
+        p = p + 8;
+    }
+
+    let n_even: i64 = (c.L + 1) / 2;
+    let dh: i64 = c.D * c.H;
+    var rms_mix_s: Array<f32> = zeros_f32(c.L);
+    var rms_mix_q: Array<i64> = zeros_i64(c.L * c.D);
+    var rms_ffn_s: Array<f32> = zeros_f32(c.L);
+    var rms_ffn_q: Array<i64> = zeros_i64(c.L * c.D);
+    var w_decay_s: Array<f32> = zeros_f32(n_even);
+    var w_decay_q: Array<i64> = zeros_i64(n_even * dh);
+    var b_decay_f: Array<f32> = zeros_f32(n_even * c.H);
+    var w_beta_s: Array<f32> = zeros_f32(n_even);
+    var w_beta_q: Array<i64> = zeros_i64(n_even * dh);
+    var b_beta_f: Array<f32> = zeros_f32(n_even * c.H);
+    var rms_final_q: Array<i64> = zeros_i64(c.D);
+
+    p = cinf_get_arr(b, p, rms_mix_s);
+    p = padp_get_i8_arr(b, p, rms_mix_q);
+    p = cinf_get_arr(b, p, rms_ffn_s);
+    p = padp_get_i8_arr(b, p, rms_ffn_q);
+    p = cinf_get_arr(b, p, w_decay_s);
+    p = padp_get_i8_arr(b, p, w_decay_q);
+    p = cinf_get_arr(b, p, b_decay_f);
+    p = cinf_get_arr(b, p, w_beta_s);
+    p = padp_get_i8_arr(b, p, w_beta_q);
+    p = cinf_get_arr(b, p, b_beta_f);
+    let rms_final_s: f32 = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4;
+    p = padp_get_i8_arr(b, p, rms_final_q);
+
+    var specs: Array<PandoraMatrixSpec> = pandora_init_specs(c);
+    var krons: Array<PandoraKronBase> = [];
+    var ranks: Array<PandoraRankFactor> = [];
+    var residuals: Array<PandoraResTier> = [];
+
+    for m in 0..len(specs) {
+        let R: i64 = specs[m].rows;
+        let C: i64 = specs[m].cols;
+        let rk: i64 = cinf_get_u32(b, p); p = p + 4;
+        let rb: i64 = cinf_get_u32(b, p); p = p + 4;
+        let gs: i64 = cinf_get_u32(b, p); p = p + 4;
+        let _mid: i64 = cinf_get_u32(b, p); p = p + 4;
+        specs[m].rank = rk;
+        specs[m].res_bits = rb;
+        specs[m].group_size = gs;
+
+        var d: Array<i64> = pandora_kron_dims(R, C);
+        let nA: i64 = d[0] * d[1];
+        let nB: i64 = d[2] * d[3];
+        let sa1: f32 = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4;
+        let sb1: f32 = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4;
+        let sa2: f32 = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4;
+        let sb2: f32 = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4;
+        var a1_q: Array<i64> = zeros_i64(nA);
+        var b1_q: Array<i64> = zeros_i64(nB);
+        var a2_q: Array<i64> = zeros_i64(nA);
+        var b2_q: Array<i64> = zeros_i64(nB);
+        p = padp_get_i8_arr(b, p, a1_q);
+        p = padp_get_i8_arr(b, p, b1_q);
+        p = padp_get_i8_arr(b, p, a2_q);
+        p = padp_get_i8_arr(b, p, b2_q);
+        push(krons, PandoraKronBase {
+            r1: d[0], c1: d[1], r2: d[2], c2: d[3],
+            a1_q: a1_q, b1_q: b1_q, a2_q: a2_q, b2_q: b2_q,
+            s_a1: sa1, s_b1: sb1, s_a2: sa2, s_b2: sb2
+        });
+
+        if rk > 0 {
+            var us: Array<f32> = zeros_f32(R);
+            var vs: Array<f32> = zeros_f32(rk);
+            var uq: Array<i64> = zeros_i64(R * rk);
+            var vq: Array<i64> = zeros_i64(rk * C);
+            p = cinf_get_arr(b, p, us);
+            p = cinf_get_arr(b, p, vs);
+            p = padp_get_i8_arr(b, p, uq);
+            p = padp_get_i8_arr(b, p, vq);
+            var uf: Array<f32> = zeros_f32(R * rk);
+            var vf: Array<f32> = zeros_f32(rk * C);
+            pandora_dequant_i8_rows(uq, us, R, rk, uf);
+            pandora_dequant_i8_rows(vq, vs, rk, C, vf);
+            push(ranks, PandoraRankFactor {
+                rows: R, cols: C, rank: rk, u_f: uf, v_f: vf,
+                u_q: uq, v_q: vq, u_scale: us, v_scale: vs
+            });
+        } else {
+            push(ranks, PandoraRankFactor {
+                rows: R, cols: C, rank: 0, u_f: [], v_f: [], u_q: [], v_q: [], u_scale: [], v_scale: []
+            });
+        }
+
+        if rb > 0 {
+            let ng: i64 = (R * C + gs - 1) / gs;
+            var sc1: Array<f32> = zeros_f32(ng);
+            var sc2: Array<f32> = [];
+            p = cinf_get_arr(b, p, sc1);
+            if rb == 6 {
+                sc2 = zeros_f32(ng);
+                p = cinf_get_arr(b, p, sc2);
+            }
+            let qbn: i64 = pandora_res_qbytes_len(R * C, rb);
+            var qb: Array<u8> = zeros_u8(qbn);
+            for i in 0..qbn { qb[i] = b[p]; p = p + 1; }
+            push(residuals, PandoraResTier {
+                rows: R, cols: C, bits: rb, group_size: gs,
+                scales: sc1, scales2: sc2, q_bytes: qb
+            });
+        } else {
+            push(residuals, PandoraResTier {
+                rows: R, cols: C, bits: 0, group_size: gs, scales: [], scales2: [], q_bytes: []
+            });
+        }
+    }
+
+    var patches: Array<PandoraPatch> = [];
+    for i in 0..n_patches {
+        let mid: i64 = cinf_get_u32(b, p); p = p + 4;
+        let R: i64 = cinf_get_u32(b, p); p = p + 4;
+        let C: i64 = cinf_get_u32(b, p); p = p + 4;
+        let rk: i64 = cinf_get_u32(b, p); p = p + 4;
+        var us: Array<f32> = zeros_f32(R);
+        var vs: Array<f32> = zeros_f32(rk);
+        var uq: Array<i64> = zeros_i64(R * rk);
+        var vq: Array<i64> = zeros_i64(rk * C);
+        p = cinf_get_arr(b, p, us);
+        p = cinf_get_arr(b, p, vs);
+        p = padp_get_i8_arr(b, p, uq);
+        p = padp_get_i8_arr(b, p, vq);
+        var uf: Array<f32> = zeros_f32(R * rk);
+        var vf: Array<f32> = zeros_f32(rk * C);
+        pandora_dequant_i8_rows(uq, us, R, rk, uf);
+        pandora_dequant_i8_rows(vq, vs, rk, C, vf);
+        push(patches, PandoraPatch {
+            active: true, mat_id: mid, rows: R, cols: C, rank: rk,
+            pu_f: uf, pv_f: vf, pu_q: uq, pv_q: vq, pu_scale: us, pv_scale: vs,
+            skill_tag: "loaded"
+        });
+    }
+
+    return PandoraModel {
+        cfg: c, tok: InfTok { ma: ma, mb: mb }, target_bytes: target_bytes,
+        rms_mix_q: rms_mix_q, rms_mix_s: rms_mix_s,
+        rms_ffn_q: rms_ffn_q, rms_ffn_s: rms_ffn_s,
+        w_decay_q: w_decay_q, w_decay_s: w_decay_s, b_decay_f: b_decay_f,
+        w_beta_q: w_beta_q, w_beta_s: w_beta_s, b_beta_f: b_beta_f,
+        rms_final_q: rms_final_q, rms_final_s: rms_final_s,
+        specs: specs, krons: krons, ranks: ranks, residuals: residuals, patches: patches
+    };
+}
+
+// =========================================================================
+// Mechanism 6: Streaming-State Compression (Working State vs Gated Episodic)
+// =========================================================================
+
+fn pandora_quant_sym_bits(var src: Array<f32>, rows: i64, cols: i64, bits: i64, var dst_q: Array<i64>, var scales: Array<f32>) {
+    var qmax: i64 = 127;
+    if bits == 4 { qmax = 7; }
+    if bits == 2 { qmax = 1; }
+    let qmax_f: f64 = qmax * 1.0;
+    for r in 0..rows {
+        let off: i64 = r * cols;
+        var mx: f64 = 0.0;
+        for c in 0..cols {
+            let a: f64 = abs(src[off + c] * 1.0);
+            if a > mx { mx = a; }
+        }
+        if mx < 1e-12 {
+            scales[r] = 0.0;
+            for c in 0..cols { dst_q[off + c] = 0; }
+        } else {
+            let sc: f32 = mx / qmax_f;
+            let inv: f64 = qmax_f / mx;
+            scales[r] = sc;
+            for c in 0..cols {
+                let q: i64 = pandora_round_i64((src[off + c] * 1.0) * inv);
+                dst_q[off + c] = pandora_clamp_i64(q, 0 - qmax, qmax);
+            }
+        }
+    }
+}
+
+fn pandora_compress_stream_state(var st: InfStreamState, c: InfConfig, work_bits: i64) -> PandoraCompressedStream {
+    let HD: i64 = c.D / c.H;
+    var ls: Array<PandoraCompressedLayerState> = [];
+    var raw_b: i64 = 8;
+    var cmp_b: i64 = 16;
+
+    for l in 0..c.L {
+        let knd: i64 = st.layers[l].kind;
+        if knd == 0 {
+            let rows: i64 = c.H;
+            let cols: i64 = HD * HD;
+            var sq: Array<i64> = zeros_i64(rows * cols);
+            var ss: Array<f32> = zeros_f32(rows);
+            pandora_quant_sym_bits(st.layers[l].S, rows, cols, work_bits, sq, ss);
+            raw_b = raw_b + rows * cols * 4;
+            cmp_b = cmp_b + rows * 4 + (rows * cols * work_bits + 7) / 8;
+            push(ls, PandoraCompressedLayerState {
+                kind: 0, bits: work_bits, kv_len: 0,
+                s_q: sq, s_scale: ss,
+                kv_k_q: [], kv_k_scale: [], kv_v_q: [], kv_v_scale: []
+            });
+        } else {
+            let rows: i64 = c.W;
+            let cols: i64 = c.D;
+            var kq: Array<i64> = zeros_i64(rows * cols);
+            var ks: Array<f32> = zeros_f32(rows);
+            var vq: Array<i64> = zeros_i64(rows * cols);
+            var vs: Array<f32> = zeros_f32(rows);
+            pandora_quant_sym_bits(st.layers[l].kv_k, rows, cols, work_bits, kq, ks);
+            pandora_quant_sym_bits(st.layers[l].kv_v, rows, cols, work_bits, vq, vs);
+            raw_b = raw_b + 8 + 2 * rows * cols * 4;
+            cmp_b = cmp_b + 8 + 2 * (rows * 4 + (rows * cols * work_bits + 7) / 8);
+            push(ls, PandoraCompressedLayerState {
+                kind: 1, bits: work_bits, kv_len: st.layers[l].kv_len,
+                s_q: [], s_scale: [],
+                kv_k_q: kq, kv_k_scale: ks, kv_v_q: vq, kv_v_scale: vs
+            });
+        }
+    }
+    return PandoraCompressedStream {
+        stream_pos: st.stream_pos, work_bits: work_bits, ep_bits: 32,
+        ep_compression_admitted: false, layers: ls,
+        raw_bytes: raw_b, compressed_bytes: cmp_b
+    };
+}
+
+fn pandora_decompress_stream_state(var cs: PandoraCompressedStream, c: InfConfig) -> InfStreamState {
+    let HD: i64 = c.D / c.H;
+    var st: InfStreamState = inf_alloc_state(c);
+    st.stream_pos = cs.stream_pos;
+    for l in 0..c.L {
+        if cs.layers[l].kind == 0 {
+            pandora_dequant_i8_rows(cs.layers[l].s_q, cs.layers[l].s_scale, c.H, HD * HD, st.layers[l].S);
+        } else {
+            st.layers[l].kv_len = cs.layers[l].kv_len;
+            pandora_dequant_i8_rows(cs.layers[l].kv_k_q, cs.layers[l].kv_k_scale, c.W, c.D, st.layers[l].kv_k);
+            pandora_dequant_i8_rows(cs.layers[l].kv_v_q, cs.layers[l].kv_v_scale, c.W, c.D, st.layers[l].kv_v);
+        }
+    }
+    return st;
+}
+
+// Compute relative Frobenius drift between original and compressed-decompressed working state
+fn pandora_state_rel_drift(var a: InfStreamState, var b: InfStreamState, c: InfConfig) -> f64 {
+    var diff2: f64 = 0.0;
+    var norm2: f64 = 1e-12;
+    for l in 0..c.L {
+        if a.layers[l].kind == 0 {
+            for i in 0..len(a.layers[l].S) {
+                let va: f64 = a.layers[l].S[i] * 1.0;
+                let vb: f64 = b.layers[l].S[i] * 1.0;
+                diff2 = diff2 + (va - vb) * (va - vb);
+                norm2 = norm2 + va * va;
+            }
+        } else {
+            for i in 0..len(a.layers[l].kv_k) {
+                let ka: f64 = a.layers[l].kv_k[i] * 1.0;
+                let kb: f64 = b.layers[l].kv_k[i] * 1.0;
+                let va: f64 = a.layers[l].kv_v[i] * 1.0;
+                let vb: f64 = b.layers[l].kv_v[i] * 1.0;
+                diff2 = diff2 + (ka - kb) * (ka - kb) + (va - vb) * (va - vb);
+                norm2 = norm2 + ka * ka + va * va;
+            }
+        }
+    }
+    return sqrt(diff2 / norm2);
+}
+
+// Gate episodic memory precision reduction: ONLY admit if cosine recall on all planted slots stays >= min_cos
+fn pandora_gate_episodic_precision(var mem: InfEpisodicMem, candidate_bits: i64, min_cos: f64) -> bool {
+    var n_checked: i64 = 0;
+    var min_seen: f64 = 1.0;
+    for s in 0..mem.cap {
+        if mem.used[s] == 1 {
+            let d: i64 = mem.d_mem;
+            var orig: Array<f32> = zeros_f32(d);
+            for j in 0..d { orig[j] = mem.proj_key[s * d + j]; }
+            var q: Array<i64> = zeros_i64(d);
+            var sc: Array<f32> = zeros_f32(1);
+            pandora_quant_sym_bits(orig, 1, d, candidate_bits, q, sc);
+            var dec: Array<f32> = zeros_f32(d);
+            pandora_dequant_i8_rows(q, sc, 1, d, dec);
+            var dot: f64 = 0.0;
+            var na: f64 = 1e-12;
+            var nb: f64 = 1e-12;
+            for j in 0..d {
+                let oa: f64 = orig[j] * 1.0;
+                let db: f64 = dec[j] * 1.0;
+                dot = dot + oa * db;
+                na = na + oa * oa;
+                nb = nb + db * db;
+            }
+            let cs: f64 = dot / sqrt(na * nb);
+            if cs < min_seen { min_seen = cs; }
+            n_checked = n_checked + 1;
+        }
+    }
+    if n_checked == 0 { return true; }
+    return min_seen >= min_cos;
+}
