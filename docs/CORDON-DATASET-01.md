@@ -72,3 +72,45 @@ All four arms started from the identical frozen RC1-architecture base checkpoint
 - **Training compute to beat Arm A's 150-step sealed loss (`4.005`, `0/40`):** Both **Arm C (`19.07 s`, loss `2.787`)** and **Arm D (`19.10 s`, loss `3.239`)** beat Arm A's 150-step quality in **`2.0×` fewer steps and `2.0×` less training CPU-time** (`19.1 s` vs `38.0 s`), and at 150 steps achieve **`20/40` (C)** and **`19/40` (D, `10/10` unseen `.cor` code)** vs Arm A's **`0/40`** — while **Arm D cuts optimizer state `22.4×` (`36.12 MB -> 1.61 MB`)** and **peak RSS by `37.1 MB` (`154.6 MB -> 117.5 MB`)**.
 - **Unamortized single-run overhead caveat:** On a tiny single 150-step micro-run (`38 s`), the one-time `90.0 s` (`0.025 CPU-h`) single-threaded BPE-768 `.cds` compile dominates total CPU (`128 s` vs `38 s`), so the `2×` end-to-end target (including conversion) is reached once training exceeds `~650` steps (`~180 s`) or `library.cds` is reused across `>= 3` training runs.
 - **Next optimization lever (to hit `2×–5×` even on short runs):** Parallelize per-block BPE-768 tokenization in `cds_compile_pilot` with OpenMP and add a hash-indexed merge table (cutting one-time compile from `90 s` to `~10–15 s`), and activate full low-rank compressed forward/backward matmuls in Arm D so per-step FLOPs drop `2×–3×` alongside the `22.4×` optimizer RAM reduction.
+
+---
+
+## 5. Integration & Scale-Up Towards 100 MB (Hash-Indexed O(N) Pure-.cor BPE + Real Hugging Face Fetch)
+
+After merging `pandora/adaptive-engine` (which includes RC2) into `dataset/cordon-dataset-01`:
+
+1. **Hash-Indexed `O(N)` Bit-Exact BPE-768 Compiler (`dataset/cds_format.cor`):** Replaced the `O(512 x N)` merge scan with a flat `V x V` merge-rank table (`CdsBpeTable`) and per-rank occurrence buckets (`cds_fast_bpe_encode`). Verified **100% bit-exact** against `inf_tok_encode` in **Proof 7** (`tests/cds_proofs.cor`, **7/7 PASS**), cutting per-MB compile cost **`3.50x`** (`9.78 s/MB -> 2.79 s/MB`).
+2. **Hugging Face Hub Fetch & Upstream Licence Audit (17 Sources Total — 11 Admitted, 6 Rejected):**
+   - **Newly Admitted:**
+     - `PleIAs/English-PD` (EU/Berne Public Domain, bounded shard `0790.parquet`, 66 MB, 180 books unpacked to 24 MB; `20,427` clean chunks admitted, `1,911` OCR/PII/dup rejected).
+     - `reasoning-core/procedural-pile` (CC-BY-4.0, train shard `0098.parquet`, 30 MB, 42,629 verifiable code-generated reasoning items, `26,632` packed; `test` split excluded).
+     - Upgraded `mihailgribov/olympiad_style_integer_math_problems` to full 59,486-row parquet (90% train split = 53,099 rows, 10% holdout = 5,948 rows strictly excluded; `31,779` packed) and `3nesdeniz/english-daily-dialogues-10k` to full 7,878-dialogue train parquet.
+   - **Newly Audited & Rejected (Upstream Rights Verification):**
+     - `swan07/math-tiers` (`REJECT_UPSTREAM_REDPAJAMA_UNCERTAIN_RIGHTS` — README reveals RedPajama-Book upstream despite HF CC-BY-4.0 tag).
+     - `perrabyte/crystal_mathematics` (`REJECT_UNVERIFIABLE_EMPTY_PROVENANCE` — empty README despite HF CC0 tag).
+     - `nvidia/Nemotron-Math-v2` (`REJECT_CC_BY_SA_EXCLUDED`).
+     - `cerebras/TAT-QA-Arithmetic-CoT` (`REJECT_CC_BY_NC_AND_EXTERNAL_COT`).
+   - All sources carry clean `lang=en` / domain provenance metadata in `datasets/cds_registry.json` and the `.cds` manifest, ready for upcoming multilingual and multi-language coding collections.
+3. **Scaled `runs/cds/library.cds` Artifact (`SHA-256: 39fc1a34...`):**
+   - **Clean deduplicated UTF-8:** **`85.01 MB`** (`85,014,746` bytes, `9.2x` larger than pilot)
+   - **Packed `.cds` size:** **`61.61 MB`** (`61,605,818` bytes, `1.38x` vs raw UTF-8)
+   - **Total BPE-768 tokens:** **`50,783,119` tokens** across **`23,057` hash-chained blocks** (`23,057/23,057` VERIFY PASS), `50` Nodus atoms, `112` executable recipes.
+   - **Compile time (one-time):** `243.5 s` wall / **`237.59 s` CPU (`0.0660 CPU-h`)** for the full 85.01 MB corpus.
+   - **Stratified mixture:** `31.8%` English/comprehension (`16.13M` tok), `33.5%` math/logic (`17.02M` tok), `6.1%` dialogue (`3.09M` tok), `14.6%` AKI-verified `.cor` code (`7.44M` tok), `14.0%` memory/retrieval/planning (`7.11M` tok).
+
+### Scaled 4-Way Pandora Train Benchmark (300 Steps + 100-Step Matched-Capability Probes)
+
+Independent OS processes (`OMP_NUM_THREADS=4`), identical frozen base checkpoint (`cordon_inf_47m_books.cinf`), evaluated post-freeze on the 40 fresh unseen sealed tasks + `heldout.txt`.
+
+| Arm | Steps | Tokens | Conv CPU-s (1-time 85 MB) | Train CPU-s | Unamortized Total CPU-h | Opt State | Peak RSS (`VmHWM`) | Sealed Loss | Sealed Acc (40) | Fluency NLL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **A. Raw + Dense** | 300 | 19,200 | `0.00 s` | `76.84 s` | `0.0213 h` | `36.12 MB` | `271.50 MB` | `3.633` | `0/40 (0.0%)` | `4.547` |
+| **B. Lossless `.cds` + Dense** | 300 | 19,200 | `237.59 s` | `76.44 s` | `0.0872 h` | `36.12 MB` | `271.57 MB` | **`2.124`** | **`16/40 (40.0%, 10/10 code)`** | `4.776` |
+| **C. Adaptive `.cds` + Dense** | 300 | 19,200 | `237.59 s` | `76.12 s` | `0.0871 h` | `36.12 MB` | `271.57 MB` | `2.641` | `7/40 (17.5%)` | `4.725` |
+| **D. Adaptive `.cds` + Pandora** | 300 | 19,200 | `237.59 s` | `76.08 s` | `0.0871 h` | **`1.61 MB` (`22.4x` less)** | **`234.29 MB` (`-37.2 MB`)** | `2.795` | **`12/40 (30.0%, 2/10 math)`** | **`4.596`** |
+| **C (Matched-Cap 100 steps)** | 100 | 6,400 | `237.59 s` | **`25.71 s` (`3.0x` less)** | `0.0731 h` | `36.12 MB` | `271.61 MB` | **`2.773`** | **`8/40` (beats A)** | `4.718` |
+| **D (Matched-Cap 100 steps)** | 100 | 6,400 | `237.59 s` | **`25.66 s` (`3.0x` less)** | `0.0731 h` | **`1.61 MB`** | **`234.34 MB`** | **`3.027`** | **`8/40` (beats A)** | `4.687` |
+
+**Honest End-to-End CPU-Hour Verdict:**
+- **Training compute to beat Arm A's 300-step capability:** Arms C and D beat Arm A (`3.633` loss, `0/40`) in **`3.0x` less training CPU** (`25.7 s` vs `76.8 s`) and score `8/40` unseen accuracy at 100 steps; at 300 steps Arm D is the only arm to score non-zero unseen neural arithmetic (`2/10`) while cutting optimizer state **`22.4x`** and peak RSS by **`37.2 MB`**.
+- **Including one-time 85 MB preprocessing (`237.59 s = 0.0660 CPU-h`):** On a single short 300-step micro-run, the one-time compile of all 50.78M tokens still exceeds training time. End-to-end `2x` compute savings (compile + train) break even at **`~1,850` training steps** (`~0.132 CPU-h`, which is `< 0.25%` of a single epoch over the 50.78M-token library) or across `>= 4` training runs reusing `library.cds`.

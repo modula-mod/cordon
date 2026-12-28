@@ -429,7 +429,7 @@ struct CdsCompileStats {
 
 // Helper to append tokenized text + answer mask into independent compressed blocks
 fn cds_append_to_blocks(
-    var tok: InfTok,
+    var bpe_tbl: CdsBpeTable,
     text_prompt: string,
     text_answer: string,
     domain_id: i64,
@@ -445,10 +445,10 @@ fn cds_append_to_blocks(
     var freqs: Array<i64>,
     var dom_toks: Array<i64>
 ) {
-    var p_ids: Array<i64> = inf_tok_encode(tok, text_prompt);
+    var p_ids: Array<i64> = cds_fast_bpe_encode(bpe_tbl, text_prompt);
     var a_ids: Array<i64> = [];
     if len(text_answer) > 0 {
-        a_ids = inf_tok_encode(tok, text_answer);
+        a_ids = cds_fast_bpe_encode(bpe_tbl, text_answer);
     }
     let V: i64 = len(freqs);
     for i in 0..len(p_ids) {
@@ -542,6 +542,7 @@ fn cds_compile_pilot(
         if ld_t.ok { tok = ld_t.mdl.tok; }
     }
     let vocab: i64 = 256 + len(tok.ma);
+    var bpe_tbl: CdsBpeTable = cds_bpe_build_table(tok);
     let merges_sha: string = cds_tok_merges_sha(tok);
 
     var freqs: Array<i64> = [];
@@ -557,7 +558,7 @@ fn cds_compile_pilot(
         cds_index_shingles(eval_shingles, read_file("datasets/eval/audit.txt"), 64);
     }
     // Exact dedup hash set
-    var seen_hashes: CdsHashSet = cds_set_new(131072);
+    var seen_hashes: CdsHashSet = cds_set_new(1048576);
 
     // 2. Initialize Source Provenance Registry (all 12 audited sources)
     var sources: Array<CdsSourceProv> = [];
@@ -639,9 +640,41 @@ fn cds_compile_pilot(
     });
     push(sources, CdsSourceProv {
         id: "PleIAs/English-PD", url: "https://huggingface.co/datasets/PleIAs/English-PD",
-        revision: "0d451478c7d517a72298431f47bf57aa9c4e0e1e", author: "PleIAs",
-        license: "Public Domain (pre-1884)", era: "pre-1884", origin_class: "human", sha256_hex: "",
-        attribution: "PleIAs English-PD", domain_id: 0, admitted: 0, rejected: 1, reject_reason: "DEFERRED_850MB_SHARD_CAP"
+        revision: "0d451478c7d517a72298431f47bf57aa9c4e0e1e", author: "PleIAs (EU/Berne Public Domain Books)",
+        license: "Public Domain (EU/Berne)", era: "pre-1928", origin_class: "human|lang=en",
+        sha256_hex: "c79abc3f7da6a55ba81977be0c29bca32554a23ca3f85c66a9051bfbeeafc173",
+        attribution: "PleIAs English-PD shard 0790.parquet (Public Domain)", domain_id: 0, admitted: 0, rejected: 0, reject_reason: ""
+    });
+    push(sources, CdsSourceProv {
+        id: "reasoning-core/procedural-pile", url: "https://huggingface.co/datasets/reasoning-core/procedural-pile",
+        revision: "main-2026-12-28", author: "Lacombe, Quesnel, Sileo (reasoning-core)",
+        license: "CC-BY-4.0", era: "2025-2026", origin_class: "procedural|lang=en",
+        sha256_hex: "37321b3899d7aeaadf40fe6e5d313839f03da9c0f302be2bac2bf5d372980771",
+        attribution: "Reasoning Core Procedural Pile train/0098.parquet (CC-BY-4.0)", domain_id: 1, admitted: 0, rejected: 0, reject_reason: ""
+    });
+    push(sources, CdsSourceProv {
+        id: "swan07/math-tiers", url: "https://huggingface.co/datasets/swan07/math-tiers",
+        revision: "main-2026-12-28", author: "swan07",
+        license: "CC-BY-4.0 (claimed; mixed RedPajama-Book upstream)", era: "2026", origin_class: "mixed", sha256_hex: "",
+        attribution: "swan07/math-tiers", domain_id: 1, admitted: 0, rejected: 1, reject_reason: "REJECT_UPSTREAM_REDPAJAMA_UNCERTAIN_RIGHTS"
+    });
+    push(sources, CdsSourceProv {
+        id: "perrabyte/crystal_mathematics", url: "https://huggingface.co/datasets/perrabyte/crystal_mathematics",
+        revision: "main-2026-12-28", author: "perrabyte",
+        license: "CC0-1.0 (claimed; empty README)", era: "unknown", origin_class: "unknown", sha256_hex: "",
+        attribution: "perrabyte/crystal_mathematics", domain_id: 1, admitted: 0, rejected: 1, reject_reason: "REJECT_UNVERIFIABLE_EMPTY_PROVENANCE"
+    });
+    push(sources, CdsSourceProv {
+        id: "nvidia/Nemotron-Math-v2", url: "https://huggingface.co/datasets/nvidia/Nemotron-Math-v2",
+        revision: "main-2026-12-28", author: "NVIDIA",
+        license: "CC-BY-4.0 + CC-BY-SA-4.0", era: "2025-2026", origin_class: "mixed", sha256_hex: "",
+        attribution: "nvidia/Nemotron-Math-v2", domain_id: 1, admitted: 0, rejected: 1, reject_reason: "REJECT_CC_BY_SA_EXCLUDED"
+    });
+    push(sources, CdsSourceProv {
+        id: "cerebras/TAT-QA-Arithmetic-CoT", url: "https://huggingface.co/datasets/cerebras/TAT-QA-Arithmetic-CoT",
+        revision: "main-2026-12-28", author: "Cerebras",
+        license: "CC-BY-NC-4.0", era: "2025", origin_class: "external_model_quarantined", sha256_hex: "",
+        attribution: "cerebras/TAT-QA-Arithmetic-CoT", domain_id: 1, admitted: 0, rejected: 1, reject_reason: "REJECT_CC_BY_NC_AND_EXTERNAL_COT"
     });
 
     // 3. Parse Wikidata CC0 -> Nodus Knowledge Atoms
@@ -673,13 +706,56 @@ fn cds_compile_pilot(
     var d0_rb: Array<i64> = [0];
     var d0_bytes: i64 = 0;
 
+    // PleIAs/English-PD (Public Domain books, shard 0790.parquet)
+    if file_exists("runs/cds/raw/english_pd_0790.jsonl") {
+        let epd_raw: string = read_file("runs/cds/raw/english_pd_0790.jsonl");
+        var epos: i64 = 0;
+        var enp: Array<i64> = [0];
+        var e_rep: i64 = 0;
+        while epos < len(epd_raw) && d0_bytes < (b_eng * 65) / 100 {
+            let nl: i64 = cds_find_sub(epd_raw, "\n", epos);
+            var endp: i64 = nl;
+            if endp < 0 { endp = len(epd_raw); }
+            let line: string = substring(epd_raw, epos, endp - epos);
+            epos = endp + 1;
+            if len(line) < 200 { continue; }
+            let txt: string = cds_json_get_str(line, "text", 0, enp);
+            let tlen: i64 = len(txt);
+            var toff: i64 = 0;
+            let csz: i64 = 1024;
+            while toff + 256 < tlen && d0_bytes < (b_eng * 65) / 100 {
+                var take: i64 = csz;
+                if toff + take > tlen { take = tlen - toff; }
+                let seg: string = substring(txt, toff, take);
+                toff = toff + take;
+                if !cds_check_quality_and_pii(seg).admitted || cds_is_contaminated(eval_shingles, seg) {
+                    rejected_recs = rejected_recs + 1;
+                    sources[11].rejected = sources[11].rejected + 1;
+                    continue;
+                }
+                if !cds_set_insert(seen_hashes, cds_fnv1a_str(seg)) {
+                    rejected_recs = rejected_recs + 1;
+                    sources[11].rejected = sources[11].rejected + 1;
+                    continue;
+                }
+                let is_rep: bool = (e_rep < 8);
+                if is_rep { e_rep = e_rep + 1; }
+                cds_append_to_blocks(bpe_tbl, seg, "", 0, 1, 0, 11, is_rep, blk_cap, d0_ids, d0_mask, d0_rb, out_blocks, freqs, dom_toks);
+                if len(raw_corpus_parts) < 2000 { push(raw_corpus_parts, seg); }
+                d0_bytes = d0_bytes + len(seg);
+                total_raw_bytes = total_raw_bytes + len(seg);
+                admitted_recs = admitted_recs + 1;
+                sources[11].admitted = sources[11].admitted + 1;
+            }
+        }
+    }
     if file_exists("datasets/prepared/english-library.txt") {
         let eng_txt: string = read_file("datasets/prepared/english-library.txt");
         let n_eng: i64 = len(eng_txt);
         var off: i64 = 0;
         let chunk_sz: i64 = 1024;
         var replay_cnt: i64 = 0;
-        while off < n_eng && d0_bytes < (b_eng * 75) / 100 {
+        while off < n_eng && d0_bytes < (b_eng * 90) / 100 {
             var take: i64 = chunk_sz;
             if off + take > n_eng { take = n_eng - off; }
             let seg: string = substring(eng_txt, off, take);
@@ -698,7 +774,7 @@ fn cds_compile_pilot(
             }
             let is_rep: bool = (replay_cnt < 8);
             if is_rep { replay_cnt = replay_cnt + 1; }
-            cds_append_to_blocks(tok, seg, "", 0, 1, 0, 0, is_rep, blk_cap, d0_ids, d0_mask, d0_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, seg, "", 0, 1, 0, 0, is_rep, blk_cap, d0_ids, d0_mask, d0_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 4000 { push(raw_corpus_parts, seg); }
             d0_bytes = d0_bytes + len(seg);
             total_raw_bytes = total_raw_bytes + len(seg);
@@ -712,7 +788,7 @@ fn cds_compile_pilot(
         var qpos: i64 = 0;
         var qnp: Array<i64> = [0];
         var q_cnt: i64 = 0;
-        while qpos >= 0 && qpos < len(qraw) && d0_bytes < b_eng && q_cnt < 2500 {
+        while qpos >= 0 && qpos < len(qraw) && d0_bytes < b_eng && q_cnt < 25000 {
             let tpos: i64 = cds_find_sub(qraw, "\"question\":", qpos);
             if tpos < 0 { break; }
             let qtxt: string = cds_json_get_str(qraw, "question", tpos, qnp);
@@ -733,7 +809,7 @@ fn cds_compile_pilot(
                 sources[1].rejected = sources[1].rejected + 1;
                 continue;
             }
-            cds_append_to_blocks(tok, pr, an, 0, 2, 0, 1, false, blk_cap, d0_ids, d0_mask, d0_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, an, 0, 2, 0, 1, false, blk_cap, d0_ids, d0_mask, d0_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 5500 { push(raw_corpus_parts, full); }
             d0_bytes = d0_bytes + len(full);
             total_raw_bytes = total_raw_bytes + len(full);
@@ -750,12 +826,16 @@ fn cds_compile_pilot(
     var d1_rb: Array<i64> = [0];
     var d1_bytes: i64 = 0;
 
-    if file_exists("runs/cds/raw/olympiad_math_train.jsonl") {
-        let mraw: string = read_file("runs/cds/raw/olympiad_math_train.jsonl");
+    var olymp_path: string = "runs/cds/raw/olympiad_math_train.jsonl";
+    if file_exists("runs/cds/raw/olympiad_math_train_full.jsonl") {
+        olymp_path = "runs/cds/raw/olympiad_math_train_full.jsonl";
+    }
+    if file_exists(olymp_path) {
+        let mraw: string = read_file(olymp_path);
         var pos: i64 = 0;
         var mnp: Array<i64> = [0];
         var m_cnt: i64 = 0;
-        while pos < len(mraw) && d1_bytes < (b_math * 45) / 100 && m_cnt < 2500 {
+        while pos < len(mraw) && d1_bytes < (b_math * 40) / 100 && m_cnt < 60000 {
             let nl: i64 = cds_find_sub(mraw, "\n", pos);
             var endp: i64 = nl;
             if endp < 0 { endp = len(mraw); }
@@ -780,7 +860,7 @@ fn cds_compile_pilot(
                 sources[2].rejected = sources[2].rejected + 1;
                 continue;
             }
-            cds_append_to_blocks(tok, pr, an, 1, 3, 1, 2, false, blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, an, 1, 3, 1, 2, false, blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 7000 { push(raw_corpus_parts, full); }
             d1_bytes = d1_bytes + len(full);
             total_raw_bytes = total_raw_bytes + len(full);
@@ -789,13 +869,48 @@ fn cds_compile_pilot(
             m_cnt = m_cnt + 1;
         }
     }
+    // reasoning-core/procedural-pile (CC-BY-4.0, verifiable code-generated reasoning, train shard 0098)
+    if file_exists("runs/cds/raw/procedural_pile_train_0098.jsonl") {
+        let pp_raw: string = read_file("runs/cds/raw/procedural_pile_train_0098.jsonl");
+        var ppos: i64 = 0;
+        var pnp: Array<i64> = [0];
+        var pp_cnt: i64 = 0;
+        while ppos < len(pp_raw) && d1_bytes < (b_math * 85) / 100 && pp_cnt < 45000 {
+            let nl: i64 = cds_find_sub(pp_raw, "\n", ppos);
+            var endp: i64 = nl;
+            if endp < 0 { endp = len(pp_raw); }
+            let line: string = substring(pp_raw, ppos, endp - ppos);
+            ppos = endp + 1;
+            if len(line) < 20 { continue; }
+            let pr0: string = cds_json_get_str(line, "prompt", 0, pnp);
+            let an0: string = cds_json_get_str(line, "answer", 0, pnp);
+            if len(pr0) < 10 || len(an0) == 0 { continue; }
+            var pr_cut: string = pr0;
+            if len(pr_cut) > 512 { pr_cut = substring(pr_cut, 0, 512); }
+            let pr: string = "PROC_REASON: " + pr_cut + "\nANSWER: ";
+            let an: string = an0 + "\n";
+            let full: string = pr + an;
+            if !cds_set_insert(seen_hashes, cds_fnv1a_str(full)) {
+                rejected_recs = rejected_recs + 1;
+                sources[12].rejected = sources[12].rejected + 1;
+                continue;
+            }
+            cds_append_to_blocks(bpe_tbl, pr, an, 1, 2, 1, 12, (pp_cnt < 8), blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
+            if len(raw_corpus_parts) < 7000 { push(raw_corpus_parts, full); }
+            d1_bytes = d1_bytes + len(full);
+            total_raw_bytes = total_raw_bytes + len(full);
+            admitted_recs = admitted_recs + 1;
+            sources[12].admitted = sources[12].admitted + 1;
+            pp_cnt = pp_cnt + 1;
+        }
+    }
     // Symbolic reasoning env (CC-BY-4.0)
     if file_exists("runs/cds/raw/symbolic_reasoning_train_pages.jsonl") {
         let sraw: string = read_file("runs/cds/raw/symbolic_reasoning_train_pages.jsonl");
         var spos: i64 = 0;
         var snp: Array<i64> = [0];
         var s_cnt: i64 = 0;
-        while spos >= 0 && spos < len(sraw) && d1_bytes < (b_math * 70) / 100 && s_cnt < 400 {
+        while spos >= 0 && spos < len(sraw) && d1_bytes < (b_math * 92) / 100 && s_cnt < 4000 {
             let ppos: i64 = cds_find_sub(sraw, "\"prompt\":", spos);
             if ppos < 0 { break; }
             let pr0: string = cds_json_get_str(sraw, "prompt", ppos, snp);
@@ -809,7 +924,7 @@ fn cds_compile_pilot(
             let an: string = an0 + "\n";
             let full: string = pr + an;
             if !cds_set_insert(seen_hashes, cds_fnv1a_str(full)) { continue; }
-            cds_append_to_blocks(tok, pr, an, 1, 2, 1, 3, false, blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, an, 1, 2, 1, 3, false, blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 7500 { push(raw_corpus_parts, full); }
             d1_bytes = d1_bytes + len(full);
             total_raw_bytes = total_raw_bytes + len(full);
@@ -838,7 +953,7 @@ fn cds_compile_pilot(
             let an: string = rl0 + "\n";
             let full: string = pr + an;
             if !cds_set_insert(seen_hashes, cds_fnv1a_str(full)) { continue; }
-            cds_append_to_blocks(tok, pr, an, 1, 2, 1, 4, false, blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, an, 1, 2, 1, 4, false, blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 8000 { push(raw_corpus_parts, full); }
             d1_bytes = d1_bytes + len(full);
             total_raw_bytes = total_raw_bytes + len(full);
@@ -850,7 +965,7 @@ fn cds_compile_pilot(
     // Seeded procedural math & logic recipes (stored compactly as recipes + materialized into training blocks)
     var r_seed: i64 = 10001;
     var r_cnt: i64 = 0;
-    while d1_bytes < b_math && r_cnt < 12000 {
+    while d1_bytes < b_math && r_cnt < 120000 {
         let gk: i64 = r_cnt % 3; // 0=arith, 1=olympiad, 2=logic
         let gs: CdsGenSample = cds_materialize_recipe(gk, r_seed);
         if r_cnt < 64 {
@@ -859,7 +974,7 @@ fn cds_compile_pilot(
                 domain_id: 1, difficulty: gs.difficulty, verified_target: cds_trim(gs.answer)
             });
         }
-        cds_append_to_blocks(tok, gs.prompt, gs.answer, 1, gs.difficulty, 1, 3, (r_cnt < 12), blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
+        cds_append_to_blocks(bpe_tbl, gs.prompt, gs.answer, 1, gs.difficulty, 1, 3, (r_cnt < 12), blk_cap, d1_ids, d1_mask, d1_rb, out_blocks, freqs, dom_toks);
         if len(raw_corpus_parts) < 9500 { push(raw_corpus_parts, gs.prompt + gs.answer); }
         d1_bytes = d1_bytes + len(gs.prompt) + len(gs.answer);
         total_raw_bytes = total_raw_bytes + len(gs.prompt) + len(gs.answer);
@@ -879,7 +994,7 @@ fn cds_compile_pilot(
         let traw: string = read_file("runs/cds/raw/taskmaster_train.csv");
         var tpos: i64 = cds_find_sub(traw, "\n", 0) + 1; // skip header
         var t_cnt: i64 = 0;
-        while tpos > 0 && tpos < len(traw) && d2_bytes < (b_dial * 70) / 100 && t_cnt < 2500 {
+        while tpos > 0 && tpos < len(traw) && d2_bytes < (b_dial * 55) / 100 && t_cnt < 25000 {
             let nl: i64 = cds_find_sub(traw, "\n", tpos);
             var endp: i64 = nl;
             if endp < 0 { endp = len(traw); }
@@ -894,7 +1009,7 @@ fn cds_compile_pilot(
                 sources[5].rejected = sources[5].rejected + 1;
                 continue;
             }
-            cds_append_to_blocks(tok, pr, "", 2, 1, 0, 5, false, blk_cap, d2_ids, d2_mask, d2_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, "", 2, 1, 0, 5, false, blk_cap, d2_ids, d2_mask, d2_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 11000 { push(raw_corpus_parts, pr); }
             d2_bytes = d2_bytes + len(pr);
             total_raw_bytes = total_raw_bytes + len(pr);
@@ -903,12 +1018,16 @@ fn cds_compile_pilot(
             t_cnt = t_cnt + 1;
         }
     }
-    if file_exists("runs/cds/raw/daily_dialogues_train_pages.jsonl") {
-        let draw: string = read_file("runs/cds/raw/daily_dialogues_train_pages.jsonl");
+    var dd_path: string = "runs/cds/raw/daily_dialogues_train_pages.jsonl";
+    if file_exists("runs/cds/raw/daily_dialogues_train_full.jsonl") {
+        dd_path = "runs/cds/raw/daily_dialogues_train_full.jsonl";
+    }
+    if file_exists(dd_path) {
+        let draw: string = read_file(dd_path);
         var dpos: i64 = 0;
         var dnp: Array<i64> = [0];
         var d_cnt: i64 = 0;
-        while dpos >= 0 && dpos < len(draw) && d2_bytes < b_dial && d_cnt < 1500 {
+        while dpos >= 0 && dpos < len(draw) && d2_bytes < b_dial && d_cnt < 20000 {
             let tpos: i64 = cds_find_sub(draw, "\"text\":", dpos);
             if tpos < 0 { break; }
             let utt1: string = cds_json_get_str(draw, "text", tpos, dnp);
@@ -922,7 +1041,7 @@ fn cds_compile_pilot(
             let an: string = utt2 + "\n";
             let full: string = pr + an;
             if !cds_set_insert(seen_hashes, cds_fnv1a_str(full)) { continue; }
-            cds_append_to_blocks(tok, pr, an, 2, 1, 2, 6, false, blk_cap, d2_ids, d2_mask, d2_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, an, 2, 1, 2, 6, false, blk_cap, d2_ids, d2_mask, d2_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 12000 { push(raw_corpus_parts, full); }
             d2_bytes = d2_bytes + len(full);
             total_raw_bytes = total_raw_bytes + len(full);
@@ -955,7 +1074,7 @@ fn cds_compile_pilot(
                 aki_ok_cnt = aki_ok_cnt + 1;
                 let pr: string = "MBPP_COR_VERIFIED: Write pure .cor producing " + cor_exps[k] + ".\nCOR_CODE: ";
                 let an: string = cor_progs[k] + "\n";
-                cds_append_to_blocks(tok, pr, an, 3, 2, 4, 7, true, blk_cap, d3_ids, d3_mask, d3_rb, out_blocks, freqs, dom_toks);
+                cds_append_to_blocks(bpe_tbl, pr, an, 3, 2, 4, 7, true, blk_cap, d3_ids, d3_mask, d3_rb, out_blocks, freqs, dom_toks);
                 d3_bytes = d3_bytes + len(pr) + len(an);
                 total_raw_bytes = total_raw_bytes + len(pr) + len(an);
                 admitted_recs = admitted_recs + 1;
@@ -982,7 +1101,7 @@ fn cds_compile_pilot(
             let gs: CdsGenSample = cds_materialize_recipe(3, 50000 + mb_cnt * 13);
             let pr: string = "MBPP_TASK: " + desc + " | " + gs.prompt;
             let an: string = gs.answer;
-            cds_append_to_blocks(tok, pr, an, 3, 2, 4, 7, false, blk_cap, d3_ids, d3_mask, d3_rb, out_blocks, freqs, dom_toks);
+            cds_append_to_blocks(bpe_tbl, pr, an, 3, 2, 4, 7, false, blk_cap, d3_ids, d3_mask, d3_rb, out_blocks, freqs, dom_toks);
             if len(raw_corpus_parts) < 12600 { push(raw_corpus_parts, pr + an); }
             d3_bytes = d3_bytes + len(pr) + len(an);
             total_raw_bytes = total_raw_bytes + len(pr) + len(an);
@@ -992,7 +1111,7 @@ fn cds_compile_pilot(
         }
     }
     var c_cnt: i64 = 0;
-    while d3_bytes < b_code && c_cnt < 8000 {
+    while d3_bytes < b_code && c_cnt < 90000 {
         let gs: CdsGenSample = cds_materialize_recipe(3, 60000 + c_cnt * 19);
         if c_cnt < 24 {
             push(recipes, CdsRecipe {
@@ -1000,7 +1119,7 @@ fn cds_compile_pilot(
                 domain_id: 3, difficulty: gs.difficulty, verified_target: cds_trim(gs.answer)
             });
         }
-        cds_append_to_blocks(tok, gs.prompt, gs.answer, 3, gs.difficulty, 4, 7, false, blk_cap, d3_ids, d3_mask, d3_rb, out_blocks, freqs, dom_toks);
+        cds_append_to_blocks(bpe_tbl, gs.prompt, gs.answer, 3, gs.difficulty, 4, 7, false, blk_cap, d3_ids, d3_mask, d3_rb, out_blocks, freqs, dom_toks);
         if len(raw_corpus_parts) < 13500 { push(raw_corpus_parts, gs.prompt + gs.answer); }
         d3_bytes = d3_bytes + len(gs.prompt) + len(gs.answer);
         total_raw_bytes = total_raw_bytes + len(gs.prompt) + len(gs.answer);
@@ -1019,14 +1138,14 @@ fn cds_compile_pilot(
         let ka: CdsKnowledgeAtom = atoms[i];
         let pr: string = "NODUS_FACT [" + ka.entity_id + "]: What is " + ka.key + "?\nANSWER: ";
         let an: string = ka.val + "\n";
-        cds_append_to_blocks(tok, pr, an, 4, 1, 3, 8, true, blk_cap, d4_ids, d4_mask, d4_rb, out_blocks, freqs, dom_toks);
+        cds_append_to_blocks(bpe_tbl, pr, an, 4, 1, 3, 8, true, blk_cap, d4_ids, d4_mask, d4_rb, out_blocks, freqs, dom_toks);
         if len(raw_corpus_parts) < 14000 { push(raw_corpus_parts, pr + an); }
         d4_bytes = d4_bytes + len(pr) + len(an);
         total_raw_bytes = total_raw_bytes + len(pr) + len(an);
         admitted_recs = admitted_recs + 1;
     }
     var m_plan: i64 = 0;
-    while d4_bytes < b_mem && m_plan < 8000 {
+    while d4_bytes < b_mem && m_plan < 90000 {
         let gs: CdsGenSample = cds_materialize_recipe(4, 80000 + m_plan * 23);
         if m_plan < 24 {
             push(recipes, CdsRecipe {
@@ -1034,7 +1153,7 @@ fn cds_compile_pilot(
                 domain_id: 4, difficulty: gs.difficulty, verified_target: cds_trim(gs.answer)
             });
         }
-        cds_append_to_blocks(tok, gs.prompt, gs.answer, 4, gs.difficulty, 1, 8, false, blk_cap, d4_ids, d4_mask, d4_rb, out_blocks, freqs, dom_toks);
+        cds_append_to_blocks(bpe_tbl, gs.prompt, gs.answer, 4, gs.difficulty, 1, 8, false, blk_cap, d4_ids, d4_mask, d4_rb, out_blocks, freqs, dom_toks);
         if len(raw_corpus_parts) < 15000 { push(raw_corpus_parts, gs.prompt + gs.answer); }
         d4_bytes = d4_bytes + len(gs.prompt) + len(gs.answer);
         total_raw_bytes = total_raw_bytes + len(gs.prompt) + len(gs.answer);
