@@ -1,0 +1,281 @@
+// tests/pandora_adaptive_proofs.cor — Native Pure-.cor Proof Suite for All 6 Pandora Adaptive Mechanisms
+
+fn pf_b2i(b: bool) -> i64 { if b { return 1; } return 0; }
+
+fn pf_assert(cond: bool, msg: string) {
+    if !cond {
+        print("PROOF_FAIL: " + msg);
+        exit(1);
+    }
+}
+
+fn pf_rel_err(var a: Array<f32>, var b: Array<f32>) -> f64 {
+    var d2: f64 = 0.0;
+    var n2: f64 = 1e-12;
+    for i in 0..len(a) {
+        let va: f64 = a[i] * 1.0;
+        let vb: f64 = b[i] * 1.0;
+        d2 = d2 + (va - vb) * (va - vb);
+        n2 = n2 + va * va;
+    }
+    return sqrt(d2 / n2);
+}
+
+fn pf_max_diff(var a: Array<f32>, var b: Array<f32>) -> f64 {
+    var md: f64 = 0.0;
+    for i in 0..len(a) {
+        let d: f64 = abs((a[i] * 1.0) - (b[i] * 1.0));
+        if d > md { md = d; }
+    }
+    return md;
+}
+
+fn proof1_intelligence_heatmap() {
+    print("=== PROOF 1: INTELLIGENCE HEATMAP (SENSITIVITY RANKING) ===");
+    let c: InfConfig = InfConfig { V: 256, L: 2, D: 32, H: 4, MLP: 64, W: 16 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 101);
+    // Zero out L1.w1 (redundant dead circuit) to prove heatmap detects it
+    inf_fill_val(m.layers[1].w1, 0.0);
+
+    var probes: Array<string> = [
+        "COR_CODE: fn main() { print(42); } END_COR\n",
+        "[MEM] kora = talo\nQ: kora? ANSWER: talo\n",
+        "The quick brown fox jumps over the lazy dog in the quiet valley.\n",
+        "FACT: server_port = 8080. What is server_port? 8080.\n"
+    ];
+    var axes: Array<i64> = [0, 1, 2, 3];
+    var hm1: PandoraHeatmap = pandora_build_heatmap(m, probes, axes);
+    var hm2: PandoraHeatmap = pandora_build_heatmap(m, probes, axes);
+
+    // wte is id=0, L0.wq is id=1, L1.w1 is id=1+7+4=12
+    let imp_wte: f64 = hm1.specs[0].importance;
+    let imp_l0wq: f64 = hm1.specs[1].importance;
+    let imp_dead: f64 = hm1.specs[12].importance;
+    print("  imp_wte=" + str_f64(imp_wte) + " imp_L0.wq=" + str_f64(imp_l0wq) + " imp_dead_L1.w1=" + str_f64(imp_dead));
+    pf_assert(imp_wte > imp_dead * 10.0, "wte importance must far exceed dead L1.w1");
+    pf_assert(imp_l0wq > imp_dead * 2.0, "active L0.wq importance must exceed dead L1.w1");
+    pf_assert(abs(hm1.total_imp - hm2.total_imp) < 1e-9, "heatmap must be deterministic");
+    for ax in 0..4 {
+        pf_assert(hm1.axis_scores[ax] > 0.0, "axis score must be positive");
+    }
+    print("PROOF 1 PASS");
+}
+
+fn proof2_progressive_reconstruction() {
+    print("=== PROOF 2: PROGRESSIVE WEIGHT RECONSTRUCTION & .PADP ROUND-TRIP ===");
+    let c: InfConfig = InfConfig { V: 256, L: 2, D: 32, H: 4, MLP: 64, W: 16 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 202);
+
+    var probes: Array<string> = [
+        "COR_CODE: fn main() { print(15 + 27); } END_COR\n",
+        "[MEM] mira = veno\nANSWER: veno\n",
+        "A clear winter morning over the fens of Norfolk.\n",
+        "Remember port = 9090.\n"
+    ];
+    var axes: Array<i64> = [0, 1, 2, 3];
+    var hm: PandoraHeatmap = pandora_build_heatmap(m, probes, axes);
+    // Compress at 48 KB budget (model uncompressed is ~180 KB)
+    var pm: PandoraModel = pandora_compress_teacher(m, hm, 49152, 0);
+
+    var m0: InfModel = pandora_reconstruct_inf_model(pm, 0);
+    var m1: InfModel = pandora_reconstruct_inf_model(pm, 1);
+    var m2: InfModel = pandora_reconstruct_inf_model(pm, 2);
+
+    let e0: f64 = pf_rel_err(m.wte, m0.wte);
+    let e1: f64 = pf_rel_err(m.wte, m1.wte);
+    let e2: f64 = pf_rel_err(m.wte, m2.wte);
+    print("  wte rel_err: Tier0(Kron)=" + str_f64(e0) + " Tier1(+Rank)=" + str_f64(e1) + " Tier2(+Res)=" + str_f64(e2));
+    pf_assert(e1 < e0, "Tier 1 (+Adaptive Rank) must improve over Tier 0 (Kronecker base)");
+    pf_assert(e2 <= e1, "Tier 2 (+Residual) must not worsen Tier 1");
+
+    // Round-trip .padp save & load with FNV-1a checksum
+    let written: i64 = pandora_save_padp(pm, "/tmp/pandora_proof2.padp");
+    pf_assert(written <= 49152, "saved .padp bytes must respect target budget");
+    var pm_loaded: PandoraModel = pandora_load_padp("/tmp/pandora_proof2.padp");
+    var m2_loaded: InfModel = pandora_reconstruct_inf_model(pm_loaded, 2);
+    let md: f64 = pf_max_diff(m2.wte, m2_loaded.wte);
+    print("  .padp written=" + str_i64(written) + " bytes, round-trip max_diff=" + str_f64(md));
+    pf_assert(md == 0.0, ".padp save/load must be bit-exact");
+    print("PROOF 2 PASS");
+}
+
+fn proof3_adaptive_rank_budgets() {
+    print("=== PROOF 3: ADAPTIVE RANK EXACT BYTE-BUDGET ACCOUNTING (256KB..4MB) ===");
+    let c: InfConfig = InfConfig { V: 768, L: 6, D: 256, H: 8, MLP: 640, W: 128 };
+    let nm: i64 = 512;
+    var specs: Array<PandoraMatrixSpec> = pandora_init_specs(c);
+    // Assign realistic descending heatmap importance (wte highest, even layers > odd FFN)
+    for m in 0..len(specs) {
+        if m == 0 { specs[m].importance = 10.0; }
+        else {
+            let bonus: f64 = ((len(specs) - m) * 1.0) / (len(specs) * 1.0);
+            specs[m].importance = 0.2 + bonus * 2.0;
+        }
+    }
+    var hm: PandoraHeatmap = PandoraHeatmap { specs: specs, total_imp: 50.0, axis_scores: [1.0, 1.0, 1.0, 1.0] };
+    var empty_p: Array<PandoraPatch> = [];
+    var budgets: Array<i64> = [262144, 524288, 1048576, 2097152, 4194304];
+
+    for i in 0..len(budgets) {
+        let tb: i64 = budgets[i];
+        var alloc: Array<PandoraMatrixSpec> = pandora_allocate_budget(c, nm, hm, tb, 0);
+        let est: i64 = pandora_estimate_total_bytes(c, nm, alloc, empty_p);
+        let util: f64 = (est * 100.0) / (tb * 1.0);
+        let top_score: i64 = alloc[0].rank + alloc[0].res_bits * 16;
+        let low_score: i64 = alloc[len(alloc) - 1].rank + alloc[len(alloc) - 1].res_bits * 16;
+        print("  budget=" + str_i64(tb / 1024) + "KB est=" + str_i64(est) + "B (" + str_f64(util) + "%) top(wte) r=" + str_i64(alloc[0].rank) + " b=" + str_i64(alloc[0].res_bits) + " low r=" + str_i64(alloc[len(alloc) - 1].rank) + " b=" + str_i64(alloc[len(alloc) - 1].res_bits));
+        pf_assert(est <= tb, "allocated bytes must never exceed target budget");
+        pf_assert(util >= 80.0, "allocated bytes should utilize >= 80% of target budget");
+        pf_assert(top_score >= low_score, "high-heatmap circuit must receive >= capacity than low-heatmap circuit");
+    }
+    print("PROOF 3 PASS");
+}
+
+fn proof4_native_compressed_learning() {
+    print("=== PROOF 4: NATIVE COMPRESSED LEARNING (GRADCHECK & LOSS DROP) ===");
+    // Part A: Finite-difference gradcheck of dU = dW @ V^T, dV = U^T @ dW
+    let R: i64 = 6; let rk: i64 = 3; let C: i64 = 5;
+    var rng: InfRng = inf_rng_make(404);
+    var U: Array<f32> = zeros_f32(R * rk);
+    var V: Array<f32> = zeros_f32(rk * C);
+    var G: Array<f32> = zeros_f32(R * C);
+    inf_fill_norm(U, 0.5, rng);
+    inf_fill_norm(V, 0.5, rng);
+    inf_fill_norm(G, 0.5, rng);
+    // Objective L(U, V) = sum_{r,c} G[r,c] * (U @ V)[r,c] => dL/dW = G
+    var dU: Array<f32> = zeros_f32(R * rk);
+    var dV: Array<f32> = zeros_f32(rk * C);
+    pandora_project_uv_grads(G, U, V, R, rk, C, dU, dV);
+
+    let eps: f32 = 1e-3;
+    var max_err: f64 = 0.0;
+    for idx in 0..(R * rk) {
+        let orig: f32 = U[idx];
+        U[idx] = orig + eps;
+        var wp: Array<f32> = zeros_f32(R * C);
+        inf_mm_nn(U, V, wp, R, rk, C, 0);
+        var lp: f64 = 0.0;
+        for k in 0..(R * C) { lp = lp + (G[k] * 1.0) * (wp[k] * 1.0); }
+
+        U[idx] = orig - eps;
+        var wm: Array<f32> = zeros_f32(R * C);
+        inf_mm_nn(U, V, wm, R, rk, C, 0);
+        var lm: f64 = 0.0;
+        for k in 0..(R * C) { lm = lm + (G[k] * 1.0) * (wm[k] * 1.0); }
+        U[idx] = orig;
+
+        let num_g: f64 = (lp - lm) / (2.0 * (eps * 1.0));
+        let err: f64 = abs(num_g - (dU[idx] * 1.0));
+        if err > max_err { max_err = err; }
+    }
+    print("  UV gradcheck max_abs_err=" + str_f64(max_err));
+    pf_assert(max_err < 2e-3, "low-rank UV gradient projection must match finite differences");
+
+    // Part B: Native STE training step strictly reduces loss on a compressed model
+    let c: InfConfig = InfConfig { V: 64, L: 2, D: 16, H: 2, MLP: 32, W: 8 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var teacher: InfModel = inf_init_random(c, tok, 405);
+    var specs: Array<PandoraMatrixSpec> = pandora_init_specs(c);
+    var hm: PandoraHeatmap = PandoraHeatmap { specs: specs, total_imp: 15.0, axis_scores: [1.0, 1.0, 1.0, 1.0] };
+    var pm: PandoraModel = pandora_compress_teacher(teacher, hm, 24576, 0);
+
+    var seq: Array<i64> = [4, 12, 7, 19, 3, 25, 8, 14, 2, 31, 9, 10];
+    var items: Array<PandoraDistillItem> = [PandoraDistillItem { ids: seq, mask_start: 0, teacher_id: 0 }];
+    var buf0: InfBuf = inf_alloc_buf(c, 16);
+    var m_before: InfModel = pandora_reconstruct_inf_model(pm, 3);
+    var st0: InfStreamState = inf_alloc_state(c);
+    let loss_before: f64 = inf_forward_chunk(m_before, seq, 0, 1, 1, 11, st0, buf0);
+
+    let _l: f64 = pandora_native_train(pm, teacher, teacher, teacher, items, 12, 0.08, 406);
+    var m_after: InfModel = pandora_reconstruct_inf_model(pm, 3);
+    var st1: InfStreamState = inf_alloc_state(c);
+    let loss_after: f64 = inf_forward_chunk(m_after, seq, 0, 1, 1, 11, st1, buf0);
+    print("  native STE loss: before=" + str_f64(loss_before) + " after=" + str_f64(loss_after));
+    pf_assert(loss_after < loss_before, "Native Compressed Learning must strictly decrease loss");
+    print("PROOF 4 PASS");
+}
+
+fn proof5_intelligence_patch_tx() {
+    print("=== PROOF 5: INTELLIGENCE PATCH ACID COMMIT + ROLLBACK ===");
+    let c: InfConfig = InfConfig { V: 64, L: 2, D: 16, H: 2, MLP: 32, W: 8 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var teacher: InfModel = inf_init_random(c, tok, 505);
+    var specs: Array<PandoraMatrixSpec> = pandora_init_specs(c);
+    var hm: PandoraHeatmap = PandoraHeatmap { specs: specs, total_imp: 15.0, axis_scores: [1.0, 1.0, 1.0, 1.0] };
+    // Reserve 4 KB for patches inside 28 KB budget
+    var pm: PandoraModel = pandora_compress_teacher(teacher, hm, 28672, 4096);
+
+    var seq: Array<i64> = [5, 9, 13, 21, 4, 17, 2, 11, 10];
+    var skill_items: Array<PandoraDistillItem> = [PandoraDistillItem { ids: seq, mask_start: 3, teacher_id: 0 }];
+    var patch: PandoraPatch = pandora_train_specialist_patch(pm, 0, 2, skill_items, 4, 0.05, "cor_syntax", 506);
+
+    // Case 1: Regressing boundary probe -> MUST AUTO-ROLLBACK with bit-exact max_diff == 0.0!
+    let r_bad_bnd: PandoraPatchTxOutcome = pandora_tx_admit_patch(pm, patch, 0.50, 0.80, 10, 9, 0.80, 0.82, 3.50, 3.51);
+    print("  Case1(boundary_reg): committed=" + str_i64(pf_b2i(r_bad_bnd.committed)) + " rolled_back=" + str_i64(pf_b2i(r_bad_bnd.rolled_back)) + " reason=" + r_bad_bnd.reason + " max_diff=" + str_f64(r_bad_bnd.rollback_max_diff));
+    pf_assert(!r_bad_bnd.committed && r_bad_bnd.rolled_back, "boundary regression must rollback");
+    pf_assert(r_bad_bnd.rollback_max_diff == 0.0, "rollback must be bit-exact (0.0 diff)");
+
+    // Case 2: Fluency drift > +0.05 nats -> MUST AUTO-ROLLBACK!
+    let r_bad_flu: PandoraPatchTxOutcome = pandora_tx_admit_patch(pm, patch, 0.50, 0.80, 10, 10, 0.80, 0.82, 3.50, 3.58);
+    print("  Case2(fluency_drift): rolled_back=" + str_i64(pf_b2i(r_bad_flu.rolled_back)) + " reason=" + r_bad_flu.reason + " max_diff=" + str_f64(r_bad_flu.rollback_max_diff));
+    pf_assert(!r_bad_flu.committed && r_bad_flu.rolled_back, "fluency drift > 0.05 nats must rollback");
+    pf_assert(r_bad_flu.rollback_max_diff == 0.0, "rollback must be bit-exact");
+
+    // Case 3: Clean skill restoration, 0 boundary regressions, <= 2pp overall, <= +0.05 fluency -> COMMIT!
+    let r_good: PandoraPatchTxOutcome = pandora_tx_admit_patch(pm, patch, 0.50, 0.85, 10, 10, 0.80, 0.86, 3.50, 3.52);
+    print("  Case3(clean_commit): committed=" + str_i64(pf_b2i(r_good.committed)) + " reason=" + r_good.reason + " sig=" + str_i64(r_good.tx_signature));
+    pf_assert(r_good.committed && !r_good.rolled_back, "clean patch must commit");
+    pf_assert(r_good.tx_signature != 0, "committed patch must have signed tx hash");
+    pf_assert(len(pm.patches) == 1, "committed patch must persist in pm.patches");
+    print("PROOF 5 PASS");
+}
+
+fn proof6_streaming_state_compression() {
+    print("=== PROOF 6: STREAMING-STATE COMPRESSION & EPISODIC RECALL GATING ===");
+    let c: InfConfig = InfConfig { V: 64, L: 2, D: 32, H: 4, MLP: 64, W: 16 };
+    let tok: InfTok = InfTok { ma: [], mb: [] };
+    var m: InfModel = inf_init_random(c, tok, 606);
+    var st: InfStreamState = inf_alloc_state(c);
+    var sc: InfStepScratch = inf_alloc_step_scratch(c);
+
+    // Stream 64 tokens to populate delta-rule S and sliding-window KV ring
+    for t in 0..64 {
+        inf_step_token(m, (t * 7 + 3) % c.V, st, sc);
+    }
+
+    var cs8: PandoraCompressedStream = pandora_compress_stream_state(st, c, 8);
+    var st8: InfStreamState = pandora_decompress_stream_state(cs8, c);
+    let drift8: f64 = pandora_state_rel_drift(st, st8, c);
+    let ratio: f64 = (cs8.raw_bytes * 1.0) / (cs8.compressed_bytes * 1.0);
+    print("  working_state int8: raw=" + str_i64(cs8.raw_bytes) + "B cmp=" + str_i64(cs8.compressed_bytes) + "B ratio=" + str_f64(ratio) + "x rel_drift=" + str_f64(drift8));
+    pf_assert(ratio > 3.0, "int8 working state must compress > 3x");
+    pf_assert(drift8 < 0.02, "int8 working state Frobenius drift must be < 2%");
+
+    // Populate episodic memory and verify recall gating (int8 passes >=0.999, 2-bit fails >=0.99)
+    var mem: InfEpisodicMem = ep_alloc(32);
+    var rng: InfRng = inf_rng_make(607);
+    for s in 0..8 {
+        mem.used[s] = 1;
+        for j in 0..mem.d_mem {
+            mem.proj_key[s * mem.d_mem + j] = inf_rng_normal(rng, 1.0);
+        }
+    }
+    let ok8: bool = pandora_gate_episodic_precision(mem, 8, 0.995);
+    let ok2: bool = pandora_gate_episodic_precision(mem, 2, 0.995);
+    print("  episodic_gate(min_cos=0.995): int8=" + str_i64(pf_b2i(ok8)) + " int2=" + str_i64(pf_b2i(ok2)));
+    pf_assert(ok8, "int8 episodic precision should pass 0.995 cosine gate");
+    pf_assert(!ok2, "2-bit episodic precision must be REJECTED by 0.995 cosine gate");
+    print("PROOF 6 PASS");
+}
+
+fn main() {
+    proof1_intelligence_heatmap();
+    proof2_progressive_reconstruction();
+    proof3_adaptive_rank_budgets();
+    proof4_native_compressed_learning();
+    proof5_intelligence_patch_tx();
+    proof6_streaming_state_compression();
+    print("ALL_6_PANDORA_ADAPTIVE_PROOFS_PASSED");
+}
