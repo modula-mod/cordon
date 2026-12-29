@@ -1,0 +1,166 @@
+// dimon_anchor.cor — Cordon -> DIMON anchoring tool (Cordon One, first-useful line)
+//
+// Purpose: take a Cordon artifact's hash and prepare it for anchoring into
+// the DIMON chain, and verify an artifact against a previously anchored hash.
+//
+// Design (see docs/DIMON-ANCHOR.md):
+//   * This tool is the Cordon side of the linkage. It recomputes and checks
+//     artifact hashes locally; it never talks to the chain itself. The chain
+//     submission is done by the dimond CLI (DIMON's own interface), driven
+//     by tools/dimon-anchor.sh — shell orchestration is the recorded
+//     ADR-004 blocker, named here rather than hidden.
+//   * The anchor vehicle on DIMON today is asset_create's metadata_sha256
+//     field: a permanent, immutable on-chain record of a caller-supplied
+//     SHA-256 digest, committed by CometBFT consensus and provable via
+//     DIMON's sparse-Merkle state proofs (dimon-proof-verify).
+//   * Anchoring proves existence + integrity of the exact bytes at a chain
+//     height/time. It does NOT prove the artifact is good, correct, or was
+//     produced honestly. A bad checkpoint anchors just as well as a good one.
+//
+// Subcommands (positional args, govern.cor conventions):
+//   manifest <ckpt-dir>
+//       Recompute the V1 checkpoint manifest hash: regenerate SHA256SUMS.txt
+//       from [model.cinf, m.cinf, v.cinf, cursor.txt] in fixed order, require
+//       byte-equality with the stored file, print sha256(manifest), and check
+//       the `verified` receipt equals that hash. Exit 1 on any mismatch.
+//   prepare <ckpt-dir> <label>
+//       Run the manifest verification, then print the canonical anchor
+//       record and the bare digest for the driver script:
+//           anchor_digest <hex>
+//           anchor_record cordon-anchor-v1 kind=checkpoint label=<label> manifest_sha256=<hex>
+//   verify <ckpt-dir> <expected-manifest-sha256>
+//       Recompute and compare against an anchored digest. Prints MATCH or
+//       MISMATCH; exit 0 only on MATCH.
+//   hashfile <path>
+//       Print sha256 of any file's bytes. Used for the other anchor kinds:
+//       the govern registry head file and the Pandora changelog head file
+//       (the driver writes the head value to a small file first).
+//
+// STATUS: built and run 2026-12-29 (Andrei's go-ahead, main chat 13:24 GMT):
+// manifest/prepare/verify exercised against checkpoint s90112 — recomputed
+// digest matched the `verified` receipt, verify MATCHed the real digest and
+// refused a wrong one. Syntax follows tools/govern.cor idioms exactly,
+// including the `fn main()` wrapper every Cordon program needs.
+
+fn anchor_file_sha(path: string) -> string {
+    return sha256(read_file(path));
+}
+
+// Regenerate the manifest text for a V1 checkpoint directory and return its
+// SHA-256, or "" if the stored SHA256SUMS.txt does not match the regenerated
+// text (i.e. a file changed after the manifest was written).
+fn anchor_manifest_hash(dir: string) -> string {
+    let names: Array<string> = ["model.cinf", "m.cinf", "v.cinf", "cursor.txt"];
+    var text: string = "";
+    var i: i64 = 0;
+    while i < len(names) {
+        let p: string = dir + "/" + names[i];
+        if !file_exists(p) {
+            return "";
+        }
+        text = text + anchor_file_sha(p) + "  " + names[i] + "\n";
+        i = i + 1;
+    }
+    let stored_path: string = dir + "/SHA256SUMS.txt";
+    if !file_exists(stored_path) {
+        return "";
+    }
+    if read_file(stored_path) != text {
+        return "";
+    }
+    return sha256(text);
+}
+
+// Full check: manifest regenerates, and the cold-verification receipt
+// (`verified`) names the same hash. Returns the manifest hash or "".
+fn anchor_verified_manifest(dir: string) -> string {
+    let h: string = anchor_manifest_hash(dir);
+    if h == "" {
+        return "";
+    }
+    let vpath: string = dir + "/verified";
+    if !file_exists(vpath) {
+        return "";
+    }
+    if read_file(vpath) != h + "\n" {
+        return "";
+    }
+    return h;
+}
+
+fn dimon_anchor_main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: dimon_anchor <manifest|prepare|verify|hashfile> ...");
+        exit(2);
+    }
+    let cmd: string = a[0];
+
+    if cmd == "manifest" {
+        if len(a) != 2 {
+            eprint("usage: dimon_anchor manifest <ckpt-dir>");
+            exit(2);
+        }
+        let h: string = anchor_verified_manifest(a[1]);
+        if h == "" {
+            eprint("dimon_anchor: checkpoint failed manifest/verified check: " + a[1]);
+            exit(1);
+        }
+        print("manifest_sha256 " + h);
+        print("verified OK");
+        return;
+    }
+
+    if cmd == "prepare" {
+        if len(a) != 3 {
+            eprint("usage: dimon_anchor prepare <ckpt-dir> <label>");
+            exit(2);
+        }
+        let h: string = anchor_verified_manifest(a[1]);
+        if h == "" {
+            eprint("dimon_anchor: refusing to anchor an unverified checkpoint: " + a[1]);
+            exit(1);
+        }
+        print("anchor_digest " + h);
+        print("anchor_record cordon-anchor-v1 kind=checkpoint label=" + a[2] + " manifest_sha256=" + h);
+        return;
+    }
+
+    if cmd == "verify" {
+        if len(a) != 3 {
+            eprint("usage: dimon_anchor verify <ckpt-dir> <expected-manifest-sha256>");
+            exit(2);
+        }
+        let h: string = anchor_verified_manifest(a[1]);
+        if h == "" {
+            print("MISMATCH checkpoint failed manifest/verified check");
+            exit(1);
+        }
+        if h == a[2] {
+            print("MATCH manifest_sha256 " + h);
+            return;
+        }
+        print("MISMATCH recomputed " + h + " anchored " + a[2]);
+        exit(1);
+    }
+
+    if cmd == "hashfile" {
+        if len(a) != 2 {
+            eprint("usage: dimon_anchor hashfile <path>");
+            exit(2);
+        }
+        if !file_exists(a[1]) {
+            eprint("dimon_anchor: no such file: " + a[1]);
+            exit(1);
+        }
+        print("sha256 " + anchor_file_sha(a[1]));
+        return;
+    }
+
+    eprint("dimon_anchor: unknown subcommand: " + cmd);
+    exit(2);
+}
+
+fn main() {
+    dimon_anchor_main();
+}
