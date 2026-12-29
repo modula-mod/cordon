@@ -109,3 +109,15 @@ build/v1-corpus
 OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE build/v1-train proof 0
 systemd-run --scope -p MemoryMax=5G -p MemorySwapMax=0 -p CPUQuota=200% -p CPUWeight=10 -p TasksMax=32 --quiet nice -n 18 ionice -c 3 env OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE flock -n checkpoints/v1/lock build/v1-train run 131072
 ```
+
+## Checkpoint score ledger (CORDON REFINEMENT 01, 2026-12-29)
+
+Canonical human record; machine-readable companion: evidence/scores-ledger.tsv (panel + refresh script read the TSV). Strict RC5 dev battery, x/50, GATE0=0 in all runs below.
+
+| Step | Neural | Neural-think | Tool-assisted (workspace) | Model-01 ref | Model SHA-256 |
+|---:|---:|---:|---:|---:|---|
+| 81920 | 0 | 1 | 18 | 8 | 7511ff1b3d1f94097e7c7cd10987cdafbd064e2fbe996353c0833878a4e4f584 |
+| 90112 | 1 | 1 | 18 | 9 | 7349d926b07569803b2ccb292ac30ff99b27dd0d2edc73ca84f1f9d74d053fed |
+| 90163 | 1 | 1 | 18 | 9 | 6cbe9fc77761bfa2002a0d80649eb5395a6734fc6af6ab2dbecca6569384fe38 |
+
+s90163 evidence: evidence/eval-s90163-items.log, evidence/eval-s90163-scores.log, verbatim fixed-prompt samples evidence/samples-s90163.txt (s90112 samples written by the eval watcher). Preview refreshed 81920 -> 90163 on 2026-12-29 via tools/preview-refresh.sh: tool-assisted 18 = 18, no regression. Procedure: docs/v1/PREVIEW-REFRESH.md. Honest read: neural scores remain near-zero (1/50); the tool-assisted score is unchanged; no capability claim follows.
