@@ -1,0 +1,718 @@
+// pandora_build.cor — Pandora DB data layer builder
+// (MISSION — CORDON REFINEMENT 01, child B).
+//
+// Builds the passage-chunk serving data for the Pandora DB from the
+// staged Library v2 prepared texts plus the Webster's 1913 atoms
+// source line. Design note: docs/PANDORA-DB-DATA.md.
+//
+//   pandora_build --staging <dir> --manifest <file> --outdir <dir>
+//                 [--ts <iso8601-utc>]
+//
+// Inputs are the pg*.txt files listed in the library-v2 manifest
+// (title/domain/era/sha-256 are taken from that manifest) and
+// atoms.txt in the same staging dir.
+//
+// EXCLUSION GATE (hard, runs before any output is written): every
+// input file is hashed; the build REFUSES (exit 3) if any input
+// sha-256 equals the frozen evalproto-1 heldout corpus
+// (1fbc3321…88329a, The Time Machine) or the frozen audit corpus
+// (410064df…585335, A Christmas Carol), if any input filename
+// contains "time-machine" or "christmas-carol", if any input path
+// contains "datasets/eval", or if any input hash differs from the
+// manifest's SHA-256 column. atoms.txt must hash to the known
+// CAP v2 source hash ac218ccf…7e003ac.
+//
+// Chunking: split each source on blank lines into paragraphs; merge
+// consecutive paragraphs into chunks of at most ~900 chars (never
+// split a paragraph unless it alone exceeds 1200 chars, then
+// hard-split at a sentence/space boundary near 900); drop chunks
+// under 40 chars. Chunk text joins merged paragraphs with "\n\n".
+// Global ordinal = order across all sources sorted by source id
+// (atoms line first in sources.txt with chunkcount 0; pg sources in
+// ascending numeric PG id, i.e. manifest order). Ordinals are
+// 0-based.
+//
+// Outputs (in --outdir):
+//   sources.txt   SRC|<id>|<title>|<domain>|<era>|<licence>|<bytes>|<sha256>|<chunkcount>
+//   chunks.txt    per chunk: "CHUNK|<ord>|<srcid>|<charoff>|<textlen>\n"
+//                 then exactly textlen bytes of chunk text then "\n"
+//   chunkmeta.txt C|<ord>|<srcid>|<charoff>|<bloboff>|<textlen>
+//                 (bloboff = byte offset of the chunk text in chunks.txt)
+//   index.txt     TERM|<term>|<ord>:<freq>,... sorted by term;
+//                 terms = lowercase [a-z0-9'] words of length >= 3,
+//                 terms with document frequency 1 are excluded.
+//   BUILD.txt     build record (timestamp, gate/probe results,
+//                 per-output sizes + sha256, totals).
+//
+// After building, an advisory content probe counts occurrences of
+// "Marley was dead" and "the Time Traveller" across all chunk text
+// and records the counts in BUILD.txt (expected 0).
+
+
+// ---------- small helpers ----------
+
+fn pb_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && (s[lo] == 32 || s[lo] == 9 || s[lo] == 13) { lo = lo + 1; }
+    while hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9 || s[hi - 1] == 13) { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+fn pb_contains(s: string, needle: string) -> i64 {
+    if len(needle) == 0 { return 1; }
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pb_count_occ(s: string, needle: string) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            n = n + 1;
+            i = i + len(needle);
+        } else {
+            i = i + 1;
+        }
+    }
+    return n;
+}
+
+fn pb_arg(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------- growable output buffer (parts + cur, like capidx) ----------
+
+struct PBuf {
+    parts: Array<string>,
+    cur: string,
+    total: i64,
+}
+
+fn pbuf_new() -> PBuf {
+    var p: Array<string> = [];
+    return PBuf { parts: p, cur: "", total: 0 };
+}
+
+fn pbuf_put(var b: PBuf, s: string) {
+    b.cur = b.cur + s;
+    b.total = b.total + len(s);
+    if len(b.cur) >= 8192 {
+        push(b.parts, b.cur);
+        b.cur = "";
+    }
+}
+
+fn pbuf_finish(var b: PBuf) -> string {
+    if len(b.cur) > 0 {
+        push(b.parts, b.cur);
+        b.cur = "";
+    }
+    return join(b.parts, "");
+}
+
+// ---------- string hash set with counts (DF counting) ----------
+
+struct StrSet {
+    keys: Array<string>,
+    counts: Array<i64>,
+    used: Array<i64>,
+    cap: i64,
+}
+
+fn pb_hexval(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    return 0;
+}
+
+fn pb_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        v = v * 16 + pb_hexval(h[i]);
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+fn set_new(cap: i64) -> StrSet {
+    var keys: Array<string> = [];
+    var counts: Array<i64> = [];
+    var used: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap {
+        push(keys, "");
+        push(counts, 0);
+        push(used, 0);
+        i = i + 1;
+    }
+    return StrSet { keys: keys, counts: counts, used: used, cap: cap };
+}
+
+fn set_add(var st: StrSet, key: string) -> i64 {
+    var idx: i64 = pb_slot(key, st.cap);
+    var probes: i64 = 0;
+    while st.used[idx] == 1 {
+        if st.keys[idx] == key {
+            st.counts[idx] = st.counts[idx] + 1;
+            return st.counts[idx];
+        }
+        idx = (idx + 1) % st.cap;
+        probes = probes + 1;
+        if probes >= st.cap {
+            eprint("pandora_build: hash set full; refusing to spin");
+            exit(1);
+        }
+    }
+    st.used[idx] = 1;
+    st.keys[idx] = key;
+    st.counts[idx] = 1;
+    return 1;
+}
+
+fn set_count(st: StrSet, key: string) -> i64 {
+    var idx: i64 = pb_slot(key, st.cap);
+    var probes: i64 = 0;
+    while st.used[idx] == 1 {
+        if st.keys[idx] == key { return st.counts[idx]; }
+        idx = (idx + 1) % st.cap;
+        probes = probes + 1;
+        if probes >= st.cap { return 0; }
+    }
+    return 0;
+}
+
+// ---------- postings map: term -> linked list of text nodes ----------
+
+struct PostSet {
+    keys: Array<string>,
+    used: Array<i64>,
+    head: Array<i64>,
+    tail: Array<i64>,
+    cap: i64,
+    nterms: i64,
+}
+
+fn post_new(cap: i64) -> PostSet {
+    var keys: Array<string> = [];
+    var used: Array<i64> = [];
+    var head: Array<i64> = [];
+    var tail: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap {
+        push(keys, "");
+        push(used, 0);
+        push(head, -1);
+        push(tail, -1);
+        i = i + 1;
+    }
+    return PostSet { keys: keys, used: used, head: head, tail: tail, cap: cap, nterms: 0 };
+}
+
+// find slot for key, inserting if absent; returns slot index
+fn post_slot(var ps: PostSet, key: string) -> i64 {
+    var idx: i64 = pb_slot(key, ps.cap);
+    var probes: i64 = 0;
+    while ps.used[idx] == 1 {
+        if ps.keys[idx] == key { return idx; }
+        idx = (idx + 1) % ps.cap;
+        probes = probes + 1;
+        if probes >= ps.cap {
+            eprint("pandora_build: postings map full; refusing to spin");
+            exit(1);
+        }
+    }
+    ps.used[idx] = 1;
+    ps.keys[idx] = key;
+    ps.nterms = ps.nterms + 1;
+    return idx;
+}
+
+// ---------- chunking ----------
+
+// Split one paragraph that exceeds 1200 chars into ~900-char pieces.
+// Appends pieces (text, offset) to the out arrays.
+fn pb_hard_split(text: string, pstart: i64, plen: i64,
+                 var ctext: Array<string>, var coff: Array<i64>) {
+    var start: i64 = 0;
+    while plen - start > 1200 {
+        let target: i64 = start + 900;
+        var split: i64 = -1;
+        var next: i64 = -1;
+        // prefer a sentence boundary ". " in [start+400, target]
+        var k: i64 = target;
+        while k > start + 400 {
+            if text[pstart + k] == 46 && text[pstart + k + 1] == 32 {
+                split = k + 1;
+                next = k + 2;
+                k = start;
+            } else {
+                k = k - 1;
+            }
+        }
+        if split < 0 {
+            // fall back to the last space at or before target
+            k = target;
+            while k > start + 400 {
+                if text[pstart + k] == 32 {
+                    split = k;
+                    next = k + 1;
+                    k = start;
+                } else {
+                    k = k - 1;
+                }
+            }
+        }
+        if split < 0 {
+            split = target;
+            next = target;
+        }
+        push(ctext, substring(text, pstart + start, split - start));
+        push(coff, pstart + start);
+        start = next;
+    }
+    let rem: string = substring(text, pstart + start, plen - start);
+    if len(rem) < 40 && len(ctext) > 0 {
+        // fold a tiny tail into the previous piece
+        let last: i64 = len(ctext) - 1;
+        ctext[last] = ctext[last] + " " + rem;
+    } else {
+        push(ctext, rem);
+        push(coff, pstart + start);
+    }
+}
+
+// Produce the chunks of one source text: parallel arrays of chunk
+// text and char offset in source. Chunks under 40 chars are dropped.
+fn pb_chunks(text: string, var ctext: Array<string>, var coff: Array<i64>) {
+    let n: i64 = len(text);
+    var cur: string = "";
+    var cur_off: i64 = 0;
+    var have_cur: i64 = 0;
+
+    // iterate paragraphs: [pstart, pend) separated by blank lines
+    var pstart: i64 = 0;
+    var i: i64 = 0;
+    // we walk once; a paragraph ends at "\n\n" or at end of text
+    var done: i64 = 0;
+    while done == 0 {
+        var pend: i64 = n;
+        var next_start: i64 = n;
+        var j: i64 = pstart;
+        var found: i64 = 0;
+        while j + 1 < n {
+            if text[j] == 10 && text[j + 1] == 10 {
+                pend = j;
+                var m: i64 = j;
+                while m < n && text[m] == 10 { m = m + 1; }
+                next_start = m;
+                found = 1;
+                j = n;
+            } else {
+                j = j + 1;
+            }
+        }
+        if found == 0 {
+            pend = n;
+            next_start = n;
+        }
+        // paragraph = text[pstart, pend)
+        let plen: i64 = pend - pstart;
+        if plen > 0 {
+            if have_cur == 0 {
+                if plen > 1200 {
+                    pb_hard_split(text, pstart, plen, ctext, coff);
+                } else {
+                    cur = substring(text, pstart, plen);
+                    cur_off = pstart;
+                    have_cur = 1;
+                }
+            } else {
+              if len(cur) + 2 + plen <= 900 {
+                cur = cur + "\n\n" + substring(text, pstart, plen);
+              } else {
+                if len(cur) >= 40 {
+                    push(ctext, cur);
+                    push(coff, cur_off);
+                }
+                have_cur = 0;
+                cur = "";
+                if plen > 1200 {
+                    pb_hard_split(text, pstart, plen, ctext, coff);
+                } else {
+                    cur = substring(text, pstart, plen);
+                    cur_off = pstart;
+                    have_cur = 1;
+                }
+              }
+            }
+        }
+        if next_start >= n {
+            done = 1;
+        } else {
+            pstart = next_start;
+        }
+        i = i + 1;
+    }
+    if have_cur == 1 && len(cur) >= 40 {
+        push(ctext, cur);
+        push(coff, cur_off);
+    }
+}
+
+// ---------- term extraction ----------
+
+fn pb_isword(b: i64) -> i64 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { return 1; }
+    if b == 39 { return 1; }
+    return 0;
+}
+
+// all index terms of a chunk (with duplicates), lowercase, len >= 3
+fn pb_terms(chunk: string, var out: Array<string>) {
+    var i: i64 = 0;
+    let n: i64 = len(chunk);
+    while i < n {
+        if pb_isword(chunk[i]) == 1 {
+            var j: i64 = i;
+            var term: string = "";
+            while j < n && pb_isword(chunk[j]) == 1 {
+                var b: i64 = chunk[j];
+                if b >= 65 && b <= 90 { b = b + 32; }
+                term = term + chr(b);
+                j = j + 1;
+            }
+            if len(term) >= 3 { push(out, term); }
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+// quicksort an array of strings, ascending
+fn pb_qs_str(var a: Array<string>, lo: i64, hi: i64) {
+    if lo >= hi { return; }
+    let pivot: string = a[(lo + hi) / 2];
+    var i: i64 = lo;
+    var j: i64 = hi;
+    while i <= j {
+        while a[i] < pivot { i = i + 1; }
+        while a[j] > pivot { j = j - 1; }
+        if i <= j {
+            let t: string = a[i]; a[i] = a[j]; a[j] = t;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    if lo < j { pb_qs_str(a, lo, j); }
+    if i < hi { pb_qs_str(a, i, hi); }
+}
+
+// quicksort terms by key, carrying slot indices (ascending)
+fn pb_qs_term(var keys: Array<string>, var slots: Array<i64>, lo: i64, hi: i64) {
+    if lo >= hi { return; }
+    let pivot: string = keys[(lo + hi) / 2];
+    var i: i64 = lo;
+    var j: i64 = hi;
+    while i <= j {
+        while keys[i] < pivot { i = i + 1; }
+        while keys[j] > pivot { j = j - 1; }
+        if i <= j {
+            let t: string = keys[i]; keys[i] = keys[j]; keys[j] = t;
+            let u: i64 = slots[i]; slots[i] = slots[j]; slots[j] = u;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    if lo < j { pb_qs_term(keys, slots, lo, j); }
+    if i < hi { pb_qs_term(keys, slots, i, hi); }
+}
+
+// ---------- manifest ----------
+
+struct Src {
+    file: string,
+    id: string,
+    title: string,
+    domain: string,
+    era: string,
+    sha: string,
+}
+
+fn pb_parse_manifest(mtext: string, var srcs: Array<Src>) {
+    var lines: Array<string> = str_split(mtext, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        if pb_contains(ln, "| pg") == 1 {
+            var parts: Array<string> = str_split(ln, 124);
+            // parts: [0]="" [1]=file [2]=pgid [3]=title [4]=domain
+            //        [5]=era [6]=raw [7]=prepared [8]=sha [9]=dedupe
+            if len(parts) >= 9 {
+                let file: string = pb_trim(parts[1]);
+                if len(file) > 4 && pb_contains(file, ".txt") == 1 {
+                    var stem: string = substring(file, 0, len(file) - 4);
+                    push(srcs, Src { file: file, id: stem, title: pb_trim(parts[3]),
+                                     domain: pb_trim(parts[4]), era: pb_trim(parts[5]),
+                                     sha: pb_trim(parts[8]) });
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// ---------- main ----------
+
+fn main() {
+    let a: Array<string> = args();
+    var staging: string = pb_arg(a, "--staging");
+    var manifest: string = pb_arg(a, "--manifest");
+    var outdir: string = pb_arg(a, "--outdir");
+    var ts: string = pb_arg(a, "--ts");
+    if len(staging) == 0 { staging = "/srv/pandora-db/staging"; }
+    if len(manifest) == 0 { manifest = staging + "/MANIFEST.md"; }
+    if len(outdir) == 0 { outdir = "/srv/pandora-db/data"; }
+    if len(ts) == 0 { ts = "unknown"; }
+    let EVAL_HELDOUT: string = "1fbc3321289f431c99283269178bce937138c01431d038c5d7f615276b88329a";
+    let EVAL_AUDIT: string = "410064dfe75c5573cea682c98437f689fb12fc098b57953b226d0b53ae585335";
+    let ATOMS_SHA: string = "ac218ccf03d58a38af2a79381803e09a41e3a46e665d1cd28966b86dc7e003ac";
+
+    // ---- load manifest ----
+    if !file_exists(manifest) {
+        eprint("pandora_build: manifest not found: " + manifest);
+        exit(2);
+    }
+    let mtext: string = read_file(manifest);
+    var srcs: Array<Src> = [];
+    pb_parse_manifest(mtext, srcs);
+    if len(srcs) == 0 {
+        eprint("pandora_build: no sources parsed from manifest");
+        exit(2);
+    }
+
+    // ---- EXCLUSION GATE + hash verification (before any output) ----
+    var gate_log: string = "";
+    var si: i64 = 0;
+    while si < len(srcs) {
+        let s: Src = srcs[si];
+        let path: string = staging + "/" + s.file;
+        if pb_contains(s.file, "time-machine") == 1 || pb_contains(s.file, "christmas-carol") == 1 {
+            eprint("pandora_build: EXCLUSION GATE: forbidden filename " + s.file);
+            exit(3);
+        }
+        if pb_contains(path, "datasets/eval") == 1 {
+            eprint("pandora_build: EXCLUSION GATE: eval path " + path);
+            exit(3);
+        }
+        if !file_exists(path) {
+            eprint("pandora_build: missing input " + path);
+            exit(2);
+        }
+        let h: string = sha256(read_file(path));
+        if h == EVAL_HELDOUT || h == EVAL_AUDIT {
+            eprint("pandora_build: EXCLUSION GATE: input hashes to a frozen eval corpus: " + s.file);
+            exit(3);
+        }
+        if h != s.sha {
+            eprint("pandora_build: hash mismatch vs manifest for " + s.file);
+            exit(3);
+        }
+        si = si + 1;
+    }
+    // atoms source: hash must equal the known CAP v2 source hash
+    let atoms_path: string = staging + "/atoms.txt";
+    if !file_exists(atoms_path) {
+        eprint("pandora_build: missing atoms.txt in staging");
+        exit(2);
+    }
+    if pb_contains(atoms_path, "datasets/eval") == 1 {
+        eprint("pandora_build: EXCLUSION GATE: eval path " + atoms_path);
+        exit(3);
+    }
+    let atoms_text: string = read_file(atoms_path);
+    let atoms_hash: string = sha256(atoms_text);
+    if atoms_hash == EVAL_HELDOUT || atoms_hash == EVAL_AUDIT {
+        eprint("pandora_build: EXCLUSION GATE: atoms.txt hashes to a frozen eval corpus");
+        exit(3);
+    }
+    if atoms_hash != ATOMS_SHA {
+        eprint("pandora_build: atoms.txt hash mismatch vs known CAP v2 source hash");
+        exit(3);
+    }
+    gate_log = "PASS (" + str_i64(len(srcs) + 1) + " inputs hashed; 0 eval-hash matches; 0 forbidden filenames; 0 eval paths; all manifest hashes matched)";
+    print("pandora_build: exclusion gate " + gate_log);
+
+    // ---- PASS 1: chunk + document frequencies ----
+    var df: StrSet = set_new(4194304);
+    si = 0;
+    while si < len(srcs) {
+        let text: string = read_file(staging + "/" + srcs[si].file);
+        var ct: Array<string> = [];
+        var co: Array<i64> = [];
+        pb_chunks(text, ct, co);
+        var c: i64 = 0;
+        while c < len(ct) {
+            var terms: Array<string> = [];
+            pb_terms(ct[c], terms);
+            if len(terms) > 1 { pb_qs_str(terms, 0, len(terms) - 1); }
+            var t: i64 = 0;
+            while t < len(terms) {
+                if t == 0 || terms[t] != terms[t - 1] { set_add(df, terms[t]); }
+                t = t + 1;
+            }
+            c = c + 1;
+        }
+        si = si + 1;
+    }
+    print("pandora_build: pass 1 done (DF counted)");
+
+    // ---- PASS 2: emit chunks/meta/sources + postings + probes ----
+    var ps: PostSet = post_new(4194304);
+    var node_text: Array<string> = [];
+    var node_next: Array<i64> = [];
+    var chunks_buf: PBuf = pbuf_new();
+    var meta_buf: PBuf = pbuf_new();
+    var src_buf: PBuf = pbuf_new();
+    var ord: i64 = 0;
+    var total_postings: i64 = 0;
+    var probe_marley: i64 = 0;
+    var probe_traveller: i64 = 0;
+
+    pbuf_put(src_buf, "SRC|websters-1913|Webster's Revised Unabridged Dictionary|reference|1913|Public domain|" +
+             str_i64(len(atoms_text)) + "|" + atoms_hash + "|0\n");
+
+    si = 0;
+    while si < len(srcs) {
+        let s2: Src = srcs[si];
+        let text2: string = read_file(staging + "/" + s2.file);
+        var ct2: Array<string> = [];
+        var co2: Array<i64> = [];
+        pb_chunks(text2, ct2, co2);
+        var c2: i64 = 0;
+        while c2 < len(ct2) {
+            let chunk: string = ct2[c2];
+            let header: string = "CHUNK|" + str_i64(ord) + "|" + s2.id + "|" +
+                                 str_i64(co2[c2]) + "|" + str_i64(len(chunk)) + "\n";
+            let bloboff: i64 = chunks_buf.total + len(header);
+            pbuf_put(chunks_buf, header);
+            pbuf_put(chunks_buf, chunk);
+            pbuf_put(chunks_buf, "\n");
+            pbuf_put(meta_buf, "C|" + str_i64(ord) + "|" + s2.id + "|" + str_i64(co2[c2]) +
+                     "|" + str_i64(bloboff) + "|" + str_i64(len(chunk)) + "\n");
+            probe_marley = probe_marley + pb_count_occ(chunk, "Marley was dead");
+            probe_traveller = probe_traveller + pb_count_occ(chunk, "the Time Traveller");
+            // postings
+            var terms2: Array<string> = [];
+            pb_terms(chunk, terms2);
+            if len(terms2) > 1 { pb_qs_str(terms2, 0, len(terms2) - 1); }
+            var t2: i64 = 0;
+            while t2 < len(terms2) {
+                var freq: i64 = 1;
+                while t2 + freq < len(terms2) && terms2[t2 + freq] == terms2[t2] { freq = freq + 1; }
+                if set_count(df, terms2[t2]) >= 2 {
+                    let slot: i64 = post_slot(ps, terms2[t2]);
+                    var piece: string = str_i64(ord) + ":" + str_i64(freq);
+                    if ps.head[slot] >= 0 { piece = "," + piece; }
+                    // append piece to tail node (flush at 512 chars)
+                    if ps.tail[slot] < 0 || len(node_text[ps.tail[slot]]) >= 512 {
+                        push(node_text, piece);
+                        push(node_next, -1);
+                        let ni: i64 = len(node_text) - 1;
+                        if ps.tail[slot] >= 0 { node_next[ps.tail[slot]] = ni; }
+                        if ps.head[slot] < 0 { ps.head[slot] = ni; }
+                        ps.tail[slot] = ni;
+                    } else {
+                        node_text[ps.tail[slot]] = node_text[ps.tail[slot]] + piece;
+                    }
+                    total_postings = total_postings + 1;
+                }
+                t2 = t2 + freq;
+            }
+            ord = ord + 1;
+            c2 = c2 + 1;
+        }
+        pbuf_put(src_buf, "SRC|" + s2.id + "|" + s2.title + "|" + s2.domain + "|" + s2.era +
+                 "|Public domain (Project Gutenberg)|" + str_i64(len(text2)) + "|" + s2.sha +
+                 "|" + str_i64(len(ct2)) + "\n");
+        si = si + 1;
+    }
+    print("pandora_build: pass 2 done: " + str_i64(ord) + " chunks, " +
+          str_i64(ps.nterms) + " terms, " + str_i64(total_postings) + " postings");
+    print("pandora_build: probes: 'Marley was dead'=" + str_i64(probe_marley) +
+          " 'the Time Traveller'=" + str_i64(probe_traveller));
+
+    // ---- index.txt: terms sorted, postings in ordinal order ----
+    var term_keys: Array<string> = [];
+    var term_slots: Array<i64> = [];
+    var q: i64 = 0;
+    while q < ps.cap {
+        if ps.used[q] == 1 {
+            push(term_keys, ps.keys[q]);
+            push(term_slots, q);
+        }
+        q = q + 1;
+    }
+    if len(term_keys) > 1 { pb_qs_term(term_keys, term_slots, 0, len(term_keys) - 1); }
+    var idx_buf: PBuf = pbuf_new();
+    var ti: i64 = 0;
+    while ti < len(term_keys) {
+        pbuf_put(idx_buf, "TERM|" + term_keys[ti] + "|");
+        var node: i64 = ps.head[term_slots[ti]];
+        while node >= 0 {
+            pbuf_put(idx_buf, node_text[node]);
+            node = node_next[node];
+        }
+        pbuf_put(idx_buf, "\n");
+        ti = ti + 1;
+    }
+
+    // ---- write outputs ----
+    let rc: i64 = system("mkdir -p " + outdir);
+    write_file(outdir + "/sources.txt", pbuf_finish(src_buf));
+    write_file(outdir + "/chunks.txt", pbuf_finish(chunks_buf));
+    write_file(outdir + "/chunkmeta.txt", pbuf_finish(meta_buf));
+    write_file(outdir + "/index.txt", pbuf_finish(idx_buf));
+
+    // ---- BUILD.txt (hashes read back from the written files) ----
+    let s_src: string = read_file(outdir + "/sources.txt");
+    let s_chunks: string = read_file(outdir + "/chunks.txt");
+    let s_meta: string = read_file(outdir + "/chunkmeta.txt");
+    let s_idx: string = read_file(outdir + "/index.txt");
+    var b: string = "";
+    b = b + "PANDORA DB BUILD\n";
+    b = b + "timestamp: " + ts + "\n";
+    b = b + "builder: tools/pandora_build.cor (Cordon)\n";
+    b = b + "inputs: " + str_i64(len(srcs)) + " pg texts + atoms.txt, staged in " + staging + "\n";
+    b = b + "input_hashes: all " + str_i64(len(srcs)) + " pg sha256 matched the library-v2 manifest; atoms.txt sha256=" + atoms_hash + "\n";
+    b = b + "exclusion_gate: " + gate_log + "\n";
+    b = b + "probe_marley_was_dead: " + str_i64(probe_marley) + "\n";
+    b = b + "probe_the_time_traveller: " + str_i64(probe_traveller) + "\n";
+    b = b + "sources: " + str_i64(len(srcs) + 1) + "\n";
+    b = b + "total_chunks: " + str_i64(ord) + "\n";
+    b = b + "total_terms: " + str_i64(ps.nterms) + "\n";
+    b = b + "total_postings: " + str_i64(total_postings) + "\n";
+    b = b + "sources.txt: " + str_i64(len(s_src)) + " bytes sha256=" + sha256(s_src) + "\n";
+    b = b + "chunks.txt: " + str_i64(len(s_chunks)) + " bytes sha256=" + sha256(s_chunks) + "\n";
+    b = b + "chunkmeta.txt: " + str_i64(len(s_meta)) + " bytes sha256=" + sha256(s_meta) + "\n";
+    b = b + "index.txt: " + str_i64(len(s_idx)) + " bytes sha256=" + sha256(s_idx) + "\n";
+    write_file(outdir + "/BUILD.txt", b);
+    print("pandora_build: wrote outputs to " + outdir);
+}
