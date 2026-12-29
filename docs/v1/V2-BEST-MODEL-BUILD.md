@@ -201,6 +201,17 @@ Phase B begins with a paired pre-flight, before the main run launches:
 - **Checkpoint size (honest, per §3):** ≈115 MB with compressed Adam,
   ≈236 MB with standard Adam. The final report states the scheme the
   pre-flight selected and the measured checkpoint size.
+- **Adaptive curriculum (ACE), per Andrei's 21:25 integration update:**
+  the run adopts the Adaptive Curriculum Engine regime
+  (`docs/v1/ADAPTIVE-CURRICULUM-ENGINE.md`, built on its own track)
+  when ACE is ready: the static §2 mix is the opening burst's data;
+  subsequent bursts train on ACE-regenerated mixes weighted toward
+  measured weakness. Bursts are bounded, start only from verified
+  checkpoints, are measured per-family at burst boundaries, and a
+  regression sends the candidate to quarantine (§4 lineage rule). If
+  ACE is not ready when the gate verdict lands, the run proceeds on
+  the static mix and ACE adoption is recorded as a follow-on — the
+  model is not delayed for ACE.
 - **Lineage (the Lineage Doctrine, AUTONOMY-DECISION.md §3):** the
   canonical ancestry of this run is a single chain of verified
   checkpoints, each descending only from a verified checkpoint of this
@@ -306,3 +317,12 @@ a built model, and this spec authorises no one to call it one.
   generalisation). §0 condition 2 marked complete (calibration
   @ `927fcd6`). Gate verdict still outstanding; Phase B remains
   blocked on §0 conditions 1 and 3.
+- 2026-12-29 21:25 — **ACE integration update (Andrei):** the
+  compute-poor strategy approved ("do it in Cordon"). The main run
+  adopts the Adaptive Curriculum Engine regime when ACE is ready
+  (§4): static mix as the opening burst, ACE-regenerated
+  weakness-weighted mixes thereafter, bounded bursts from verified
+  checkpoints, per-family measurement at burst boundaries, regression
+  → quarantine. If ACE is not ready when the gate lands, Phase B
+  proceeds with the static mix and ACE adoption becomes a follow-on.
+  Everything else in the 21:05 revision is unchanged.
