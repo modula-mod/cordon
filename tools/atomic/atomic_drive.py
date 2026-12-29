@@ -216,21 +216,49 @@ def build_mix(st, op, level, attempt, stage_no):
     path = os.path.join(MIXES, "mix-%s-l%d-a%d.tsv" % (op, level, attempt))
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(mix) + "\n")
+    # Companion file: the NEW (atomic) content only. Contamination
+    # discipline applies to new content; the code rows are the gate's
+    # own training rows reused verbatim (see diff_mix).
+    atomic = [r for r in mix if r.split("\t")[0] != "code"]
+    apath = os.path.join(MIXES, "mix-%s-l%d-a%d-atomic.tsv" % (op, level, attempt))
+    with open(apath, "w", encoding="utf-8") as f:
+        f.write("\n".join(atomic) + "\n")
     return path, len(mix)
 
 
 def diff_mix(mix_path, gen_path):
+    """Contamination discipline, applied where it belongs:
+
+    (1) The mix's NEW atomic content is diffed with ace_diff against the
+        sealed gate sets + certification forms (structures and shapes),
+        and value-checked against the stage genset. Any collision aborts.
+    (2) The mix's code rows are maintenance drawn VERBATIM from the V2
+        gate's own training curriculum (runs/v2gate/curriculum.txt).
+        Their structure ids overlap the gate's code eval rows because
+        the gate itself trained and tested those structures (its
+        fit/variation split was operand-level). Reusing the gate's own
+        training rows replicates the gate's protocol; the code probes in
+        this programme are regression measurements on the gate's own
+        slices, never fresh generalisation claims. Provenance is
+        asserted row-by-row here, not assumed.
+    """
+    atomic_path = mix_path.replace(".tsv", "-atomic.tsv")
     out = sh([sys.executable, ACE_DIFF, "--gate-dir", GATE_DIR,
-              "--cert-dir", CERT_DIR, "--candidate", mix_path], check=False)
-    if "collisions=0" not in out and "CLEAN" not in out.upper():
+              "--cert-dir", CERT_DIR, "--candidate", atomic_path], check=False)
+    if "collisions=0" not in out:
         print(out[-2000:])
-        raise SystemExit("ace_diff failed on mix (see above)")
+        raise SystemExit("ace_diff failed on atomic mix content (see above)")
     out2 = sh([sys.executable, ACE_DIFF, "--gate-dir", GATE_DIR,
-               "--cert-dir", CERT_DIR, "--candidate", mix_path,
+               "--cert-dir", CERT_DIR, "--candidate", atomic_path,
                "--also", gen_path], check=False)
     if "collisions=0" not in out2:
         print(out2[-2000:])
-        raise SystemExit("ace_diff overlap failed on mix vs genset (see above)")
+        raise SystemExit("ace_diff overlap failed on atomic mix vs genset (see above)")
+    cur = set(read_rows(os.path.join(GATE_DIR, "curriculum.txt")))
+    for r in read_rows(mix_path):
+        if r.split("\t")[0] == "code" and r not in cur:
+            raise SystemExit("code maintenance row not verbatim from the "
+                             "gate curriculum: provenance failure")
 
 
 def judge(st, op, level, ckpt_dir, tag):

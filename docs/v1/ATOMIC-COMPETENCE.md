@@ -49,7 +49,13 @@ pool and a generalisation set of 60 items drawn from a fresh seed with
 operand-disjoint parameters (excluded by params key, not by hope). Sets
 are sealed (sha256) before the stage trains and contamination-diffed
 against the V2 gate sets and the sealed certification forms via ACE's
-`ace_diff` before every burst.
+`ace_diff` before every burst. The diff applies to the programme's NEW
+atomic content. The code-maintenance rows in each mix are the gate's own
+training rows reused verbatim (provenance asserted row-by-row in the
+driver): their structure ids overlap the gate's code eval rows because
+the gate itself trained and tested those structures, so the code probes
+here are regression measurements under the gate's own protocol — never
+fresh generalisation claims.
 
 - **Advance bar: fit ≥ 95% AND generalisation ≥ 90%.** Fit alone is never
   competence; unseen-operand generalisation is the only currency.
