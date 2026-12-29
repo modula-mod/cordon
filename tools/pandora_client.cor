@@ -1,0 +1,433 @@
+// pandora_client.cor — self-contained Pandora DB client + query understanding.
+//
+// Pandora DB is a read-only local service on 127.0.0.1:18773 (API id
+// "pandora-db/1"). This file has NO V1 types and no dependencies beyond the
+// Cordon core builtins, so it can be built standalone
+// (cordon build tools/pandora_client.cor tools/<main>.cor) or linked into
+// the cordon-one binary. Every helper is prefixed pj_/pandora_ to avoid
+// collisions in the big binary.
+//
+// STRICT RULE: the atom (dictionary) path is used ONLY for definition
+// intent ("what is a X", "define X", ...). General questions always go to
+// passage search. A count of 0 from the service is an explicit empty
+// result and means abstain — it is never papered over.
+//
+// Result design:
+//   PandoraHit    — one atom sense or one passage excerpt, with the
+//                   provenance fields the service returned.
+//   PandoraResult — kind: "atom" | "search" | "none";
+//                   pass_used: 1-based pass that produced the hits
+//                   (0 when kind == "none"); attempts: passes tried;
+//                   query_used: the term/query of the producing pass;
+//                   hits: ranked hits in service order.
+
+struct PandoraHit {
+    headword: string;
+    pos: string;
+    meaning: string;
+    source: string;
+    title: string;
+    domain: string;
+    era: string;
+    chunk: string;
+    text: string;
+    synonyms: Array<string>;
+}
+
+struct PandoraResult {
+    kind: string;
+    pass_used: i64;
+    attempts: i64;
+    query_used: string;
+    hits: Array<PandoraHit>;
+}
+
+fn pj_empty_hit() -> PandoraHit {
+    return PandoraHit {headword:"",pos:"",meaning:"",source:"",title:"",domain:"",era:"",chunk:"",text:"",synonyms:[]};
+}
+
+fn pj_none_result() -> PandoraResult {
+    return PandoraResult {kind:"none",pass_used:0,attempts:0,query_used:"",hits:[]};
+}
+
+// ---------- small string helpers (own copies; no cross-file deps) ----------
+
+fn pj_lower_c(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn pj_find(s: string, sub: string, start: i64) -> i64 {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 || nb > ns || start < 0 { return -1; }
+    var i: i64 = start;
+    while i + nb <= ns {
+        var ok: bool = true;
+        for j in 0..nb { if ord_at(s,i+j) != ord_at(sub,j) { ok = false; break; } }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pj_contains(s: string, sub: string) -> bool { return pj_find(s,sub,0) >= 0; }
+
+fn pj_escape(s: string) -> string {
+    var out: Array<string> = [];
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s,i) & 255;
+        if c == 34 { push(out,"\\\""); }
+        else { if c == 92 { push(out,"\\\\"); }
+        else { if c == 10 { push(out,"\\n"); }
+        else { if c == 13 { push(out,"\\r"); }
+        else { if c == 9 { push(out,"\\t"); }
+        else { push(out,chr(c)); } } } } }
+    }
+    return join(out,"");
+}
+
+// Lowercase word split. Letters, digits and >=128 bytes are word chars;
+// '-' joins when inside a word (aard-vark stays one token, edges trimmed).
+fn pandora_words(text: string) -> Array<string> {
+    var words: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(text)+1) {
+        var c: i64 = 32;
+        if i < len(text) { c = pj_lower_c(ord_at(text,i) & 255); }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 || c == 45 { continue; }
+        if start < i {
+            var w: string = "";
+            var a: i64 = start;
+            var b: i64 = i;
+            while a < b && ord_at(text,a) == 45 { a = a + 1; }
+            while b > a && ord_at(text,b-1) == 45 { b = b - 1; }
+            if a < b {
+                var parts: Array<string> = [];
+                for k in a..b { push(parts,chr(pj_lower_c(ord_at(text,k) & 255))); }
+                w = join(parts,"");
+            }
+            if len(w) > 0 { push(words,w); }
+        }
+        start = i + 1;
+    }
+    return words;
+}
+
+// Stopwords: mirrors the v1_terms ignore list in one/v1/retrieve.cor,
+// extended with define / meaning / means / called for Pandora queries.
+fn pandora_stopword(w: string) -> bool {
+    let ignore: string = " who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents file attached upload uploaded using search research look up quote cite references explain much many any available information regarding would like your also then more s again define meaning means called ";
+    return pj_contains(ignore," " + w + " ");
+}
+
+fn pandora_terms(q: string) -> Array<string> {
+    var parts: Array<string> = pandora_words(q);
+    var out: Array<string> = [];
+    for i in 0..len(parts) {
+        if pandora_stopword(parts[i]) { continue; }
+        var dup: bool = false;
+        for j in 0..len(out) { if out[j] == parts[i] { dup = true; } }
+        if !dup { push(out,parts[i]); }
+    }
+    return out;
+}
+
+fn pj_longest(terms: Array<string>) -> string {
+    var best: string = "";
+    for i in 0..len(terms) { if len(terms[i]) > len(best) { best = terms[i]; } }
+    return best;
+}
+
+fn pj_join_range(words: Array<string>, a: i64, b: i64) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = a;
+    while i < b && i < len(words) { push(parts,words[i]); i = i + 1; }
+    return join(parts," ");
+}
+
+// Definition intent. Returns the target term (content words joined) and
+// sets flag[0]. Patterns: "what is a/an/the X", "what are X", "define X",
+// "meaning of X", "what does X mean".
+fn pandora_def_target(q: string, var flag: Array<bool>) -> string {
+    flag[0] = false;
+    var w: Array<string> = pandora_words(q);
+    if len(w) == 0 { return ""; }
+    var rest: Array<string> = [];
+    if w[0] == "define" && len(w) >= 2 { rest = w; rest = pj_tail(w,1); }
+    else { if w[0] == "meaning" && len(w) >= 3 && w[1] == "of" { rest = pj_tail(w,2); }
+    else { if w[0] == "what" && len(w) >= 3 && (w[1] == "is" || w[1] == "are") { rest = pj_tail(w,2); }
+    else { if w[0] == "what" && len(w) >= 4 && w[1] == "does" && w[len(w)-1] == "mean" { rest = pj_head(w,len(w)-1); rest = pj_tail(rest,2); }
+    else { return ""; } } } }
+    var terms: Array<string> = [];
+    for i in 0..len(rest) {
+        if pandora_stopword(rest[i]) { continue; }
+        var dup: bool = false;
+        for j in 0..len(terms) { if terms[j] == rest[i] { dup = true; } }
+        if !dup { push(terms,rest[i]); }
+    }
+    if len(terms) == 0 { return ""; }
+    flag[0] = true;
+    return join(terms," ");
+}
+
+fn pj_tail(w: Array<string>, a: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = a;
+    while i < len(w) { push(out,w[i]); i = i + 1; }
+    return out;
+}
+
+fn pj_head(w: Array<string>, b: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < b && i < len(w) { push(out,w[i]); i = i + 1; }
+    return out;
+}
+
+// ---------- hand-rolled JSON extraction (codebase style) ----------
+
+// Parse the JSON string at cur[0] (which must sit on the opening quote).
+// Handles \" \\ \/ \n \r \t and \u00XX for ASCII; other \u codepoints
+// become "?". Returns "" and leaves cur unchanged on malformed input.
+fn pj_json_string(s: string, var cur: Array<i64>) -> string {
+    if cur[0] >= len(s) || s[cur[0]] != 34 { return ""; }
+    var i: i64 = cur[0] + 1;
+    var parts: Array<string> = [];
+    while i < len(s) {
+        let c: i64 = ord_at(s,i) & 255;
+        if c == 34 { cur[0] = i + 1; return join(parts,""); }
+        if c == 92 {
+            if i + 1 >= len(s) { return ""; }
+            let nx: i64 = ord_at(s,i+1) & 255;
+            if nx == 110 { push(parts,"\n"); i = i + 2; continue; }
+            if nx == 114 { push(parts,"\r"); i = i + 2; continue; }
+            if nx == 116 { push(parts,"\t"); i = i + 2; continue; }
+            if nx == 117 {
+                if i + 5 >= len(s) { return ""; }
+                var v: i64 = 0;
+                var ok: bool = true;
+                for k in 0..4 {
+                    let h: i64 = pj_lower_c(ord_at(s,i+2+k) & 255);
+                    if h >= 48 && h <= 57 { v = v * 16 + (h - 48); }
+                    else { if h >= 97 && h <= 102 { v = v * 16 + (h - 87); } else { ok = false; } }
+                }
+                if !ok { return ""; }
+                if v > 0 && v < 128 { push(parts,chr(v)); } else { push(parts,"?"); }
+                i = i + 6;
+                continue;
+            }
+            if nx == 34 || nx == 92 || nx == 47 { push(parts,chr(nx)); i = i + 2; continue; }
+            return "";
+        }
+        push(parts,chr(c));
+        i = i + 1;
+    }
+    return "";
+}
+
+// Find "key" at or after `from`, then its string value. On success sets
+// cur[0] just past the value and returns it; on failure returns "".
+fn pj_field_str(s: string, key: string, frm: i64, var cur: Array<i64>) -> string {
+    cur[0] = frm;
+    let p: i64 = pj_find(s,"\"" + key + "\"",frm);
+    if p < 0 { return ""; }
+    var i: i64 = p + len(key) + 2;
+    while i < len(s) && (s[i] == 32 || s[i] == 58 || s[i] == 9) { i = i + 1; }
+    if i >= len(s) || s[i] != 34 { return ""; }
+    cur[0] = i;
+    return pj_json_string(s,cur);
+}
+
+fn pj_field_int(s: string, key: string, frm: i64) -> i64 {
+    let p: i64 = pj_find(s,"\"" + key + "\"",frm);
+    if p < 0 { return -1; }
+    var i: i64 = p + len(key) + 2;
+    while i < len(s) && (s[i] == 32 || s[i] == 58 || s[i] == 9) { i = i + 1; }
+    var v: i64 = 0;
+    var any: bool = false;
+    while i < len(s) && s[i] >= 48 && s[i] <= 57 { v = v * 10 + (s[i] - 48); any = true; i = i + 1; }
+    if !any { return -1; }
+    return v;
+}
+
+fn pj_synonyms(s: string, frm: i64, var cur: Array<i64>) -> Array<string> {
+    var out: Array<string> = [];
+    cur[0] = frm;
+    let p: i64 = pj_find(s,"\"synonyms\"",frm);
+    if p < 0 { return out; }
+    var i: i64 = pj_find(s,"[",p);
+    if i < 0 { return out; }
+    i = i + 1;
+    while i < len(s) {
+        while i < len(s) && (s[i] == 32 || s[i] == 44 || s[i] == 10 || s[i] == 13 || s[i] == 9) { i = i + 1; }
+        if i >= len(s) || s[i] == 93 { cur[0] = i; return out; }
+        if s[i] != 34 { return out; }
+        cur[0] = i;
+        let v: string = pj_json_string(s,cur);
+        i = cur[0];
+        push(out,v);
+    }
+    return out;
+}
+
+fn pj_count(body: string) -> i64 {
+    let n: i64 = pj_field_int(body,"count",0);
+    if n < 0 { return 0; }
+    return n;
+}
+
+fn pj_atom_hits(body: string) -> Array<PandoraHit> {
+    var hits: Array<PandoraHit> = [];
+    var cur: Array<i64> = [0];
+    let h0: i64 = pj_find(body,"\"hits\"",0);
+    if h0 < 0 { return hits; }
+    cur[0] = h0;
+    while true {
+        let at: i64 = pj_find(body,"\"atom\"",cur[0]);
+        if at < 0 { break; }
+        var h: PandoraHit = pj_empty_hit();
+        cur[0] = at;
+        var c2: Array<i64> = [at];
+        let av: string = pj_field_str(body,"atom",at,c2);
+        h.headword = pj_field_str(body,"concept",c2[0],c2);
+        h.pos = pj_field_str(body,"pos",c2[0],c2);
+        h.meaning = pj_field_str(body,"meaning",c2[0],c2);
+        h.source = pj_field_str(body,"source",c2[0],c2);
+        h.title = pj_field_str(body,"source_title",c2[0],c2);
+        h.era = pj_field_str(body,"era",c2[0],c2);
+        h.synonyms = pj_synonyms(body,c2[0],c2);
+        if len(h.meaning) == 0 && len(h.headword) == 0 { break; }
+        push(hits,h);
+        cur[0] = c2[0];
+    }
+    return hits;
+}
+
+fn pj_search_hits(body: string) -> Array<PandoraHit> {
+    var hits: Array<PandoraHit> = [];
+    var cur: Array<i64> = [0];
+    let h0: i64 = pj_find(body,"\"hits\"",0);
+    if h0 < 0 { return hits; }
+    cur[0] = h0;
+    while true {
+        let at: i64 = pj_find(body,"\"chunk\"",cur[0]);
+        if at < 0 { break; }
+        var h: PandoraHit = pj_empty_hit();
+        var c2: Array<i64> = [at];
+        h.chunk = pj_field_str(body,"chunk",at,c2);
+        h.source = pj_field_str(body,"source",c2[0],c2);
+        h.title = pj_field_str(body,"title",c2[0],c2);
+        h.domain = pj_field_str(body,"domain",c2[0],c2);
+        h.era = pj_field_str(body,"era",c2[0],c2);
+        h.text = pj_field_str(body,"text",c2[0],c2);
+        if len(h.chunk) == 0 && len(h.text) == 0 { break; }
+        push(hits,h);
+        cur[0] = c2[0];
+    }
+    return hits;
+}
+
+// ---------- HTTP transport ----------
+
+fn pj_body(raw: string) -> string {
+    let at: i64 = pj_find(raw,"\r\n\r\n",0);
+    if at < 0 { return ""; }
+    if len(raw) < 12 || substring(raw,9,3) != "200" { return ""; }
+    return substring(raw,at+4,len(raw)-at-4);
+}
+
+fn pandora_post(path: string, payload: string) -> string {
+    let fd: i64 = net_connect("127.0.0.1",18773);
+    if fd < 0 { return ""; }
+    let req: string = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:18773\r\nContent-Type: application/json\r\nContent-Length: " + str_i64(len(payload)) + "\r\nConnection: close\r\n\r\n" + payload;
+    if net_write(fd,req) != len(req) { let _c: i64 = net_close(fd); return ""; }
+    let raw: string = net_read(fd,524288);
+    let _c2: i64 = net_close(fd);
+    return pj_body(raw);
+}
+
+fn pandora_available() -> bool {
+    let fd: i64 = net_connect("127.0.0.1",18773);
+    if fd < 0 { return false; }
+    let req: string = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:18773\r\nConnection: close\r\n\r\n";
+    if net_write(fd,req) != len(req) { let _c: i64 = net_close(fd); return false; }
+    let raw: string = net_read(fd,65536);
+    let _c2: i64 = net_close(fd);
+    let body: string = pj_body(raw);
+    return len(body) > 0 && (pj_contains(body,"pandora-db") || pj_contains(body,"\"ok\"") || pj_contains(body,"\"status\""));
+}
+
+// Low-level raw calls: return the response body, "" on any failure.
+fn pandora_atom_raw(term: string) -> string {
+    return pandora_post("/v1/atom","{\"term\":\"" + pj_escape(term) + "\"}");
+}
+
+fn pandora_search_raw(query: string, limit: i64) -> string {
+    return pandora_post("/v1/search","{\"query\":\"" + pj_escape(query) + "\",\"limit\":" + str_i64(limit) + "}");
+}
+
+// Parsed single calls (no retry).
+fn pandora_atom(term: string) -> PandoraResult {
+    var r: PandoraResult = pj_none_result();
+    let body: string = pandora_atom_raw(term);
+    if len(body) == 0 || pj_count(body) == 0 { return r; }
+    r.hits = pj_atom_hits(body);
+    if len(r.hits) == 0 { return pj_none_result(); }
+    r.kind = "atom";
+    r.query_used = term;
+    return r;
+}
+
+fn pandora_search(query: string, limit: i64) -> PandoraResult {
+    var r: PandoraResult = pj_none_result();
+    let body: string = pandora_search_raw(query,limit);
+    if len(body) == 0 || pj_count(body) == 0 { return r; }
+    r.hits = pj_search_hits(body);
+    if len(r.hits) == 0 { return pj_none_result(); }
+    r.kind = "search";
+    r.query_used = query;
+    return r;
+}
+
+// ---------- query understanding ----------
+
+// pandora_ask: definition intent tries the atom path first (pass 1) and
+// falls back to passage search on the target terms (pass 2). General
+// questions search with all content terms (pass 1), retry with reduced
+// terms — first two content terms, or the single longest when fewer
+// (pass 2) — and, with >= 3 terms, the single longest term (pass 3).
+fn pandora_ask(question: string) -> PandoraResult {
+    var flag: Array<bool> = [false];
+    let target: string = pandora_def_target(question,flag);
+    if flag[0] && len(target) > 0 {
+        var r: PandoraResult = pandora_atom(target);
+        if r.kind == "atom" { r.pass_used = 1; r.attempts = 1; return r; }
+        var r2: PandoraResult = pandora_search(target,5);
+        if r2.kind == "search" { r2.pass_used = 2; r2.attempts = 2; return r2; }
+        var none: PandoraResult = pj_none_result();
+        none.attempts = 2;
+        return none;
+    }
+    var terms: Array<string> = pandora_terms(question);
+    if len(terms) == 0 { return pj_none_result(); }
+    let q1: string = join(terms," ");
+    var a: PandoraResult = pandora_search(q1,5);
+    if a.kind == "search" { a.pass_used = 1; a.attempts = 1; return a; }
+    var reduced: string = "";
+    if len(terms) >= 2 { reduced = terms[0] + " " + terms[1]; } else { reduced = pj_longest(terms); }
+    if reduced != q1 {
+        var b: PandoraResult = pandora_search(reduced,5);
+        if b.kind == "search" { b.pass_used = 2; b.attempts = 2; return b; }
+    }
+    if len(terms) >= 3 {
+        let longest: string = pj_longest(terms);
+        if longest != q1 && longest != reduced {
+            var c: PandoraResult = pandora_search(longest,5);
+            if c.kind == "search" { c.pass_used = 3; c.attempts = 3; return c; }
+        }
+    }
+    var out: PandoraResult = pj_none_result();
+    out.attempts = 3;
+    return out;
+}

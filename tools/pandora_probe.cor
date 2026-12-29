@@ -1,0 +1,127 @@
+// pandora_probe.cor — coverage probe runner for Pandora DB.
+// Build: cordon build tools/pandora_client.cor tools/pandora_probe.cor -o build/pandora-probe
+// Run:   ./build/pandora-probe tests/pandora/probes.txt
+// Each probe line: <question>\t<expected substring or ABSTAIN>\t<source id or ->
+// Matching is case-insensitive with whitespace collapsed, because the
+// library texts are line-wrapped. Source must match a hit's source id.
+// Prints per-probe PASS/FAIL with pass_used, then summary rates:
+// answerable-with-retry, pass-1-only, and abstention correctness.
+
+fn pp_lower(s: string) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(s) {
+        var c: i64 = ord_at(s,i) & 255;
+        if c >= 65 && c <= 90 { c = c + 32; }
+        push(parts,chr(c));
+    }
+    return join(parts,"");
+}
+
+fn pp_norm(s: string) -> string {
+    var parts: Array<string> = [];
+    var last_space: bool = true;
+    for i in 0..len(s) {
+        var c: i64 = ord_at(s,i) & 255;
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !last_space { push(parts," "); last_space = true; }
+            continue;
+        }
+        push(parts,chr(c));
+        last_space = false;
+    }
+    return join(parts,"");
+}
+
+fn pp_contains(hay: string, needle: string) -> bool {
+    return pj_find(pp_norm(hay),pp_norm(needle),0) >= 0;
+}
+
+fn pp_hit_text(r: PandoraResult) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(r.hits) { push(parts,r.hits[i].meaning); push(parts,r.hits[i].text); }
+    return join(parts,"\n");
+}
+
+fn pp_source_ok(r: PandoraResult, src: string) -> bool {
+    if src == "-" { return true; }
+    for i in 0..len(r.hits) { if r.hits[i].source == src { return true; } }
+    return false;
+}
+
+// Pass-1-only check, mirroring pandora_ask's first pass exactly.
+fn pp_pass1(q: string) -> PandoraResult {
+    var flag: Array<bool> = [false];
+    let target: string = pandora_def_target(q,flag);
+    if flag[0] && len(target) > 0 { return pandora_atom(target); }
+    var terms: Array<string> = pandora_terms(q);
+    if len(terms) == 0 { return pj_none_result(); }
+    return pandora_search(join(terms," "),5);
+}
+
+fn pp_split_tab(line: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(line)+1) {
+        if i == len(line) || line[i] == 9 {
+            push(out,substring(line,start,i-start));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 { eprint("usage: pandora_probe <probes.txt>"); exit(2); }
+    if !pandora_available() {
+        print("PANDORA_UNAVAILABLE service not up on 127.0.0.1:18773 — rates below are not coverage measurements");
+    }
+    let raw: string = read_file(a[0]);
+    var lines: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(raw)+1) {
+        if i == len(raw) || raw[i] == 10 {
+            var ln: string = substring(raw,start,i-start);
+            if len(ln) > 0 && ord_at(ln,len(ln)-1) == 13 { ln = substring(ln,0,len(ln)-1); }
+            if len(ln) > 0 { push(lines,ln); }
+            start = i + 1;
+        }
+    }
+    var ans_total: i64 = 0;
+    var ans_retry: i64 = 0;
+    var ans_p1: i64 = 0;
+    var abs_total: i64 = 0;
+    var abs_ok: i64 = 0;
+    for n in 0..len(lines) {
+        var f: Array<string> = pp_split_tab(lines[n]);
+        if len(f) != 3 { print("PROBE " + str_i64(n+1) + " FAIL malformed line"); continue; }
+        let q: string = f[0];
+        let expected: string = f[1];
+        let src: string = f[2];
+        if expected == "ABSTAIN" {
+            abs_total = abs_total + 1;
+            var r0: PandoraResult = pandora_ask(q);
+            let ok0: bool = r0.kind == "none";
+            if ok0 { abs_ok = abs_ok + 1; }
+            print("PROBE " + str_i64(n+1) + " " + pp_pass(ok0) + " abstain pass_used=" + str_i64(r0.pass_used) + " kind=" + r0.kind + " :: " + q);
+        } else {
+            ans_total = ans_total + 1;
+            var r: PandoraResult = pandora_ask(q);
+            let ok: bool = r.kind != "none" && pp_contains(pp_hit_text(r),expected) && pp_source_ok(r,src);
+            if ok { ans_retry = ans_retry + 1; }
+            var r1: PandoraResult = pp_pass1(q);
+            let ok1: bool = r1.kind != "none" && pp_contains(pp_hit_text(r1),expected) && pp_source_ok(r1,src);
+            if ok1 { ans_p1 = ans_p1 + 1; }
+            print("PROBE " + str_i64(n+1) + " " + pp_pass(ok) + " pass_used=" + str_i64(r.pass_used) + " kind=" + r.kind + " pass1=" + pp_pass(ok1) + " :: " + q);
+        }
+    }
+    print("ANSWERABLE_WITH_RETRY " + str_i64(ans_retry) + "/" + str_i64(ans_total));
+    print("ANSWERABLE_PASS1_ONLY " + str_i64(ans_p1) + "/" + str_i64(ans_total));
+    print("ABSTAIN_CORRECT " + str_i64(abs_ok) + "/" + str_i64(abs_total));
+}
+
+fn pp_pass(ok: bool) -> string {
+    if ok { return "PASS"; }
+    return "FAIL";
+}
