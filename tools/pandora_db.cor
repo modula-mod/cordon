@@ -31,6 +31,13 @@
 //   chunks, a discriminative term). If no hit satisfies the rule, the
 //   search returns count 0 / hits [] — the explicit empty result on
 //   which consumers abstain.
+//   Phase 2 WS-B (2026-12-29): query terms are expanded to
+//   morphological variant groups (pd_term_variants) — a group counts
+//   as one distinct term — and hit text is served whole (<= 950
+//   chars, the chunk builder's maximum) instead of truncated at 700.
+//   Era-based abstention for post-1923 subjects lives in the client
+//   (pandora_era_gate in tools/pandora_client.cor), not here: the
+//   service still answers purely from corpus evidence.
 //
 // Modes:
 //   pandora_db          serve forever (single-threaded accept loop)
@@ -292,6 +299,11 @@ struct DB {
     sc_rare: Array<i64>,
     sc_stamp: Array<i64>,
     sc_qid: i64,
+    // morphological-variant scratch (Phase 2 WS-B): per query-term group,
+    // the best (max) freq among the term's variants for each chunk
+    sc_gfreq: Array<i64>,
+    sc_gstamp: Array<i64>,
+    sc_gid: i64,
     // stats / bookkeeping
     data_bytes: i64,
     build_txt: string,
@@ -331,6 +343,8 @@ fn db_new() -> DB {
     var gi: Array<i64> = [];
     var gj: Array<i64> = [];
     var gk: Array<i64> = [];
+    var gl: Array<i64> = [];
+    var gm: Array<i64> = [];
     var f1: Array<string> = [];
     var f2: Array<string> = [];
     var f3: Array<string> = [];
@@ -347,6 +361,7 @@ fn db_new() -> DB {
         tm_key: f6, tm_used: ga, tm_start: gb, tm_len: gc, tm_df: gi, tm_w: gj, tm_cap: 0,
         n_terms: 0, post_ord: gd, post_freq: ge,
         sc_score: gf, sc_dist: gg, sc_rare: gk, sc_stamp: gh, sc_qid: 0,
+        sc_gfreq: gl, sc_gstamp: gm, sc_gid: 0,
         data_bytes: 0, build_txt: "", start_ms: 0,
         q_served: 0, q_hit: 0, q_miss: 0,
         log_lines: f7, log_pending: 0, log_last_flush: 0 };
@@ -527,6 +542,8 @@ fn pd_load_chunks(var db: DB) {
         push(db.sc_dist, 0);
         push(db.sc_rare, 0);
         push(db.sc_stamp, 0);
+        push(db.sc_gfreq, 0);
+        push(db.sc_gstamp, 0);
         i = i + 1;
     }
 }
@@ -776,6 +793,45 @@ fn pd_tokenise(q: string) -> Array<string> {
     return out;
 }
 
+// Morphological variants of a query term (Phase 2 WS-B, measured — see
+// tests/pandora/improvement-log.md). The index stores exact surface
+// forms, so a question's "discover" never matched a chunk's
+// "discovered", "defined" never matched "define", etc. Each query term
+// is expanded to a small group of regular English inflections; the
+// group counts as ONE distinct term, credited with the base term's IDF
+// weight (or the strongest variant's when the base form is absent from
+// the index) and the max freq among its variants in each chunk. This
+// is query-time only: the index and data files are unchanged.
+fn pd_term_variants(t: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cand: Array<string> = [t, t + "s", t + "es", t + "d", t + "ed", t + "ing"];
+    let n: i64 = len(t);
+    if n >= 2 && substring(t, n - 1, 1) == "e" {
+        push(cand, substring(t, 0, n - 1) + "ed");
+        push(cand, substring(t, 0, n - 1) + "ing");
+    }
+    if n >= 3 && substring(t, n - 2, 2) == "ed" {
+        push(cand, substring(t, 0, n - 2));
+        push(cand, substring(t, 0, n - 1));
+    }
+    if n >= 4 && substring(t, n - 3, 3) == "ing" {
+        push(cand, substring(t, 0, n - 3));
+        push(cand, substring(t, 0, n - 3) + "e");
+    }
+    if n >= 2 && substring(t, n - 1, 1) == "s" {
+        push(cand, substring(t, 0, n - 1));
+    }
+    var i: i64 = 0;
+    while i < len(cand) {
+        var dup: bool = false;
+        var k: i64 = 0;
+        while k < len(out) { if out[k] == cand[i] { dup = true; } k = k + 1; }
+        if !dup && len(cand[i]) >= 3 { push(out, cand[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
 // returns (json body, hit count)
 fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64>) -> string {
     if limit < 1 { limit = 1; }
@@ -787,29 +843,70 @@ fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64
     var range: Array<i64> = [0 - 1, 0, 0, 0];
     var ti: i64 = 0;
     while ti < len(terms) {
-        pd_term_range(db, terms[ti], range);
-        if range[0] >= 0 {
-            let wgt: i64 = range[2];
-            let df: i64 = range[3];
-            var p: i64 = 0;
-            while p < range[1] {
-                let ord: i64 = db.post_ord[range[0] + p];
-                if db.sc_stamp[ord] != qid {
-                    db.sc_stamp[ord] = qid;
-                    db.sc_score[ord] = 0;
-                    db.sc_dist[ord] = 0;
-                    db.sc_rare[ord] = 0;
-                    push(touched, ord);
+        // Phase 2 WS-B: expand the term to its morphological variant
+        // group; the group is credited once per chunk (max freq among
+        // variants), with the base term's weight/df when the base form
+        // is in the index, else the strongest variant's weight and the
+        // rarest variant's df.
+        var vars: Array<string> = pd_term_variants(terms[ti]);
+        db.sc_gid = db.sc_gid + 1;
+        let gid: i64 = db.sc_gid;
+        var gtouched: Array<i64> = [];
+        var base_w: i64 = 0;
+        var base_df: i64 = 0;
+        var have_base: bool = false;
+        var var_w_max: i64 = 0;
+        var var_df_min: i64 = 0;
+        var vi: i64 = 0;
+        while vi < len(vars) {
+            pd_term_range(db, vars[vi], range);
+            if range[0] >= 0 {
+                if vars[vi] == terms[ti] {
+                    base_w = range[2];
+                    base_df = range[3];
+                    have_base = true;
                 }
-                // postings hold exactly one entry per (term, chunk),
-                // so one pass increments both the IDF-weighted score
-                // (freq capped at 2) and the distinct-term count.
-                var fq: i64 = db.post_freq[range[0] + p];
+                if range[2] > var_w_max { var_w_max = range[2]; }
+                if var_df_min == 0 || range[3] < var_df_min { var_df_min = range[3]; }
+                var p: i64 = 0;
+                while p < range[1] {
+                    let ord: i64 = db.post_ord[range[0] + p];
+                    if db.sc_stamp[ord] != qid {
+                        db.sc_stamp[ord] = qid;
+                        db.sc_score[ord] = 0;
+                        db.sc_dist[ord] = 0;
+                        db.sc_rare[ord] = 0;
+                        push(touched, ord);
+                    }
+                    let fq0: i64 = db.post_freq[range[0] + p];
+                    if db.sc_gstamp[ord] != gid {
+                        db.sc_gstamp[ord] = gid;
+                        db.sc_gfreq[ord] = fq0;
+                        push(gtouched, ord);
+                    } else {
+                        if fq0 > db.sc_gfreq[ord] { db.sc_gfreq[ord] = fq0; }
+                    }
+                    p = p + 1;
+                }
+            }
+            vi = vi + 1;
+        }
+        if len(gtouched) > 0 {
+            var wgt: i64 = var_w_max;
+            var df: i64 = var_df_min;
+            if have_base { wgt = base_w; df = base_df; }
+            var gi2: i64 = 0;
+            while gi2 < len(gtouched) {
+                let ord: i64 = gtouched[gi2];
+                // postings hold exactly one entry per (term, chunk);
+                // the group pass increments both the IDF-weighted
+                // score (freq capped at 2) and the distinct-term count.
+                var fq: i64 = db.sc_gfreq[ord];
                 if fq > 2 { fq = 2; }
                 db.sc_score[ord] = db.sc_score[ord] + wgt * fq;
                 db.sc_dist[ord] = db.sc_dist[ord] + 1;
                 if df <= 1023 { db.sc_rare[ord] = 1; }
-                p = p + 1;
+                gi2 = gi2 + 1;
             }
         }
         ti = ti + 1;
@@ -868,7 +965,11 @@ fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64
             era = db.s_era[si];
         }
         var tlen: i64 = db.ch_len[ord];
-        if tlen > 700 { tlen = 700; }
+        // Chunks are built at <= 900 chars (pandora_build.cor); the old
+        // 700 cap truncated the tail of longer chunks, which could cut
+        // the very passage a hit was ranked for. 950 serves every chunk
+        // whole (Phase 2 WS-B).
+        if tlen > 950 { tlen = 950; }
         let text: string = substring(db.blob, db.ch_blob[ord], tlen);
         push(hits, "{\"chunk\":\"" + json_escape(sid) + ":" + str_i64(ord)
             + "\",\"ord\":" + str_i64(ord)
