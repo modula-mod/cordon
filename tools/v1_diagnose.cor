@@ -1,0 +1,579 @@
+// tools/v1_diagnose.cor — Neural diagnosis battery for Cordon One V1.
+// Read-only with respect to checkpoints and corpus shards. Subcommands:
+//   tok                      tokenizer probes (specials, junction, fragmentation)
+//   mask                     masking/label audit against controls.cds
+//   loss STEP                teacher-forced CE split: controls vs book vs heldout
+//   optstat                  optimiser/weight statistics at s131072 + LR schedule
+//   gen DIR                  write the sealed overfit sets into DIR
+//   overfit DIR SEALHASH     bounded overfit test (verifies the variation seal)
+
+fn dg_escape(s: string) -> string {
+    var out: string = "";
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        var done: bool = false;
+        if b == 92 { out = out + "\\\\"; done = true; }
+        if !done && b == 10 { out = out + "\\n"; done = true; }
+        if !done && b == 9 { out = out + "\\t"; done = true; }
+        if !done { out = out + chr(b); }
+    }
+    return out;
+}
+
+fn dg_unescape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        var consumed: bool = false;
+        if b == 92 && i + 1 < len(s) {
+            let c: i64 = ord_at(s, i + 1);
+            if c == 110 { out = out + chr(10); i = i + 2; consumed = true; }
+            if !consumed && c == 116 { out = out + chr(9); i = i + 2; consumed = true; }
+            if !consumed && c == 92 { out = out + chr(92); i = i + 2; consumed = true; }
+        }
+        if !consumed { out = out + chr(b); i = i + 1; }
+    }
+    return out;
+}
+
+fn dg_ids_str(var ids: Array<i64>) -> string {
+    var s: string = "[";
+    for i in 0..len(ids) {
+        if i > 0 { s = s + ","; }
+        s = s + str_i64(ids[i]);
+    }
+    return s + "]";
+}
+
+fn dg_pieces(var tok: InfTok, var ids: Array<i64>) -> string {
+    var s: string = "";
+    for i in 0..len(ids) {
+        var one: Array<i64> = [ids[i]];
+        if i > 0 { s = s + " | "; }
+        s = s + "\"" + dg_escape(inf_tok_decode(tok, one)) + "\"";
+    }
+    return s;
+}
+
+fn dg_tok() {
+    var tok: InfTok = m01_tok();
+    eprint("merges=" + str_i64(len(tok.ma)) + " eos_id=" + str_i64(inf_eos_id()));
+    var think: Array<i64> = inf_tok_encode(tok, "<|think|>");
+    var answ: Array<i64> = inf_tok_encode(tok, "<|answer|>");
+    eprint("encode <|think|> -> " + dg_ids_str(think) + " pieces: " + dg_pieces(tok, think));
+    eprint("encode <|answer|> -> " + dg_ids_str(answ) + " pieces: " + dg_pieces(tok, answ));
+    let p: string = "User: What is 144 / 12?\nAssistant: ";
+    var ep: Array<i64> = inf_tok_encode(tok, p);
+    var ej: Array<i64> = inf_tok_encode(tok, p + "<|think|>");
+    eprint("eval plain prompt ids=" + dg_ids_str(ep));
+    eprint("eval plain prompt pieces: " + dg_pieces(tok, ep));
+    eprint("joint prompt+think ids=" + dg_ids_str(ej));
+    var div: i64 = -1;
+    for i in 0..len(ep) {
+        if i >= len(ej) || ej[i] != ep[i] { div = i; break; }
+    }
+    if div < 0 && len(ej) >= len(ep) + len(think) {
+        var suf: bool = true;
+        for k in 0..len(think) { if ej[len(ep) + k] != think[k] { suf = false; } }
+        eprint("JUNCTION: prompt is a strict prefix of joint encoding; suffix == standalone <|think|> ids: " + str_i64(cds_b2i(suf)));
+    } else {
+        eprint("JUNCTION: MISMATCH at index " + str_i64(div) + " (prefix property fails)");
+    }
+    // Fragmentation of expected answers (dev battery + canonical training answers)
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    for i in 0..len(dev) {
+        let it: Rc5DevItem = dev[i];
+        if it.is_code || nodus_starts_with(it.expected, "__") { continue; }
+        var ids: Array<i64> = inf_tok_encode(tok, it.expected);
+        eprint("DEV id=" + str_i64(it.id) + " fam=" + it.family + " expected=\"" + it.expected + "\" ntok=" + str_i64(len(ids)) + " ids=" + dg_ids_str(ids));
+    }
+    var probes: Array<string> = ["120", "12", "Yes", "No", "I do not know.", "31", "fn raise_by(x: i64) -> i64 { return x * 2 + 31; }"];
+    for i in 0..len(probes) {
+        var ids: Array<i64> = inf_tok_encode(tok, probes[i]);
+        eprint("PROBE \"" + dg_escape(probes[i]) + "\" ntok=" + str_i64(len(ids)) + " pieces: " + dg_pieces(tok, ids));
+    }
+}
+
+fn dg_mask() {
+    var tok: InfTok = m01_tok();
+    m01_require(v1_hash_file("runs/cds/controls.cds") == v1_controls_sha(), "controls shard identity");
+    var exs: Array<OneExample> = m01_curriculum(81013, 512, false);
+    eprint("curriculum examples=" + str_i64(len(exs)));
+    var fam: Array<string> = [];
+    var famn: Array<i64> = [];
+    var traces: i64 = 0;
+    var missing: i64 = 0;
+    for i in 0..len(exs) {
+        var at: i64 = -1;
+        for j in 0..len(fam) { if fam[j] == exs[i].kind { at = j; } }
+        if at < 0 { push(fam, exs[i].kind); push(famn, 0); at = len(fam) - 1; }
+        famn[at] = famn[at] + 1;
+        if nodus_starts_with(exs[i].completion, "<|think|>") { traces = traces + 1; }
+        if exs[i].kind == "fact_missing" { missing = missing + 1; }
+    }
+    for j in 0..len(fam) { eprint("FAMILY " + fam[j] + " count=" + str_i64(famn[j])); }
+    eprint("trace_format=" + str_i64(traces) + " bare=" + str_i64(len(exs) - traces) + " fact_missing=" + str_i64(missing));
+    // Tokenise all; verify cap and collect length stats
+    var maxlen: i64 = 0;
+    var invalid: i64 = 0;
+    var packs: Array<OneTokPack> = [];
+    for i in 0..len(exs) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, exs[i].prompt, exs[i].completion, 224);
+        if !pk.valid { invalid = invalid + 1; }
+        if len(pk.ids) > maxlen { maxlen = len(pk.ids); }
+        push(packs, pk);
+    }
+    eprint("tokenised invalid=" + str_i64(invalid) + " max_total_tokens=" + str_i64(maxlen) + " (cap: total > 225 rejected at build)");
+    // Archive cross-check: every block identical to re-tokenised example
+    var ar: CdsArchive = cds_open_archive("runs/cds/controls.cds", cds_tok_merges_sha(tok));
+    m01_require(ar.ok, "controls open");
+    eprint("archive blocks=" + str_i64(len(ar.blocks)) + " total_tokens=" + str_i64(ar.total_tokens));
+    var mismatch: i64 = 0;
+    var maskbad: i64 = 0;
+    var tot_targets: i64 = 0;
+    var min_t: i64 = 1000000;
+    var max_t: i64 = 0;
+    for i in 0..len(ar.blocks) {
+        var b: CdsDecodedBlock = cds_decode_block(ar, i);
+        var pk: OneTokPack = packs[i];
+        var same: bool = len(b.ids) == len(pk.ids);
+        if same { for k in 0..len(b.ids) { if b.ids[k] != pk.ids[k] { same = false; } } }
+        if !same { mismatch = mismatch + 1; }
+        var first: i64 = 0;
+        while first < len(b.mask) && b.mask[first] == 0 { first = first + 1; }
+        if !(first > 0 && first < len(b.ids) && b.ids[len(b.ids) - 1] == inf_eos_id() && first - 1 == pk.mask_start) { maskbad = maskbad + 1; }
+        let t: i64 = len(b.ids) - first;
+        tot_targets = tot_targets + t;
+        if t < min_t { min_t = t; }
+        if t > max_t { max_t = t; }
+    }
+    eprint("block_vs_retokenised mismatches=" + str_i64(mismatch) + " mask_inconsistent=" + str_i64(maskbad));
+    eprint("answer positions per pass: total=" + str_i64(tot_targets) + " min=" + str_i64(min_t) + " max=" + str_i64(max_t)
+        + " mean=" + str_f64(tot_targets * 1.0 / len(ar.blocks)));
+    // One fully reconstructed example (index 0) + one fact_missing + one code example
+    var show: Array<i64> = [0, 9, 5];
+    for s in 0..len(show) {
+        let i: i64 = show[s];
+        var pk: OneTokPack = packs[i];
+        eprint("EXAMPLE idx=" + str_i64(i) + " kind=" + exs[i].kind + " mask_start=" + str_i64(pk.mask_start) + " n_ids=" + str_i64(len(pk.ids)));
+        eprint("  prompt=\"" + dg_escape(exs[i].prompt) + "\" completion=\"" + dg_escape(exs[i].completion) + "\"");
+        for t in 0..len(pk.ids) {
+            var one: Array<i64> = [pk.ids[t]];
+            var role: string = "prompt";
+            if t > pk.mask_start { role = "TARGET"; }
+            if t == pk.mask_start { role = "last_prompt_pos(predicts first target)"; }
+            eprint("  pos=" + str_i64(t) + " id=" + str_i64(pk.ids[t]) + " text=\"" + dg_escape(inf_tok_decode(tok, one)) + "\" " + role);
+        }
+    }
+}
+
+fn dg_loss(step: i64) {
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = v1_verified_model(step);
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    // Controls: blocks 0..255, answer positions only
+    var controls: CdsArchive = cds_open_archive("runs/cds/controls.cds", cds_tok_merges_sha(tok));
+    m01_require(controls.ok, "controls open");
+    var csum: f64 = 0.0;
+    var cpos: i64 = 0;
+    for i in 0..256 {
+        var b: CdsDecodedBlock = cds_decode_block(controls, i);
+        var first: i64 = 0;
+        while first < len(b.mask) && b.mask[first] == 0 { first = first + 1; }
+        let T: i64 = len(b.ids) - 1;
+        let active: i64 = T - (first - 1);
+        let mean: f64 = one_masked_loss_only(mdl, b.ids, T, first - 1, st, buf);
+        csum = csum + mean * active;
+        cpos = cpos + active;
+    }
+    // Book: 64 deterministic prose windows (sampler formula), all positions
+    var ar: CdsArchive = v1_library(tok);
+    var prose: Array<i64> = v1_prose(ar);
+    var bsum: f64 = 0.0;
+    var bpos: i64 = 0;
+    for k in 0..64 {
+        var pk: OneTokPack = v1_window(ar, prose[(k * 7919) % len(prose)], k * 131, 128);
+        let mean: f64 = one_masked_loss_only(mdl, pk.ids, 128, 0, st, buf);
+        bsum = bsum + mean * 128.0;
+        bpos = bpos + 128;
+    }
+    // Heldout (never trained): 16 windows of 128, as in v1_verify
+    var held: Array<i64> = inf_tok_encode(tok, substring(read_file("datasets/eval/heldout.txt"), 0, 6144));
+    var hsum: f64 = 0.0;
+    for i in 0..16 {
+        var seq: Array<i64> = [];
+        for k in 0..129 { push(seq, held[i * 128 + k]); }
+        let mean: f64 = one_masked_loss_only(mdl, seq, 128, 0, st, buf);
+        hsum = hsum + mean * 128.0;
+    }
+    eprint("LOSS step=" + str_i64(step) + " controls_ce=" + str_f64(csum / cpos) + " controls_positions=" + str_i64(cpos)
+        + " book_ce=" + str_f64(bsum / bpos) + " heldout_ce=" + str_f64(hsum / 2048.0));
+}
+
+fn dg_mean_abs(var a: Array<f32>) -> string {
+    var s: f64 = 0.0;
+    var mx: f32 = 0.0;
+    for i in 0..len(a) {
+        var v: f32 = a[i];
+        if v < 0.0 { v = 0.0 - v; }
+        s = s + v;
+        if v > mx { mx = v; }
+    }
+    return "mean_abs=" + str_f64(s / len(a)) + " max_abs=" + str_f64(mx);
+}
+
+fn dg_optstat() {
+    var mdl: InfModel = v1_verified_model(131072);
+    var mm: InfModel = v1_read_model("checkpoints/v1/s131072/m.cinf");
+    var vv: InfModel = v1_read_model("checkpoints/v1/s131072/v.cinf");
+    eprint("params=" + str_i64(inf_param_count(mdl.cfg)) + " cfg L=" + str_i64(mdl.cfg.L) + " D=" + str_i64(mdl.cfg.D)
+        + " H=" + str_i64(mdl.cfg.H) + " MLP=" + str_i64(mdl.cfg.MLP) + " W=" + str_i64(mdl.cfg.W) + " V=" + str_i64(mdl.cfg.V));
+    eprint("weights wte: " + dg_mean_abs(mdl.wte));
+    eprint("adam m   wte: " + dg_mean_abs(mm.wte));
+    eprint("adam v   wte: " + dg_mean_abs(vv.wte));
+    eprint("weights L0.wq: " + dg_mean_abs(mdl.layers[0].wq) + " L5.w2: " + dg_mean_abs(mdl.layers[5].w2));
+    eprint("adam m   L0.wq: " + dg_mean_abs(mm.layers[0].wq));
+    eprint("adam v   L0.wq: " + dg_mean_abs(vv.layers[0].wq));
+    // v1_lr schedule values (formula from one/v1/train.cor fn v1_lr)
+    var steps: Array<i64> = [0, 127, 128, 8192, 32768, 65536, 98304, 131071];
+    for i in 0..len(steps) {
+        let s: i64 = steps[i];
+        var lr: f64 = 0.0;
+        if s < 128 { lr = 0.00018 * (s + 1) / 128.0; }
+        else { lr = 0.00003 + 0.000075 * (1.0 + cos(3.141592653589793 * (s - 128) / 130944.0)); }
+        eprint("LR step=" + str_i64(s) + " lr=" + str_f64(lr));
+    }
+}
+
+fn dg_set_text(var exs: Array<OneExample>, lo: i64, hi: i64) -> string {
+    var s: string = "";
+    for i in lo..hi {
+        s = s + dg_escape(exs[i].kind) + "\t" + dg_escape(exs[i].prompt) + "\t" + dg_escape(exs[i].completion) + "\t" + dg_escape(exs[i].expected) + "\n";
+    }
+    return s;
+}
+
+fn dg_fam_report(tag: string, var exs: Array<OneExample>) {
+    var fam: Array<string> = [];
+    var famn: Array<i64> = [];
+    var miss: i64 = 0;
+    for i in 0..len(exs) {
+        var at: i64 = -1;
+        for j in 0..len(fam) { if fam[j] == exs[i].kind { at = j; } }
+        if at < 0 { push(fam, exs[i].kind); push(famn, 0); at = len(fam) - 1; }
+        famn[at] = famn[at] + 1;
+        if exs[i].kind == "fact_missing" { miss = miss + 1; }
+    }
+    var line: string = tag + " n=" + str_i64(len(exs)) + " abstention(fact_missing)=" + str_i64(miss) + " families:";
+    for j in 0..len(fam) { line = line + " " + fam[j] + "=" + str_i64(famn[j]); }
+    eprint(line);
+}
+
+fn dg_gen(dir: string) {
+    var train_all: Array<OneExample> = m01_curriculum(81013, 512, false);
+    var var_all: Array<OneExample> = m01_curriculum(987654, 512, false);
+    var val_all: Array<OneExample> = m01_curriculum(81013, 20, true);
+    var t200: Array<OneExample> = [];
+    for i in 0..200 { push(t200, train_all[i]); }
+    var v200: Array<OneExample> = [];
+    for i in 2000..2200 { push(v200, var_all[i]); }
+    dg_fam_report("TRAIN200", t200);
+    dg_fam_report("VAR200", v200);
+    dg_fam_report("PROJVAL200", val_all);
+    let ttext: string = dg_set_text(train_all, 0, 200);
+    let vtext: string = dg_set_text(var_all, 2000, 2200);
+    let ptext: string = dg_set_text(val_all, 0, 200);
+    m01_require(write_file(dir + "/train200.txt", ttext), "write train200");
+    m01_require(write_file(dir + "/var200.txt", vtext), "write var200");
+    m01_require(write_file(dir + "/projval200.txt", ptext), "write projval200");
+    eprint("SEAL train200 sha256=" + sha256(ttext));
+    eprint("SEAL var200 sha256=" + sha256(vtext));
+    eprint("SEAL projval200 sha256=" + sha256(ptext));
+}
+
+fn dg_split_byte(s: string, sep: i64) -> Array<string> {
+    // Byte-exact split. collab_split_by must NOT be used here: it trims
+    // whitespace from every field, which silently removed the trailing
+    // space of every training prompt ("...Assistant: ") in the first
+    // overfit run and invalidated its generation measurements.
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dg_load_set(path: string) -> Array<OneExample> {
+    let content: string = read_file(path);
+    var lines: Array<string> = dg_split_byte(content, 10);
+    var out: Array<OneExample> = [];
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = dg_split_byte(lines[i], 9);
+        m01_require(len(f) == 4, "set row shape");
+        push(out, OneExample { kind: dg_unescape(f[0]), prompt: dg_unescape(f[1]), completion: dg_unescape(f[2]),
+            expected: dg_unescape(f[3]), mem_ctx: "", query: "" });
+    }
+    return out;
+}
+
+fn dg_require_identical(tag: string, var a: Array<OneExample>, var b: Array<OneExample>) {
+    m01_require(len(a) == len(b), tag + " size");
+    for i in 0..len(a) {
+        m01_require(a[i].kind == b[i].kind && a[i].prompt == b[i].prompt
+            && a[i].completion == b[i].completion && a[i].expected == b[i].expected,
+            tag + " byte mismatch at idx " + str_i64(i));
+    }
+    eprint("BYTE-EXACT verified: " + tag + " (" + str_i64(len(a)) + " examples)");
+}
+
+fn dg_eval_set(var mdl: InfModel, var sc: InfStepScratch, tag: string, var exs: Array<OneExample>, var tok: InfTok) {
+    var st0: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var tfsum: f64 = 0.0;
+    var tfpos: i64 = 0;
+    var verbatim: i64 = 0;
+    var anshit: i64 = 0;
+    var abst_hit: i64 = 0;
+    var abst_n: i64 = 0;
+    var over_abst: i64 = 0;
+    var fam: Array<string> = [];
+    var famn: Array<i64> = [];
+    var famh: Array<i64> = [];
+    for i in 0..len(exs) {
+        var ex: OneExample = exs[i];
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, ex.prompt, ex.completion, 224);
+        m01_require(pk.valid, "eval pack");
+        let T: i64 = len(pk.ids) - 1;
+        let active: i64 = T - pk.mask_start;
+        let mean: f64 = one_masked_loss_only(mdl, pk.ids, T, pk.mask_start, st0, buf);
+        tfsum = tfsum + mean * active;
+        tfpos = tfpos + active;
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        var hit: Array<i64> = [0, 0, 0];
+        let raw: string = one_greedy_gen(mdl, st, sc, ex.prompt, 128, "", false, hit);
+        if ep_trim_raw(raw) == ep_trim_raw(ex.completion) { verbatim = verbatim + 1; }
+        let ans: string = rc5_final_answer(raw, false);
+        // NOTE: rc5_exact_answer strips a trailing '.' from the answer only.
+        // The curriculum's abstention expected is "I do not know." (with the
+        // period), which could never match; score that family against the
+        // period-free form, as the real battery's refusal list does.
+        var ok: bool = rc5_exact_answer(ans, ex.expected);
+        if ex.kind == "fact_missing" { ok = rc5_exact_answer(ans, "I do not know"); }
+        if ok { anshit = anshit + 1; }
+        var at: i64 = -1;
+        for j in 0..len(fam) { if fam[j] == ex.kind { at = j; } }
+        if at < 0 { push(fam, ex.kind); push(famn, 0); push(famh, 0); at = len(fam) - 1; }
+        famn[at] = famn[at] + 1;
+        if ok { famh[at] = famh[at] + 1; }
+        if ex.kind == "fact_missing" {
+            abst_n = abst_n + 1;
+            if ok { abst_hit = abst_hit + 1; }
+        } else {
+            if rc5_exact_answer(ans, "I do not know") { over_abst = over_abst + 1; }
+        }
+        if i < 6 || !ok && i < 40 {
+            eprint("  GEN " + tag + " idx=" + str_i64(i) + " kind=" + ex.kind + " ok=" + str_i64(cds_b2i(ok))
+                + " raw=\"" + dg_escape(raw) + "\" expected=\"" + dg_escape(ex.expected) + "\"");
+        }
+    }
+    eprint("EVALSET " + tag + " n=" + str_i64(len(exs)) + " tf_ce=" + str_f64(tfsum / tfpos)
+        + " greedy_verbatim=" + str_i64(verbatim) + " greedy_answer=" + str_i64(anshit)
+        + " abstention=" + str_i64(abst_hit) + "/" + str_i64(abst_n) + " over_abstain_on_answerable=" + str_i64(over_abst));
+    for j in 0..len(fam) {
+        eprint("  FAMILY " + tag + " " + fam[j] + " answer=" + str_i64(famh[j]) + "/" + str_i64(famn[j]));
+    }
+}
+
+fn dg_overfit(dir: string, seal: string) {
+    let vraw: string = read_file(dir + "/var200.txt");
+    m01_require(sha256(vraw) == seal, "VARIATION SEAL MISMATCH - refusing to run");
+    eprint("seal verified for var200: " + seal);
+    var tok: InfTok = m01_tok();
+    var tset: Array<OneExample> = dg_load_set(dir + "/train200.txt");
+    var varn: Array<OneExample> = dg_load_set(dir + "/var200.txt");
+    var pval: Array<OneExample> = dg_load_set(dir + "/projval200.txt");
+    m01_require(len(tset) == 200 && len(varn) == 200 && len(pval) == 200, "set sizes");
+    // Self-verification: the loaded sets must be byte-identical to freshly
+    // generated references, or every measurement below is void.
+    var ref_train: Array<OneExample> = m01_curriculum(81013, 512, false);
+    var ref_var: Array<OneExample> = m01_curriculum(987654, 512, false);
+    var ref_val: Array<OneExample> = m01_curriculum(81013, 20, true);
+    var sl_train: Array<OneExample> = [];
+    for i in 0..200 { push(sl_train, ref_train[i]); }
+    var sl_var: Array<OneExample> = [];
+    for i in 2000..2200 { push(sl_var, ref_var[i]); }
+    dg_require_identical("train200", tset, sl_train);
+    dg_require_identical("var200", varn, sl_var);
+    dg_require_identical("projval200", pval, ref_val);
+    var mdl: InfModel = v1_verified_model(131072);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    eprint("=== STAGE 0: frozen s131072, no overfit training");
+    dg_eval_set(mdl, sc, "train200", tset, tok);
+    dg_eval_set(mdl, sc, "var200", varn, tok);
+    dg_eval_set(mdl, sc, "projval200", pval, tok);
+    var packs: Array<OneTokPack> = [];
+    for i in 0..len(tset) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, tset[i].prompt, tset[i].completion, 224);
+        m01_require(pk.valid, "train pack");
+        push(packs, pk);
+    }
+    var opt: InfAdamW = inf_adamw_init(mdl.cfg);
+    var w: V1Work = v1_workspace(mdl.cfg, 224);
+    var phases: Array<i64> = [1500, 1500];
+    var lrs: Array<f32> = [0.00018, 0.001];
+    var step: i64 = 0;
+    for ph in 0..2 {
+        for k in 0..phases[ph] {
+            var batch: Array<OneTokPack> = [packs[(2 * step) % 200], packs[(2 * step + 1) % 200]];
+            let loss: f64 = v1_update(mdl, opt, w, batch, lrs[ph]);
+            step = step + 1;
+            if step % 250 == 0 { eprint("OVERFIT step=" + str_i64(step) + " phase=" + str_i64(ph) + " loss=" + str_f64(loss)); }
+        }
+        eprint("=== STAGE " + str_i64(ph + 1) + ": after phase " + str_i64(ph) + " (lr=" + str_f64(lrs[ph]) + ", steps=" + str_i64(step) + ")");
+        dg_eval_set(mdl, sc, "train200", tset, tok);
+        dg_eval_set(mdl, sc, "var200", varn, tok);
+        dg_eval_set(mdl, sc, "projval200", pval, tok);
+    }
+    eprint("OVERFIT DONE steps=" + str_i64(step));
+}
+
+fn dg_tfcheck() {
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = v1_verified_model(131072);
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var controls: CdsArchive = cds_open_archive("runs/cds/controls.cds", cds_tok_merges_sha(tok));
+    m01_require(controls.ok, "controls open");
+    var exs: Array<OneExample> = m01_curriculum(81013, 512, false);
+    var sumA: f64 = 0.0;
+    var posA: i64 = 0;
+    var sumB: f64 = 0.0;
+    var posB: i64 = 0;
+    for i in 0..200 {
+        var b: CdsDecodedBlock = cds_decode_block(controls, i);
+        var first: i64 = 0;
+        while first < len(b.mask) && b.mask[first] == 0 { first = first + 1; }
+        let actA: i64 = (len(b.ids) - 1) - (first - 1);
+        let mA: f64 = one_masked_loss_only(mdl, b.ids, len(b.ids) - 1, first - 1, st, buf);
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, exs[i].prompt, exs[i].completion, 224);
+        let actB: i64 = (len(pk.ids) - 1) - pk.mask_start;
+        let mB: f64 = one_masked_loss_only(mdl, pk.ids, len(pk.ids) - 1, pk.mask_start, st, buf);
+        if i < 8 { eprint("TFPAIR idx=" + str_i64(i) + " archive=" + str_f64(mA) + " pack=" + str_f64(mB) + " actA=" + str_i64(actA) + " actB=" + str_i64(actB)); }
+        sumA = sumA + mA * actA;
+        posA = posA + actA;
+        sumB = sumB + mB * actB;
+        posB = posB + actB;
+    }
+    eprint("TFCHECK archive_mean=" + str_f64(sumA / posA) + " pos=" + str_i64(posA) + " pack_mean=" + str_f64(sumB / posB) + " pos=" + str_i64(posB));
+    // Answer-span CE: only the final-answer target positions (expected + EOS)
+    var asum: f64 = 0.0;
+    var apos: i64 = 0;
+    var trsum: f64 = 0.0;
+    var trpos: i64 = 0;
+    for i in 0..200 {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, exs[i].prompt, exs[i].completion, 224);
+        var eids: Array<i64> = inf_tok_encode(tok, exs[i].expected);
+        let span: i64 = len(eids) + 1;
+        let T: i64 = len(pk.ids) - 1;
+        let full: f64 = one_masked_loss_only(mdl, pk.ids, T, pk.mask_start, st, buf);
+        let tail: f64 = one_masked_loss_only(mdl, pk.ids, T, T - span, st, buf);
+        asum = asum + tail * span;
+        apos = apos + span;
+        let pre: i64 = T - pk.mask_start - span;
+        if pre > 0 {
+            let premean: f64 = (full * (T - pk.mask_start) - tail * span) / pre;
+            trsum = trsum + premean * pre;
+            trpos = trpos + pre;
+        }
+        if i < 8 { eprint("SPANPAIR idx=" + str_i64(i) + " kind=" + exs[i].kind + " full=" + str_f64(full) + " answer_span=" + str_f64(tail) + " span=" + str_i64(span)); }
+    }
+    eprint("ANSWERSPAN ce=" + str_f64(asum / apos) + " positions=" + str_i64(apos) + " trace_prefix_ce=" + str_f64(trsum / trpos) + " positions=" + str_i64(trpos));
+    // Repeat-pass determinism: same example twice in a row on shared init state
+    var b0: CdsDecodedBlock = cds_decode_block(controls, 0);
+    var f0: i64 = 0;
+    while f0 < len(b0.mask) && b0.mask[f0] == 0 { f0 = f0 + 1; }
+    let r1: f64 = one_masked_loss_only(mdl, b0.ids, len(b0.ids) - 1, f0 - 1, st, buf);
+    let r2: f64 = one_masked_loss_only(mdl, b0.ids, len(b0.ids) - 1, f0 - 1, st, buf);
+    eprint("TFREPEAT first=" + str_f64(r1) + " second=" + str_f64(r2));
+    // Chunk-forward vs step-token parity at the last prompt position of example 0
+    var pk0: OneTokPack = one_tokenize_ex_eos(tok, exs[0].prompt, exs[0].completion, 224);
+    var stc: InfStreamState = inf_alloc_state(mdl.cfg);
+    let _u: f64 = inf_forward_chunk(mdl, pk0.ids, 0, 1, 0, pk0.mask_start + 1, stc, buf);
+    let V: i64 = mdl.cfg.V;
+    var chunk_logits: Array<f32> = zeros_f32(V);
+    for v in 0..V { chunk_logits[v] = buf.logits[pk0.mask_start * V + v]; }
+    var sts: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    for i in 0..(pk0.mask_start + 1) { inf_step_token(mdl, pk0.ids[i], sts, sc); }
+    var maxdiff: f64 = 0.0;
+    var arg_c: i64 = 0;
+    var arg_s: i64 = 0;
+    for v in 0..V {
+        var d: f64 = chunk_logits[v] - sc.logits[v];
+        if d < 0.0 { d = 0.0 - d; }
+        if d > maxdiff { maxdiff = d; }
+        if chunk_logits[v] > chunk_logits[arg_c] { arg_c = v; }
+        if sc.logits[v] > sc.logits[arg_s] { arg_s = v; }
+    }
+    eprint("PARITY chunk_argmax=" + str_i64(arg_c) + " step_argmax=" + str_i64(arg_s) + " max_logit_diff=" + str_f64(maxdiff)
+        + " next_token_should_be=" + str_i64(pk0.ids[pk0.mask_start + 1]));
+}
+
+fn dg_rtcheck(dir: string) {
+    var tok: InfTok = m01_tok();
+    var direct: Array<OneExample> = m01_curriculum(81013, 512, false);
+    var loaded: Array<OneExample> = dg_load_set(dir + "/train200.txt");
+    m01_require(len(loaded) == 200, "loaded size");
+    var bad: i64 = 0;
+    for i in 0..200 {
+        if loaded[i].prompt != direct[i].prompt || loaded[i].completion != direct[i].completion || loaded[i].kind != direct[i].kind {
+            bad = bad + 1;
+            if bad <= 3 {
+                eprint("RTMISMATCH idx=" + str_i64(i) + " kind direct=" + direct[i].kind + " loaded=" + loaded[i].kind);
+                eprint("  direct prompt=\"" + dg_escape(direct[i].prompt) + "\"");
+                eprint("  loaded prompt=\"" + dg_escape(loaded[i].prompt) + "\"");
+                eprint("  direct completion=\"" + dg_escape(direct[i].completion) + "\"");
+                eprint("  loaded completion=\"" + dg_escape(loaded[i].completion) + "\"");
+            }
+        }
+    }
+    eprint("RTCHECK mismatches=" + str_i64(bad) + "/200");
+    var mdl: InfModel = v1_verified_model(131072);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var hit: Array<i64> = [0, 0, 0];
+    var st1: InfStreamState = inf_alloc_state(mdl.cfg);
+    let raw_d: string = one_greedy_gen(mdl, st1, sc, direct[0].prompt, 128, "", false, hit);
+    eprint("GEN direct ex0 raw=\"" + dg_escape(raw_d) + "\"");
+    var st2: InfStreamState = inf_alloc_state(mdl.cfg);
+    let raw_l: string = one_greedy_gen(mdl, st2, sc, loaded[0].prompt, 128, "", false, hit);
+    eprint("GEN loaded ex0 raw=\"" + dg_escape(raw_l) + "\"");
+    // TF loss of ex0 computed AFTER two generations in this process (mutation probe)
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var pk: OneTokPack = one_tokenize_ex_eos(tok, direct[0].prompt, direct[0].completion, 224);
+    let after: f64 = one_masked_loss_only(mdl, pk.ids, len(pk.ids) - 1, pk.mask_start, st, buf);
+    eprint("TF ex0 after generations=" + str_f64(after));
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 1, "subcommand");
+    if a[0] == "tok" { dg_tok(); return; }
+    if a[0] == "mask" { dg_mask(); return; }
+    if a[0] == "loss" { m01_require(len(a) == 2, "loss STEP"); dg_loss(to_i64(a[1])); return; }
+    if a[0] == "optstat" { dg_optstat(); return; }
+    if a[0] == "tfcheck" { dg_tfcheck(); return; }
+    if a[0] == "rtcheck" { m01_require(len(a) == 2, "rtcheck DIR"); dg_rtcheck(a[1]); return; }
+    if a[0] == "gen" { m01_require(len(a) == 2, "gen DIR"); dg_gen(a[1]); return; }
+    if a[0] == "overfit" { m01_require(len(a) == 3, "overfit DIR SEAL"); dg_overfit(a[1], a[2]); return; }
+    m01_require(false, "unknown subcommand");
+}
