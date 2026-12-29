@@ -1,0 +1,62 @@
+// V1 uses actual dense Cordon-Inf weights and the tied 768-token output head.
+fn v1_target() -> InfConfig {
+    return InfConfig { V:768, L:10, D:896, H:14, MLP:2496, W:128 };
+}
+
+fn v1_library(var tok: InfTok) -> CdsArchive {
+    let path: string = m01_dataset();
+    m01_require(sha256(read_file(path)) == "697268879382cd2f87a67bbcadbb4e3363adafafe68f7d5f33c2c1ac0b112372", "library digest");
+    var ar: CdsArchive = cds_open_archive(path, cds_tok_merges_sha(tok));
+    m01_require(ar.ok && ar.total_tokens == 49563683 && len(ar.blocks) == 22343, "library header");
+    return ar;
+}
+
+fn v1_prose(var ar: CdsArchive) -> Array<i64> {
+    var ids: Array<i64> = [];
+    for i in 0..len(ar.blocks) {
+        if ar.blocks[i].domain_id == 0 && ar.blocks[i].raw_ntok > 256 { push(ids, i); }
+    }
+    m01_require(len(ids) > 500, "public prose");
+    return ids;
+}
+
+fn v1_window(var ar: CdsArchive, index: i64, pos: i64, n: i64) -> OneTokPack {
+    var block: CdsDecodedBlock = cds_decode_block(ar, index);
+    m01_require(len(block.ids) == block.meta.raw_ntok && len(block.ids) > n, "CDS block");
+    let offset: i64 = pos % (len(block.ids) - n);
+    var ids: Array<i64> = [];
+    for i in 0..(n + 1) { push(ids, block.ids[offset + i]); }
+    return OneTokPack { ids:ids, mask_start:0, valid:true };
+}
+
+struct V1Work {
+    states: Array<InfStreamState>;
+    bufs: Array<InfBuf>;
+    grads: Array<InfGrads>;
+}
+
+fn v1_workspace(c: InfConfig, cap: i64) -> V1Work {
+    var w: V1Work = V1Work { states:[], bufs:[], grads:[] };
+    for i in 0..2 {
+        push(w.states, inf_alloc_state(c));
+        push(w.bufs, inf_alloc_buf(c, cap));
+        push(w.grads, inf_alloc_grads(c));
+    }
+    return w;
+}
+
+fn v1_update(var mdl: InfModel, var opt: InfAdamW, var w: V1Work, var batch: Array<OneTokPack>, lr: f32) -> f64 {
+    var losses: Array<f32> = zeros_f32(2);
+    parallel for i in 0..2 {
+        let n: i64 = len(batch[i].ids) - 1;
+        inf_reset_state(w.states[i]);
+        inf_zero_grads(w.grads[i]);
+        inf_forward_chunk(mdl, batch[i].ids, 0, 1, 0, n, w.states[i], w.bufs[i]);
+        losses[i] = inf_backward_ce_masked(mdl, batch[i].ids, 0, 1, n, batch[i].mask_start, w.bufs[i], w.grads[i], 0.5);
+    }
+    m01_require(inf_is_finite(losses[0]) && inf_is_finite(losses[1]), "nonfinite loss");
+    inf_add_grads(w.grads[0], w.grads[1]);
+    let norm: f32 = inf_adamw_step(opt, mdl, w.grads[0], lr, 0.01, 1.0);
+    m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+    return (losses[0] + losses[1]) * 0.5;
+}

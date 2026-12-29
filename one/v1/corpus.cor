@@ -1,0 +1,109 @@
+// Dataset-01 supplements. Neither the old archive nor a benchmark is modified.
+fn v1_pack_block(var blocks: Array<CdsDecodedBlock>, var freq: Array<i64>, var ids: Array<i64>, mask_at: i64, size: i64, domain: i64) {
+    var mask: Array<i64> = zeros_i64(len(ids));
+    for i in 0..len(ids) {
+        freq[ids[i]] = freq[ids[i]] + 1;
+        if i >= mask_at { mask[i] = 1; }
+    }
+    let meta: CdsBlockMeta = CdsBlockMeta { block_id:len(blocks), domain_id:domain, difficulty:1,
+        origin_code:cds_b2i(mask_at > 0), source_idx:0, raw_ntok:len(ids), raw_bytes:size,
+        comp_bytes:0, mask_bytes:0, flags:2, payload_off:0, checksum:0, chain_hash:0 };
+    push(blocks, CdsDecodedBlock {meta:meta, ids:ids, mask:mask});
+}
+
+fn v1_write_shard(path: string, var tok: InfTok, var blocks: Array<CdsDecodedBlock>, var freq: Array<i64>, var src: CdsSourceProv) {
+    var total: i64 = 0;
+    for i in 0..len(blocks) { total = total + blocks[i].meta.raw_bytes; }
+    var sources: Array<CdsSourceProv> = [src];
+    var atoms: Array<CdsKnowledgeAtom> = [];
+    var recipes: Array<CdsRecipe> = [];
+    var huff: CdsHuffModel = cds_build_huff_model(freq, 768);
+    let bind: string = cds_tok_merges_sha(tok);
+    m01_require(!file_exists(path) && cds_write_archive(path,768,bind,total,sources,atoms,recipes,blocks,huff), "archive write or existing path");
+    var ar: CdsArchive = cds_open_archive(path, bind);
+    m01_require(ar.ok && cds_verify_all_blocks(ar) == len(blocks), "block verification");
+    eprint("CDS path=" + path + " tokens=" + str_i64(ar.total_tokens) + " bytes=" + str_i64(ar.file_bytes)
+        + " blocks=" + str_i64(len(blocks)) + " rejected=" + str_i64(src.rejected) + " sha256=" + sha256(read_file(path)));
+}
+
+fn main() {
+    var tok: InfTok = m01_tok();
+    var ar: CdsArchive = v1_library(tok);
+    var bpe: CdsBpeTable = cds_bpe_build_table(tok);
+    let reftext: string = read_file("datasets/eval/heldout.txt") + chr(0) + read_file("datasets/eval/audit.txt");
+    var refidx: Array<i64> = zeros_i64(4 * len(reftext));
+    m01_require(len(reftext) == 341985, "reference split");
+    m01_scan(reftext, reftext, refidx, true);
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    var blocks: Array<CdsDecodedBlock> = [];
+    var freq: Array<i64> = zeros_i64(768);
+    var exs: Array<OneExample> = m01_curriculum(81013, 512, false);
+    var rows: Array<string> = [];
+    for i in 0..len(exs) {
+        let ex: OneExample = exs[i];
+        let row: string = ex.prompt + ex.completion;
+        push(rows,row);
+        var pk: OneTokPack = one_tokenize_ex_eos(tok,ex.prompt,ex.completion,224);
+        m01_require(pk.valid && m01_scan(row,reftext,refidx,false) == 0, "supervised data");
+        var dom: i64 = 1;
+        if nodus_starts_with(ex.kind,"code") { dom = 3; }
+        if nodus_starts_with(ex.kind,"fact") { dom = 4; }
+        v1_pack_block(blocks,freq,pk.ids,pk.mask_start + 1,len(row),dom);
+    }
+    let hash: string = sha256(join(rows,chr(0)));
+    m01_require(hash == "4cf7d03b001ea968865d0aa8545e3e98be3ccb1096d017b6315443dd50d78030", "curriculum proof mismatch");
+    var generated: CdsSourceProv = CdsSourceProv { id:"native/control",url:"local://one/model01_curriculum.cor",revision:"47ddb6c",
+        author:"Cordon",license:"internal generated",era:"2026",origin_class:"procedural",sha256_hex:hash,
+        attribution:"Deterministic Cordon generator 81013",domain_id:1,admitted:len(exs),rejected:0,reject_reason:"" };
+    v1_write_shard("runs/cds/controls.cds",tok,blocks,freq,generated);
+    blocks = [];
+    freq = zeros_i64(768);
+    let raw: string = read_file("runs/cds/raw/v1-pd.jsonl");
+    let digest: string = sha256(raw);
+    m01_require(digest == "1dc65bec37a7f130e5964d9217b807cf43fed5a3bdb9c9040875544dae3d957f", "source");
+    var pd: CdsSourceProv = ar.sources[11];
+    m01_require(pd.id == "PleIAs/English-PD" && cds_check_licence_gate(pd.license,pd.id,"train").admitted, "license");
+    m01_require(sha256(substring(raw,0,24700794)) == pd.sha256_hex, "prefix identity");
+    pd.sha256_hex = digest;
+    pd.revision = "0d451478c7d517a72298431f47bf57aa9c4e0e1e:0790:rows95-180";
+    pd.admitted = 0;
+    pd.rejected = 0;
+    var seen: CdsHashSet = cds_set_new(524288);
+    // Compare 1 KiB records with both existing English inputs before adding any.
+    let old: string = read_file("datasets/prepared/english-library.txt");
+    for i in 0..(len(old) / 1024) { cds_set_insert(seen,cds_fnv1a_str(substring(old,1024 * i,1024))); }
+    var p: i64 = 0;
+    var lines: i64 = 0;
+    var next: Array<i64> = [0];
+    while p < len(raw) {
+        let end: i64 = cds_find_sub(raw,"\n",p);
+        m01_require(end >= p,"jsonl");
+        let text: string = cds_json_get_str(substring(raw,p,end - p),"text",0,next);
+        p = end + 1;
+        lines = lines + 1;
+        for j in 0..(len(text) / 1024) {
+            let piece: string = substring(text,j * 1024,1024);
+            let fresh: bool = cds_set_insert(seen,cds_fnv1a_str(piece));
+            if lines <= 94 { continue; }
+            pd.rejected = pd.rejected + 1;
+            if !fresh || !cds_check_quality_and_pii(piece).admitted { continue; }
+            var letters: i64 = 0;
+            var spaces: i64 = 0;
+            for k in 0..1024 {
+                let b: i64 = ep_lower_ascii(ord_at(piece,k));
+                if b >= 97 && b <= 122 { letters = letters + 1; }
+                if b == 32 { spaces = spaces + 1; }
+            }
+            if letters < 711 || spaces < 100 || spaces > 255 || m01_scan(piece,reftext,refidx,false) > 0 { continue; }
+            let low: string = ep_trim_lower(piece);
+            for k in 0..len(dev) { m01_require(!cds_contains(low,ep_trim_lower(dev[k].prompt)), "dev overlap"); }
+            var ids: Array<i64> = cds_fast_bpe_encode(bpe,piece);
+            m01_require(inf_tok_decode(tok,ids) == piece, "BPE roundtrip");
+            v1_pack_block(blocks,freq,ids,0,1024,0);
+            pd.admitted = pd.admitted + 1;
+            pd.rejected = pd.rejected - 1;
+        }
+    }
+    m01_require(lines == 180 && pd.admitted > 0,"source rows");
+    v1_write_shard("runs/cds/prose-v1.cds",tok,blocks,freq,pd);
+}

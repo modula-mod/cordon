@@ -1,0 +1,198 @@
+struct V1Cursor {
+    step: i64;
+    tokens: i64;
+    supervised: i64;
+    targets: i64;
+    wall: i64;
+    cpu: f64;
+    parent: string;
+}
+
+fn v1_cursor(c: V1Cursor) -> string {
+    return v1_run_id() + "\n" + str_i64(c.step) + "\n" + str_i64(c.tokens) + "\n" + str_i64(c.supervised) + "\n"
+        + str_i64(c.targets) + "\n" + str_i64(c.wall) + "\n" + str_f64(c.cpu) + "\n" + c.parent + "\n";
+}
+fn v1_load_cursor(step: i64) -> V1Cursor {
+    let d: string = v1_dir(step);
+    m01_require(v1_manifest(d) == read_file(d + "/SHA256SUMS.txt"), "bad training manifest");
+    var a: Array<string> = collab_split_by(read_file(d + "/cursor.txt"), "\n");
+    m01_require(len(a) == 8 && a[0] == v1_run_id() && to_i64(a[1]) == step, "lineage mismatch");
+    return V1Cursor {step:step,tokens:to_i64(a[2]),supervised:to_i64(a[3]),targets:to_i64(a[4]),
+        wall:to_i64(a[5]),cpu:to_f64(a[6]),parent:a[7]};
+}
+fn v1_save_part(var mdl: InfModel,path: string) {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1);
+    m01_require(inf_save_cinf(mdl, st,0,mem,0,path), "save " + path);
+}
+fn v1_save_moment(var mdl: InfModel,var g: InfGrads,path: string) {
+    var part: InfModel = InfModel {cfg:mdl.cfg,tok:mdl.tok,wte:g.wte,layers:g.layers,rms_final:g.rms_final,rope_inv_freq:mdl.rope_inv_freq};
+    v1_save_part(part,path);
+}
+fn v1_moment(path: string) -> InfGrads {
+    var part: InfModel = v1_read_model(path);
+    return InfGrads {wte:part.wte,layers:part.layers,rms_final:part.rms_final};
+}
+fn v1_optimizer(step: i64) -> InfAdamW {
+    let dir: string = v1_dir(step);
+    return InfAdamW {step:step,m:v1_moment(dir + "/m.cinf"),v:v1_moment(dir + "/v.cinf")};
+}
+fn v1_record(var mdl: InfModel,var opt: InfAdamW,d: string) -> string {
+    v1_save_part(mdl,d + "/model.cinf");
+    v1_save_moment(mdl,opt.m,d + "/m.cinf");
+    v1_save_moment(mdl,opt.v,d + "/v.cinf");
+    return sha256(v1_hash_file(d + "/model.cinf") + v1_hash_file(d + "/m.cinf") + v1_hash_file(d + "/v.cinf"));
+}
+fn v1_freeze(var mdl: InfModel,var opt: InfAdamW,var cur: V1Cursor) {
+    let d: string = v1_dir(cur.step);
+    let tmp: string = d + ".partial";
+    m01_require(opt.step == cur.step && !file_exists(d + "/model.cinf") && system("mkdir " + tmp) == 0, "preserve existing checkpoint");
+    v1_record(mdl,opt,tmp);
+    m01_require(write_file(tmp + "/cursor.txt",v1_cursor(cur)), "cursor");
+    let manifest: string = v1_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt",manifest), "manifest");
+    m01_require(system("sync -f " + tmp + " && mv -Tn " + tmp + " " + d + " && sync -f " + d) == 0, "durability");
+    m01_require(system("build/v1-train verify " + str_i64(cur.step)) == 0, "cold checkpoint");
+    cur.parent = sha256(manifest);
+    m01_require(read_file(d + "/verified") == cur.parent + "\n", "cold receipt");
+    m01_require(write_file("checkpoints/v1/last.tmp",str_i64(cur.step) + "\n")
+        && system("mv -T checkpoints/v1/last.tmp checkpoints/v1/last && sync -f checkpoints/v1") == 0,"cursor pointer");
+    eprint("SAVED step=" + str_i64(cur.step) + " manifest=" + cur.parent + " train_peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+fn v1_verify(step: i64) {
+    let dir: string = v1_dir(step);
+    var c: V1Cursor = v1_load_cursor(step);
+    var loaded_net: InfModel = v1_read_model(v1_weight_path(step));
+    var opt: InfAdamW = v1_optimizer(step);
+    var ns: NodusStore = nodus_new();
+    var queries: Array<string> = ["What is my city?", "My friend is blue. What is his name?", "Is my desk blue?", "Remember my coat is grey?", "Where is my office?"];
+    let epoch: i64 = ns.epoch;
+    for i in 0..len(queries) {
+        let turn: OneTurnResult = m01_assist(ns, queries[i], "");
+        m01_require(ns.epoch == epoch && len(ns.recs) == 0, "Gate 0");
+    }
+    var held: Array<i64> = inf_tok_encode(loaded_net.tok,substring(read_file("datasets/eval/heldout.txt"),0,6144));
+    var buf: InfBuf = inf_alloc_buf(loaded_net.cfg,128);
+    var st: InfStreamState = inf_alloc_state(loaded_net.cfg);
+    var nll: f64 = 0.0;
+    for i in 0..16 {
+        inf_reset_state(st);
+        nll = nll + inf_forward_chunk(loaded_net, held, i * 128, i * 128 + 1, 1, 128, st, buf);
+    }
+    m01_require(inf_is_finite(nll) && opt.step == c.step,"invalid cold forward pass");
+    var sc: InfStepScratch = inf_alloc_step_scratch(loaded_net.cfg);
+    var hit: Array<i64> = [0,0,0];
+    inf_reset_state(st);
+    let q: string = "How many minutes are in two hours?";
+    let out: string = one_greedy_gen(loaded_net,st,sc,"User: " + q + "\nAssistant: ",1024,"",false,hit);
+    let item: Rc5DevItem = Rc5DevItem {id:700,family:"time",prompt:q,expected:"120",is_code:false,code_test:""};
+    eprint("COLD step=" + str_i64(step) + " sha=" + v1_hash_file(v1_weight_path(step)) + " gate0=0 heldout_2048_nll=" + str_f64(nll / 16.0)
+        + " single_diagnostic=" + str_i64(cds_b2i(rc5_grade_completion(item,out,false))) + " generated=" + str_i64(hit[2]));
+    m01_require(write_file(dir + "/verified",v1_hash_file(dir + "/SHA256SUMS.txt") + "\n"), "verification mark");
+}
+
+fn v1_lr(step: i64) -> f32 {
+    if step < 128 { return 0.00018 * (step + 1) / 128.0; }
+    return 0.00003 + 0.000075 * (1.0 + cos(3.141592653589793 * (step - 128) / 130944.0));
+}
+fn v1_sample(var ar: CdsArchive,var prose: Array<i64>,var extra: CdsArchive,var controls: CdsArchive, i: i64, lane: i64) -> OneTokPack {
+    let pos: i64 = 2 * i + lane;
+    if i >= 1024 && lane == 1 {
+        let u: i64 = i - 1024;
+        if u % 4 != 3 {
+            let idx: i64 = (u - u / 4) % len(controls.blocks);
+            var b: CdsDecodedBlock = cds_decode_block(controls,idx);
+            var first: i64 = 0;
+            while first < len(b.mask) && b.mask[first] == 0 { first = first + 1; }
+            m01_require(first > 0 && first < len(b.ids) && len(b.ids) <= 225 && b.ids[len(b.ids) - 1] == inf_eos_id(),"answer mask");
+            return OneTokPack {ids:b.ids,mask_start:first - 1,valid:true};
+        }
+        var k: i64 = ((u / 4) * 7919) % len(ar.blocks);
+        while ar.blocks[k].raw_ntok <= 128 { k = (k + 1) % len(ar.blocks); }
+        return v1_window(ar,k,pos * 137,128);
+    }
+    if i % 4 == 2 && lane == 0 { return v1_window(extra,((i / 4) * 109) % len(extra.blocks),pos * 127,128); }
+    return v1_window(ar,prose[(pos * 7919) % len(prose)],pos * 131,128);
+}
+
+fn v1_room() {
+    m01_require(system("df -Pk checkpoints/v1 > build/v1.disk") == 0,"storage check");
+    var rows: Array<string> = collab_split_by(read_file("build/v1.disk"),"\n");
+    var cols: Array<string> = collab_split_by(rows[1]," ");
+    m01_require(len(cols) >= 5 && to_i64(cols[3]) > 33554432,"reserve 32 GiB");
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) == 2, "verify STEP | proof 0 | run FINAL_STEP");
+    let last: i64 = to_i64(a[1]);
+    if a[0] == "verify" { v1_verify(last); return; }
+    let proof: bool = a[0] == "proof";
+    m01_require(proof || (a[0] == "run" && last > 0 && last <= 131072),"training limit");
+    v1_room();
+    var tok: InfTok = m01_tok();
+    var ar: CdsArchive = v1_library(tok);
+    var prose: Array<i64> = v1_prose(ar);
+    m01_require(v1_hash_file("runs/cds/controls.cds") == v1_controls_sha() && v1_hash_file("runs/cds/prose-v1.cds") == v1_extra_sha(), "shard identity");
+    var extra: CdsArchive = cds_open_archive("runs/cds/prose-v1.cds",cds_tok_merges_sha(tok));
+    var controls: CdsArchive = cds_open_archive("runs/cds/controls.cds",cds_tok_merges_sha(tok));
+    m01_require(extra.ok && controls.ok && cds_verify_all_blocks(extra) == len(extra.blocks) && cds_verify_all_blocks(controls) == 5120, "shards");
+    var cur: V1Cursor = V1Cursor {step:0,tokens:0,supervised:0,targets:0,wall:0,cpu:0.0,parent:v1_base_sha()};
+    if !proof && file_exists("checkpoints/v1/last") {
+        let n: i64 = to_i64(ep_trim_raw(read_file("checkpoints/v1/last")));
+        cur = v1_load_cursor(n);
+        cur.parent = v1_hash_file(v1_dir(n) + "/SHA256SUMS.txt");
+    }
+    var mdl: InfModel = v1_verified_model(cur.step);
+    var opt: InfAdamW = inf_adamw_init(mdl.cfg);
+    if cur.step > 0 { opt = v1_optimizer(cur.step); }
+    var w: V1Work = v1_workspace(mdl.cfg,224);
+    eprint("START step=" + str_i64(cur.step) + " params=" + str_i64(inf_param_count(mdl.cfg)) + " state_bytes=" + str_i64(inf_state_bytes(mdl.cfg)) + " parent=" + cur.parent);
+    if proof {
+        var b: Array<OneTokPack> = [];
+        for j in 0..2 { push(b,v1_sample(ar,prose,extra,controls,1024,j)); }
+        v1_update(mdl,opt,w,b,v1_lr(0));
+        let tmp: string = "build/resume-test";
+        m01_require(system("mkdir -p " + tmp) == 0,"proof path");
+        v1_record(mdl,opt,tmp);
+        var other: InfModel = v1_read_model(tmp + "/model.cinf");
+        var opt2: InfAdamW = InfAdamW {step:1,m:v1_moment(tmp + "/m.cinf"),v:v1_moment(tmp + "/v.cinf")};
+        let l1: f64 = v1_update(mdl,opt,w,b,v1_lr(1));
+        let l2: f64 = v1_update(other,opt2,w,b,v1_lr(1));
+        let r1: string = v1_record(mdl,opt,tmp);
+        let r2: string = v1_record(other,opt2,tmp);
+        m01_require(l1 == l2 && r1 == r2, "resume parity");
+        eprint("RESUME_PASS next_step_digest=" + r1);
+        return;
+    }
+    while cur.step < last {
+        let t: i64 = now_ms();
+        let cpu: f64 = cds_proc_cpu_sec();
+        var batch: Array<OneTokPack> = [];
+        for j in 0..2 {
+            let pack: OneTokPack = v1_sample(ar,prose,extra,controls,cur.step,j);
+            let n: i64 = len(pack.ids) - 1;
+            cur.tokens = cur.tokens + n;
+            cur.targets = cur.targets + n - pack.mask_start;
+            if pack.mask_start > 0 { cur.supervised = cur.supervised + n; }
+            push(batch,pack);
+        }
+        let lr: f32 = v1_lr(cur.step);
+        let loss: f64 = v1_update(mdl,opt,w,batch,lr);
+        cur.cpu = cur.cpu + cds_proc_cpu_sec() - cpu;
+        cur.wall = cur.wall + now_ms() - t;
+        cur.step = opt.step;
+        if cur.step % 64 == 0 || cur.step == 1 || cur.step == last {
+            eprint("TRAIN step=" + str_i64(cur.step) + " tokens=" + str_i64(cur.tokens) + " supervised=" + str_i64(cur.supervised)
+                + " loss_targets=" + str_i64(cur.targets) + " loss=" + str_f64(loss) + " lr=" + str_f64(lr)
+                + " tok_s=" + str_f64(cur.tokens * 1000.0 / cur.wall) + " cpu_h=" + str_f64(cur.cpu / 3600.0) + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+        }
+        let stop: bool = file_exists("checkpoints/v1/pause");
+        if stop || cur.step == 64 || cur.step == 1024 || cur.step == 2048 || cur.step % 8192 == 0 || cur.step == last {
+            v1_room();
+            v1_freeze(mdl,opt,cur);
+            if stop { break; }
+        }
+    }
+}
