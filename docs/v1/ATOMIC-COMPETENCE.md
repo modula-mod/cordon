@@ -147,6 +147,39 @@ Composition is the claim, not a sequence of isolated wins.
   L1–L3. Carrying starts only from an approved canonical checkpoint;
   anything run from an experimental one would be labelled experimental.
 
+### 1.6 Completeness directive (Andrei, 2026-12-29 23:24)
+
+Sharpened by the phrasing result (6/60): **mastery is the FULL MATRIX.**
+A skill counts as mastered only when it holds across ALL axes at the
+mastery bar — unseen operands AND unfamiliar phrasing AND retention of
+every previously mastered skill, plus code held at its gate level. No
+axis may be reported alone as mastery again. In Andrei's words for
+this document: **"push for more completeness"** — a place-value skill
+that is complete (numbers, language, retention) before carrying begins;
+a partial skill stacked under carrying would poison the composition
+measurement later.
+
+Consequences, implemented:
+
+- **The Phrasing Forge goes INTO training.** The next pv mix after the
+  a2 consolidation is phrasing-diverse place value: the same operation
+  across many surface forms (`tools/atomic/phrasing_forge_pv.py`, 960
+  items, 12 families, sealed), not merely probed.
+- **Code replay is mandatory, not precautionary** (the 23/31 → 21/31
+  dip): every mix carries code replay; the Forge attempt doubles it.
+- **A second held-out phrasing probe** (`phrasing_pv2.py`, six families
+  invented after the Forge, sealed) preserves the unfamiliar-phrasing
+  axis: after Forge training, probe 1 is a trained-breadth regression
+  check, probe 2 is the genuinely unfamiliar test. Mastery requires
+  both ≥ 90%, alongside gen ≥ 95% and the retention matrix.
+- **Stop-rule interaction, stated in advance:** if the a2 consolidation
+  leaves the matrix incomplete, the Forge attempt (a3) runs next per
+  this directive — the phrasing axis is a distinct failure mode Andrei
+  has ordered a specific response to. If the Forge attempt ALSO fails
+  to complete the matrix, the §1.2 stop rule bites in full: no more
+  dataset changes; the deliverable becomes the representation /
+  architecture investigation.
+
 ## 2. Baseline (s2400, before atomic training)
 
 Unseen-operand generalisation of the lineage root (V2 gate checkpoint

@@ -235,6 +235,12 @@ def build_mix(st, op, level, attempt, stage_no):
         supp = os.path.join(SUPP_DIR, "supp-%s-l%d.txt" % (op, level))
         if os.path.exists(supp):
             mix += read_rows(supp)
+        if attempt >= 3:
+            # The Phrasing Forge attempt: phrasing-diverse training at
+            # full breadth (completeness directive, Andrei 23:24).
+            forge = os.path.join(SUPP_DIR, "supp-forge-%s-l%d.txt" % (op, level))
+            if os.path.exists(forge):
+                mix += read_rows(forge)
     if level > 1:
         prev = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (op, level - 1)))
         mix += sample_rows(prev, 120, 4000 + stage_no)
@@ -249,7 +255,9 @@ def build_mix(st, op, level, attempt, stage_no):
         rows = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (o, l)))
         mix += sample_rows(rows, per, 5000 + stage_no * 10 + l)
     code = code_pool_rows()
-    mix += sample_rows(code, 150, 6000 + stage_no)
+    # Code replay is mandatory, not precautionary (the 23/31 -> 21/31
+    # dip, Andrei 23:24); the Forge attempt carries a doubled share.
+    mix += sample_rows(code, 300 if attempt >= 3 else 150, 6000 + stage_no)
     random.Random(7000 + stage_no).shuffle(mix)
     path = os.path.join(MIXES, "mix-%s-l%d-a%d.tsv" % (op, level, attempt))
     with open(path, "w", encoding="utf-8") as f:
@@ -314,12 +322,19 @@ def judge(st, op, level, ckpt_dir, tag):
         res["code_full"] = probe(ckpt_dir, full31, tag + "-codefull")
     else:
         res["code_full"] = None
-    # Phrasing-robustness probe (pv only, for now): mastery must hold
-    # across rewording, not just across operands.
+    # Phrasing-robustness probes (pv only, for now): mastery must hold
+    # across rewording, not just across operands. Probe 1 is the
+    # original held-out set; probe 2 was sealed after the Forge was
+    # designed, so it stays genuinely unfamiliar.
     if op == "pv" and os.path.exists(PHRASING_SET):
         res["phrasing"] = probe(ckpt_dir, PHRASING_SET, tag + "-phrasing")
     else:
         res["phrasing"] = None
+    phr2_path = os.path.join(SETS, "phrasing2-pv-l1.txt")
+    if op == "pv" and os.path.exists(phr2_path):
+        res["phrasing2"] = probe(ckpt_dir, phr2_path, tag + "-phrasing2")
+    else:
+        res["phrasing2"] = None
     res["regression"] = {}
     for key in st["mastered"]:
         o, l = key.split("-l")
@@ -331,6 +346,8 @@ def judge(st, op, level, ckpt_dir, tag):
     passed = res["fit"]["acc"] >= FIT_BAR and res["gen"]["acc"] >= GEN_BAR
     if res["phrasing"] is not None:
         passed = passed and res["phrasing"]["acc"] >= PHRASING_BAR
+    if res.get("phrasing2") is not None:
+        passed = passed and res["phrasing2"]["acc"] >= PHRASING_BAR
     code_ok = (res["code_fit"]["hits"] >= CODE_FIT_BAR
                and res["code_var"]["hits"] >= CODE_VAR_BAR)
     regr_ok = all(v >= REGR_BAR for v in res["regression"].values())
@@ -347,6 +364,11 @@ def judge(st, op, level, ckpt_dir, tag):
                               if res["phrasing"] else None),
             "phrasing_per_structure": (res["phrasing"]["per_structure"]
                                        if res["phrasing"] else None),
+            "phrasing2": (res["phrasing2"]["acc"] if res.get("phrasing2") else None),
+            "phrasing2_hits": ("%d/%d" % (res["phrasing2"]["hits"], res["phrasing2"]["n"])
+                               if res.get("phrasing2") else None),
+            "phrasing2_per_structure": (res["phrasing2"]["per_structure"]
+                                        if res.get("phrasing2") else None),
             "regression": res["regression"],
             "fit_per_structure": res["fit"]["per_structure"],
             "gen_per_structure": res["gen"]["per_structure"]}
@@ -363,7 +385,7 @@ def run_stage(st, op, level, pre=None):
     else:
         pfit, pgen = pre
     parent_gen, parent_fit = pgen["acc"], pfit["acc"]
-    ATTEMPTS = ((1, 800, 0.00015), (2, 1000, 0.0001))
+    ATTEMPTS = ((1, 800, 0.00015), (2, 1000, 0.0001), (3, 1200, 0.00008))
     done = len(st["stages"].get(key, {}).get("attempts", []))
     for attempt, steps, lr in ATTEMPTS[done:]:
         mix_path, mix_n = build_mix(st, op, level, attempt, stage_no * 10 + attempt)
@@ -407,6 +429,7 @@ def run_stage(st, op, level, pre=None):
                                       "fit": verdict["fit"],
                                       "gen": verdict["gen"],
                                       "phrasing": verdict.get("phrasing"),
+                                      "phrasing2": verdict.get("phrasing2"),
                                       "parent_gen": parent_gen,
                                       "gen_improvement": improvement}
             save_state(st)
@@ -447,9 +470,11 @@ def cmd_approve(key, approved_by):
         raise SystemExit("pending candidate does not meet the "
                          "demonstrated-improvement rule; refusing promotion")
     if key.startswith("pv-") and (pend.get("phrasing") is None
-                                  or pend["phrasing"] < PHRASING_BAR):
+                                  or pend["phrasing"] < PHRASING_BAR
+                                  or pend.get("phrasing2") is None
+                                  or pend["phrasing2"] < PHRASING_BAR):
         raise SystemExit("pending pv candidate has not held across the "
-                         "phrasing probe; refusing promotion")
+                         "phrasing probes; refusing promotion")
     out_dir = pend["dir"]
     st["canonical"] = out_dir
     st["base_step"] += pend["steps"]
