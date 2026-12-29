@@ -1,0 +1,1110 @@
+// oasis_probe.cor — Pandora Oasis v0 serving path + coverage probe runner.
+//
+// Build: cordon build tools/oasis_probe.cor -o build/oasis-probe
+// Run:   ./build/oasis-probe tests/pandora/probes.txt
+//
+// This is the Oasis counterpart of tools/pandora_probe.cor. It answers the
+// SAME probe sets with the SAME query understanding and the SAME retrieval
+// semantics as the live Pandora path (pandora_client.cor's pandora_ask over
+// pandora_db.cor's /v1/atom and /v1/search), replicated over local files so
+// the only differences are the ones Oasis exists to test:
+//
+//   1. SALIENCE RANKING. Passage hits are ranked by the Pandora base score
+//      (identical formula: sum of w(term)*min(freq,2) + 10*distinct terms,
+//      morphological variant groups, the >=2-distinct + discriminative-term
+//      abstention filter) PLUS a per-chunk salience bonus from the Oasis
+//      state: bonus = chunk_salience_milli / 2000 (salience is recomputed
+//      every Oasis cycle from demand, corroboration and contradiction
+//      pressure; see tools/oasis_state.py). Atom senses are ordered by
+//      atom salience instead of file order.
+//   2. RECONCILIATION SURFACING. When the question's subject has a
+//      reconciliation record in the Oasis state and a hit comes from a
+//      source that is a party to that record (or the hit is the Webster
+//      atom itself, for definition questions), the answer is marked
+//      recon=1: the conflict is surfaced with the answer, never used to
+//      suppress or rewrite it.
+//
+// The era gate, definition-intent detection, retry passes and abstention
+// rules are byte-for-byte the live client's. Hit text is capped at 950
+// chars, exactly as the service serves it. Originals are read, never
+// written; Oasis state is read from /srv/pandora-oasis/state/.
+
+struct OaHit {
+    meaning: string;
+    text: string;
+    source: string;
+}
+
+struct OaResult {
+    kind: string;        // "atom" | "search" | "none"
+    pass_used: i64;
+    recon: bool;
+    hits: Array<OaHit>;
+}
+
+// ---------------- small helpers (own copies, oa_ prefix) ----------------
+
+fn oa_lower_c(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn oa_find(s: string, sub: string, start: i64) -> i64 {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 { return start; }
+    var i: i64 = start;
+    while i + nb <= ns {
+        var ok: bool = true;
+        var k: i64 = 0;
+        while k < nb {
+            if s[i + k] != sub[k] { ok = false; k = nb; }
+            k = k + 1;
+        }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn oa_contains(s: string, sub: string) -> bool {
+    return oa_find(s, sub, 0) >= 0;
+}
+
+fn oa_lower(s: string) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(s) {
+        push(parts, chr(oa_lower_c(ord_at(s, i) & 255)));
+    }
+    return join(parts, "");
+}
+
+fn oa_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && (s[a] == 32 || s[a] == 9 || s[a] == 10 || s[a] == 13) { a = a + 1; }
+    while b > a && (s[b - 1] == 32 || s[b - 1] == 9 || s[b - 1] == 10 || s[b - 1] == 13) { b = b - 1; }
+    return substring(s, a, b - a);
+}
+
+fn oa_replace(s: string, from_c: i64, to_c: i64) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(s) {
+        if ord_at(s, i) == from_c { push(parts, chr(to_c)); }
+        else { push(parts, chr(ord_at(s, i) & 255)); }
+    }
+    return join(parts, "");
+}
+
+fn oa_atoi(s: string) -> i64 {
+    var v: i64 = 0;
+    var neg: bool = false;
+    var i: i64 = 0;
+    if len(s) > 0 && s[0] == 45 { neg = true; i = 1; }
+    while i < len(s) && s[i] >= 48 && s[i] <= 57 {
+        v = v * 10 + (s[i] - 48);
+        i = i + 1;
+    }
+    if neg { return 0 - v; }
+    return v;
+}
+
+fn oa_split(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(s) + 1) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+fn oa_hash(s: string) -> i64 {
+    // djb2 kept modulo a large prime each step: no i64 overflow, ever.
+    var h: i64 = 5381;
+    for i in 0..len(s) {
+        h = (h * 33 + (ord_at(s, i) & 255)) % 2147483647;
+    }
+    return h;
+}
+
+fn oa_slot(s: string, cap: i64) -> i64 {
+    return oa_hash(s) % cap;
+}
+
+// ---------------- query understanding (mirrors pandora_client.cor) ------
+
+fn oa_words(text: string) -> Array<string> {
+    var words: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(text) + 1) {
+        var c: i64 = 32;
+        if i < len(text) { c = oa_lower_c(ord_at(text, i) & 255); }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 || c == 45 { continue; }
+        if start < i {
+            var a: i64 = start;
+            var b: i64 = i;
+            while a < b && ord_at(text, a) == 45 { a = a + 1; }
+            while b > a && ord_at(text, b - 1) == 45 { b = b - 1; }
+            if a < b {
+                var parts: Array<string> = [];
+                for k in a..b { push(parts, chr(oa_lower_c(ord_at(text, k) & 255))); }
+                push(words, join(parts, ""));
+            }
+        }
+        start = i + 1;
+    }
+    return words;
+}
+
+fn oa_stopword(w: string) -> bool {
+    let ignore: string = " who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents file attached upload uploaded using search research look up quote cite references explain much many any available information regarding would like your also then more s again define meaning means called ";
+    return oa_contains(ignore, " " + w + " ");
+}
+
+fn oa_terms(q: string) -> Array<string> {
+    var parts: Array<string> = oa_words(q);
+    var out: Array<string> = [];
+    for i in 0..len(parts) {
+        if oa_stopword(parts[i]) { continue; }
+        var dup: bool = false;
+        for j in 0..len(out) { if out[j] == parts[i] { dup = true; } }
+        if !dup { push(out, parts[i]); }
+    }
+    return out;
+}
+
+fn oa_longest(terms: Array<string>) -> string {
+    var best: string = "";
+    for i in 0..len(terms) { if len(terms[i]) > len(best) { best = terms[i]; } }
+    return best;
+}
+
+fn oa_tail(w: Array<string>, a: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = a;
+    while i < len(w) { push(out, w[i]); i = i + 1; }
+    return out;
+}
+
+fn oa_head(w: Array<string>, b: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < b && i < len(w) { push(out, w[i]); i = i + 1; }
+    return out;
+}
+
+fn oa_def_target(q: string, var flag: Array<bool>) -> string {
+    flag[0] = false;
+    var w: Array<string> = oa_words(q);
+    if len(w) == 0 { return ""; }
+    var rest: Array<string> = [];
+    if w[0] == "define" && len(w) >= 2 { rest = oa_tail(w, 1); }
+    else { if w[0] == "meaning" && len(w) >= 3 && w[1] == "of" { rest = oa_tail(w, 2); }
+    else { if w[0] == "what" && len(w) >= 3 && (w[1] == "is" || w[1] == "are") { rest = oa_tail(w, 2); }
+    else { if w[0] == "what" && len(w) >= 4 && w[1] == "does" && w[len(w) - 1] == "mean" { rest = oa_tail(oa_head(w, len(w) - 1), 2); }
+    else { return ""; } } } }
+    var terms: Array<string> = [];
+    for i in 0..len(rest) {
+        if oa_stopword(rest[i]) { continue; }
+        var dup: bool = false;
+        for j in 0..len(terms) { if terms[j] == rest[i] { dup = true; } }
+        if !dup { push(terms, rest[i]); }
+    }
+    if len(terms) == 0 { return ""; }
+    flag[0] = true;
+    return join(terms, " ");
+}
+
+// Era gate: identical rules to pandora_client.cor's pandora_era_gate.
+fn oa_era_gate(q: string) -> bool {
+    var w: Array<string> = oa_words(q);
+    if len(w) == 0 { return false; }
+    for i in 0..len(w) {
+        if len(w[i]) == 4 {
+            var v: i64 = 0;
+            var digits: bool = true;
+            for k in 0..4 {
+                let c: i64 = ord_at(w[i], k) & 255;
+                if c < 48 || c > 57 { digits = false; }
+                else { v = v * 10 + (c - 48); }
+            }
+            if digits && v >= 1924 && v <= 2099 { return true; }
+        }
+    }
+    let singles: string = " email e-mail smartphone smartphones iphone iphones laptop laptops broadband streaming internet gps dna cryptocurrency cryptocurrencies blockchain selfie selfies covid penicillin television laser tweet tweets titanic ";
+    for i in 0..len(w) {
+        if oa_contains(singles, " " + w[i] + " ") { return true; }
+    }
+    if len(w) >= 2 {
+        let joined: string = " " + join(w, " ") + " ";
+        let phrases: Array<string> = ["world wide web", "social media", "computer virus", "personal computer", "tablet computer", "electric car", "electric cars", "charging station", "jet engine", "berlin wall", "united nations", "world cup", "stock market crash", "apollo 11", "double helix", "quantum computer", "laser printer", "world war ii", "second world war", "cold war", "moon landing", "land on mars", "landed on mars"];
+        for i in 0..len(phrases) {
+            if oa_contains(joined, " " + phrases[i] + " ") { return true; }
+        }
+    }
+    return false;
+}
+
+// Tokeniser for search queries: mirrors pd_tokenise (pandora_db.cor).
+fn oa_tokenise(q: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: Array<string> = [];
+    var i: i64 = 0;
+    while i <= len(q) {
+        var b: i64 = 0;
+        if i < len(q) { b = ord_at(q, i) & 255; }
+        if b >= 65 && b <= 90 { b = b + 32; }
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 39;
+        if ok { push(cur, chr(b)); }
+        else {
+            if len(cur) >= 3 {
+                let t: string = join(cur, "");
+                var dup: bool = false;
+                var k: i64 = 0;
+                while k < len(out) { if out[k] == t { dup = true; } k = k + 1; }
+                if !dup { push(out, t); }
+            }
+            cur = [];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Morphological variants: mirrors pd_term_variants (pandora_db.cor).
+fn oa_term_variants(t: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cand: Array<string> = [t, t + "s", t + "es", t + "d", t + "ed", t + "ing"];
+    let n: i64 = len(t);
+    if n >= 2 && substring(t, n - 1, 1) == "e" {
+        push(cand, substring(t, 0, n - 1) + "ed");
+        push(cand, substring(t, 0, n - 1) + "ing");
+    }
+    if n >= 3 && substring(t, n - 2, 2) == "ed" {
+        push(cand, substring(t, 0, n - 2));
+        push(cand, substring(t, 0, n - 1));
+    }
+    if n >= 4 && substring(t, n - 3, 3) == "ing" {
+        push(cand, substring(t, 0, n - 3));
+        push(cand, substring(t, 0, n - 3) + "e");
+    }
+    if n >= 2 && substring(t, n - 1, 1) == "s" {
+        push(cand, substring(t, 0, n - 1));
+    }
+    var i: i64 = 0;
+    while i < len(cand) {
+        var dup: bool = false;
+        var k: i64 = 0;
+        while k < len(out) { if out[k] == cand[i] { dup = true; } k = k + 1; }
+        if !dup && len(cand[i]) >= 3 { push(out, cand[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------- the Oasis state (loaded once) ----------------
+
+struct OaDB {
+    // atoms
+    a_id: Array<string>,
+    a_concept: Array<string>,
+    a_meaning: Array<string>,
+    a_sal: Array<i64>,
+    // concept index: sorted unique concepts -> runs in pair_ord
+    c_name: Array<string>,
+    c_start: Array<i64>,
+    c_count: Array<i64>,
+    pair_ord: Array<i64>,
+    // sources
+    s_id: Array<string>,
+    s_era: Array<string>,
+    // chunks
+    ch_src: Array<i64>,
+    ch_blob: Array<i64>,
+    ch_len: Array<i64>,
+    ch_sal: Array<i64>,
+    blob: string,
+    // inverted index (term hash map -> range in post_ord/post_freq)
+    tm_key: Array<string>,
+    tm_used: Array<i64>,
+    tm_start: Array<i64>,
+    tm_len: Array<i64>,
+    tm_df: Array<i64>,
+    tm_w: Array<i64>,
+    tm_cap: i64,
+    post_ord: Array<i64>,
+    post_freq: Array<i64>,
+    // search scratch (stamp technique, as in pandora_db.cor)
+    sc_score: Array<i64>,
+    sc_dist: Array<i64>,
+    sc_rare: Array<i64>,
+    sc_stamp: Array<i64>,
+    sc_qid: i64,
+    sc_gfreq: Array<i64>,
+    sc_gstamp: Array<i64>,
+    sc_gid: i64,
+    // reconciliation state: concept -> other sources (csv), plus
+    // primary-term -> concept for passage-question surfacing
+    rc_concept: Array<string>,
+    rc_sources: Array<string>,
+    rt_key: Array<string>,
+    rt_used: Array<i64>,
+    rt_concept: Array<string>,
+    rt_cap: i64,
+}
+
+fn oa_data_dir() -> string { return "/srv/pandora-db/data"; }
+fn oa_state_dir() -> string { return "/srv/pandora-oasis/state"; }
+
+fn oa_db_new() -> OaDB {
+    var e1: Array<string> = [];
+    var e2: Array<string> = [];
+    var e3: Array<string> = [];
+    var e4: Array<string> = [];
+    var e5: Array<string> = [];
+    var e6: Array<string> = [];
+    var e7: Array<string> = [];
+    var e8: Array<string> = [];
+    var g1: Array<i64> = [];
+    var g2: Array<i64> = [];
+    var g3: Array<i64> = [];
+    var g4: Array<i64> = [];
+    var g5: Array<i64> = [];
+    var g6: Array<i64> = [];
+    var g7: Array<i64> = [];
+    var g8: Array<i64> = [];
+    var g9: Array<i64> = [];
+    var ga: Array<i64> = [];
+    var gb: Array<i64> = [];
+    var gc: Array<i64> = [];
+    var gd: Array<i64> = [];
+    var ge: Array<i64> = [];
+    var gf: Array<i64> = [];
+    var gg: Array<i64> = [];
+    var gh: Array<i64> = [];
+    return OaDB { a_id: e1, a_concept: e2, a_meaning: e3, a_sal: g1,
+        c_name: e4, c_start: g2, c_count: g3, pair_ord: g4,
+        s_id: e5, s_era: e6,
+        ch_src: g5, ch_blob: g6, ch_len: g7, ch_sal: g8, blob: "",
+        tm_key: e7, tm_used: g9, tm_start: ga, tm_len: gb, tm_df: gc, tm_w: gd,
+        tm_cap: 0, post_ord: ge, post_freq: gf,
+        sc_score: gg, sc_dist: gh, sc_rare: g1, sc_stamp: g2, sc_qid: 0,
+        sc_gfreq: g3, sc_gstamp: g4, sc_gid: 0,
+        rc_concept: e8, rc_sources: e1, rt_key: e2, rt_used: g5, rt_concept: e3, rt_cap: 0 };
+}
+
+fn oa_db_init() -> OaDB {
+    var db: OaDB = oa_db_new();
+    db.rt_key = [];
+    db.rt_concept = [];
+    db.rc_sources = [];
+    db.a_sal = [];
+    db.c_start = [];
+    db.c_count = [];
+    db.pair_ord = [];
+    db.ch_src = [];
+    db.ch_blob = [];
+    db.ch_len = [];
+    db.ch_sal = [];
+    db.tm_used = [];
+    db.tm_start = [];
+    db.tm_len = [];
+    db.tm_df = [];
+    db.tm_w = [];
+    db.post_ord = [];
+    db.post_freq = [];
+    db.sc_score = [];
+    db.sc_dist = [];
+    db.sc_rare = [];
+    db.sc_stamp = [];
+    db.sc_gfreq = [];
+    db.sc_gstamp = [];
+    db.rt_used = [];
+    return db;
+}
+
+fn oa_load_sources(var db: OaDB) {
+    let raw: string = read_file(oa_data_dir() + "/sources.txt");
+    var lines: Array<string> = oa_split(raw, 10);
+    for i in 0..len(lines) {
+        let line: string = oa_trim(lines[i]);
+        if oa_find(line, "SRC|", 0) == 0 {
+            var f: Array<string> = oa_split(line, 124);
+            if len(f) >= 6 {
+                push(db.s_id, f[1]);
+                push(db.s_era, f[4]);
+            }
+        }
+    }
+}
+
+fn oa_src_index(db: OaDB, id: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(db.s_id) {
+        if db.s_id[i] == id { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn oa_load_chunks(var db: OaDB) {
+    let meta: string = read_file(oa_data_dir() + "/chunkmeta.txt");
+    db.blob = read_file(oa_data_dir() + "/chunks.txt");
+    var pos: i64 = 0;
+    while pos < len(meta) {
+        var eol: i64 = pos;
+        while eol < len(meta) && meta[eol] != 10 { eol = eol + 1; }
+        let line: string = substring(meta, pos, eol - pos);
+        pos = eol + 1;
+        if oa_find(line, "C|", 0) == 0 {
+            var f: Array<string> = oa_split(line, 124);
+            if len(f) >= 6 {
+                push(db.ch_src, oa_src_index(db, f[2]));
+                push(db.ch_blob, oa_atoi(f[4]));
+                push(db.ch_len, oa_atoi(f[5]));
+            }
+        }
+    }
+    // Oasis chunk salience (milli) by chunk ordinal; default 0.
+    var sal: Array<i64> = [];
+    for i in 0..len(db.ch_src) { push(sal, 0); }
+    let raw: string = read_file(oa_state_dir() + "/chunk_salience.tsv");
+    var lines: Array<string> = oa_split(raw, 10);
+    for i in 0..len(lines) {
+        if len(lines[i]) > 0 {
+            var f: Array<string> = oa_split(lines[i], 9);
+            if len(f) == 2 {
+                let o: i64 = oa_atoi(f[0]);
+                if o >= 0 && o < len(sal) { sal[o] = oa_atoi(f[1]); }
+            }
+        }
+    }
+    db.ch_sal = sal;
+    for i in 0..len(db.ch_src) {
+        push(db.sc_score, 0);
+        push(db.sc_dist, 0);
+        push(db.sc_rare, 0);
+        push(db.sc_stamp, 0);
+        push(db.sc_gfreq, 0);
+        push(db.sc_gstamp, 0);
+    }
+}
+
+fn oa_load_index(var db: OaDB) {
+    let raw: string = read_file(oa_data_dir() + "/index.txt");
+    db.tm_cap = 524288;
+    var i: i64 = 0;
+    while i < db.tm_cap {
+        push(db.tm_key, "");
+        push(db.tm_used, 0);
+        push(db.tm_start, 0);
+        push(db.tm_len, 0);
+        push(db.tm_df, 0);
+        push(db.tm_w, 0);
+        i = i + 1;
+    }
+    var pos: i64 = 0;
+    while pos < len(raw) {
+        var eol: i64 = pos;
+        while eol < len(raw) && raw[eol] != 10 { eol = eol + 1; }
+        if eol - pos > 6 && substring(raw, pos, 5) == "TERM|" {
+            var bar: i64 = pos + 5;
+            while bar < eol && raw[bar] != 124 { bar = bar + 1; }
+            let term: string = substring(raw, pos + 5, bar - pos - 5);
+            let start: i64 = len(db.post_ord);
+            var p: i64 = bar + 1;
+            var cnt: i64 = 0;
+            while p < eol {
+                var ordv: i64 = 0;
+                while p < eol && raw[p] >= 48 && raw[p] <= 57 {
+                    ordv = ordv * 10 + (raw[p] - 48);
+                    p = p + 1;
+                }
+                p = p + 1;
+                var freq: i64 = 0;
+                while p < eol && raw[p] >= 48 && raw[p] <= 57 {
+                    freq = freq * 10 + (raw[p] - 48);
+                    p = p + 1;
+                }
+                p = p + 1;
+                push(db.post_ord, ordv);
+                push(db.post_freq, freq);
+                cnt = cnt + 1;
+            }
+            var idx: i64 = oa_slot(term, db.tm_cap);
+            while db.tm_used[idx] == 1 { idx = (idx + 1) % db.tm_cap; }
+            db.tm_used[idx] = 1;
+            db.tm_key[idx] = term;
+            db.tm_start[idx] = start;
+            db.tm_len[idx] = cnt;
+            db.tm_df[idx] = cnt;
+            var wgt: i64 = 0;
+            if cnt > 0 {
+                wgt = ftrunc(100.0 * ln(1.0 + (len(db.ch_src) * 1.0) / (cnt * 1.0)) + 0.5);
+            }
+            db.tm_w[idx] = wgt;
+        }
+        pos = eol + 1;
+    }
+}
+
+fn oa_term_range(db: OaDB, term: string, var out: Array<i64>) {
+    var idx: i64 = oa_slot(term, db.tm_cap);
+    var probes: i64 = 0;
+    while db.tm_used[idx] == 1 && probes < db.tm_cap {
+        if db.tm_key[idx] == term {
+            out[0] = db.tm_start[idx];
+            out[1] = db.tm_len[idx];
+            if len(out) > 2 { out[2] = db.tm_w[idx]; }
+            if len(out) > 3 { out[3] = db.tm_df[idx]; }
+            return;
+        }
+        idx = (idx + 1) % db.tm_cap;
+        probes = probes + 1;
+    }
+    out[0] = -1;
+    out[1] = 0;
+    if len(out) > 2 { out[2] = 0; }
+    if len(out) > 3 { out[3] = 0; }
+}
+
+// sort (concept, ord) pairs by concept then ord: merge sort over two arrays
+fn oa_msort_pairs(var keys: Array<string>, var vals: Array<i64>, var tk: Array<string>, var tv: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    oa_msort_pairs(keys, vals, tk, tv, lo, mid);
+    oa_msort_pairs(keys, vals, tk, tv, mid, hi);
+    var i: i64 = lo;
+    var j: i64 = mid;
+    var k: i64 = lo;
+    while i < mid && j < hi {
+        var take_j: bool = false;
+        if keys[j] < keys[i] { take_j = true; }
+        if keys[j] == keys[i] && vals[j] < vals[i] { take_j = true; }
+        if take_j { tk[k] = keys[j]; tv[k] = vals[j]; j = j + 1; }
+        else { tk[k] = keys[i]; tv[k] = vals[i]; i = i + 1; }
+        k = k + 1;
+    }
+    while i < mid { tk[k] = keys[i]; tv[k] = vals[i]; i = i + 1; k = k + 1; }
+    while j < hi { tk[k] = keys[j]; tv[k] = vals[j]; j = j + 1; k = k + 1; }
+    var m: i64 = lo;
+    while m < hi { keys[m] = tk[m]; vals[m] = tv[m]; m = m + 1; }
+}
+
+fn oa_load_atoms(var db: OaDB) {
+    let raw: string = read_file("/srv/pandora-db/staging/atoms.txt");
+    // atom salience by atom id (hash map, cap 262144)
+    var cap: i64 = 262144;
+    var sk: Array<string> = [];
+    var sv: Array<i64> = [];
+    var su: Array<i64> = [];
+    for i in 0..cap { push(sk, ""); push(sv, 0); push(su, 0); }
+    let sraw: string = read_file(oa_state_dir() + "/atom_salience.tsv");
+    var slines: Array<string> = oa_split(sraw, 10);
+    for i in 0..len(slines) {
+        if len(slines[i]) > 0 {
+            var f: Array<string> = oa_split(slines[i], 9);
+            if len(f) == 2 {
+                var idx: i64 = oa_slot(f[0], cap);
+                while su[idx] == 1 { idx = (idx + 1) % cap; }
+                su[idx] = 1;
+                sk[idx] = f[0];
+                sv[idx] = oa_atoi(f[1]);
+            }
+        }
+    }
+    var pos: i64 = 0;
+    while pos < len(raw) {
+        var eol: i64 = pos;
+        while eol < len(raw) && raw[eol] != 10 { eol = eol + 1; }
+        let line: string = substring(raw, pos, eol - pos);
+        pos = eol + 1;
+        if oa_find(line, "ATOM|", 0) != 0 { continue; }
+        var f: Array<string> = oa_split(line, 124);
+        // ATOM|id=..|concept=..|pos=..|loc=..|meaning=..
+        if len(f) < 6 { continue; }
+        var id: string = "";
+        var cpt: string = "";
+        var meaning: string = "";
+        var done: bool = false;
+        for k in 1..len(f) {
+            if done { continue; }
+            if oa_find(f[k], "id=", 0) == 0 { id = substring(f[k], 3, len(f[k]) - 3); }
+            else { if oa_find(f[k], "concept=", 0) == 0 { cpt = substring(f[k], 8, len(f[k]) - 8); }
+            else { if oa_find(f[k], "meaning=", 0) == 0 {
+                // meaning is the last field; rejoin any '|' it contained
+                var parts: Array<string> = [substring(f[k], 8, len(f[k]) - 8)];
+                var m: i64 = k + 1;
+                while m < len(f) { push(parts, f[m]); m = m + 1; }
+                meaning = join(parts, "|");
+                done = true;
+            } } }
+        }
+        push(db.a_id, id);
+        push(db.a_concept, cpt);
+        push(db.a_meaning, meaning);
+        var sidx: i64 = oa_slot(id, cap);
+        var sal: i64 = 0;
+        var probes: i64 = 0;
+        while su[sidx] == 1 && probes < cap {
+            if sk[sidx] == id { sal = sv[sidx]; probes = cap; }
+            else { sidx = (sidx + 1) % cap; probes = probes + 1; }
+        }
+        push(db.a_sal, sal);
+    }
+    // concept index: sort (concept, atom ord) pairs
+    var pk: Array<string> = [];
+    var pv: Array<i64> = [];
+    for i in 0..len(db.a_id) { push(pk, db.a_concept[i]); push(pv, i); }
+    var tk: Array<string> = [];
+    var tv: Array<i64> = [];
+    for i in 0..len(pk) { push(tk, ""); push(tv, 0); }
+    if len(pk) > 1 { oa_msort_pairs(pk, pv, tk, tv, 0, len(pk)); }
+    var i2: i64 = 0;
+    while i2 < len(pk) {
+        var j2: i64 = i2;
+        while j2 < len(pk) && pk[j2] == pk[i2] { j2 = j2 + 1; }
+        push(db.c_name, pk[i2]);
+        push(db.c_start, i2);
+        push(db.c_count, j2 - i2);
+        i2 = j2;
+    }
+    db.pair_ord = pv;
+}
+
+fn oa_concept_range(db: OaDB, cq: string, var out: Array<i64>) {
+    var lo: i64 = 0;
+    var hi: i64 = len(db.c_name);
+    while lo < hi {
+        let mid: i64 = (lo + hi) / 2;
+        if db.c_name[mid] < cq { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo < len(db.c_name) && db.c_name[lo] == cq {
+        out[0] = db.c_start[lo];
+        out[1] = db.c_count[lo];
+        return;
+    }
+    out[0] = -1;
+    out[1] = 0;
+}
+
+fn oa_primary_term(cq: string) -> string {
+    var toks: Array<string> = oa_tokenise(oa_replace(cq, 45, 32));
+    var best: string = "";
+    for i in 0..len(toks) { if len(toks[i]) > len(best) { best = toks[i]; } }
+    return best;
+}
+
+fn oa_load_recon(var db: OaDB) {
+    let raw: string = read_file(oa_state_dir() + "/concept_recon.tsv");
+    var lines: Array<string> = oa_split(raw, 10);
+    db.rt_cap = 4096;
+    for i in 0..db.rt_cap { push(db.rt_key, ""); push(db.rt_used, 0); push(db.rt_concept, ""); }
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = oa_split(lines[i], 9);
+        if len(f) != 2 { continue; }
+        push(db.rc_concept, f[0]);
+        push(db.rc_sources, f[1]);
+        let pt: string = oa_primary_term(f[0]);
+        if len(pt) > 0 {
+            var idx: i64 = oa_slot(pt, db.rt_cap);
+            while db.rt_used[idx] == 1 { idx = (idx + 1) % db.rt_cap; }
+            db.rt_used[idx] = 1;
+            db.rt_key[idx] = pt;
+            db.rt_concept[idx] = f[0];
+        }
+    }
+}
+
+fn oa_recon_sources(db: OaDB, cq: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(db.rc_concept);
+    while lo < hi {
+        let mid: i64 = (lo + hi) / 2;
+        if db.rc_concept[mid] < cq { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo < len(db.rc_concept) && db.rc_concept[lo] == cq { return db.rc_sources[lo]; }
+    return "";
+}
+
+fn oa_recon_concept_for_term(db: OaDB, term: string) -> string {
+    var idx: i64 = oa_slot(term, db.rt_cap);
+    var probes: i64 = 0;
+    while db.rt_used[idx] == 1 && probes < db.rt_cap {
+        if db.rt_key[idx] == term { return db.rt_concept[idx]; }
+        idx = (idx + 1) % db.rt_cap;
+        probes = probes + 1;
+    }
+    return "";
+}
+
+// ---------------- atom path (mirrors pd_atom_query + client) -----------
+
+fn oa_atom(var db: OaDB, raw_term: string) -> OaResult {
+    var term: string = oa_lower(oa_trim(raw_term));
+    var range: Array<i64> = [0 - 1, 0];
+    oa_concept_range(db, term, range);
+    if range[1] == 0 {
+        let v1: string = oa_replace(term, 32, 45);
+        if v1 != term { term = v1; oa_concept_range(db, term, range); }
+    }
+    if range[1] == 0 {
+        let v2: string = oa_replace(term, 45, 32);
+        if v2 != term { term = v2; oa_concept_range(db, term, range); }
+    }
+    var hits: Array<OaHit> = [];
+    if range[1] == 0 {
+        return OaResult { kind: "none", pass_used: 0, recon: false, hits: hits };
+    }
+    // senses in state order: atom salience desc, file order among equals
+    var ords: Array<i64> = [];
+    for n in 0..range[1] { push(ords, db.pair_ord[range[0] + n]); }
+    var i: i64 = 1;
+    while i < len(ords) {
+        let cur: i64 = ords[i];
+        var j: i64 = i - 1;
+        while j >= 0 && db.a_sal[ords[j]] < db.a_sal[cur] {
+            ords[j + 1] = ords[j];
+            j = j - 1;
+        }
+        ords[j + 1] = cur;
+        i = i + 1;
+    }
+    for n in 0..len(ords) {
+        push(hits, OaHit { meaning: db.a_meaning[ords[n]], text: "", source: "websters-1913" });
+    }
+    return OaResult { kind: "atom", pass_used: 0, recon: false, hits: hits };
+}
+
+// ---------------- passage search (mirrors pd_search_query) --------------
+// Identical scoring to the live service; the Oasis difference is the
+// per-chunk salience bonus added to the final score before ranking:
+//   final = base + chunk_salience_milli / 2000     (salience ~0..200 -> +0..100)
+// The abstention filter (>=2 distinct terms AND >=1 discriminative term)
+// is applied exactly as the service applies it, before ranking.
+
+fn oa_msort_cand(var ords: Array<i64>, var scores: Array<i64>, var to: Array<i64>, var ts: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo <= 1 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    oa_msort_cand(ords, scores, to, ts, lo, mid);
+    oa_msort_cand(ords, scores, to, ts, mid, hi);
+    var i: i64 = lo;
+    var j: i64 = mid;
+    var k: i64 = lo;
+    while i < mid && j < hi {
+        var take_j: bool = false;
+        if scores[j] > scores[i] { take_j = true; }
+        if scores[j] == scores[i] && ords[j] < ords[i] { take_j = true; }
+        if take_j { to[k] = ords[j]; ts[k] = scores[j]; j = j + 1; }
+        else { to[k] = ords[i]; ts[k] = scores[i]; i = i + 1; }
+        k = k + 1;
+    }
+    while i < mid { to[k] = ords[i]; ts[k] = scores[i]; i = i + 1; k = k + 1; }
+    while j < hi { to[k] = ords[j]; ts[k] = scores[j]; j = j + 1; k = k + 1; }
+    var m: i64 = lo;
+    while m < hi { ords[m] = to[m]; scores[m] = ts[m]; m = m + 1; }
+}
+
+fn oa_search(var db: OaDB, query: string, var limit: i64) -> OaResult {
+    var hits: Array<OaHit> = [];
+    if limit < 1 { limit = 1; }
+    if limit > 10 { limit = 10; }
+    var terms: Array<string> = oa_tokenise(query);
+    db.sc_qid = db.sc_qid + 1;
+    let qid: i64 = db.sc_qid;
+    var touched: Array<i64> = [];
+    var range: Array<i64> = [0 - 1, 0, 0, 0];
+    var ti: i64 = 0;
+    while ti < len(terms) {
+        var vars: Array<string> = oa_term_variants(terms[ti]);
+        db.sc_gid = db.sc_gid + 1;
+        let gid: i64 = db.sc_gid;
+        var gtouched: Array<i64> = [];
+        var base_w: i64 = 0;
+        var base_df: i64 = 0;
+        var have_base: bool = false;
+        var var_w_max: i64 = 0;
+        var var_df_min: i64 = 0;
+        var vi: i64 = 0;
+        while vi < len(vars) {
+            oa_term_range(db, vars[vi], range);
+            if range[0] >= 0 {
+                if vars[vi] == terms[ti] {
+                    base_w = range[2];
+                    base_df = range[3];
+                    have_base = true;
+                }
+                if range[2] > var_w_max { var_w_max = range[2]; }
+                if var_df_min == 0 || range[3] < var_df_min { var_df_min = range[3]; }
+                var p: i64 = 0;
+                while p < range[1] {
+                    let ord: i64 = db.post_ord[range[0] + p];
+                    if db.sc_stamp[ord] != qid {
+                        db.sc_stamp[ord] = qid;
+                        db.sc_score[ord] = 0;
+                        db.sc_dist[ord] = 0;
+                        db.sc_rare[ord] = 0;
+                        push(touched, ord);
+                    }
+                    let fq0: i64 = db.post_freq[range[0] + p];
+                    if db.sc_gstamp[ord] != gid {
+                        db.sc_gstamp[ord] = gid;
+                        db.sc_gfreq[ord] = fq0;
+                        push(gtouched, ord);
+                    } else {
+                        if fq0 > db.sc_gfreq[ord] { db.sc_gfreq[ord] = fq0; }
+                    }
+                    p = p + 1;
+                }
+            }
+            vi = vi + 1;
+        }
+        if len(gtouched) > 0 {
+            var wgt: i64 = var_w_max;
+            var df: i64 = var_df_min;
+            if have_base { wgt = base_w; df = base_df; }
+            var gi2: i64 = 0;
+            while gi2 < len(gtouched) {
+                let ord: i64 = gtouched[gi2];
+                var fq: i64 = db.sc_gfreq[ord];
+                if fq > 2 { fq = 2; }
+                db.sc_score[ord] = db.sc_score[ord] + wgt * fq;
+                db.sc_dist[ord] = db.sc_dist[ord] + 1;
+                if df <= 1023 { db.sc_rare[ord] = 1; }
+                gi2 = gi2 + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    // abstention filter (service-identical), then Oasis salience bonus
+    var cands: Array<i64> = [];
+    var scores: Array<i64> = [];
+    var ci: i64 = 0;
+    while ci < len(touched) {
+        let ord: i64 = touched[ci];
+        if db.sc_dist[ord] >= 2 && db.sc_rare[ord] == 1 {
+            push(cands, ord);
+            push(scores, db.sc_score[ord] + 10 * db.sc_dist[ord] + db.ch_sal[ord] / 2000);
+        }
+        ci = ci + 1;
+    }
+    var to: Array<i64> = [];
+    var ts: Array<i64> = [];
+    ci = 0;
+    while ci < len(cands) { push(to, 0); push(ts, 0); ci = ci + 1; }
+    if len(cands) > 1 { oa_msort_cand(cands, scores, to, ts, 0, len(cands)); }
+    var n: i64 = 0;
+    while n < len(cands) && n < limit {
+        let ord: i64 = cands[n];
+        var tlen: i64 = db.ch_len[ord];
+        if tlen > 950 { tlen = 950; }
+        let text: string = substring(db.blob, db.ch_blob[ord], tlen);
+        var sid: string = "";
+        let si: i64 = db.ch_src[ord];
+        if si >= 0 { sid = db.s_id[si]; }
+        push(hits, OaHit { meaning: "", text: text, source: sid });
+        n = n + 1;
+    }
+    if len(hits) == 0 {
+        return OaResult { kind: "none", pass_used: 0, recon: false, hits: hits };
+    }
+    return OaResult { kind: "search", pass_used: 0, recon: false, hits: hits };
+}
+
+// ---------------- ask: mirrors pandora_ask + recon surfacing ------------
+
+fn oa_recon_check_def(db: OaDB, target: string) -> bool {
+    if oa_recon_sources(db, target) != "" { return true; }
+    let hyph: string = oa_replace(target, 32, 45);
+    if hyph != target && oa_recon_sources(db, hyph) != "" { return true; }
+    return false;
+}
+
+fn oa_recon_check_search(db: OaDB, q: string, r: OaResult) -> bool {
+    var terms: Array<string> = oa_terms(q);
+    for i in 0..len(terms) {
+        let c: string = oa_recon_concept_for_term(db, terms[i]);
+        if len(c) > 0 {
+            let csv: string = "," + oa_recon_sources(db, c) + ",";
+            for h in 0..len(r.hits) {
+                if oa_contains(csv, "," + r.hits[h].source + ",") { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn oa_ask(var db: OaDB, question: string) -> OaResult {
+    var eh: Array<OaHit> = [];
+    var none: OaResult = OaResult { kind: "none", pass_used: 0, recon: false, hits: eh };
+    if oa_era_gate(question) { return none; }
+    var flag: Array<bool> = [false];
+    let target: string = oa_def_target(question, flag);
+    if flag[0] && len(target) > 0 {
+        var r: OaResult = oa_atom(db, target);
+        if r.kind == "atom" {
+            r.pass_used = 1;
+            if oa_recon_check_def(db, target) { r.recon = true; }
+            return r;
+        }
+        var five: i64 = 5;
+        var r2: OaResult = oa_search(db, target, five);
+        if r2.kind == "search" {
+            r2.pass_used = 2;
+            if oa_recon_check_def(db, target) { r2.recon = true; }
+            return r2;
+        }
+        return none;
+    }
+    var terms: Array<string> = oa_terms(question);
+    if len(terms) == 0 { return none; }
+    var five: i64 = 5;
+    let q1: string = join(terms, " ");
+    var a: OaResult = oa_search(db, q1, five);
+    if a.kind == "search" {
+        a.pass_used = 1;
+        a.recon = oa_recon_check_search(db, question, a);
+        return a;
+    }
+    var reduced: string = "";
+    if len(terms) >= 2 { reduced = terms[0] + " " + terms[1]; } else { reduced = oa_longest(terms); }
+    if reduced != q1 {
+        var b: OaResult = oa_search(db, reduced, five);
+        if b.kind == "search" {
+            b.pass_used = 2;
+            b.recon = oa_recon_check_search(db, question, b);
+            return b;
+        }
+    }
+    if len(terms) >= 3 {
+        let longest: string = oa_longest(terms);
+        if longest != q1 && longest != reduced {
+            var c: OaResult = oa_search(db, longest, five);
+            if c.kind == "search" {
+                c.pass_used = 3;
+                c.recon = oa_recon_check_search(db, question, c);
+                return c;
+            }
+        }
+    }
+    return none;
+}
+
+fn oa_pass1(var db: OaDB, q: string) -> OaResult {
+    var flag: Array<bool> = [false];
+    let target: string = oa_def_target(q, flag);
+    if flag[0] && len(target) > 0 { return oa_atom(db, target); }
+    var terms: Array<string> = oa_terms(q);
+    if len(terms) == 0 {
+        var eh: Array<OaHit> = [];
+        return OaResult { kind: "none", pass_used: 0, recon: false, hits: eh };
+    }
+    var five: i64 = 5;
+    return oa_search(db, join(terms, " "), five);
+}
+
+// ---------------- probe runner (mirrors pandora_probe.cor) --------------
+
+fn op_norm(s: string) -> string {
+    var parts: Array<string> = [];
+    var last_space: bool = true;
+    for i in 0..len(s) {
+        var c: i64 = ord_at(s, i) & 255;
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !last_space { push(parts, " "); last_space = true; }
+            continue;
+        }
+        push(parts, chr(c));
+        last_space = false;
+    }
+    return join(parts, "");
+}
+
+fn op_contains(hay: string, needle: string) -> bool {
+    return oa_find(op_norm(hay), op_norm(needle), 0) >= 0;
+}
+
+fn op_hit_text(r: OaResult) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(r.hits) { push(parts, r.hits[i].meaning); push(parts, r.hits[i].text); }
+    return join(parts, "\n");
+}
+
+fn op_source_ok(r: OaResult, src: string) -> bool {
+    if src == "-" { return true; }
+    for i in 0..len(r.hits) { if r.hits[i].source == src { return true; } }
+    return false;
+}
+
+fn op_pass(ok: bool) -> string {
+    if ok { return "PASS"; }
+    return "FAIL";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 { eprint("usage: oasis_probe <probes.txt>"); exit(2); }
+    let t0: i64 = now_ms();
+    var db: OaDB = oa_db_init();
+    oa_load_sources(db);
+    oa_load_chunks(db);
+    oa_load_index(db);
+    oa_load_atoms(db);
+    oa_load_recon(db);
+    print("LOAD_MS " + str_i64(now_ms() - t0) + " chunks=" + str_i64(len(db.ch_src)) + " atoms=" + str_i64(len(db.a_id)) + " recon_concepts=" + str_i64(len(db.rc_concept)));
+    let raw: string = read_file(a[0]);
+    var lines: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(raw) + 1) {
+        if i == len(raw) || raw[i] == 10 {
+            var ln: string = substring(raw, start, i - start);
+            if len(ln) > 0 && ord_at(ln, len(ln) - 1) == 13 { ln = substring(ln, 0, len(ln) - 1); }
+            if len(ln) > 0 { push(lines, ln); }
+            start = i + 1;
+        }
+    }
+    var ans_total: i64 = 0;
+    var ans_retry: i64 = 0;
+    var ans_p1: i64 = 0;
+    var abs_total: i64 = 0;
+    var abs_ok: i64 = 0;
+    var recon_n: i64 = 0;
+    for n in 0..len(lines) {
+        var f: Array<string> = oa_split(lines[n], 9);
+        if len(f) != 3 { print("PROBE " + str_i64(n + 1) + " FAIL malformed line"); continue; }
+        let q: string = f[0];
+        let expected: string = f[1];
+        let src: string = f[2];
+        if expected == "ABSTAIN" {
+            abs_total = abs_total + 1;
+            var r0: OaResult = oa_ask(db, q);
+            let ok0: bool = r0.kind == "none";
+            if ok0 { abs_ok = abs_ok + 1; }
+            if r0.recon { recon_n = recon_n + 1; }
+            var rc0: i64 = 0;
+            if r0.recon { rc0 = 1; }
+            print("PROBE " + str_i64(n + 1) + " " + op_pass(ok0) + " abstain pass_used=" + str_i64(r0.pass_used) + " kind=" + r0.kind + " recon=" + str_i64(rc0) + " :: " + q);
+        } else {
+            ans_total = ans_total + 1;
+            var r: OaResult = oa_ask(db, q);
+            let ok: bool = r.kind != "none" && op_contains(op_hit_text(r), expected) && op_source_ok(r, src);
+            if ok { ans_retry = ans_retry + 1; }
+            if r.recon { recon_n = recon_n + 1; }
+            var r1: OaResult = oa_pass1(db, q);
+            let ok1: bool = r1.kind != "none" && op_contains(op_hit_text(r1), expected) && op_source_ok(r1, src);
+            if ok1 { ans_p1 = ans_p1 + 1; }
+            var rc1: i64 = 0;
+            if r.recon { rc1 = 1; }
+            print("PROBE " + str_i64(n + 1) + " " + op_pass(ok) + " pass_used=" + str_i64(r.pass_used) + " kind=" + r.kind + " pass1=" + op_pass(ok1) + " recon=" + str_i64(rc1) + " :: " + q);
+        }
+    }
+    print("ANSWERABLE_WITH_RETRY " + str_i64(ans_retry) + "/" + str_i64(ans_total));
+    print("ANSWERABLE_PASS1_ONLY " + str_i64(ans_p1) + "/" + str_i64(ans_total));
+    print("ABSTAIN_CORRECT " + str_i64(abs_ok) + "/" + str_i64(abs_total));
+    print("RECON_SURFACED " + str_i64(recon_n));
+}
