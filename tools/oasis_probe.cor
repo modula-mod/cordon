@@ -1,4 +1,4 @@
-// oasis_probe.cor — Pandora Oasis v0 serving path + coverage probe runner.
+// oasis_probe.cor — Pandora Oasis serving path + coverage probe runner.
 //
 // Build: cordon build tools/oasis_probe.cor -o build/oasis-probe
 // Run:   ./build/oasis-probe tests/pandora/probes.txt
@@ -12,11 +12,15 @@
 //   1. SALIENCE RANKING. Passage hits are ranked by the Pandora base score
 //      (identical formula: sum of w(term)*min(freq,2) + 10*distinct terms,
 //      morphological variant groups, the >=2-distinct + discriminative-term
-//      abstention filter) PLUS a per-chunk salience bonus from the Oasis
-//      state: bonus = chunk_salience_milli / 2000 (salience is recomputed
-//      every Oasis cycle from demand, corroboration and contradiction
-//      pressure; see tools/oasis_state.py). Atom senses are ordered by
-//      atom salience instead of file order.
+//      abstention filter) PLUS an Oasis bonus. v1: the bonus uses the
+//      DYNAMIC salience (corroboration + demand + contested, static IDF
+//      base removed) NORMALISED WITHIN the query's own candidate set and
+//      scaled to that set's base-score spread (alpha = 1/2): the living
+//      state reorders near-equals but cannot outvote a clearly better
+//      textual match. (v0 added a flat global bonus, salience/2, which
+//      measured NEUTRAL because the static base made salience nearly
+//      uniform across candidates — see docs/PANDORA-OASIS-EXPERIMENT.md.)
+//      Atom senses are ordered by atom salience instead of file order.
 //   2. RECONCILIATION SURFACING. When the question's subject has a
 //      reconciliation record in the Oasis state and a hit comes from a
 //      source that is a party to that record (or the hit is the Webster
@@ -327,6 +331,8 @@ struct OaDB {
     ch_len: Array<i64>,
     ch_sal: Array<i64>,
     blob: string,
+    // optional override: chunk salience file name inside the state dir
+    sal_file: string,
     // inverted index (term hash map -> range in post_ord/post_freq)
     tm_key: Array<string>,
     tm_used: Array<i64>,
@@ -388,7 +394,7 @@ fn oa_db_new() -> OaDB {
     return OaDB { a_id: e1, a_concept: e2, a_meaning: e3, a_sal: g1,
         c_name: e4, c_start: g2, c_count: g3, pair_ord: g4,
         s_id: e5, s_era: e6,
-        ch_src: g5, ch_blob: g6, ch_len: g7, ch_sal: g8, blob: "",
+        ch_src: g5, ch_blob: g6, ch_len: g7, ch_sal: g8, blob: "", sal_file: "",
         tm_key: e7, tm_used: g9, tm_start: ga, tm_len: gb, tm_df: gc, tm_w: gd,
         tm_cap: 0, post_ord: ge, post_freq: gf,
         sc_score: gg, sc_dist: gh, sc_rare: g1, sc_stamp: g2, sc_qid: 0,
@@ -468,10 +474,15 @@ fn oa_load_chunks(var db: OaDB) {
             }
         }
     }
-    // Oasis chunk salience (milli) by chunk ordinal; default 0.
+    // Oasis DYNAMIC chunk salience (milli) by chunk ordinal; default 0.
+    // The file is chunk_dyn_salience.tsv unless main() was given a
+    // different state file name as its second argument (mechanism
+    // experiments: chunk_graph_salience.tsv).
     var sal: Array<i64> = [];
     for i in 0..len(db.ch_src) { push(sal, 0); }
-    let raw: string = read_file(oa_state_dir() + "/chunk_salience.tsv");
+    var salfile: string = "/chunk_dyn_salience.tsv";
+    if len(db.sal_file) > 0 { salfile = "/" + db.sal_file; }
+    let raw: string = read_file(oa_state_dir() + salfile);
     var lines: Array<string> = oa_split(raw, 10);
     for i in 0..len(lines) {
         if len(lines[i]) > 0 {
@@ -782,10 +793,13 @@ fn oa_atom(var db: OaDB, raw_term: string) -> OaResult {
 
 // ---------------- passage search (mirrors pd_search_query) --------------
 // Identical scoring to the live service; the Oasis difference is the
-// per-chunk salience bonus added to the final score before ranking:
-//   final = base + chunk_salience_milli / 2000     (salience ~0..200 -> +0..100)
-// The abstention filter (>=2 distinct terms AND >=1 discriminative term)
-// is applied exactly as the service applies it, before ranking.
+// candidate-set-relative bonus added before ranking:
+//   rel   = (dyn - dyn_min) / (dyn_max - dyn_min)   within the candidates
+//   final = base + (base_max - base_min) * rel / 2
+// where dyn is the chunk's dynamic salience (demand + corroboration +
+// contested, static IDF base removed). The abstention filter (>=2
+// distinct terms AND >=1 discriminative term) is applied exactly as the
+// service applies it, before ranking.
 
 fn oa_msort_cand(var ords: Array<i64>, var scores: Array<i64>, var to: Array<i64>, var ts: Array<i64>, lo: i64, hi: i64) {
     if hi - lo <= 1 { return; }
@@ -880,7 +894,12 @@ fn oa_search(var db: OaDB, query: string, var limit: i64) -> OaResult {
         }
         ti = ti + 1;
     }
-    // abstention filter (service-identical), then Oasis salience bonus
+    // abstention filter (service-identical), then the candidate-set-
+    // relative Oasis bonus: dynamic salience is normalised WITHIN this
+    // query's candidate set and scaled to the set's own base-score
+    // spread (alpha = 1/2), so the living state reorders near-equals
+    // but cannot outvote a clearly better textual match. A set of one,
+    // or a set with no salience spread, gets no bonus.
     var cands: Array<i64> = [];
     var scores: Array<i64> = [];
     var ci: i64 = 0;
@@ -888,9 +907,34 @@ fn oa_search(var db: OaDB, query: string, var limit: i64) -> OaResult {
         let ord: i64 = touched[ci];
         if db.sc_dist[ord] >= 2 && db.sc_rare[ord] == 1 {
             push(cands, ord);
-            push(scores, db.sc_score[ord] + 10 * db.sc_dist[ord] + db.ch_sal[ord] / 2000);
+            push(scores, db.sc_score[ord] + 10 * db.sc_dist[ord]);
         }
         ci = ci + 1;
+    }
+    if len(cands) > 1 {
+        var bmin: i64 = scores[0];
+        var bmax: i64 = scores[0];
+        var dmin: i64 = db.ch_sal[cands[0]];
+        var dmax: i64 = dmin;
+        ci = 1;
+        while ci < len(cands) {
+            if scores[ci] < bmin { bmin = scores[ci]; }
+            if scores[ci] > bmax { bmax = scores[ci]; }
+            let dv: i64 = db.ch_sal[cands[ci]];
+            if dv < dmin { dmin = dv; }
+            if dv > dmax { dmax = dv; }
+            ci = ci + 1;
+        }
+        let bspread: i64 = bmax - bmin;
+        let dspread: i64 = dmax - dmin;
+        if bspread > 0 && dspread > 0 {
+            ci = 0;
+            while ci < len(cands) {
+                let rel: i64 = (db.ch_sal[cands[ci]] - dmin) * 1000 / dspread;
+                scores[ci] = scores[ci] + bspread * rel / 2000;
+                ci = ci + 1;
+            }
+        }
     }
     var to: Array<i64> = [];
     var ts: Array<i64> = [];
@@ -1048,9 +1092,10 @@ fn op_pass(ok: bool) -> string {
 
 fn main() {
     let a: Array<string> = args();
-    if len(a) < 1 { eprint("usage: oasis_probe <probes.txt>"); exit(2); }
+    if len(a) < 1 { eprint("usage: oasis_probe <probes.txt> [chunk-salience-file]"); exit(2); }
     let t0: i64 = now_ms();
     var db: OaDB = oa_db_init();
+    if len(a) > 1 { db.sal_file = a[1]; }
     oa_load_sources(db);
     oa_load_chunks(db);
     oa_load_index(db);

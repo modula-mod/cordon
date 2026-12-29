@@ -14,9 +14,22 @@ State model (v0):
   from cycle to cycle.
 
 Signals (documented weights, all in tools/oasis_state.py SAL section):
-  demand        — the query logs: what is actually asked (atom lookups give
-                  concept demand; searches give term demand, which flows to
-                  chunks through the inverted index).
+  demand        — ANONYMISED AGGREGATE retrieval counts only (Andrei's
+                  boundary, 2026-12-29 20:32): the scheduled `next` cycle
+                  extracts only endpoint + count fields from the query
+                  logs (query text and client ip are never deserialised),
+                  aggregates them across sessions into (log, endpoint)
+                  buckets, retains no user or session identifier, and
+                  lets a bucket influence shared state only once it
+                  passes AGG_THRESHOLD independent retrieval events
+                  (rare-query suppression; sub-threshold buckets are
+                  counted and logged as numbers only). The logs carry no
+                  per-component retrieved ids, so the scheduled cycle's
+                  per-component demand term is suppressed (zero). The
+                  tranche demand in base.tsv columns 5..7 is the
+                  pre-refinement build's record, kept for reproducibility
+                  of the v0/v1 measurements; the scheduled cycle purges
+                  its derived state and never rebuilds it.
   corroboration — distinct independent sources discussing the same subject
                   (atom: sources containing the headword term; chunk: sources
                   containing the chunk's rarest term).
@@ -37,7 +50,18 @@ Subcommands:
   build   ingest originals -> base state (cycle 0), demand model, links
   recon   detect candidate reconciliations -> reconciliations.jsonl
   cycle N apply tranche N + propagation -> state for cycle N (N = 1..3)
+  next    one continuous-motion cycle (the scheduled path): absorb
+          query-log lines appended since the last cycle as AGGREGATE
+          counts only (see the demand signal above), recompute,
+          propagate, write state + a compact rotated snapshot
   all     build + recon + cycles 1..3
+
+v1 serving change: write_state also emits chunk_dyn_salience.tsv /
+atom_dyn_salience.tsv — the DYNAMIC salience (corroboration + contested,
+static IDF base removed; the experiments in docs/PANDORA-OASIS-V1.md also
+measured a demand term, which the aggregate-only privacy rule has since
+suppressed in the scheduled cycle). Serving normalises dyn within each
+query's candidate set (see tools/oasis_probe.cor / pandora_db.cor).
 
 Serving files rewritten every cycle (read by tools/oasis_probe.cor):
   state/chunk_salience.tsv, state/atom_salience.tsv
@@ -68,8 +92,14 @@ W_CHUNK_WSUM = 30.0        # chunk base = (top-3 term IDF weights) / this
 W_DERIVED_BASE = 50.0
 W_DERIVED_REF = 40.0
 W_CORRO = 8.0              # * log1p(corroboration)
-W_DEMAND = 12.0            # * log1p(demand)
+W_DEMAND = 12.0            # * log1p(demand) — legacy build/cycle path only;
+                           # the scheduled `next` cycle never uses it (see
+                           # the aggregate-only privacy mechanism there)
 W_CONTESTED = 15.0
+AGG_THRESHOLD = 25         # rare-query suppression: a signal bucket may
+                           # influence shared state only once it aggregates
+                           # >= this many independent retrieval events
+                           # across sessions (Andrei, 2026-12-29 20:32)
 PROPAGATION = 0.15
 DEMAND_DF_CAP = 20000      # demanded terms with larger df are not expanded
 RARE_LINK_DF_MAX = 12      # chunk<->chunk links from terms with 2<=df<=this
@@ -413,22 +443,27 @@ def build():
         if rt:
             corro_chunk[o] = len(srcsets.get(rt, ()))
 
-    # components: (cid, kind, source, era, base, dem1, dem2, dem3)
+    # components: (cid, kind, source, era, base, dem1, dem2, dem3, corro)
+    # corro is kept as its own column so cycle time can form the DYNAMIC
+    # salience (corro + demand + contested) with the static IDF part of
+    # base removed — v1 serving ranks on the dynamic signal only.
     comps = []
     for i, a in enumerate(atoms):
         c = a["concept"]
-        base = W_ATOM_BASE + W_CORRO * log1p(corro_atom[c])
+        corro_v = W_CORRO * log1p(corro_atom[c])
+        base = W_ATOM_BASE + corro_v
         dem = concept_dem.get(c, [0, 0, 0])
         comps.append([a["id"], "atom", "websters-1913", "1913", base,
-                      float(dem[0]), float(dem[1]), float(dem[2])])
+                      float(dem[0]), float(dem[1]), float(dem[2]), corro_v])
     for o in range(n_chunks):
-        base = (t1[o] + t2[o] + t3[o]) / W_CHUNK_WSUM + W_CORRO * log1p(corro_chunk[o])
+        corro_v = W_CORRO * log1p(corro_chunk[o])
+        base = (t1[o] + t2[o] + t3[o]) / W_CHUNK_WSUM + corro_v
         dem = chunk_dem.get(o, [0.0, 0.0, 0.0])
         comps.append([f"chunk:{o}", "chunk", srcs[ch_src[o]]["id"], srcs[ch_src[o]]["era"],
-                      base, dem[0], dem[1], dem[2]])
+                      base, dem[0], dem[1], dem[2], corro_v])
     for d in derived:
         base = W_DERIVED_BASE + (W_DERIVED_REF if d["target"] else 0.0)
-        comps.append([d["id"], "derived", d["source"], d["era"], base, 0.0, 0.0, 0.0])
+        comps.append([d["id"], "derived", d["source"], d["era"], base, 0.0, 0.0, 0.0, 0.0])
 
     # ---- links (undirected; stored once, from < to by component id) ----
     links = []         # (from, to, kind, weight)
@@ -466,8 +501,25 @@ def build():
         json.dump({"concept_primary": {c: primary_term(c) for c in concepts},
                    "cum": {t: [sum(term_tr[j].get(t, 0) for j in range(k + 1)) for k in range(3)]
                            for t in demanded_terms}}, f)
+    # postings for demanded terms, so `next` cycles can map NEW term demand
+    # to chunks without rescanning the whole index (new terms are scanned
+    # for on demand and merged in).
+    with open(os.path.join(STATE, "dem_post.tsv"), "w", encoding="utf-8") as f:
+        for t, (w, ords, freqs) in dem_post.items():
+            f.write(t + "\t" + str(w) + "\t" +
+                    ",".join(f"{ords[i]}:{freqs[i]}" for i in range(len(ords))) + "\n")
+    # persistent demand state for continuous (`next`) cycles: tranche-3
+    # cumulative demand + the byte offsets up to which the query logs have
+    # been absorbed, so history is never double-counted.
+    dst = {"cycle": 3,
+           "concept_dem": {c: float(v[2]) for c, v in concept_dem.items() if v[2] > 0},
+           "chunk_dem": {str(o): float(v[2]) for o, v in chunk_dem.items() if v[2] > 0},
+           "log_offsets": {p: (os.path.getsize(p) if os.path.exists(p) else 0)
+                           for p in (LOG1, LOG2)}}
+    with open(os.path.join(STATE, "demand_state.json"), "w", encoding="utf-8") as f:
+        json.dump(dst, f)
     manifest = {
-        "oasis": "v0",
+        "oasis": "v1",
         "inputs": {
             "sources": len(srcs), "chunks": n_chunks, "atoms": len(atoms),
             "concepts": len(concepts), "derived": len(derived),
@@ -482,12 +534,21 @@ def build():
     }
     with open(os.path.join(STATE, "oasis_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
-    write_state(comps, [c[4] for c in comps], [0] * len(comps), cycle=0)
+    write_state(comps, [c[4] for c in comps], [0] * len(comps), cycle=0,
+                dyn=[c[8] for c in comps])
+    ng = write_graph_salience({c[0]: (W_DEMAND * log1p(c[7]) if c[7] > 0 else 0.0)
+                               for c in comps})
+    print(f"graph salience written for {ng} chunks")
     print(f"components={len(comps)} build done (cycle 0 written)")
 
 
-def write_state(comps, salience, contested, cycle):
-    """Write components.tsv + serving salience files + a cycle snapshot."""
+def write_state(comps, salience, contested, cycle, dyn=None, snapshot="full"):
+    """Write components.tsv + serving salience files + a cycle snapshot.
+
+    dyn (v1) is the dynamic salience: corroboration + demand + contested,
+    with the static IDF part of base removed. Serving ranks passages on
+    dyn, normalised within each query's candidate set.
+    """
     order = sorted(range(len(comps)), key=lambda i: (-salience[i], comps[i][0]))
     pos = [0] * len(comps)
     for rank, i in enumerate(order):
@@ -516,9 +577,24 @@ def write_state(comps, salience, contested, cycle):
         for i, c in enumerate(comps):
             if c[1] == "atom":
                 f.write(f"{c[0]}\t{int(round(salience[i] * 1000))}\n")
-    snap = os.path.join(CYCLES, f"components-{cycle}.tsv")
-    with open(snap, "w", encoding="utf-8") as dst, open(os.path.join(STATE, "components.tsv"), encoding="utf-8") as srcf:
-        dst.write(srcf.read())
+    if dyn is not None:
+        with open(os.path.join(STATE, "chunk_dyn_salience.tsv"), "w", encoding="utf-8") as f:
+            for i, c in enumerate(comps):
+                if c[1] == "chunk":
+                    f.write(f"{c[0].split(':')[1]}\t{int(round(dyn[i] * 1000))}\n")
+        with open(os.path.join(STATE, "atom_dyn_salience.tsv"), "w", encoding="utf-8") as f:
+            for i, c in enumerate(comps):
+                if c[1] == "atom":
+                    f.write(f"{c[0]}\t{int(round(dyn[i] * 1000))}\n")
+    if snapshot == "full":
+        snap = os.path.join(CYCLES, f"components-{cycle}.tsv")
+        with open(snap, "w", encoding="utf-8") as dst, open(os.path.join(STATE, "components.tsv"), encoding="utf-8") as srcf:
+            dst.write(srcf.read())
+    elif snapshot == "compact":
+        with open(os.path.join(CYCLES, f"state-{cycle}.tsv"), "w", encoding="utf-8") as f:
+            for i, c in enumerate(comps):
+                d = dyn[i] if dyn is not None else 0.0
+                f.write(f"{c[0]}\t{int(round(salience[i] * 1000))}\t{int(round(d * 1000))}\t{pos[i]}\n")
     return pos
 
 
@@ -527,7 +603,10 @@ def load_base():
     with open(os.path.join(STATE, "base.tsv"), encoding="utf-8") as f:
         for line in f:
             p = line.rstrip("\n").split("\t")
-            comps.append([p[0], p[1], p[2], p[3]] + [float(x) for x in p[4:8]])
+            vals = [float(x) for x in p[4:9]]
+            while len(vals) < 5:      # tolerate a v0-format base.tsv
+                vals.append(0.0)
+            comps.append([p[0], p[1], p[2], p[3]] + vals)
     return comps
 
 
@@ -718,6 +797,16 @@ def cycle(n):
                 if cid in idx:
                     contested[idx[cid]] = 1
                     sal[idx[cid]] += W_CONTESTED
+    # dynamic salience (v1): corro (column 8) + demand + contested — the
+    # static IDF part of base is excluded, so what serving sees is purely
+    # the living signal.
+    dyn = []
+    for i, c in enumerate(comps):
+        dem = c[4 + n]
+        d = c[8] + (W_DEMAND * log1p(dem) if dem > 0 else 0.0)
+        if contested[i]:
+            d += W_CONTESTED
+        dyn.append(d)
     # one link-propagation step
     neigh = {}
     lp = os.path.join(STATE, "links.tsv")
@@ -731,13 +820,17 @@ def cycle(n):
                 neigh.setdefault(a, []).append(b)
                 neigh.setdefault(b, []).append(a)
     new_sal = sal[:]
+    new_dyn = dyn[:]
     for cid, ns in neigh.items():
         i = idx[cid]
         mean = sum(sal[idx[x]] for x in ns) / len(ns)
         new_sal[i] = sal[i] + PROPAGATION * (mean - sal[i])
+        dmean = sum(dyn[idx[x]] for x in ns) / len(ns)
+        new_dyn[i] = dyn[i] + PROPAGATION * (dmean - dyn[i])
     sal = new_sal
+    dyn = new_dyn
     prev = load_prev_positions(n - 1)
-    pos = write_state(comps, sal, contested, cycle=n)
+    pos = write_state(comps, sal, contested, cycle=n, dyn=dyn)
     # cycle log: movement stats + top gainers
     moved = 0
     big = 0
@@ -768,6 +861,287 @@ def cycle(n):
     print(f"cycle {n}: moved={moved} moved_gt1000={big} log written")
 
 
+def write_graph_salience(signal):
+    """Mechanism 2 (v1 iteration 2): link-graph propagation of the DEMAND
+    signal. signal maps component id -> demand signal (W_DEMAND*log1p(dem)).
+    Each chunk's graph salience is the link-weighted mean of its
+    neighbours' demand signals: a chunk earns serving salience by sitting
+    in the graph vicinity of things actually asked about — including the
+    dictionary's own discusses links from a demanded concept — rather than
+    by its own terms happening to appear in the logs. Writes
+    state/chunk_graph_salience.tsv (ord -> milli)."""
+    neigh = {}
+    with open(os.path.join(STATE, "links.tsv"), encoding="utf-8") as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 4:
+                continue
+            a, b, w = p[0], p[1], float(p[3])
+            neigh.setdefault(a, []).append((b, w))
+            neigh.setdefault(b, []).append((a, w))
+    n_written = 0
+    with open(os.path.join(STATE, "chunk_graph_salience.tsv"), "w", encoding="utf-8") as f:
+        for cid, lst in neigh.items():
+            if not cid.startswith("chunk:"):
+                continue
+            tw = sum(w for _o, w in lst)
+            if tw <= 0:
+                continue
+            g = sum(signal.get(o, 0.0) * w for o, w in lst) / tw
+            if g > 0:
+                f.write(f"{cid.split(':')[1]}\t{int(round(g * 1000))}\n")
+                n_written += 1
+    return n_written
+
+
+# ------------------------------------------------------- continuous ----
+
+DEMAND_DECAY = 0.9
+SNAPSHOT_KEEP = 8
+
+
+def _read_new_log_lines(path, offset):
+    """Return (lines, new_offset) for complete lines appended since offset."""
+    if not os.path.exists(path):
+        return [], offset
+    size = os.path.getsize(path)
+    if size < offset:
+        offset = 0
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    cut = data.rfind(b"\n")
+    if cut < 0:
+        return [], offset
+    text = data[:cut + 1].decode("utf-8", errors="replace")
+    return text.splitlines(), offset + cut + 1
+
+
+def _scan_postings(terms, n_chunks):
+    """Stream index.txt once for the given terms -> {term: (w, [(ord, freq)])}."""
+    out = {}
+    want = set(terms)
+    if not want:
+        return out
+    with open(os.path.join(DATA, "index.txt"), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.startswith("TERM|"):
+                continue
+            parts = line.rstrip("\n").split("|", 2)
+            if len(parts) < 3 or parts[1] not in want:
+                continue
+            pairs = parts[2].split(",")
+            df = len(pairs)
+            if df == 0 or df > DEMAND_DF_CAP:
+                continue
+            w = round(100.0 * math.log(1.0 + n_chunks / df))
+            out[parts[1]] = (w, [(int(p.split(":")[0]), int(p.split(":")[1])) for p in pairs])
+    return out
+
+
+def cycle_next():
+    """One continuous-motion cycle (v1) — AGGREGATE-ONLY SIGNALS.
+
+    Privacy mechanism (Andrei's boundaries, 2026-12-29 20:32, binding):
+    Oasis learns from anonymised retrieval signals only — never from the
+    content of private conversations, and shared knowledge never absorbs
+    private content (Pandora is the shared layer; Nodus holds private
+    memory; the two never merge).
+
+    1. AGGREGATE ACROSS SESSIONS: the only fields this cycle extracts
+       from the query logs are, from the Pandora DB log — "ep" (endpoint)
+       and "hits" (count); from the public log — "kind", "count" and
+       "surface". Extraction is by targeted field patterns on the raw
+       line: the query-text fields ("q" / "detail") and the client "ip"
+       are NEVER deserialised, stored, logged or derived from. Counts
+       accumulate into buckets keyed by (log, endpoint) across all
+       sessions; no per-session trace is kept.
+    2. NO IDENTIFIERS: no user identifier and no session identifier is
+       read or retained anywhere in this pipeline or in the state it
+       writes (demand_state.json holds bucket counts and byte offsets
+       only).
+    3. RARE-QUERY SUPPRESSION: a bucket may influence shared state only
+       once it aggregates >= AGG_THRESHOLD independent retrieval events.
+       Sub-threshold buckets are counted and reported in the cycle log
+       as NUMBERS ONLY (bucket count, event count) — never content.
+       The logs carry no per-component retrieved ids, so no compliant
+       per-component demand signal exists: the demand term of salience
+       is suppressed (zero) and dynamic salience is driven by
+       corroboration + contested only.
+
+    Legacy purge: demand derived from query TEXT by the pre-refinement
+    build (concept_dem / chunk_dem in the old demand_state.json, plus
+    state/term_demand.json and state/dem_post.tsv) is discarded on the
+    first run of this code — counted, deleted, never rebuilt — and the
+    aggregate buckets are rebuilt from the full logs in aggregate-only
+    mode (offsets reset once, then incremental).
+
+    Separation from training: this cycle is organisation only. It never
+    triggers, feeds or configures any training run, and no training
+    process consumes Oasis state as a training input.
+
+    Bounded: the command exits — it runs on a schedule, not as a daemon.
+    """
+    comps = load_base()
+    idx = {c[0]: i for i, c in enumerate(comps)}
+
+    spath = os.path.join(STATE, "demand_state.json")
+    dst = {}
+    if os.path.exists(spath):
+        with open(spath, encoding="utf-8") as f:
+            dst = json.load(f)
+    purged = 0
+    purge_files = 0
+    if dst.get("signal_format") == "aggregate-v2":
+        buckets = {k: {"events": int(v["events"]), "hits": int(v["hits"])}
+                   for k, v in dst.get("buckets", {}).items()}
+        offsets = {p: int(dst.get("log_offsets", {}).get(p, 0)) for p in (LOG1, LOG2)}
+        n = int(dst.get("cycle", 3))
+    else:
+        # legacy (text-derived) demand state: purge it, count only
+        purged = len(dst.get("concept_dem", {})) + len(dst.get("chunk_dem", {}))
+        for fn in ("term_demand.json", "dem_post.tsv"):
+            p = os.path.join(STATE, fn)
+            if os.path.exists(p):
+                os.remove(p)
+                purge_files += 1
+        buckets = {}
+        offsets = {LOG1: 0, LOG2: 0}   # rebuild aggregates from scratch
+        n = int(dst.get("cycle", 3))
+
+    # ---- absorb new log lines: aggregate counts only ----
+    EP1 = re.compile(r'"ep"\s*:\s*"([^"]*)"')
+    HITS1 = re.compile(r'"hits"\s*:\s*(\d+)')
+    KIND2 = re.compile(r'"kind"\s*:\s*"([^"]*)"')
+    SURF2 = re.compile(r'"surface"\s*:\s*"([^"]*)"')
+    COUNT2 = re.compile(r'"count"\s*:\s*(\d+)')
+    n_lines = 0
+    n_unparsed = 0
+    for path, kind in ((LOG1, 1), (LOG2, 2)):
+        lines, offsets[path] = _read_new_log_lines(path, offsets[path])
+        n_lines += len(lines)
+        for line in lines:
+            if kind == 1:
+                m_ep = EP1.search(line)
+                m_h = HITS1.search(line)
+                if not m_ep or not m_h:
+                    n_unparsed += 1
+                    continue
+                key = "db:" + m_ep.group(1)
+                hits = int(m_h.group(1))
+            else:
+                m_k = KIND2.search(line)
+                m_s = SURF2.search(line)
+                m_c = COUNT2.search(line)
+                if not m_k or not m_s or not m_c:
+                    n_unparsed += 1
+                    continue
+                key = "pub:" + m_s.group(1) + ":" + m_k.group(1)
+                hits = int(m_c.group(1))
+            b = buckets.setdefault(key, {"events": 0, "hits": 0})
+            b["events"] += 1
+            b["hits"] += hits
+    released = {k: v for k, v in buckets.items() if v["events"] >= AGG_THRESHOLD}
+    suppressed = {k: v for k, v in buckets.items() if v["events"] < AGG_THRESHOLD}
+    suppressed_events = sum(v["events"] for v in suppressed.values())
+    released_events = sum(v["events"] for v in released.values())
+
+    # ---- recompute salience + dynamic salience (demand suppressed) ----
+    n += 1
+    contested = [0] * len(comps)
+    rp = os.path.join(STATE, "recon_pairs.tsv")
+    if os.path.exists(rp):
+        with open(rp, encoding="utf-8") as f:
+            for line in f:
+                cid = line.strip()
+                if cid in idx:
+                    contested[idx[cid]] = 1
+    sal = []
+    dyn = []
+    for i, c in enumerate(comps):
+        lift = W_CONTESTED if contested[i] else 0.0
+        sal.append(c[4] + lift)
+        dyn.append(c[8] + lift)
+    neigh = {}
+    with open(os.path.join(STATE, "links.tsv"), encoding="utf-8") as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 2:
+                continue
+            a, b = p[0], p[1]
+            if a in idx and b in idx:
+                neigh.setdefault(a, []).append(b)
+                neigh.setdefault(b, []).append(a)
+    new_sal = sal[:]
+    new_dyn = dyn[:]
+    for cid, ns in neigh.items():
+        i = idx[cid]
+        mean = sum(sal[idx[x]] for x in ns) / len(ns)
+        new_sal[i] = sal[i] + PROPAGATION * (mean - sal[i])
+        dmean = sum(dyn[idx[x]] for x in ns) / len(ns)
+        new_dyn[i] = dyn[i] + PROPAGATION * (dmean - dyn[i])
+    sal, dyn = new_sal, new_dyn
+    prev = {}
+    comp_path = os.path.join(STATE, "components.tsv")
+    if os.path.exists(comp_path):
+        with open(comp_path, encoding="utf-8") as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if len(p) >= 8:
+                    prev[p[0]] = int(p[7])
+    pos = write_state(comps, sal, contested, cycle=n, dyn=dyn, snapshot="compact")
+    snaps = []
+    for fn in os.listdir(CYCLES):
+        if fn.startswith("state-") and fn.endswith(".tsv"):
+            try:
+                snaps.append((int(fn[6:-4]), fn))
+            except ValueError:
+                pass
+    snaps.sort()
+    for _num, fn in snaps[:-SNAPSHOT_KEEP]:
+        os.remove(os.path.join(CYCLES, fn))
+    moved = 0
+    big = 0
+    for i, c in enumerate(comps):
+        old = prev.get(c[0])
+        if old is not None:
+            d = old - pos[i]
+            if d != 0:
+                moved += 1
+            if abs(d) > 1000:
+                big += 1
+    with open(os.path.join(CYCLES, f"cycle-next-{n}.log"), "w", encoding="utf-8") as f:
+        f.write(f"OASIS CYCLE next-{n} (continuous, aggregate-only signals)\n")
+        f.write(f"new_log_lines={n_lines} unparsed_lines={n_unparsed}\n")
+        f.write(f"signal_fields_consumed=db:[ep,hits] public:[kind,count,surface] "
+                f"(query text and ip never deserialised)\n")
+        f.write(f"buckets_total={len(buckets)} buckets_released={len(released)} "
+                f"released_events={released_events} "
+                f"buckets_suppressed={len(suppressed)} suppressed_events={suppressed_events} "
+                f"threshold={AGG_THRESHOLD}\n")
+        f.write("component_demand=suppressed (aggregate buckets carry no "
+                "per-component signal; demand term is zero)\n")
+        if purged or purge_files:
+            f.write(f"legacy_text_derived_demand_purged: entries={purged} "
+                    f"files_removed={purge_files}\n")
+        f.write(f"components={len(comps)} moved={moved} moved_gt1000={big}\n")
+    out = {"signal_format": "aggregate-v2", "threshold": AGG_THRESHOLD,
+           "cycle": n, "buckets": buckets, "log_offsets": offsets,
+           "suppressed": {"buckets": len(suppressed), "events": suppressed_events}}
+    with open(spath, "w", encoding="utf-8") as f:
+        json.dump(out, f)
+    # graph salience now propagates the corroboration signal (the demand
+    # signal it used pre-refinement was text-derived and is purged)
+    sig = {}
+    for c in comps:
+        if c[8] > 0:
+            sig[c[0]] = c[8]
+    write_graph_salience(sig)
+    print(f"cycle next-{n}: lines={n_lines} buckets={len(buckets)} "
+          f"released={len(released)} suppressed={len(suppressed)} "
+          f"moved={moved} moved_gt1000={big}")
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -779,6 +1153,8 @@ def main():
         recon()
     elif cmd == "cycle":
         cycle(int(sys.argv[2]))
+    elif cmd == "next":
+        cycle_next()
     elif cmd == "all":
         build()
         recon()
