@@ -105,8 +105,11 @@ by the lower chunk ordinal. The freq cap of 2 (lowered from an initial
 `count: 0` is an explicit empty result — state **UNKNOWN** under the
 Four-States Doctrine above: the correct client behaviour is to abstain,
 never to guess. The client (`pandora_ask`) returns kind `"none"` with
-`state: "UNKNOWN"`, and the V1 wrapper returns an empty-route turn, so
-the assistant falls through exactly as if Pandora did not exist.
+`state: "UNKNOWN"`. The V1 wrapper renders it as a routed
+`pandora-unknown` turn (status `unknown`, UI label
+`knowledge · unknown`): the state is named, never disguised as a
+service failure. With documents attached, a document answer still
+takes precedence over a Pandora UNKNOWN.
 
 A transport failure is a different state, **UNAVAILABLE** — it is no
 longer folded into the same result as an empty answer. Since
@@ -114,10 +117,11 @@ longer folded into the same result as an empty answer. Since
 status or malformed body yields kind `"none"` with
 `state: "UNAVAILABLE"` (the low-level raw calls still return `""`,
 but the parsed calls and `pandora_ask` preserve the distinction in the
-result's `state` field). Callers that only check `kind` see the old
-fall-through behaviour; callers that check `state` can tell "nothing
-there" (UNKNOWN — abstain) from "could not reach it" (UNAVAILABLE —
-retry later).
+result's `state` field). The V1 wrapper checks `state`: UNAVAILABLE
+becomes a routed `pandora-unavailable` turn (status `unavailable`,
+UI label `knowledge · unavailable`), so an outage is visible as an
+outage — "nothing there" (UNKNOWN — abstain) is never rendered as
+"could not reach it" (UNAVAILABLE — retry later), or vice versa.
 
 Abstention rule (service-side, final tuning 2026-12-29): a hit is
 returned only if it matched **≥ 2 distinct query terms AND at least
@@ -153,6 +157,31 @@ share only one query term with their question (e.g. the Paine
 (`apollo` + `moon` in mythology/astronomy, `double` + `helix` in
 geometry, `first` + `computer` in Babbage-era texts), so they
 legitimately satisfy the rule.
+
+## Preview relay (Cordon One workspace)
+
+The preview worker runs inside a loopback-only network namespace, so
+it cannot reach the service's host loopback directly. It reaches
+Pandora through a dedicated relay with the same shape as the
+preview's own 18771 relay, in reverse: a socat bridge inside the
+namespace listens on 127.0.0.1:18773 and forwards over a private
+unix socket (`checkpoints/v1/private/pandora.sock`, mode 0600) to
+`deploy/pandora_relay.py` on the host.
+
+The relay is read-only and narrowly scoped:
+
+- It forwards ONLY `POST /v1/atom`, `POST /v1/search` and
+  `GET /health`, verbatim, to the Pandora service at
+  127.0.0.1:18773 — the only host address it can reach at all.
+- Any other method/path is refused with HTTP 403 and logged as a
+  policy DENIED at the relay. (The V1 client only ever issues the
+  three query endpoints, so a refusal never masquerades as a
+  knowledge state; the service itself has no write endpoints.)
+- If the service is down, the relay answers 502, which the client
+  correctly reports as UNAVAILABLE — never as a `count: 0` UNKNOWN.
+- The relay adds no public surface: the unix socket lives in the
+  preview's private directory, and the service stays bound to host
+  loopback only.
 
 ## Provenance and era labels
 

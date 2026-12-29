@@ -1,5 +1,9 @@
 // Private V1 server. The native all-interfaces listener can only start inside
 // a loopback-only network namespace. The outer relay binds IPv4 localhost.
+// The worker reaches the Pandora service through a second, read-only relay
+// (deploy/pandora_relay.py): a filtering proxy on a private unix socket,
+// bridged into the namespace as 127.0.0.1:18773. It forwards only the
+// Pandora query endpoints and nothing else on the host.
 fn v1_handle(fd: i64,var mdl: InfModel,root: string,key: string,secret: string,step: i64,digest: string) {
     let now: i64 = now_ms();
     let r: V1Request = v1_request(fd);
@@ -128,8 +132,13 @@ fn main() {
         if getenv("CORDON_TEST") != "1" { eprint("Local key  " + ep_trim_raw(read_file(secretpath))); }
         eprint("Open http://127.0.0.1:18771 after READY. Ctrl+C closes the workspace.");
         let relay: string = "socat TCP4-LISTEN:18771,bind=127.0.0.1,reuseaddr,fork,max-children=8 UNIX-CONNECT:" + socket;
+        // Pandora relay: read-only and narrowly scoped (see header). Not
+        // gated on: if it fails to start, the workspace still runs and
+        // Pandora turns report UNAVAILABLE — an honest, visible state —
+        // instead of the service silently appearing empty.
+        let prel: string = "python3 pandora_relay.py " + root + "/pandora.sock";
         let worker: string = "unshare --net --pid --fork --mount-proc --kill-child build/cordon-one " + str_i64(step) + " worker";
-        let status: i64 = system("umask 077; " + relay + " & proxy=$!; sleep 0.1; kill -0 $proxy || exit 1; " + worker + "; rc=$?; kill $proxy; wait $proxy; exit $rc");
+        let status: i64 = system("umask 077; " + relay + " & proxy=$!; " + prel + " & prel=$!; sleep 0.1; kill -0 $proxy || exit 1; " + worker + "; rc=$?; kill $proxy $prel; wait $proxy; wait $prel; exit $rc");
         if status != 0 { exit(1); }
         return;
     }
@@ -142,6 +151,7 @@ fn main() {
     let listener: i64 = net_listen(18182);
     m01_require(listener >= 0,"listener");
     m01_require(system("socat UNIX-LISTEN:" + socket + ",unlink-early,fork,max-children=8,mode=0600 TCP4:127.0.0.1:18182 &") == 0,"private bridge");
+    m01_require(system("socat TCP4-LISTEN:18773,bind=127.0.0.1,reuseaddr,fork,max-children=8 UNIX-CONNECT:" + root + "/pandora.sock &") == 0,"pandora bridge");
     eprint("READY step=" + str_i64(step) + " sha256=" + digest);
     while true {
         let fd: i64 = net_accept(listener);
