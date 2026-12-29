@@ -1,0 +1,298 @@
+// tools/ace/ace_model.cor — ACE model tool: probe + burst.
+//
+//   probe MODEL.cinf ITEMS.tsv OUT.tsv
+//       Greedy-score a checkpoint on an ACE item set (house V2Item TSV).
+//       Writes one row per item: kind, level, structure, ok, abstained,
+//       capped, raw(escaped). Read-only with respect to the checkpoint.
+//
+//   burst SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP
+//       A bounded training burst from a verified checkpoint directory
+//       (model.cinf/m.cinf/v.cinf + SHA256SUMS.txt + verified), trained on
+//       an ACE mix with gradient accumulation 16 (8 micro-batches x 2
+//       lanes, scale 0.0625 — the gate run's stabilised configuration),
+//       LR <= 2e-4 with 10-step warmup. Freezes OUTDIR with the house
+//       discipline: manifest, verified mark = sha256(manifest), cursor
+//       recording the parent manifest hash (lineage), cold reload +
+//       finite-loss check before the freeze is accepted. SRCDIR is never
+//       written.
+//
+// The lineage rule (Andrei, 2026-12-29): bursts chain only through
+// verified checkpoints; the loop driver (ace_loop.py) decides whether a
+// burst's output advances the lineage or goes to quarantine.
+
+struct AceItem {
+    kind: string;
+    subtype: string;
+    structure: string;
+    prompt: string;
+    completion: string;
+    expected: string;
+    params: string;
+}
+
+fn ace_escape(s: string) -> string {
+    var out: string = "";
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        var done: bool = false;
+        if b == 92 { out = out + "\\\\"; done = true; }
+        if !done && b == 10 { out = out + "\\n"; done = true; }
+        if !done && b == 9 { out = out + "\\t"; done = true; }
+        if !done { out = out + chr(b); }
+    }
+    return out;
+}
+
+fn ace_unescape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        var consumed: bool = false;
+        if b == 92 && i + 1 < len(s) {
+            let c: i64 = ord_at(s, i + 1);
+            if c == 110 { out = out + chr(10); i = i + 2; consumed = true; }
+            if !consumed && c == 116 { out = out + chr(9); i = i + 2; consumed = true; }
+            if !consumed && c == 92 { out = out + chr(92); i = i + 2; consumed = true; }
+        }
+        if !consumed { out = out + chr(b); i = i + 1; }
+    }
+    return out;
+}
+
+// Byte-exact split (collab_split_by trims fields; see the diagnosis note).
+fn ace_split_byte(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ace_load_items(path: string) -> Array<AceItem> {
+    let content: string = read_file(path);
+    var lines: Array<string> = ace_split_byte(content, 10);
+    var out: Array<AceItem> = [];
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = ace_split_byte(lines[i], 9);
+        m01_require(len(f) == 7, "row shape in " + path);
+        push(out, AceItem { kind: ace_unescape(f[0]), subtype: ace_unescape(f[1]),
+            structure: ace_unescape(f[2]), prompt: ace_unescape(f[3]),
+            completion: ace_unescape(f[4]), expected: ace_unescape(f[5]),
+            params: ace_unescape(f[6]) });
+    }
+    return out;
+}
+
+fn ace_level(structure: string) -> i64 {
+    var i: i64 = 0;
+    while i + 2 < len(structure) {
+        if ord_at(structure, i) == 95 && ord_at(structure, i + 1) == 108 {
+            let d: i64 = ord_at(structure, i + 2);
+            if d >= 49 && d <= 53 { return d - 48; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ace_manifest(dir: string) -> string {
+    var files: Array<string> = ["model.cinf", "m.cinf", "v.cinf", "cursor.txt"];
+    var s: string = "";
+    for i in 0..len(files) {
+        s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
+    }
+    return s;
+}
+
+fn ace_verify_dir(dir: string) -> string {
+    let manifest: string = read_file(dir + "/SHA256SUMS.txt");
+    m01_require(ace_manifest(dir) == manifest, "manifest mismatch in " + dir);
+    m01_require(read_file(dir + "/verified") == sha256(manifest) + "\n", "verified mark mismatch in " + dir);
+    return sha256(manifest);
+}
+
+fn ace_save_part(var mdl: InfModel, path: string) {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1);
+    m01_require(inf_save_cinf(mdl, st, 0, mem, 0, path), "save " + path);
+}
+
+fn ace_save_moment(var mdl: InfModel, var g: InfGrads, path: string) {
+    var part: InfModel = InfModel { cfg: mdl.cfg, tok: mdl.tok, wte: g.wte, layers: g.layers, rms_final: g.rms_final, rope_inv_freq: mdl.rope_inv_freq };
+    ace_save_part(part, path);
+}
+
+fn ace_moment(path: string) -> InfGrads {
+    var part: InfModel = v1_read_model(path);
+    return InfGrads { wte: part.wte, layers: part.layers, rms_final: part.rms_final };
+}
+
+// ---------------------------------------------------------------------------
+// probe
+// ---------------------------------------------------------------------------
+
+fn ace_probe(model_path: string, items_path: string, out_path: string) {
+    var items: Array<AceItem> = ace_load_items(items_path);
+    var mdl: InfModel = v1_read_model(model_path);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var out: string = "";
+    var hits: i64 = 0;
+    for i in 0..len(items) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        var hit: Array<i64> = [0, 0, 0];
+        let raw: string = one_greedy_gen(mdl, st, sc, items[i].prompt, 160, "", false, hit);
+        let ans: string = rc5_final_answer(raw, false);
+        var ok: bool = rc5_exact_answer(ans, items[i].expected);
+        if items[i].expected == "I do not know." { ok = rc5_exact_answer(ans, "I do not know"); }
+        let abst: bool = rc5_exact_answer(ans, "I do not know");
+        let capped: bool = hit[2] >= 160;
+        if ok { hits = hits + 1; }
+        out = out + items[i].kind + "\t" + str_i64(ace_level(items[i].structure)) + "\t"
+            + items[i].structure + "\t" + str_i64(cds_b2i(ok)) + "\t" + str_i64(cds_b2i(abst)) + "\t"
+            + str_i64(cds_b2i(capped)) + "\t" + ace_escape(raw) + "\n";
+        if (i + 1) % 50 == 0 { eprint("PROBE " + str_i64(i + 1) + "/" + str_i64(len(items)) + " hits=" + str_i64(hits)); }
+    }
+    m01_require(write_file(out_path, out), "write scores");
+    eprint("PROBE DONE n=" + str_i64(len(items)) + " hits=" + str_i64(hits) + " -> " + out_path);
+}
+
+// ---------------------------------------------------------------------------
+// burst
+// ---------------------------------------------------------------------------
+
+fn ace_shuffle(var rng: InfRng, var a: Array<i64>) {
+    var i: i64 = len(a) - 1;
+    while i > 0 {
+        let k: i64 = inf_rng_int(rng, i + 1);
+        let t: i64 = a[k];
+        a[k] = a[i];
+        a[i] = t;
+        i = i - 1;
+    }
+}
+
+fn ace_burst(src: string, mix_path: string, outdir: string, steps: i64, lr: f32, seed: i64, base_step: i64) {
+    m01_require(lr > 0.0 && lr <= 0.0002, "LR must be in (0, 2e-4] (diagnosis stability bound)");
+    m01_require(steps > 0 && steps <= 100000, "steps bound");
+    let parent: string = ace_verify_dir(src);
+    var items: Array<AceItem> = ace_load_items(mix_path);
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = v1_read_model(src + "/model.cinf");
+    var opt: InfAdamW = InfAdamW { step: base_step, m: ace_moment(src + "/m.cinf"), v: ace_moment(src + "/v.cinf") };
+    var packs: Array<OneTokPack> = [];
+    var famidx: Array<i64> = [];
+    var fams: Array<string> = [];
+    for i in 0..len(items) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, items[i].prompt, items[i].completion, 255);
+        m01_require(pk.valid, "burst pack invalid");
+        push(packs, pk);
+        var fi: i64 = -1;
+        for j in 0..len(fams) { if fams[j] == items[i].kind { fi = j; } }
+        if fi < 0 { push(fams, items[i].kind); fi = len(fams) - 1; }
+        push(famidx, fi);
+    }
+    var w: V1Work = v1_workspace(mdl.cfg, 256);
+    var acc: InfGrads = inf_alloc_grads(mdl.cfg);
+    var order: Array<i64> = [];
+    for i in 0..len(packs) { push(order, i); }
+    var rng: InfRng = inf_rng_make(seed);
+    ace_shuffle(rng, order);
+    var pos: i64 = 0;
+    var tokens: i64 = 0;
+    var fam_loss: Array<f64> = [];
+    var fam_cnt: Array<i64> = [];
+    for j in 0..len(fams) { push(fam_loss, 0.0); push(fam_cnt, 0); }
+    eprint("ACE BURST start src_step=" + str_i64(base_step) + " steps=" + str_i64(steps)
+        + " pool=" + str_i64(len(packs)) + " lr=" + str_f64(lr) + " parent=" + parent);
+    var step: i64 = 0;
+    var win_loss: f64 = 0.0;
+    var win_n: i64 = 0;
+    while step < steps {
+        inf_zero_grads(acc);
+        var mb: i64 = 0;
+        while mb < 8 {
+            var lane: i64 = 0;
+            while lane < 2 {
+                if pos >= len(order) { ace_shuffle(rng, order); pos = 0; }
+                let idx: i64 = order[pos];
+                pos = pos + 1;
+                var pk: OneTokPack = packs[idx];
+                inf_reset_state(w.states[lane]);
+                inf_zero_grads(w.grads[lane]);
+                let n: i64 = len(pk.ids) - 1;
+                inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, w.states[lane], w.bufs[lane]);
+                let loss: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, n, pk.mask_start, w.bufs[lane], w.grads[lane], 0.0625);
+                m01_require(inf_is_finite(loss), "nonfinite lane loss");
+                fam_loss[famidx[idx]] = fam_loss[famidx[idx]] + loss;
+                fam_cnt[famidx[idx]] = fam_cnt[famidx[idx]] + 1;
+                win_loss = win_loss + loss;
+                win_n = win_n + 1;
+                tokens = tokens + n;
+                lane = lane + 1;
+            }
+            inf_add_grads(acc, w.grads[0]);
+            inf_add_grads(acc, w.grads[1]);
+            mb = mb + 1;
+        }
+        var lrt: f32 = lr;
+        if step < 10 { lrt = lr * (step + 1) / 10.0; }
+        let norm: f32 = inf_adamw_step(opt, mdl, acc, lrt, 0.01, 1.0);
+        m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+        step = step + 1;
+        if step % 25 == 0 || step == steps {
+            var line: string = "BURST step=" + str_i64(step) + " loss=" + str_f64(win_loss / win_n) + " tokens=" + str_i64(tokens) + " per-family:";
+            for j in 0..len(fams) {
+                if fam_cnt[j] > 0 { line = line + " " + fams[j] + "=" + str_f64(fam_loss[j] / fam_cnt[j]); }
+            }
+            eprint(line);
+            win_loss = 0.0; win_n = 0;
+            for j in 0..len(fams) { fam_loss[j] = 0.0; fam_cnt[j] = 0; }
+        }
+    }
+    // Freeze with house discipline: tmp dir, manifest, verified, cold check.
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "freeze target");
+    ace_save_part(mdl, tmp + "/model.cinf");
+    ace_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    ace_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    let mix_sha: string = sha256(read_file(mix_path));
+    let cursor: string = "cordon-ace-burst\n" + str_i64(base_step + steps) + "\n" + str_i64(steps) + "\n"
+        + str_i64(tokens) + "\n" + parent + "\n" + mix_sha + "\n" + str_i64(seed) + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let manifest: string = ace_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "durability");
+    m01_require(ace_manifest(outdir) == manifest && read_file(outdir + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = v1_read_model(outdir + "/model.cinf");
+    var st: InfStreamState = inf_alloc_state(cold.cfg);
+    var buf: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    let closs: f64 = one_masked_loss_only(cold, packs[0].ids, len(packs[0].ids) - 1, packs[0].mask_start, st, buf);
+    m01_require(inf_is_finite(closs), "cold forward");
+    eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 1, "subcommand");
+    if a[0] == "probe" {
+        m01_require(len(a) == 4, "probe MODEL.cinf ITEMS.tsv OUT.tsv");
+        ace_probe(a[1], a[2], a[3]);
+        return;
+    }
+    if a[0] == "burst" {
+        m01_require(len(a) == 8, "burst SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
+        var lrf: f32 = to_f64(a[5]);
+        ace_burst(a[1], a[2], a[3], to_i64(a[4]), lrf, to_i64(a[6]), to_i64(a[7]));
+        return;
+    }
+    m01_require(false, "unknown subcommand");
+}
