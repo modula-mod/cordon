@@ -1,0 +1,488 @@
+// one/bc/bc_quant.cor — Born-compressed quantisation, optimiser codec and
+// BCQ checkpoint IO for the Rung 3.5 Pandora Adoption calibration.
+//
+// DESIGN POSITION (Andrei's checkpoint doctrine, 2026-12-29 20:17, variant (a)):
+// the canonical training state IS the quantised representation. Between steps
+// there is no FP32 master anywhere: weights live as int8 codes + per-block
+// scales; Adam m lives as int8 codes + scales; Adam v lives as int8 codes of
+// sqrt(v) + scales. FP32 copies exist only as transient per-step scratch
+// (dequantised, updated, requantised, discarded) — workspace, like activation
+// buffers, never state, and never written to a checkpoint.
+//
+// Resume is exact BY CONSTRUCTION in this scheme:
+//   - the sampler is a pure function of step (as in V1),
+//   - the LR schedule is a pure function of step,
+//   - stochastic rounding of the weights is driven by a deterministic hash of
+//     (tensor id, element index, step) — no RNG state exists to lose,
+//   - optimiser requantisation is deterministic round-to-nearest.
+// A checkpoint therefore contains the complete state, and kill/resume must
+// reproduce the uninterrupted run bit-for-bit. The calibration proves or
+// refutes that claim with a real kill/resume comparison.
+//
+// Quantisation layout: uniform blocks of 512 consecutive elements; one f32
+// scale per block (max-abs / 127); signed codes in [-127, 127] stored as
+// bytes (code + 128) packed 8 per i64 word. Checkpoint files entropy-code
+// the code bytes with the CDS canonical Huffman machinery.
+
+struct BCQT {
+    codes: Array<i64>;   // packed bytes, 8 per word
+    scales: Array<f32>;  // one per 512-element block
+    n: i64;              // element count
+}
+
+struct BCTensors {
+    wte: BCQT;
+    layers: Array<BCLayer>;
+    rms_final: BCQT;
+}
+
+struct BCLayer {
+    kind: i64;
+    rms_mix: BCQT;
+    wq: BCQT;
+    wk: BCQT;
+    wv: BCQT;
+    wo: BCQT;
+    w_decay: BCQT;
+    b_decay: BCQT;
+    w_beta: BCQT;
+    b_beta: BCQT;
+    rms_ffn: BCQT;
+    w1: BCQT;
+    w3: BCQT;
+    w2: BCQT;
+}
+
+struct BCModel {
+    cfg: InfConfig;
+    t: BCTensors;
+}
+
+struct BCAdam {
+    step: i64;
+    m: BCTensors;
+    v: BCTensors;  // codes of sqrt(v), not of v
+}
+
+fn bc_blk() -> i64 { return 512; }
+
+fn bc_floor(x: f64) -> i64 {
+    let i: i64 = x;
+    if x < (i * 1.0) { return i - 1; }
+    return i;
+}
+
+// Deterministic uniform in [0,1) from (tensor id, element index, step).
+// FNV-style mixing; the toolchain's i64 arithmetic wraps, as elsewhere in
+// this codebase (cf. the FNV checksums in inf_ckpt / cds_format).
+fn bc_hash01(tid: i64, idx: i64, step: i64) -> f64 {
+    var h: i64 = 1469598103934665603;
+    h = (h ^ (tid + 11)) * 1099511628211;
+    h = (h ^ (idx + 101)) * 1099511628211;
+    h = (h ^ (step + 1009)) * 1099511628211;
+    h = h ^ (h >> 29);
+    var u: i64 = h % 16777216;
+    if u < 0 { u = u + 16777216; }
+    return (u * 1.0) / 16777216.0;
+}
+
+fn bc_quantise(var a: Array<f32>, tid: i64, step: i64, sr: bool) -> BCQT {
+    let n: i64 = len(a);
+    let nb: i64 = (n + bc_blk() - 1) / bc_blk();
+    var scales: Array<f32> = zeros_f32(nb);
+    var codes: Array<i64> = zeros_i64((n + 7) / 8);
+    var t: BCQT = BCQT { codes: codes, scales: scales, n: n };
+    parallel for b in 0..nb {
+        let lo: i64 = b * bc_blk();
+        var hi: i64 = lo + bc_blk();
+        if hi > n { hi = n; }
+        var mx: f32 = 0.0;
+        for i in lo..hi {
+            var av: f32 = a[i];
+            if av < 0.0 { av = 0.0 - av; }
+            if av > mx { mx = av; }
+        }
+        var s: f32 = mx / 127.0;
+        if !(s > 0.0) { s = 1.0; }
+        t.scales[b] = s;
+        let sd: f64 = s * 1.0;
+        var word: i64 = 0;
+        var cnt: i64 = 0;
+        var widx: i64 = lo / 8;
+        for i in lo..hi {
+            let x: f64 = (a[i] * 1.0) / sd;
+            var q: i64 = 0;
+            if sr {
+                let fl: i64 = bc_floor(x);
+                let frac: f64 = x - (fl * 1.0);
+                if bc_hash01(tid, i, step) >= 1.0 - frac { q = fl + 1; } else { q = fl; }
+            } else {
+                q = bc_floor(x + 0.5);
+            }
+            if q > 127 { q = 127; }
+            if q < -127 { q = -127; }
+            word = word | ((q + 128) << (cnt * 8));
+            cnt = cnt + 1;
+            if cnt == 8 {
+                t.codes[widx] = word;
+                widx = widx + 1;
+                word = 0;
+                cnt = 0;
+            }
+        }
+        if cnt > 0 { t.codes[widx] = word; }
+    }
+    return t;
+}
+
+fn bc_dequantise(t: BCQT, var out: Array<f32>) {
+    let n: i64 = t.n;
+    let nb: i64 = (n + bc_blk() - 1) / bc_blk();
+    let nw: i64 = len(t.codes);
+    parallel for b in 0..nb {
+        let s: f64 = t.scales[b] * 1.0;
+        let lo: i64 = b * bc_blk();
+        var hi: i64 = lo + bc_blk();
+        if hi > n { hi = n; }
+        var i: i64 = lo;
+        while i < hi {
+            let widx: i64 = i / 8;
+            var word: i64 = 0;
+            if widx < nw { word = t.codes[widx]; }
+            var k: i64 = 0;
+            while k < 8 && i < hi {
+                let q: i64 = ((word >> (k * 8)) & 255) - 128;
+                out[i] = (q * 1.0) * s;
+                i = i + 1;
+                k = k + 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-tensor-set walkers (canonical cinf order; tensor ids are stable
+// across quantise calls because the walk order never changes).
+// ---------------------------------------------------------------------------
+
+fn bc_q_layer(var l: InfLayer, tid: i64, step: i64, sr: bool) -> BCLayer {
+    return BCLayer { kind: l.kind,
+        rms_mix: bc_quantise(l.rms_mix, tid + 0, step, sr),
+        wq: bc_quantise(l.wq, tid + 1, step, sr),
+        wk: bc_quantise(l.wk, tid + 2, step, sr),
+        wv: bc_quantise(l.wv, tid + 3, step, sr),
+        wo: bc_quantise(l.wo, tid + 4, step, sr),
+        w_decay: bc_quantise(l.w_decay, tid + 5, step, sr),
+        b_decay: bc_quantise(l.b_decay, tid + 6, step, sr),
+        w_beta: bc_quantise(l.w_beta, tid + 7, step, sr),
+        b_beta: bc_quantise(l.b_beta, tid + 8, step, sr),
+        rms_ffn: bc_quantise(l.rms_ffn, tid + 9, step, sr),
+        w1: bc_quantise(l.w1, tid + 10, step, sr),
+        w3: bc_quantise(l.w3, tid + 11, step, sr),
+        w2: bc_quantise(l.w2, tid + 12, step, sr) };
+}
+
+fn bc_dq_layer(t: BCLayer, var l: InfLayer) {
+    bc_dequantise(t.rms_mix, l.rms_mix);
+    bc_dequantise(t.wq, l.wq);
+    bc_dequantise(t.wk, l.wk);
+    bc_dequantise(t.wv, l.wv);
+    bc_dequantise(t.wo, l.wo);
+    bc_dequantise(t.w_decay, l.w_decay);
+    bc_dequantise(t.b_decay, l.b_decay);
+    bc_dequantise(t.w_beta, l.w_beta);
+    bc_dequantise(t.b_beta, l.b_beta);
+    bc_dequantise(t.rms_ffn, l.rms_ffn);
+    bc_dequantise(t.w1, l.w1);
+    bc_dequantise(t.w3, l.w3);
+    bc_dequantise(t.w2, l.w2);
+}
+
+fn bc_q_tensors(var wte: Array<f32>, var layers: Array<InfLayer>, var rms_final: Array<f32>, tidbase: i64, step: i64, sr: bool) -> BCTensors {
+    var ls: Array<BCLayer> = [];
+    for l in 0..len(layers) {
+        push(ls, bc_q_layer(layers[l], tidbase + 100 + l * 16, step, sr));
+    }
+    return BCTensors { wte: bc_quantise(wte, tidbase + 0, step, sr), layers: ls, rms_final: bc_quantise(rms_final, tidbase + 1, step, sr) };
+}
+
+fn bc_dq_tensors(t: BCTensors, var wte: Array<f32>, var layers: Array<InfLayer>, var rms_final: Array<f32>) {
+    bc_dequantise(t.wte, wte);
+    for l in 0..len(layers) { bc_dq_layer(t.layers[l], layers[l]); }
+    bc_dequantise(t.rms_final, rms_final);
+}
+
+fn bc_quantise_model(var m: InfModel, step: i64) -> BCModel {
+    // Weights: stochastic rounding (unbiased on the grid; seed = step).
+    return BCModel { cfg: m.cfg, t: bc_q_tensors(m.wte, m.layers, m.rms_final, 0, step, true) };
+}
+
+fn bc_dequantise_model(t: BCModel, var m: InfModel) {
+    bc_dq_tensors(t.t, m.wte, m.layers, m.rms_final);
+}
+
+fn bc_quantise_m(var g: InfGrads) -> BCTensors {
+    // First moment: deterministic round-to-nearest.
+    return bc_q_tensors(g.wte, g.layers, g.rms_final, 100000, 0, false);
+}
+
+fn bc_sqrt_copy(var a: Array<f32>) -> Array<f32> {
+    var out: Array<f32> = zeros_f32(len(a));
+    for i in 0..len(a) {
+        var v: f32 = a[i];
+        if v < 0.0 { v = 0.0; }
+        out[i] = sqrt(v * 1.0);
+    }
+    return out;
+}
+
+fn bc_q_v_tensors(var wte: Array<f32>, var layers: Array<InfLayer>, var rms_final: Array<f32>) -> BCTensors {
+    var ls: Array<BCLayer> = [];
+    for l in 0..len(layers) {
+        var tmp: InfLayer = InfLayer { kind: layers[l].kind,
+            rms_mix: bc_sqrt_copy(layers[l].rms_mix), wq: bc_sqrt_copy(layers[l].wq),
+            wk: bc_sqrt_copy(layers[l].wk), wv: bc_sqrt_copy(layers[l].wv),
+            wo: bc_sqrt_copy(layers[l].wo), w_decay: bc_sqrt_copy(layers[l].w_decay),
+            b_decay: bc_sqrt_copy(layers[l].b_decay), w_beta: bc_sqrt_copy(layers[l].w_beta),
+            b_beta: bc_sqrt_copy(layers[l].b_beta), rms_ffn: bc_sqrt_copy(layers[l].rms_ffn),
+            w1: bc_sqrt_copy(layers[l].w1), w3: bc_sqrt_copy(layers[l].w3),
+            w2: bc_sqrt_copy(layers[l].w2) };
+        push(ls, bc_q_layer(tmp, 200000 + 100 + l * 16, 0, false));
+    }
+    var sw: Array<f32> = bc_sqrt_copy(wte);
+    var sf: Array<f32> = bc_sqrt_copy(rms_final);
+    return BCTensors { wte: bc_quantise(sw, 200000, 0, false), layers: ls,
+        rms_final: bc_quantise(sf, 200001, 0, false) };
+}
+
+fn bc_quantise_v(var g: InfGrads) -> BCTensors {
+    // Second moment: stored as int8 codes of sqrt(v) per block — Adam divides
+    // by sqrt(v), so relative precision is spent where the update uses it.
+    return bc_q_v_tensors(g.wte, g.layers, g.rms_final);
+}
+
+fn bc_square_inplace(var a: Array<f32>) {
+    for i in 0..len(a) { a[i] = a[i] * a[i]; }
+}
+
+fn bc_dq_v_layer(t: BCLayer, var l: InfLayer) {
+    bc_dq_layer(t, l);
+    bc_square_inplace(l.rms_mix);
+    bc_square_inplace(l.wq);
+    bc_square_inplace(l.wk);
+    bc_square_inplace(l.wv);
+    bc_square_inplace(l.wo);
+    bc_square_inplace(l.w_decay);
+    bc_square_inplace(l.b_decay);
+    bc_square_inplace(l.w_beta);
+    bc_square_inplace(l.b_beta);
+    bc_square_inplace(l.rms_ffn);
+    bc_square_inplace(l.w1);
+    bc_square_inplace(l.w3);
+    bc_square_inplace(l.w2);
+}
+
+fn bc_dequantise_v(t: BCTensors, var g: InfGrads) {
+    bc_dequantise(t.wte, g.wte);
+    bc_square_inplace(g.wte);
+    for l in 0..len(g.layers) { bc_dq_v_layer(t.layers[l], g.layers[l]); }
+    bc_dequantise(t.rms_final, g.rms_final);
+    bc_square_inplace(g.rms_final);
+}
+
+fn bc_dequantise_m(t: BCTensors, var g: InfGrads) {
+    bc_dq_tensors(t, g.wte, g.layers, g.rms_final);
+}
+
+// ---------------------------------------------------------------------------
+// BCQ file IO: header + per-tensor sections. A section is
+//   n (i64), nscales (i64), scales (nscales * f32), huff lens (256 bytes),
+//   payload_len (i64), payload (Huffman-coded code bytes).
+// ---------------------------------------------------------------------------
+
+struct BCEnc {
+    n: i64;
+    scales: Array<f32>;
+    lens: Array<i64>;
+    payload: Array<u8>;
+}
+
+fn bc_encode(t: BCQT) -> BCEnc {
+    var freq: Array<i64> = zeros_i64(256);
+    var ids: Array<i64> = zeros_i64(t.n);
+    for w in 0..len(t.codes) {
+        let word: i64 = t.codes[w];
+        for k in 0..8 {
+            let idx: i64 = w * 8 + k;
+            if idx < t.n {
+                let bv: i64 = (word >> (k * 8)) & 255;
+                ids[idx] = bv;
+                freq[bv] = freq[bv] + 1;
+            }
+        }
+    }
+    var huff: CdsHuffModel = cds_build_huff_model(freq, 256);
+    var payload: Array<u8> = cds_huff_encode(ids, huff);
+    return BCEnc { n: t.n, scales: t.scales, lens: huff.lens, payload: payload };
+}
+
+fn bc_collect(t: BCTensors) -> Array<BCQT> {
+    var out: Array<BCQT> = [];
+    push(out, t.wte);
+    for l in 0..len(t.layers) {
+        let ly: BCLayer = t.layers[l];
+        push(out, ly.rms_mix); push(out, ly.wq); push(out, ly.wk); push(out, ly.wv); push(out, ly.wo);
+        push(out, ly.w_decay); push(out, ly.b_decay); push(out, ly.w_beta); push(out, ly.b_beta);
+        push(out, ly.rms_ffn); push(out, ly.w1); push(out, ly.w3); push(out, ly.w2);
+    }
+    push(out, t.rms_final);
+    return out;
+}
+
+fn bc_scatter(c: InfConfig, var list: Array<BCQT>) -> BCTensors {
+    var idx: i64 = 0;
+    let wte: BCQT = list[idx]; idx = idx + 1;
+    var ls: Array<BCLayer> = [];
+    for l in 0..c.L {
+        let ly: BCLayer = BCLayer { kind: inf_layer_kind(l),
+            rms_mix: list[idx], wq: list[idx + 1], wk: list[idx + 2], wv: list[idx + 3], wo: list[idx + 4],
+            w_decay: list[idx + 5], b_decay: list[idx + 6], w_beta: list[idx + 7], b_beta: list[idx + 8],
+            rms_ffn: list[idx + 9], w1: list[idx + 10], w3: list[idx + 11], w2: list[idx + 12] };
+        idx = idx + 13;
+        push(ls, ly);
+    }
+    let rf: BCQT = list[idx];
+    return BCTensors { wte: wte, layers: ls, rms_final: rf };
+}
+
+fn bc_section_bytes(e: BCEnc) -> i64 {
+    return 16 + len(e.scales) * 4 + 256 + 8 + len(e.payload);
+}
+
+fn bc_write_section(var b: Array<u8>, pos: i64, e: BCEnc) -> i64 {
+    var p: i64 = pos;
+    cinf_put_i64(b, p, e.n); p = p + 8;
+    cinf_put_i64(b, p, len(e.scales)); p = p + 8;
+    for i in 0..len(e.scales) {
+        cinf_put_u32(b, p, cinf_f32_to_u32(e.scales[i]));
+        p = p + 4;
+    }
+    for i in 0..256 {
+        b[p] = e.lens[i];
+        p = p + 1;
+    }
+    cinf_put_i64(b, p, len(e.payload)); p = p + 8;
+    for i in 0..len(e.payload) {
+        b[p] = e.payload[i];
+        p = p + 1;
+    }
+    return p;
+}
+
+// Header layout (48 bytes): magic 0..4, version u32 @4, V/L/D/H/MLP/W u32
+// @8..32, step i64 @32, tensor count i64 @40, sections from @48.
+// magic4: exactly 4 ASCII bytes, e.g. "BCQW" (weights), "BCQM" (m), "BCQV" (v)
+fn bc_write_bcq(path: string, magic4: string, c: InfConfig, step: i64, var ts: Array<BCQT>) -> bool {
+    var encs: Array<BCEnc> = [];
+    var total: i64 = 48;
+    for i in 0..len(ts) {
+        let e: BCEnc = bc_encode(ts[i]);
+        push(encs, e);
+        total = total + bc_section_bytes(e);
+    }
+    var b: Array<u8> = zeros_u8(total);
+    for i in 0..4 { b[i] = ord_at(magic4, i); }
+    cinf_put_u32(b, 4, 1);
+    cinf_put_u32(b, 8, c.V);
+    cinf_put_u32(b, 12, c.L);
+    cinf_put_u32(b, 16, c.D);
+    cinf_put_u32(b, 20, c.H);
+    cinf_put_u32(b, 24, c.MLP);
+    cinf_put_u32(b, 28, c.W);
+    cinf_put_i64(b, 32, step);
+    cinf_put_i64(b, 40, len(ts));
+    var p: i64 = 48;
+    for i in 0..len(encs) { p = bc_write_section(b, p, encs[i]); }
+    return write_bytes(path, b);
+}
+
+struct BCFile {
+    ok: bool;
+    cfg: InfConfig;
+    step: i64;
+    ts: Array<BCQT>;
+}
+
+fn bc_read_bcq(path: string, magic4: string) -> BCFile {
+    let bad: BCFile = BCFile { ok: false, cfg: InfConfig { V: 0, L: 0, D: 0, H: 0, MLP: 0, W: 0 }, step: 0, ts: [] };
+    if !file_exists(path) { return bad; }
+    var b: Array<u8> = read_bytes(path);
+    if len(b) < 48 { return bad; }
+    for i in 0..4 { if b[i] != ord_at(magic4, i) { return bad; } }
+    if cinf_get_u32(b, 4) != 1 { return bad; }
+    var c: InfConfig = InfConfig { V: cinf_get_u32(b, 8), L: cinf_get_u32(b, 12), D: cinf_get_u32(b, 16),
+        H: cinf_get_u32(b, 20), MLP: cinf_get_u32(b, 24), W: cinf_get_u32(b, 28) };
+    let step: i64 = cinf_get_i64(b, 32);
+    let count: i64 = cinf_get_i64(b, 40);
+    var p: i64 = 48;
+    var ts: Array<BCQT> = [];
+    for s in 0..count {
+        if p + 16 > len(b) { return bad; }
+        let n: i64 = cinf_get_i64(b, p); p = p + 8;
+        let ns: i64 = cinf_get_i64(b, p); p = p + 8;
+        var scales: Array<f32> = zeros_f32(ns);
+        for i in 0..ns {
+            scales[i] = cinf_u32_to_f32(cinf_get_u32(b, p));
+            p = p + 4;
+        }
+        var lens: Array<i64> = zeros_i64(256);
+        for i in 0..256 { lens[i] = b[p]; p = p + 1; }
+        let plen: i64 = cinf_get_i64(b, p); p = p + 8;
+        if p + plen > len(b) { return bad; }
+        var huff: CdsHuffModel = cds_huff_from_lens(lens, 256);
+        var ids: Array<i64> = cds_huff_decode(b, p, plen, n, huff);
+        if len(ids) != n { return bad; }
+        p = p + plen;
+        var codes: Array<i64> = zeros_i64((n + 7) / 8);
+        var t: BCQT = BCQT { codes: codes, scales: scales, n: n };
+        for w in 0..len(codes) {
+            var word: i64 = 0;
+            for k in 0..8 {
+                let idx: i64 = w * 8 + k;
+                if idx < n { word = word | ((ids[idx] & 255) << (k * 8)); }
+            }
+            t.codes[w] = word;
+        }
+        push(ts, t);
+    }
+    return BCFile { ok: true, cfg: c, step: step, ts: ts };
+}
+
+// Exact structural equality of two quantised tensor sets (codes + scales).
+fn bc_tensors_equal(a: BCTensors, b: BCTensors) -> bool {
+    var la: Array<BCQT> = bc_collect(a);
+    var lb: Array<BCQT> = bc_collect(b);
+    if len(la) != len(lb) { return false; }
+    for i in 0..len(la) {
+        let ta: BCQT = la[i];
+        let tb: BCQT = lb[i];
+        if ta.n != tb.n { return false; }
+        if len(ta.scales) != len(tb.scales) { return false; }
+        if len(ta.codes) != len(tb.codes) { return false; }
+        for j in 0..len(ta.scales) {
+            if ta.scales[j] != tb.scales[j] { return false; }
+        }
+        for j in 0..len(ta.codes) {
+            if ta.codes[j] != tb.codes[j] { return false; }
+        }
+    }
+    return true;
+}
+
+// Total quantised element count (parameters) of a tensor set.
+fn bc_param_count(t: BCTensors) -> i64 {
+    var ts: Array<BCQT> = bc_collect(t);
+    var total: i64 = 0;
+    for i in 0..len(ts) { total = total + ts[i].n; }
+    return total;
+}

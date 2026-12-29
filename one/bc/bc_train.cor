@@ -1,0 +1,502 @@
+// one/bc/bc_train.cor — Born-compressed calibration trainer (Rung 3.5).
+//
+// Paired short runs on the V1 19.69M config (L6 D512 V768 H8 W128 MLP1408),
+// same data slice, same sampler, same LR schedule, same init seed:
+//   train-f32  — the current path: FP32 weights, FP32 Adam, .cinf checkpoints
+//                (236 MB per checkpoint: model + m + v at 4 bytes/value).
+//   train-bc   — the born-compressed path (bc_quant.cor): canonical state is
+//                int8 codes + scales for weights AND optimiser; the served
+//                artefact is the training artefact; resume is exact by
+//                construction and kill/resume is the proof.
+//   probe      — held-out NLL (V1 verify protocol) + the 50-item RC5 dev
+//                battery, mechanically graded, for either artefact type.
+//   databench-*— compressed-dataset path measurements.
+//   optbench   — optimiser codec ratio/error on real FP32 checkpoint states.
+//
+// Checkpoints follow the durable rule: weights + optimiser + cursor,
+// hash-manifested (SHA256SUMS.txt), reload-verified before the pointer moves.
+
+fn bc_seed() -> i64 { return 20261229; }
+
+fn bc_cfg() -> InfConfig {
+    return InfConfig { V: 768, L: 6, D: 512, H: 8, MLP: 1408, W: 128 };
+}
+
+fn bc_lr(step: i64) -> f32 {
+    if step < 128 { return 0.00018 * (step + 1) / 128.0; }
+    return 0.00003 + 0.000075 * (1.0 + cos(3.141592653589793 * (step - 128) / 130944.0));
+}
+
+// ---------------------------------------------------------------------------
+// Data (identical slice and sampler to V1: library + prose-v1 + controls)
+// ---------------------------------------------------------------------------
+
+struct BCData {
+    ar: CdsArchive;
+    prose: Array<i64>;
+    extra: CdsArchive;
+    controls: CdsArchive;
+}
+
+fn bc_data(var tok: InfTok) -> BCData {
+    var ar: CdsArchive = v1_library(tok);
+    var prose: Array<i64> = v1_prose(ar);
+    m01_require(v1_hash_file("runs/cds/controls.cds") == v1_controls_sha()
+        && v1_hash_file("runs/cds/prose-v1.cds") == v1_extra_sha(), "shard identity");
+    var extra: CdsArchive = cds_open_archive("runs/cds/prose-v1.cds", cds_tok_merges_sha(tok));
+    var controls: CdsArchive = cds_open_archive("runs/cds/controls.cds", cds_tok_merges_sha(tok));
+    m01_require(extra.ok && controls.ok && cds_verify_all_blocks(extra) == len(extra.blocks)
+        && cds_verify_all_blocks(controls) == 5120, "shards");
+    return BCData { ar: ar, prose: prose, extra: extra, controls: controls };
+}
+
+// Verbatim sampler semantics of one/v1/train.cor v1_sample (pure in step).
+fn bc_sample(var d: BCData, i: i64, lane: i64) -> OneTokPack {
+    let pos: i64 = 2 * i + lane;
+    if i >= 1024 && lane == 1 {
+        let u: i64 = i - 1024;
+        if u % 4 != 3 {
+            let idx: i64 = (u - u / 4) % len(d.controls.blocks);
+            var b: CdsDecodedBlock = cds_decode_block(d.controls, idx);
+            var first: i64 = 0;
+            while first < len(b.mask) && b.mask[first] == 0 { first = first + 1; }
+            m01_require(first > 0 && first < len(b.ids) && len(b.ids) <= 225 && b.ids[len(b.ids) - 1] == inf_eos_id(), "answer mask");
+            return OneTokPack { ids: b.ids, mask_start: first - 1, valid: true };
+        }
+        var k: i64 = ((u / 4) * 7919) % len(d.ar.blocks);
+        while d.ar.blocks[k].raw_ntok <= 128 { k = (k + 1) % len(d.ar.blocks); }
+        return v1_window(d.ar, k, pos * 137, 128);
+    }
+    if i % 4 == 2 && lane == 0 { return v1_window(d.extra, ((i / 4) * 109) % len(d.extra.blocks), pos * 127, 128); }
+    return v1_window(d.ar, d.prose[(pos * 7919) % len(d.prose)], pos * 131, 128);
+}
+
+// ---------------------------------------------------------------------------
+// Cursor + manifest discipline (mirrors one/v1)
+// ---------------------------------------------------------------------------
+
+struct BCCur {
+    step: i64;
+    tokens: i64;
+    supervised: i64;
+    targets: i64;
+    wall: i64;
+    cpu: f64;
+    parent: string;
+}
+
+fn bc_cur_text(runid: string, c: BCCur) -> string {
+    return runid + "\n" + str_i64(c.step) + "\n" + str_i64(c.tokens) + "\n" + str_i64(c.supervised) + "\n"
+        + str_i64(c.targets) + "\n" + str_i64(c.wall) + "\n" + str_f64(c.cpu) + "\n" + c.parent + "\n";
+}
+
+fn bc_manifest(dir: string, var files: Array<string>) -> string {
+    var s: string = "";
+    for i in 0..len(files) {
+        s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
+    }
+    return s;
+}
+
+fn bc_cur_load(dir: string, runid: string, step: i64, var files: Array<string>) -> BCCur {
+    m01_require(bc_manifest(dir, files) == read_file(dir + "/SHA256SUMS.txt"), "bad manifest");
+    m01_require(read_file(dir + "/verified") == sha256(read_file(dir + "/SHA256SUMS.txt")) + "\n", "unverified checkpoint");
+    var a: Array<string> = collab_split_by(read_file(dir + "/cursor.txt"), "\n");
+    m01_require(len(a) == 8 && a[0] == runid && to_i64(a[1]) == step, "lineage mismatch");
+    return BCCur { step: step, tokens: to_i64(a[2]), supervised: to_i64(a[3]), targets: to_i64(a[4]),
+        wall: to_i64(a[5]), cpu: to_f64(a[6]), parent: a[7] };
+}
+
+fn bc_finish_freeze(base: string, tmp: string, d: string, var cur: BCCur, var files: Array<string>) {
+    let manifest: string = bc_manifest(tmp, files);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest write");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified write");
+    m01_require(system("sync -f " + tmp + " && mv -Tn " + tmp + " " + d + " && sync -f " + base) == 0, "durability");
+    cur.parent = sha256(manifest);
+    m01_require(write_file(base + "/last.tmp", str_i64(cur.step) + "\n")
+        && system("mv -T " + base + "/last.tmp " + base + "/last && sync -f " + base) == 0, "cursor pointer");
+    eprint("SAVED step=" + str_i64(cur.step) + " manifest=" + cur.parent + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// ---------------------------------------------------------------------------
+// FP32 arm (current path)
+// ---------------------------------------------------------------------------
+
+fn bc_save_part(var mdl: InfModel, path: string) {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1);
+    m01_require(inf_save_cinf(mdl, st, 0, mem, 0, path), "save " + path);
+}
+
+fn bc_save_moment(var mdl: InfModel, var g: InfGrads, path: string) {
+    var part: InfModel = InfModel { cfg: mdl.cfg, tok: mdl.tok, wte: g.wte, layers: g.layers,
+        rms_final: g.rms_final, rope_inv_freq: mdl.rope_inv_freq };
+    bc_save_part(part, path);
+}
+
+fn bc_read_cinf(path: string) -> InfModel {
+    var x: InfLoaded = inf_load_cinf(path);
+    m01_require(x.ok, "load " + path);
+    return x.mdl;
+}
+
+fn bc_moment(path: string) -> InfGrads {
+    var part: InfModel = bc_read_cinf(path);
+    return InfGrads { wte: part.wte, layers: part.layers, rms_final: part.rms_final };
+}
+
+fn bc_f32_files() -> Array<string> {
+    return ["model.cinf", "m.cinf", "v.cinf", "cursor.txt"];
+}
+
+fn bc_freeze_f32(base: string, var mdl: InfModel, var opt: InfAdamW, var cur: BCCur) {
+    let d: string = base + "/s" + str_i64(cur.step);
+    let tmp: string = d + ".partial";
+    m01_require(!file_exists(d + "/model.cinf") && system("mkdir " + tmp) == 0, "preserve existing checkpoint");
+    bc_save_part(mdl, tmp + "/model.cinf");
+    bc_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    bc_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    m01_require(write_file(tmp + "/cursor.txt", bc_cur_text("f32c1", cur)), "cursor");
+    // Cold reload check before the freeze counts.
+    var chk: InfModel = bc_read_cinf(tmp + "/model.cinf");
+    m01_require(inf_param_count(chk.cfg) == inf_param_count(mdl.cfg), "cold reload");
+    var files: Array<string> = bc_f32_files();
+    bc_finish_freeze(base, tmp, d, cur, files);
+}
+
+fn bc_train_f32(from_step: i64, to: i64, base: string) {
+    var tok: InfTok = m01_tok();
+    var data: BCData = bc_data(tok);
+    var cfg: InfConfig = bc_cfg();
+    var mdl: InfModel = inf_init_random(cfg, tok, bc_seed());
+    var opt: InfAdamW = inf_adamw_init(cfg);
+    var cur: BCCur = BCCur { step: 0, tokens: 0, supervised: 0, targets: 0, wall: 0, cpu: 0.0, parent: "init" };
+    if from_step > 0 {
+        let d: string = base + "/s" + str_i64(from_step);
+        var files: Array<string> = bc_f32_files();
+        cur = bc_cur_load(d, "f32c1", from_step, files);
+        mdl = bc_read_cinf(d + "/model.cinf");
+        opt = InfAdamW { step: from_step, m: bc_moment(d + "/m.cinf"), v: bc_moment(d + "/v.cinf") };
+    }
+    var w: V1Work = v1_workspace(cfg, 224);
+    eprint("START-F32 step=" + str_i64(cur.step) + " target=" + str_i64(to) + " params=" + str_i64(inf_param_count(cfg)));
+    while cur.step < to {
+        let t: i64 = now_ms();
+        let cpu: f64 = cds_proc_cpu_sec();
+        var batch: Array<OneTokPack> = [];
+        for j in 0..2 {
+            let pack: OneTokPack = bc_sample(data, cur.step, j);
+            let n: i64 = len(pack.ids) - 1;
+            cur.tokens = cur.tokens + n;
+            cur.targets = cur.targets + n - pack.mask_start;
+            if pack.mask_start > 0 { cur.supervised = cur.supervised + n; }
+            push(batch, pack);
+        }
+        let loss: f64 = v1_update(mdl, opt, w, batch, bc_lr(cur.step));
+        cur.cpu = cur.cpu + cds_proc_cpu_sec() - cpu;
+        cur.wall = cur.wall + now_ms() - t;
+        cur.step = opt.step;
+        if cur.step % 32 == 0 || cur.step == to {
+            eprint("TRAIN-F32 step=" + str_i64(cur.step) + " tokens=" + str_i64(cur.tokens)
+                + " loss=" + str_f64(loss) + " tok_s=" + str_f64(cur.tokens * 1000.0 / cur.wall)
+                + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+        }
+        if cur.step % 150 == 0 || cur.step == to { bc_freeze_f32(base, mdl, opt, cur); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Born-compressed arm
+// ---------------------------------------------------------------------------
+
+fn bc_bc_files() -> Array<string> {
+    return ["weights.bcq", "optim-m.bcq", "optim-v.bcq", "cursor.txt"];
+}
+
+fn bc_freeze_bc(base: string, var bcm: BCModel, var bco: BCAdam, var cur: BCCur) {
+    let d: string = base + "/s" + str_i64(cur.step);
+    let tmp: string = d + ".partial";
+    m01_require(!file_exists(d + "/weights.bcq") && system("mkdir " + tmp) == 0, "preserve existing checkpoint");
+    var cw: Array<BCQT> = bc_collect(bcm.t);
+    var cm: Array<BCQT> = bc_collect(bco.m);
+    var cv: Array<BCQT> = bc_collect(bco.v);
+    m01_require(bc_write_bcq(tmp + "/weights.bcq", "BCQW", bcm.cfg, cur.step, cw), "write weights");
+    m01_require(bc_write_bcq(tmp + "/optim-m.bcq", "BCQM", bcm.cfg, cur.step, cm), "write optim-m");
+    m01_require(bc_write_bcq(tmp + "/optim-v.bcq", "BCQV", bcm.cfg, cur.step, cv), "write optim-v");
+    m01_require(write_file(tmp + "/cursor.txt", bc_cur_text("bcq1", cur)), "cursor");
+    // Cold reload: the files alone must reproduce the in-memory state exactly.
+    var fw: BCFile = bc_read_bcq(tmp + "/weights.bcq", "BCQW");
+    var fm: BCFile = bc_read_bcq(tmp + "/optim-m.bcq", "BCQM");
+    var fv: BCFile = bc_read_bcq(tmp + "/optim-v.bcq", "BCQV");
+    m01_require(fw.ok && fm.ok && fv.ok && fw.step == cur.step, "cold reload");
+    m01_require(bc_tensors_equal(bc_scatter(bcm.cfg, fw.ts), bcm.t), "weights roundtrip");
+    m01_require(bc_tensors_equal(bc_scatter(bcm.cfg, fm.ts), bco.m), "optim-m roundtrip");
+    m01_require(bc_tensors_equal(bc_scatter(bcm.cfg, fv.ts), bco.v), "optim-v roundtrip");
+    var files: Array<string> = bc_bc_files();
+    bc_finish_freeze(base, tmp, d, cur, files);
+}
+
+fn bc_train_bc(from_step: i64, to: i64, base: string) {
+    var tok: InfTok = m01_tok();
+    var data: BCData = bc_data(tok);
+    var cfg: InfConfig = bc_cfg();
+    var init_mdl: InfModel = inf_init_random(cfg, tok, bc_seed());
+    var zero_g: InfGrads = inf_alloc_grads(cfg);
+    var bcm: BCModel = bc_quantise_model(init_mdl, 0);
+    var bco: BCAdam = BCAdam { step: 0, m: bc_quantise_m(zero_g), v: bc_quantise_v(zero_g) };
+    var cur: BCCur = BCCur { step: 0, tokens: 0, supervised: 0, targets: 0, wall: 0, cpu: 0.0, parent: "init" };
+    if from_step > 0 {
+        let d: string = base + "/s" + str_i64(from_step);
+        var files: Array<string> = bc_bc_files();
+        cur = bc_cur_load(d, "bcq1", from_step, files);
+        var fw: BCFile = bc_read_bcq(d + "/weights.bcq", "BCQW");
+        var fm: BCFile = bc_read_bcq(d + "/optim-m.bcq", "BCQM");
+        var fv: BCFile = bc_read_bcq(d + "/optim-v.bcq", "BCQV");
+        m01_require(fw.ok && fm.ok && fv.ok && fw.step == from_step && fm.step == from_step && fv.step == from_step, "resume load");
+        bcm = BCModel { cfg: fw.cfg, t: bc_scatter(fw.cfg, fw.ts) };
+        bco = BCAdam { step: from_step, m: bc_scatter(fw.cfg, fm.ts), v: bc_scatter(fw.cfg, fv.ts) };
+        cfg = fw.cfg;
+    }
+    // FP32 copies below are transient per-step scratch only (workspace).
+    var mdl: InfModel = inf_init_random(cfg, tok, 1);
+    var adam: InfAdamW = inf_adamw_init(cfg);
+    var w: V1Work = v1_workspace(cfg, 224);
+    eprint("START-BC step=" + str_i64(cur.step) + " target=" + str_i64(to) + " params=" + str_i64(inf_param_count(cfg))
+        + " state_params=" + str_i64(bc_param_count(bcm.t)));
+    while cur.step < to {
+        let t: i64 = now_ms();
+        let cpu: f64 = cds_proc_cpu_sec();
+        bc_dequantise_model(bcm, mdl);
+        bc_dequantise_m(bco.m, adam.m);
+        bc_dequantise_v(bco.v, adam.v);
+        adam.step = bco.step;
+        var batch: Array<OneTokPack> = [];
+        for j in 0..2 {
+            let pack: OneTokPack = bc_sample(data, cur.step, j);
+            let n: i64 = len(pack.ids) - 1;
+            cur.tokens = cur.tokens + n;
+            cur.targets = cur.targets + n - pack.mask_start;
+            if pack.mask_start > 0 { cur.supervised = cur.supervised + n; }
+            push(batch, pack);
+        }
+        let loss: f64 = v1_update(mdl, adam, w, batch, bc_lr(cur.step));
+        bcm = bc_quantise_model(mdl, adam.step);
+        bco = BCAdam { step: adam.step, m: bc_quantise_m(adam.m), v: bc_quantise_v(adam.v) };
+        cur.cpu = cur.cpu + cds_proc_cpu_sec() - cpu;
+        cur.wall = cur.wall + now_ms() - t;
+        cur.step = adam.step;
+        if cur.step % 32 == 0 || cur.step == to {
+            eprint("TRAIN-BC step=" + str_i64(cur.step) + " tokens=" + str_i64(cur.tokens)
+                + " loss=" + str_f64(loss) + " tok_s=" + str_f64(cur.tokens * 1000.0 / cur.wall)
+                + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+        }
+        if cur.step % 150 == 0 || cur.step == to { bc_freeze_bc(base, bcm, bco, cur); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe: held-out NLL (V1 verify protocol) + RC5 dev battery (50 items)
+// ---------------------------------------------------------------------------
+
+fn bc_probe(mode: string, base: string, step: i64) {
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = inf_init_random(bc_cfg(), tok, 1);
+    var art_bytes: i64 = 0;
+    let d: string = base + "/s" + str_i64(step);
+    if mode == "f32" {
+        mdl = bc_read_cinf(d + "/model.cinf");
+        art_bytes = len(read_bytes(d + "/model.cinf"));
+    } else {
+        var fw: BCFile = bc_read_bcq(d + "/weights.bcq", "BCQW");
+        m01_require(fw.ok && fw.step == step, "probe load");
+        mdl = inf_init_random(fw.cfg, tok, 1);
+        var bm: BCModel = BCModel { cfg: fw.cfg, t: bc_scatter(fw.cfg, fw.ts) };
+        bc_dequantise_model(bm, mdl);
+        art_bytes = len(read_bytes(d + "/weights.bcq"));
+    }
+    var held: Array<i64> = inf_tok_encode(mdl.tok, substring(read_file("datasets/eval/heldout.txt"), 0, 6144));
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 128);
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var nll: f64 = 0.0;
+    for i in 0..16 {
+        inf_reset_state(st);
+        nll = nll + inf_forward_chunk(mdl, held, i * 128, i * 128 + 1, 1, 128, st, buf);
+    }
+    eprint("PROBE mode=" + mode + " step=" + str_i64(step) + " heldout_nll_per_chunk=" + str_f64(nll / 16.0)
+        + " artefact_bytes=" + str_i64(art_bytes));
+    var items: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var gst: InfStreamState = inf_alloc_state(mdl.cfg);
+    var hit: Array<i64> = [0, 0, 0];
+    var fam_names: Array<string> = [];
+    var fam_tot: Array<i64> = [];
+    var fam_ok: Array<i64> = [];
+    var tot_ok: i64 = 0;
+    for i in 0..len(items) {
+        let item: Rc5DevItem = items[i];
+        inf_reset_state(gst);
+        let out: string = one_greedy_gen(mdl, gst, sc, "User: " + item.prompt + "\nAssistant: ", 256, "", false, hit);
+        let ok: bool = rc5_grade_completion(item, out, false);
+        if ok { tot_ok = tot_ok + 1; }
+        var fi: i64 = -1;
+        for j in 0..len(fam_names) { if fam_names[j] == item.family { fi = j; } }
+        if fi < 0 { push(fam_names, item.family); push(fam_tot, 0); push(fam_ok, 0); fi = len(fam_names) - 1; }
+        fam_tot[fi] = fam_tot[fi] + 1;
+        if ok { fam_ok[fi] = fam_ok[fi] + 1; }
+    }
+    for j in 0..len(fam_names) {
+        eprint("PROBE-FAMILY " + fam_names[j] + " " + str_i64(fam_ok[j]) + "/" + str_i64(fam_tot[j]));
+    }
+    eprint("PROBE-BATTERY mode=" + mode + " step=" + str_i64(step) + " score=" + str_i64(tot_ok) + "/" + str_i64(len(items))
+        + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// ---------------------------------------------------------------------------
+// Data-path benchmarks
+// ---------------------------------------------------------------------------
+
+fn bc_databench_rates() {
+    var tok: InfTok = m01_tok();
+    var ar: CdsArchive = v1_library(tok);
+    // CDS path: Huffman block decode on demand, as the trainer consumes it.
+    var t0: i64 = now_ms();
+    var ntok: i64 = 0;
+    for r in 0..3 {
+        for i in 0..100 {
+            var b: CdsDecodedBlock = cds_decode_block(ar, (i * 61 + r * 7) % len(ar.blocks));
+            ntok = ntok + len(b.ids);
+        }
+    }
+    let dec_ms: i64 = now_ms() - t0;
+    eprint("DATABENCH decode_tokens=" + str_i64(ntok) + " decode_ms=" + str_i64(dec_ms)
+        + " decode_tok_s=" + str_f64(ntok * 1000.0 / dec_ms) + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+    // Raw path: BPE-encode the same content from text, on the fly.
+    var text: string = "";
+    for i in 0..60 {
+        var b: CdsDecodedBlock = cds_decode_block(ar, (i * 61) % len(ar.blocks));
+        text = text + inf_tok_decode(tok, b.ids);
+    }
+    var tbl: CdsBpeTable = cds_bpe_build_table(tok);
+    var enc_tok: i64 = 0;
+    var t1: i64 = now_ms();
+    for r in 0..3 {
+        var ids: Array<i64> = cds_fast_bpe_encode(tbl, text);
+        enc_tok = enc_tok + len(ids);
+    }
+    let enc_ms: i64 = now_ms() - t1;
+    eprint("DATABENCH encode_tokens=" + str_i64(enc_tok) + " encode_ms=" + str_i64(enc_ms)
+        + " encode_tok_s=" + str_f64(enc_tok * 1000.0 / enc_ms) + " text_bytes=" + str_i64(len(text)));
+}
+
+fn bc_databench_flat() {
+    var tok: InfTok = m01_tok();
+    var ar: CdsArchive = v1_library(tok);
+    let t0: i64 = now_ms();
+    var flat: Array<i64> = [];
+    for i in 0..len(ar.blocks) {
+        var b: CdsDecodedBlock = cds_decode_block(ar, i);
+        for j in 0..len(b.ids) { push(flat, b.ids[j]); }
+    }
+    eprint("DATABENCH-FLAT tokens=" + str_i64(len(flat)) + " ms=" + str_i64(now_ms() - t0)
+        + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+}
+
+// ---------------------------------------------------------------------------
+// Optimiser codec benchmark on real FP32 states
+// ---------------------------------------------------------------------------
+
+fn bc_arr_err(var a: Array<f32>, var b: Array<f32>, var acc: Array<f64>) {
+    for i in 0..len(a) {
+        let d: f64 = (a[i] - b[i]) * 1.0;
+        acc[0] = acc[0] + d * d;
+        acc[1] = acc[1] + (a[i] * 1.0) * (a[i] * 1.0);
+    }
+}
+
+fn bc_grads_err(var a: InfGrads, var b: InfGrads, var acc: Array<f64>) {
+    bc_arr_err(a.wte, b.wte, acc);
+    for l in 0..len(a.layers) {
+        bc_arr_err(a.layers[l].rms_mix, b.layers[l].rms_mix, acc);
+        bc_arr_err(a.layers[l].wq, b.layers[l].wq, acc);
+        bc_arr_err(a.layers[l].wk, b.layers[l].wk, acc);
+        bc_arr_err(a.layers[l].wv, b.layers[l].wv, acc);
+        bc_arr_err(a.layers[l].wo, b.layers[l].wo, acc);
+        bc_arr_err(a.layers[l].w_decay, b.layers[l].w_decay, acc);
+        bc_arr_err(a.layers[l].b_decay, b.layers[l].b_decay, acc);
+        bc_arr_err(a.layers[l].w_beta, b.layers[l].w_beta, acc);
+        bc_arr_err(a.layers[l].b_beta, b.layers[l].b_beta, acc);
+        bc_arr_err(a.layers[l].rms_ffn, b.layers[l].rms_ffn, acc);
+        bc_arr_err(a.layers[l].w1, b.layers[l].w1, acc);
+        bc_arr_err(a.layers[l].w3, b.layers[l].w3, acc);
+        bc_arr_err(a.layers[l].w2, b.layers[l].w2, acc);
+    }
+    bc_arr_err(a.rms_final, b.rms_final, acc);
+}
+
+fn bc_enc_bytes(var ts: Array<BCQT>) -> i64 {
+    var total: i64 = 48;
+    for i in 0..len(ts) { total = total + bc_section_bytes(bc_encode(ts[i])); }
+    return total;
+}
+
+fn bc_optbench(base: string, step: i64) {
+    let d: string = base + "/s" + str_i64(step);
+    var mg: InfGrads = bc_moment(d + "/m.cinf");
+    var vg: InfGrads = bc_moment(d + "/v.cinf");
+    let raw_one: i64 = len(read_bytes(d + "/m.cinf"));
+    let t0: i64 = now_ms();
+    var qm: BCTensors = bc_quantise_m(mg);
+    var qv: BCTensors = bc_quantise_v(vg);
+    let enc_ms: i64 = now_ms() - t0;
+    var coll_m: Array<BCQT> = bc_collect(qm);
+    var coll_v: Array<BCQT> = bc_collect(qv);
+    let bytes_m: i64 = bc_enc_bytes(coll_m);
+    let bytes_v: i64 = bc_enc_bytes(coll_v);
+    var mg2: InfGrads = inf_alloc_grads(bc_cfg());
+    var vg2: InfGrads = inf_alloc_grads(bc_cfg());
+    let t1: i64 = now_ms();
+    bc_dequantise_m(qm, mg2);
+    bc_dequantise_v(qv, vg2);
+    let dec_ms: i64 = now_ms() - t1;
+    var accm: Array<f64> = [0.0, 0.0];
+    var accv: Array<f64> = [0.0, 0.0];
+    bc_grads_err(mg, mg2, accm);
+    bc_grads_err(vg, vg2, accv);
+    eprint("OPTBENCH raw_m_plus_v=" + str_i64(2 * raw_one) + " comp_m=" + str_i64(bytes_m) + " comp_v=" + str_i64(bytes_v)
+        + " ratio=" + str_f64((2.0 * raw_one) / (bytes_m + bytes_v))
+        + " relerr_m=" + str_f64(sqrt(accm[0] / accm[1])) + " relerr_v=" + str_f64(sqrt(accv[0] / accv[1]))
+        + " encode_ms=" + str_i64(enc_ms) + " decode_ms=" + str_i64(dec_ms));
+}
+
+// ---------------------------------------------------------------------------
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 1, "mode required");
+    let mode: string = a[0];
+    let known: bool = mode == "train-f32" || mode == "train-bc" || mode == "probe"
+        || mode == "databench-rates" || mode == "databench-flat" || mode == "optbench";
+    m01_require(known, "unknown mode " + mode);
+    if mode == "train-f32" {
+        m01_require(len(a) == 4, "train-f32 FROM TO BASE");
+        bc_train_f32(to_i64(a[1]), to_i64(a[2]), a[3]);
+    }
+    if mode == "train-bc" {
+        m01_require(len(a) == 4, "train-bc FROM TO BASE");
+        bc_train_bc(to_i64(a[1]), to_i64(a[2]), a[3]);
+    }
+    if mode == "probe" {
+        m01_require(len(a) == 4, "probe f32|bc BASE STEP");
+        bc_probe(a[1], a[2], to_i64(a[3]));
+    }
+    if mode == "databench-rates" {
+        bc_databench_rates();
+    }
+    if mode == "databench-flat" {
+        bc_databench_flat();
+    }
+    if mode == "optbench" {
+        m01_require(len(a) == 3, "optbench BASE STEP");
+        bc_optbench(a[1], to_i64(a[2]));
+    }
+}
