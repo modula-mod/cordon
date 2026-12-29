@@ -59,6 +59,8 @@ fresh generalisation claims.
 
 - **Advance bar: fit ≥ 95% AND generalisation ≥ 90%.** Fit alone is never
   competence; unseen-operand generalisation is the only currency.
+  *(Raised by Andrei's cumulative-mastery ruling, 2026-12-29 23:03: the
+  generalisation bar is now ≥ 95% — see §1.5.)*
 - **Code preservation bar (every stage): code-fit ≥ 13/15 and code-var
   ≥ 6/16** (gate baseline 15/15, 8/16), measured on slices of the gate's
   own sealed code rows.
@@ -113,6 +115,37 @@ Quarantine is reserved for regressions — a candidate that breaks the
 code-preservation bar or a previously mastered level's regression bar
 is quarantined, as before. A non-regressing failure stays experimental:
 kept and evidenced, parent to nothing.
+
+### 1.5 Cumulative mastery (Andrei, 2026-12-29 23:03)
+
+The milestone is not "carrying learned" — it is "carrying learned
+WITHOUT losing place value, then borrowing without losing either."
+Composition is the claim, not a sequence of isolated wins.
+
+- **Retention matrix.** After every stage, ALL previously mastered
+  operations are re-probed (unseen operands + phrasing variants where
+  they exist + code) and the full matrix is reported in the stage
+  report. The driver runs this sweep on the canonical head before any
+  new stage and logs it (`retention_log` in the run state).
+- **Replay before advance.** Every mix already carries replay of
+  previously attempted/mastered skills; if the retention sweep finds a
+  mastered skill below its bar, that skill is replay-boosted (a stress
+  attempt from the canonical head, EXPERIMENTAL until approved) BEFORE
+  the ladder advances.
+- **Perfection bar.** Mastery is not the profiler's 0.80 ability edge.
+  Mastery = **fit ≥ 95% AND unseen-operand generalisation ≥ 95%** at
+  the operation's current level, **held across the phrasing probe
+  (≥ 90%)**, with residual failures classified (trace slips vs concept
+  errors) in the stage report. Stress continues at the ability edge
+  until it holds or the budget/stop rule says otherwise.
+- **Composition probes.** Once carrying and borrowing each hold
+  cumulatively, composition is measured separately (the chain stages:
+  multi-step items requiring place value + carry + borrow in one
+  trace), gated on carry-L2 + borrow-L2 mastery.
+- **Ladder order (cumulative spine):** pv-L1 → carry L1–L3 → borrow
+  L1–L3 → chain L1–L2 (composition) → pv L2–L3 → cmp L1–L3 → muld
+  L1–L3. Carrying starts only from an approved canonical checkpoint;
+  anything run from an experimental one would be labelled experimental.
 
 ## 2. Baseline (s2400, before atomic training)
 
@@ -182,7 +215,31 @@ expanded form, compose-from-parts, and number-words-to-digits. **Bar:
 clean; < 80% = does not survive.** Advancement requires this probe AND
 the code-retention verdict above to be clean, plus the §1.4 approval.
 
-_Phrasing probe result: to be filled when it lands._
+**Phrasing probe result (landed 2026-12-29 ~23:05): 6/60 (10%) — place
+value does NOT survive rewording.** Base s2400 scores 0/60. Per family:
+worth 6/12 (every hit an ones-digit variant, where the answer is the
+digit itself, copyable without place understanding; tens-worth 0),
+how-many 0/12, expand 0/12, compose 0/12, number-words 0/12. Unedited
+misses: "Write sixty-two in digits." → `fn picker(x: i64) -> i64 { return x + y; }`
+(the unfamiliar phrasing falls out of the arithmetic distribution into
+code entirely); "How many tens are there in 45?" → `45` (echo);
+"A number has 6 tens and 8 ones. What is the number?" → `60` (ones
+dropped). **Classification: concept error, not trace slips** — the
+candidate learned the trained templates' surfaces, not a wording-robust
+operation. **Advancement is therefore DENIED for pv-l1-a1**; it stays
+EXPERIMENTAL. Under the §1.5 perfection bar it also falls short on
+operands alone (gen 90.0% < 95%).
+
+**Stress response (ACE discipline — stress the measured weakness, from
+the canonical head):** a sealed phrasing-diversity supplement
+(`tools/atomic/phrasing_train_pv.py`, 240 items, six training families
+whose surfaces are disjoint from the probe's five — the probe itself is
+never trained on), weak-structure duplication (assemble / digit_value /
+parts_missing), 1,000 steps at LR 1e-4 from s2400. The new candidate is
+judged against the raised bars: fit ≥ 95%, gen ≥ 95%, phrasing ≥ 90%,
+code inside its bars — and only then becomes eligible for the §1.4
+approval. Carrying will start only from the approved checkpoint that
+results.
 
 ## 4. Budget accounting
 

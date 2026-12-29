@@ -53,11 +53,30 @@ ROOT_BASE_STEP = 2400
 
 OPS = [("pv", 3), ("cmp", 3), ("carry", 3), ("borrow", 3),
        ("muld", 3), ("chain", 2)]
+# Cumulative-mastery spine (Andrei, 2026-12-29 23:00/23:03): place value
+# first, then carrying, then borrowing, then composition (chain); the
+# remaining levels/operations form the extended ladder afterwards.
+STAGE_ORDER = (["pv-l1"]
+               + ["carry-l%d" % l for l in (1, 2, 3)]
+               + ["borrow-l%d" % l for l in (1, 2, 3)]
+               + ["chain-l1", "chain-l2"]
+               + ["pv-l2", "pv-l3"]
+               + ["cmp-l%d" % l for l in (1, 2, 3)]
+               + ["muld-l%d" % l for l in (1, 2, 3)])
 CORE = {"pv", "carry", "borrow", "muld"}
-FIT_BAR, GEN_BAR = 0.95, 0.90
+# Perfection bar (Andrei, 2026-12-29 23:03): mastery is NOT the 0.80
+# ability edge. Mastery = fit >= 95% AND unseen-operand gen >= 95%,
+# held across the phrasing probe (>= 90%) where one exists, with code
+# retention inside its bars. A mastered skill that later falls below
+# RETENTION_BAR triggers replay-boosting before the ladder advances.
+FIT_BAR, GEN_BAR = 0.95, 0.95
+PHRASING_BAR = 0.90
+RETENTION_BAR = 0.95
 CODE_FIT_BAR, CODE_VAR_BAR = 13, 6     # of 15 / of 16 (gate: 15/15, 8/16)
 REGR_BAR = 0.80
 POOL_N, GEN_N, FIT_N = 900, 60, 60
+SUPP_DIR = os.path.join(RUN, "supplements")
+PHRASING_SET = os.path.join(SETS, "phrasing-pv-l1.txt")
 
 
 def sh(cmd, cwd=None, log=None, check=True):
@@ -197,6 +216,25 @@ def build_mix(st, op, level, attempt, stage_no):
     mix = []
     pool = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (op, level)))
     mix += pool  # the full level pool is the stage's core
+    if attempt >= 2:
+        # Stress at the ability edge: duplicate the pool rows whose
+        # structure scored < 100% on the previous attempt's gen probe,
+        # and fold in any sealed phrasing-diversity supplement for this
+        # stage (supplement surfaces are disjoint from every probe).
+        key = "%s-l%d" % (op, level)
+        prev = st["stages"].get(key, {}).get("attempts", [])
+        weak = set()
+        for a in prev:
+            for sname, frac in a.get("gen_per_structure", {}).items():
+                got, tot = frac.split("/")
+                if int(got) < int(tot):
+                    weak.add(sname)
+        if weak:
+            mix += [r for r in pool
+                    if r.split("\t")[2].replace("\\n", "\n") in weak]
+        supp = os.path.join(SUPP_DIR, "supp-%s-l%d.txt" % (op, level))
+        if os.path.exists(supp):
+            mix += read_rows(supp)
     if level > 1:
         prev = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (op, level - 1)))
         mix += sample_rows(prev, 120, 4000 + stage_no)
@@ -271,6 +309,17 @@ def judge(st, op, level, ckpt_dir, tag):
                             tag + "-codefit")
     res["code_var"] = probe(ckpt_dir, os.path.join(SETS, "code-var.txt"),
                             tag + "-codevar")
+    full31 = os.path.join(SETS, "code-full31.txt")
+    if os.path.exists(full31):
+        res["code_full"] = probe(ckpt_dir, full31, tag + "-codefull")
+    else:
+        res["code_full"] = None
+    # Phrasing-robustness probe (pv only, for now): mastery must hold
+    # across rewording, not just across operands.
+    if op == "pv" and os.path.exists(PHRASING_SET):
+        res["phrasing"] = probe(ckpt_dir, PHRASING_SET, tag + "-phrasing")
+    else:
+        res["phrasing"] = None
     res["regression"] = {}
     for key in st["mastered"]:
         o, l = key.split("-l")
@@ -280,6 +329,8 @@ def judge(st, op, level, ckpt_dir, tag):
                   tag + "-regr-" + key)
         res["regression"][key] = r["acc"]
     passed = res["fit"]["acc"] >= FIT_BAR and res["gen"]["acc"] >= GEN_BAR
+    if res["phrasing"] is not None:
+        passed = passed and res["phrasing"]["acc"] >= PHRASING_BAR
     code_ok = (res["code_fit"]["hits"] >= CODE_FIT_BAR
                and res["code_var"]["hits"] >= CODE_VAR_BAR)
     regr_ok = all(v >= REGR_BAR for v in res["regression"].values())
@@ -289,6 +340,13 @@ def judge(st, op, level, ckpt_dir, tag):
             "gen_hits": "%d/%d" % (res["gen"]["hits"], res["gen"]["n"]),
             "code_fit": "%d/%d" % (res["code_fit"]["hits"], res["code_fit"]["n"]),
             "code_var": "%d/%d" % (res["code_var"]["hits"], res["code_var"]["n"]),
+            "code_full": ("%d/%d" % (res["code_full"]["hits"], res["code_full"]["n"])
+                          if res["code_full"] else None),
+            "phrasing": (res["phrasing"]["acc"] if res["phrasing"] else None),
+            "phrasing_hits": ("%d/%d" % (res["phrasing"]["hits"], res["phrasing"]["n"])
+                              if res["phrasing"] else None),
+            "phrasing_per_structure": (res["phrasing"]["per_structure"]
+                                       if res["phrasing"] else None),
             "regression": res["regression"],
             "fit_per_structure": res["fit"]["per_structure"],
             "gen_per_structure": res["gen"]["per_structure"]}
@@ -305,7 +363,9 @@ def run_stage(st, op, level, pre=None):
     else:
         pfit, pgen = pre
     parent_gen, parent_fit = pgen["acc"], pfit["acc"]
-    for attempt, steps, lr in ((1, 800, 0.00015), (2, 1000, 0.0001)):
+    ATTEMPTS = ((1, 800, 0.00015), (2, 1000, 0.0001))
+    done = len(st["stages"].get(key, {}).get("attempts", []))
+    for attempt, steps, lr in ATTEMPTS[done:]:
         mix_path, mix_n = build_mix(st, op, level, attempt, stage_no * 10 + attempt)
         diff_mix(mix_path, os.path.join(SETS, "gen-%s-l%d.txt" % (op, level)))
         out_dir = os.path.join(CKPT, "%s-a%d" % (key, attempt))
@@ -346,6 +406,7 @@ def run_stage(st, op, level, pre=None):
                                       "attempt": attempt, "steps": steps,
                                       "fit": verdict["fit"],
                                       "gen": verdict["gen"],
+                                      "phrasing": verdict.get("phrasing"),
                                       "parent_gen": parent_gen,
                                       "gen_improvement": improvement}
             save_state(st)
@@ -385,6 +446,10 @@ def cmd_approve(key, approved_by):
             and pend["gen_improvement"] >= IMPROVEMENT_MIN):
         raise SystemExit("pending candidate does not meet the "
                          "demonstrated-improvement rule; refusing promotion")
+    if key.startswith("pv-") and (pend.get("phrasing") is None
+                                  or pend["phrasing"] < PHRASING_BAR):
+        raise SystemExit("pending pv candidate has not held across the "
+                         "phrasing probe; refusing promotion")
     out_dir = pend["dir"]
     st["canonical"] = out_dir
     st["base_step"] += pend["steps"]
@@ -469,53 +534,127 @@ def cmd_baseline():
     print("BASELINE DONE code fit=%s var=%s" % (out["code"]["fit"], out["code"]["var"]))
 
 
+def retention_matrix(st, ckpt_dir, tag):
+    """Re-probe EVERY mastered skill on the given checkpoint: unseen
+    operands, the phrasing variants where they exist, and code. This is
+    the cumulative-mastery evidence — composition is the claim, not a
+    sequence of isolated wins (Andrei, 2026-12-29 23:03)."""
+    m = {}
+    for key in st["mastered"]:
+        o, l = key.split("-l")
+        g = probe(ckpt_dir, os.path.join(SETS, "gen-%s-l%s.txt" % (o, l)),
+                  tag + "-ret-" + key)
+        entry = {"gen": g["acc"], "gen_hits": "%d/%d" % (g["hits"], g["n"])}
+        if o == "pv" and os.path.exists(PHRASING_SET):
+            p = probe(ckpt_dir, PHRASING_SET, tag + "-ret-" + key + "-phr")
+            entry["phrasing"] = p["acc"]
+            entry["phrasing_hits"] = "%d/%d" % (p["hits"], p["n"])
+        m[key] = entry
+    cf = probe(ckpt_dir, os.path.join(SETS, "code-fit.txt"), tag + "-ret-codefit")
+    cv = probe(ckpt_dir, os.path.join(SETS, "code-var.txt"), tag + "-ret-codevar")
+    m["code"] = {"fit": "%d/%d" % (cf["hits"], cf["n"]),
+                 "var": "%d/%d" % (cv["hits"], cv["n"]),
+                 "fit_ok": cf["hits"] >= CODE_FIT_BAR,
+                 "var_ok": cv["hits"] >= CODE_VAR_BAR}
+    return m
+
+
+def retention_decays(st, matrix):
+    """Mastered skills that fell below the retention bar in the matrix."""
+    out = []
+    for key, e in matrix.items():
+        if key == "code":
+            if not (e["fit_ok"] and e["var_ok"]):
+                out.append("code")
+            continue
+        if e["gen"] < RETENTION_BAR:
+            out.append(key)
+        elif "phrasing" in e and e["phrasing"] < PHRASING_BAR:
+            out.append(key)
+    return out
+
+
 def cmd_run_all():
     check_seals()
     st = load_state()
-    for (op, mx) in OPS:
+    for key in STAGE_ORDER:
         if st.get("stopped"):
             break
-        for level in range(1, mx + 1):
-            key = "%s-l%d" % (op, level)
-            if key in st["mastered"] or key in st["failed"]:
-                continue
-            if op == "chain":
-                prereq = [k for k in ("carry-l2", "borrow-l2", "muld-l2", "cmp-l1")]
-                if not all(k in st["mastered"] for k in prereq):
-                    st["stages"][key] = {"status": "blocked-prereq"}
-                    save_state(st)
-                    print("STAGE %s blocked: prerequisites not mastered" % key)
-                    continue
-            fit, gen = precheck(st, op, level)
-            if fit["acc"] >= FIT_BAR and gen["acc"] >= GEN_BAR:
-                # No burst, no new checkpoint: the canonical head itself
-                # already demonstrates this level. Nothing advances.
-                st["stages"][key] = {"status": "mastered",
-                                     "attempts": [{"attempt": 0,
-                                                   "note": "passed on precheck (no training)",
-                                                   "fit": fit["acc"], "gen": gen["acc"],
-                                                   "fit_hits": "%d/%d" % (fit["hits"], fit["n"]),
-                                                   "gen_hits": "%d/%d" % (gen["hits"], gen["n"])}]}
-                st["mastered"].append(key)
+        if key in st["mastered"] or key in st["failed"]:
+            continue
+        op, lstr = key.split("-l")
+        level = int(lstr)
+        if op == "chain":
+            prereq = ["carry-l2", "borrow-l2"]
+            if not all(k in st["mastered"] for k in prereq):
+                st["stages"][key] = {"status": "blocked-prereq"}
                 save_state(st)
-                print("STAGE %s pre-mastered fit=%d/%d gen=%d/%d"
-                      % (key, fit["hits"], fit["n"], gen["hits"], gen["n"]), flush=True)
+                print("STAGE %s blocked: prerequisites not mastered" % key)
                 continue
-            ok = run_stage(st, op, level, pre=(fit, gen))
-            if ok == "pending":
-                print("RUN-ALL PAUSED: %s candidate awaits governed "
-                      "approval (see state.pending_approval). Canonical "
-                      "lineage unchanged: %s"
-                      % (key, st["canonical"]), flush=True)
-                return
-            if not ok:
-                if op in CORE and level <= 2:
-                    st["stopped"] = ("STOP RULE: core operation %s failed at "
-                                      "level %d after stress burst" % (key, level))
-                    save_state(st)
-                    print(st["stopped"], flush=True)
+        # Cumulative mastery gate: before any new stage, the canonical
+        # head must still hold every mastered skill at the retention
+        # bar. A decayed skill is replay-boosted BEFORE the ladder
+        # advances (its stage re-runs as a stress attempt from the
+        # canonical head; the boost candidate is EXPERIMENTAL and
+        # pauses for approval like any other).
+        if st["mastered"]:
+            matrix = retention_matrix(st, head_dir(st), "sweep-" + key)
+            st.setdefault("retention_log", []).append(
+                {"before_stage": key, "matrix": matrix})
+            save_state(st)
+            decays = [d for d in retention_decays(st, matrix) if d != "code"]
+            print("RETENTION before %s: %s decays=%s"
+                  % (key, {k: v.get("gen_hits", v) for k, v in matrix.items()},
+                     decays), flush=True)
+            if decays:
+                dk = decays[0]
+                do, dl = dk.split("-l")
+                print("REPLAY-BOOST required for %s before %s advances"
+                      % (dk, key), flush=True)
+                ok = run_stage(st, do, int(dl))
+                if ok == "pending":
+                    print("RUN-ALL PAUSED: boost candidate for %s awaits "
+                          "governed approval" % dk, flush=True)
                     return
-                break  # do not climb a ladder whose rung failed
+                st["stopped"] = ("STOP: replay-boost for %s did not "
+                                 "restore the retention bar" % dk)
+                save_state(st)
+                print(st["stopped"], flush=True)
+                return
+        fit, gen = precheck(st, op, level)
+        pre_ok = fit["acc"] >= FIT_BAR and gen["acc"] >= GEN_BAR
+        if pre_ok and op == "pv" and os.path.exists(PHRASING_SET):
+            phr = probe(head_dir(st), PHRASING_SET, "pre-" + key + "-phrasing")
+            pre_ok = phr["acc"] >= PHRASING_BAR
+        if pre_ok:
+            # No burst, no new checkpoint: the canonical head itself
+            # already demonstrates this level. Nothing advances.
+            st["stages"][key] = {"status": "mastered",
+                                 "attempts": [{"attempt": 0,
+                                               "note": "passed on precheck (no training)",
+                                               "fit": fit["acc"], "gen": gen["acc"],
+                                               "fit_hits": "%d/%d" % (fit["hits"], fit["n"]),
+                                               "gen_hits": "%d/%d" % (gen["hits"], gen["n"])}]}
+            st["mastered"].append(key)
+            save_state(st)
+            print("STAGE %s pre-mastered fit=%d/%d gen=%d/%d"
+                  % (key, fit["hits"], fit["n"], gen["hits"], gen["n"]), flush=True)
+            continue
+        ok = run_stage(st, op, level, pre=(fit, gen))
+        if ok == "pending":
+            print("RUN-ALL PAUSED: %s candidate awaits governed "
+                  "approval (see state.pending_approval). Canonical "
+                  "lineage unchanged: %s"
+                  % (key, st["canonical"]), flush=True)
+            return
+        if not ok:
+            if op in CORE and level <= 2:
+                st["stopped"] = ("STOP RULE: core operation %s failed at "
+                                 "level %d after stress burst" % (key, level))
+                save_state(st)
+                print(st["stopped"], flush=True)
+                return
+            break  # do not climb a ladder whose rung failed
     print("RUN-ALL DONE stopped=%s mastered=%s failed=%s"
           % (st.get("stopped"), st["mastered"], st["failed"]), flush=True)
 
