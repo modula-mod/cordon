@@ -1,0 +1,381 @@
+// tools/nova/nova_gen.cor — Cordon Nova generation tool: govern + generate
+// + verify + batch.
+//
+//   govern   PARENTDIR REGISTRY
+//       Verify a checkpoint's integrity and print its lineage status and
+//       the Nova parenting decision (ALLOW / DENY). Exits non-zero on DENY.
+//
+//   generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE AMP OUTDIR BORN_AT
+//       Generate ONE Nova child from a canonical-lineage parent. The child
+//       initialisation is a pure function of (parent weights, seed), where
+//       seed = fold(sha256(parent_manifest | moliboo_id | character_sha256
+//       | nonce)). The transform is a seeded multiplicative perturbation
+//       (factor in [1-amp, 1+amp]) applied in a fixed order to every learned
+//       parameter array; rope_inv_freq (derived constants) is excluded.
+//       Freezes a birth artefact under house discipline (manifest +
+//       verified mark): model.cinf + birth_certificate.json + cursor.txt.
+//
+//   verify   CHILDDIR REGISTRY
+//       Re-derive the child from parent + certificate seed fields and
+//       require byte-identity with both the certificate's recorded init
+//       hash and the weights on disk; re-check the parent's governance
+//       status at verification time.
+//
+//   batch    PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT AMP OUTROOT BORN_AT
+//       Generate COUNT children (nonces 1..COUNT), require all init hashes
+//       distinct, re-derive every child, and write batch_report.json.
+//
+// Governance (Lineage Doctrine, Andrei 2026-12-29): only a checkpoint whose
+// manifest hash is recorded as "canonical" in the lineage registry may
+// parent a Nova. Experimental checkpoints have not earned parenthood;
+// quarantined candidates never parent; unregistered checkpoints are
+// unknown and unknown cannot parent. Generation is a governed, recorded
+// act: every birth writes a certificate carrying the full provenance.
+//
+// Privacy boundary: the generation inputs are the parent's model lineage
+// and the parent's DECLARED character descriptor (hashed into the seed).
+// Private conversation content (Nodus) is never an input.
+
+struct NovaReg {
+    found: bool;
+    name: string;
+    status: string;
+}
+
+// Byte-exact split (after ace_model.cor; collab_split_by trims fields).
+fn nova_split_byte(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Integrity — house checkpoint discipline (after ace_model.cor)
+// ---------------------------------------------------------------------------
+
+fn nova_parent_manifest(dir: string) -> string {
+    var files: Array<string> = ["model.cinf", "m.cinf", "v.cinf", "cursor.txt"];
+    var s: string = "";
+    for i in 0..len(files) {
+        s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
+    }
+    return s;
+}
+
+fn nova_verify_parent(dir: string) -> string {
+    let manifest: string = read_file(dir + "/SHA256SUMS.txt");
+    m01_require(nova_parent_manifest(dir) == manifest, "parent manifest mismatch in " + dir);
+    m01_require(read_file(dir + "/verified") == sha256(manifest) + "\n", "parent verified mark mismatch in " + dir);
+    return sha256(manifest);
+}
+
+fn nova_birth_manifest(dir: string) -> string {
+    var files: Array<string> = ["model.cinf", "birth_certificate.json", "cursor.txt"];
+    var s: string = "";
+    for i in 0..len(files) {
+        s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
+    }
+    return s;
+}
+
+fn nova_verify_birth(dir: string) -> string {
+    let manifest: string = read_file(dir + "/SHA256SUMS.txt");
+    m01_require(nova_birth_manifest(dir) == manifest, "birth manifest mismatch in " + dir);
+    m01_require(read_file(dir + "/verified") == sha256(manifest) + "\n", "birth verified mark mismatch in " + dir);
+    return sha256(manifest);
+}
+
+// ---------------------------------------------------------------------------
+// Governance — the lineage registry
+// ---------------------------------------------------------------------------
+
+fn nova_registry_lookup(registry_path: string, manifest_hash: string) -> NovaReg {
+    let content: string = read_file(registry_path);
+    var lines: Array<string> = nova_split_byte(content, 10);
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        if ord_at(lines[i], 0) == 35 { continue; }
+        var f: Array<string> = nova_split_byte(lines[i], 9);
+        if len(f) >= 3 && f[0] == manifest_hash {
+            return NovaReg { found: true, name: f[1], status: f[2] };
+        }
+    }
+    return NovaReg { found: false, name: "", status: "" };
+}
+
+fn nova_governance_gate(registry_path: string, parent_hash: string) -> NovaReg {
+    let reg: NovaReg = nova_registry_lookup(registry_path, parent_hash);
+    m01_require(reg.found, "GOVERNANCE DENIAL: parent manifest " + parent_hash + " is not recorded in the lineage registry - an unrecorded checkpoint cannot parent a Nova");
+    m01_require(reg.status == "canonical", "GOVERNANCE DENIAL: parent " + reg.name + " has lineage status '" + reg.status + "' - only canonical-lineage checkpoints may parent a Nova (Lineage Doctrine, 2026-12-29)");
+    return reg;
+}
+
+fn nova_govern(parent_dir: string, registry: string) {
+    let h: string = nova_verify_parent(parent_dir);
+    let reg: NovaReg = nova_registry_lookup(registry, h);
+    if !reg.found {
+        eprint("NOVA GOVERN manifest=" + h + " status=UNREGISTERED decision=DENY");
+        m01_require(false, "GOVERNANCE DENIAL: unregistered parent " + h);
+    }
+    var decision: string = "DENY";
+    if reg.status == "canonical" { decision = "ALLOW"; }
+    eprint("NOVA GOVERN manifest=" + h + " name=" + reg.name + " status=" + reg.status + " decision=" + decision);
+    m01_require(decision == "ALLOW", "GOVERNANCE DENIAL: lineage status '" + reg.status + "' may not parent a Nova");
+}
+
+// ---------------------------------------------------------------------------
+// Seed derivation — integer-only fold of the seed hash (platform-exact)
+// ---------------------------------------------------------------------------
+
+fn nova_hexval(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    m01_require(false, "hex digit in seed hash");
+    return 0;
+}
+
+fn nova_hex_chunk(h: string, off: i64) -> i64 {
+    var v: i64 = 0;
+    for k in 0..8 { v = v * 16 + nova_hexval(ord_at(h, off + k)); }
+    return v;
+}
+
+fn nova_seed_from_hash(h: string) -> i64 {
+    var s: i64 = nova_hex_chunk(h, 0);
+    s = s * 31 + nova_hex_chunk(h, 8);
+    s = s * 31 + nova_hex_chunk(h, 16);
+    s = s * 31 + nova_hex_chunk(h, 24);
+    if s < 0 { s = 0 - s; }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// The generation transform
+// ---------------------------------------------------------------------------
+
+fn nova_perturb(var a: Array<f32>, var rng: InfRng, amp: f64) -> i64 {
+    var changed: i64 = 0;
+    for i in 0..len(a) {
+        let u: f64 = inf_rng_uniform(rng);
+        let f: f64 = 1.0 + amp * (2.0 * u - 1.0);
+        let old: f32 = a[i];
+        a[i] = old * f;
+        if a[i] != old { changed = changed + 1; }
+    }
+    return changed;
+}
+
+fn nova_save_model(var mdl: InfModel, path: string) {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1);
+    m01_require(inf_save_cinf(mdl, st, 0, mem, 0, path), "save " + path);
+}
+
+// Load the parent's weights, apply the seeded transform in a fixed array
+// order (wte; per layer: rms_mix, wq, wk, wv, wo, w_decay, b_decay,
+// w_beta, b_beta, rms_ffn, w1, w3, w2; rms_final), save the child
+// initialisation and return its sha256. counts[0] = elements changed,
+// counts[1] = elements processed. rope_inv_freq is never touched: it
+// holds derived constants, not learned parameters.
+fn nova_generate_weights(parent_dir: string, seed: i64, amp: f64, out_path: string, var counts: Array<i64>) -> string {
+    var mdl: InfModel = v1_read_model(parent_dir + "/model.cinf");
+    var rng: InfRng = inf_rng_make(seed);
+    var changed: i64 = 0;
+    var total: i64 = 0;
+    var a: Array<f32> = mdl.wte;
+    changed = changed + nova_perturb(a, rng, amp); total = total + len(a); mdl.wte = a;
+    for li in 0..len(mdl.layers) {
+        var layer: InfLayer = mdl.layers[li];
+        a = layer.rms_mix; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.rms_mix = a;
+        a = layer.wq; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wq = a;
+        a = layer.wk; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wk = a;
+        a = layer.wv; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wv = a;
+        a = layer.wo; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wo = a;
+        a = layer.w_decay; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w_decay = a;
+        a = layer.b_decay; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.b_decay = a;
+        a = layer.w_beta; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w_beta = a;
+        a = layer.b_beta; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.b_beta = a;
+        a = layer.rms_ffn; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.rms_ffn = a;
+        a = layer.w1; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w1 = a;
+        a = layer.w3; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w3 = a;
+        a = layer.w2; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w2 = a;
+        mdl.layers[li] = layer;
+    }
+    a = mdl.rms_final;
+    changed = changed + nova_perturb(a, rng, amp); total = total + len(a); mdl.rms_final = a;
+    nova_save_model(mdl, out_path);
+    counts[0] = changed;
+    counts[1] = total;
+    return v1_hash_file(out_path);
+}
+
+// ---------------------------------------------------------------------------
+// Birth certificates — minimal JSON string-field extraction
+// ---------------------------------------------------------------------------
+
+fn nova_json_get(json: string, key: string) -> string {
+    let pat: string = "\"" + key + "\": \"";
+    var start: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i + len(pat) <= len(json) && start < 0 {
+        if substring(json, i, len(pat)) == pat { start = i + len(pat); }
+        i = i + 1;
+    }
+    m01_require(start >= 0, "certificate key missing: " + key);
+    var out: string = "";
+    var j: i64 = start;
+    while j < len(json) && ord_at(json, j) != 34 {
+        out = out + chr(ord_at(json, j));
+        j = j + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// generate / verify / batch
+// ---------------------------------------------------------------------------
+
+fn nova_generate(parent_dir: string, registry: string, moliboo_id: string, character_file: string, nonce: string, amp_s: string, outdir: string, born_at: string) -> string {
+    let parent_hash: string = nova_verify_parent(parent_dir);
+    let reg: NovaReg = nova_governance_gate(registry, parent_hash);
+    let character_hash: string = sha256(read_file(character_file));
+    let seed_material: string = parent_hash + "|" + moliboo_id + "|" + character_hash + "|" + nonce;
+    let seed_hash: string = sha256(seed_material);
+    let seed: i64 = nova_seed_from_hash(seed_hash);
+    let amp: f64 = to_f64(amp_s);
+    m01_require(amp > 0.0 && amp <= 0.25, "amp must be in (0, 0.25]");
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "birth target exists or cannot be created: " + outdir);
+    var counts: Array<i64> = [0, 0];
+    let init_hash: string = nova_generate_weights(parent_dir, seed, amp, tmp + "/model.cinf", counts);
+    m01_require(init_hash != v1_hash_file(parent_dir + "/model.cinf"), "child initialisation must differ from the parent's weights");
+    let child_id: string = moliboo_id + "-nova-" + nonce;
+    var cert: string = "{\n";
+    cert = cert + "  \"artefact\": \"cordon-nova-birth\",\n";
+    cert = cert + "  \"nova_spec\": \"docs/v1/CORDON-NOVA.md\",\n";
+    cert = cert + "  \"nova_spec_version\": \"0.1\",\n";
+    cert = cert + "  \"child_id\": \"" + child_id + "\",\n";
+    cert = cert + "  \"moliboo_id\": \"" + moliboo_id + "\",\n";
+    cert = cert + "  \"parent_name\": \"" + reg.name + "\",\n";
+    cert = cert + "  \"parent_manifest_sha256\": \"" + parent_hash + "\",\n";
+    cert = cert + "  \"parent_checkpoint_dir\": \"" + parent_dir + "\",\n";
+    cert = cert + "  \"character_sha256\": \"" + character_hash + "\",\n";
+    cert = cert + "  \"birth_nonce\": \"" + nonce + "\",\n";
+    cert = cert + "  \"seed_material_sha256\": \"" + seed_hash + "\",\n";
+    cert = cert + "  \"transform\": \"seeded-multiplicative-perturbation-v1\",\n";
+    cert = cert + "  \"amp\": \"" + amp_s + "\",\n";
+    cert = cert + "  \"excluded_arrays\": \"rope_inv_freq\",\n";
+    cert = cert + "  \"perturbed_elements\": " + str_i64(counts[0]) + ",\n";
+    cert = cert + "  \"parameter_elements\": " + str_i64(counts[1]) + ",\n";
+    cert = cert + "  \"child_init_sha256\": \"" + init_hash + "\",\n";
+    cert = cert + "  \"born_at_utc\": \"" + born_at + "\",\n";
+    cert = cert + "  \"governance_status_at_birth\": \"canonical\",\n";
+    cert = cert + "  \"toolchain\": \"cordon-1.10.0\"\n";
+    cert = cert + "}\n";
+    m01_require(write_file(tmp + "/birth_certificate.json", cert), "write certificate");
+    let cursor: string = "cordon-nova-birth\n0\n" + parent_hash + "\n" + seed_hash + "\n" + child_id + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "write cursor");
+    let manifest: string = nova_birth_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "write manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "write verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "freeze birth artefact");
+    m01_require(nova_birth_manifest(outdir) == manifest, "cold manifest check");
+    eprint("NOVA BORN child=" + child_id + " parent=" + reg.name + " init=" + init_hash + " perturbed=" + str_i64(counts[0]) + "/" + str_i64(counts[1]) + " dir=" + outdir);
+    return init_hash;
+}
+
+fn nova_verify(child_dir: string, registry: string) -> bool {
+    nova_verify_birth(child_dir);
+    let cert: string = read_file(child_dir + "/birth_certificate.json");
+    let parent_dir: string = nova_json_get(cert, "parent_checkpoint_dir");
+    let parent_hash: string = nova_json_get(cert, "parent_manifest_sha256");
+    let actual_parent: string = nova_verify_parent(parent_dir);
+    m01_require(actual_parent == parent_hash, "parent checkpoint no longer matches the certificate's parent hash");
+    let reg: NovaReg = nova_governance_gate(registry, parent_hash);
+    let moliboo_id: string = nova_json_get(cert, "moliboo_id");
+    let character_hash: string = nova_json_get(cert, "character_sha256");
+    let nonce: string = nova_json_get(cert, "birth_nonce");
+    let amp_s: string = nova_json_get(cert, "amp");
+    let seed_material: string = parent_hash + "|" + moliboo_id + "|" + character_hash + "|" + nonce;
+    m01_require(sha256(seed_material) == nova_json_get(cert, "seed_material_sha256"), "seed material does not reproduce from certificate fields");
+    let seed: i64 = nova_seed_from_hash(sha256(seed_material));
+    let amp: f64 = to_f64(amp_s);
+    let tmp_model: string = child_dir + ".rederive.tmp.cinf";
+    var counts: Array<i64> = [0, 0];
+    let rederived: string = nova_generate_weights(parent_dir, seed, amp, tmp_model, counts);
+    let recorded: string = nova_json_get(cert, "child_init_sha256");
+    let on_disk: string = v1_hash_file(child_dir + "/model.cinf");
+    m01_require(system("rm -f " + tmp_model) == 0, "cleanup rederive tmp");
+    m01_require(rederived == recorded, "RE-DERIVATION MISMATCH: regenerated init " + rederived + " != certificate " + recorded);
+    m01_require(on_disk == recorded, "child weights on disk do not match the certificate");
+    eprint("NOVA VERIFY OK child=" + nova_json_get(cert, "child_id") + " init=" + recorded + " rederived=MATCH parent_status=" + reg.status);
+    return true;
+}
+
+fn nova_batch(parent_dir: string, registry: string, moliboo_id: string, character_file: string, count_s: string, amp_s: string, outroot: string, born_at: string) {
+    let count: i64 = to_i64(count_s);
+    m01_require(count >= 1 && count <= 64, "batch count bound 1..64");
+    m01_require(system("mkdir -p " + outroot) == 0, "batch outroot");
+    var hashes: Array<string> = [];
+    var i: i64 = 1;
+    while i <= count {
+        let nonce: string = str_i64(i);
+        let h: string = nova_generate(parent_dir, registry, moliboo_id, character_file, nonce, amp_s, outroot + "/child-" + nonce, born_at);
+        for k in 0..len(hashes) {
+            m01_require(hashes[k] != h, "UNIQUENESS VIOLATION: child nonce " + nonce + " duplicates an earlier init hash");
+        }
+        push(hashes, h);
+        i = i + 1;
+    }
+    var j: i64 = 1;
+    while j <= count {
+        nova_verify(outroot + "/child-" + str_i64(j), registry);
+        j = j + 1;
+    }
+    var report: string = "{\n  \"batch\": \"cordon-nova-prototype\",\n  \"parent_manifest_sha256\": \"" + nova_verify_parent(parent_dir) + "\",\n  \"children\": [\n";
+    var m: i64 = 0;
+    while m < len(hashes) {
+        report = report + "    {\"nonce\": \"" + str_i64(m + 1) + "\", \"child_init_sha256\": \"" + hashes[m] + "\"}";
+        if m + 1 < len(hashes) { report = report + ","; }
+        report = report + "\n";
+        m = m + 1;
+    }
+    report = report + "  ],\n  \"all_init_hashes_distinct\": true,\n  \"all_rederived_byte_identical\": true\n}\n";
+    m01_require(write_file(outroot + "/batch_report.json", report), "write batch report");
+    eprint("NOVA BATCH DONE children=" + str_i64(count) + " distinct=YES rederived=ALL dir=" + outroot);
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 1, "subcommand");
+    if a[0] == "govern" {
+        m01_require(len(a) == 3, "govern PARENTDIR REGISTRY");
+        nova_govern(a[1], a[2]);
+        return;
+    }
+    if a[0] == "generate" {
+        m01_require(len(a) == 9, "generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE AMP OUTDIR BORN_AT");
+        nova_generate(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        return;
+    }
+    if a[0] == "verify" {
+        m01_require(len(a) == 3, "verify CHILDDIR REGISTRY");
+        nova_verify(a[1], a[2]);
+        return;
+    }
+    if a[0] == "batch" {
+        m01_require(len(a) == 9, "batch PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT AMP OUTROOT BORN_AT");
+        nova_batch(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        return;
+    }
+    m01_require(false, "unknown subcommand");
+}
