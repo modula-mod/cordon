@@ -1,0 +1,121 @@
+// Integer expression parser. No user text ever becomes a command.
+struct V1Value { ok: bool; number: i64; expr: string; }
+fn v1_invalid() -> V1Value { return V1Value {ok:false,number:0,expr:""}; }
+fn v1_calc(s: string,var p: Array<i64>,min_prec: i64,depth: i64) -> V1Value {
+    if depth > 24 { return v1_invalid(); }
+    m01_skip_space(s,p);
+    if p[0] >= len(s) { return v1_invalid(); }
+    var a: i64 = 0;
+    var expr: string = "";
+    if s[p[0]] == 40 {
+        p[0] = p[0]+1;
+        let x: V1Value = v1_calc(s,p,1,depth+1);
+        m01_skip_space(s,p);
+        if !x.ok || p[0] >= len(s) || s[p[0]] != 41 { return v1_invalid(); }
+        p[0] = p[0]+1;
+        a = x.number; expr = x.expr;
+    } else {
+        var sign: i64 = 1;
+        if s[p[0]] == 45 { sign = 0-1; p[0] = p[0]+1; }
+        if p[0] >= len(s) || !inf_is_digit(s[p[0]]) { return v1_invalid(); }
+        while p[0] < len(s) && inf_is_digit(s[p[0]]) {
+            a = a * 10 + s[p[0]] - 48;
+            if a > 1000000000 { return v1_invalid(); }
+            p[0] = p[0]+1;
+        }
+        expr = str_i64(a);
+        if sign < 0 { expr = "(0 - " + expr + ")"; a = 0-a; }
+    }
+    while p[0] < len(s) {
+        m01_skip_space(s,p);
+        if p[0] == len(s) || s[p[0]] == 41 { break; }
+        let op: i64 = s[p[0]];
+        var prec: i64 = 1;
+        if op == 42 || op == 47 || op == 37 { prec = 2; }
+        else { if op != 43 && op != 45 { return v1_invalid(); } }
+        if prec < min_prec { break; }
+        p[0] = p[0]+1;
+        let rhs: V1Value = v1_calc(s,p,prec+1,depth+1);
+        if !rhs.ok { return v1_invalid(); }
+        let b: i64 = rhs.number;
+        if (op == 47 || op == 37) && b == 0 { return v1_invalid(); }
+        if op == 43 { a = a+b; }
+        if op == 45 { a = a-b; }
+        if op == 42 { a = a*b; }
+        if op == 47 { if a % b != 0 { return v1_invalid(); } a = a/b; }
+        if op == 37 { a = a%b; }
+        if a > 1000000000 || a < (0-1000000000) { return v1_invalid(); }
+        expr = "(" + expr + " " + chr(op) + " " + rhs.expr + ")";
+    }
+    return V1Value {ok:true,number:a,expr:expr};
+}
+fn v1_sandbox(program: string,expected: string) -> bool {
+    if len(exec_check_safety_allowlist(program)) != 0 { return false; }
+    if !write_file("build/one-sandbox/main.cor",program) { return false; }
+    let jail: string = "bwrap --unshare-all --die-with-parent --new-session --clearenv --setenv PATH /usr/bin:/bin --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --tmpfs /tmp --dev /dev --proc /proc ";
+    let compile: string = "timeout 15s prlimit --as=536870912 --cpu=10 --fsize=8388608 -- " + jail
+        + "--ro-bind build/cordon /compiler --bind build/one-sandbox /job --chdir /job /compiler build main.cor -o out";
+    if system(compile + " >build/one-sandbox/compiler.log 2>&1") != 0 { return false; }
+    let run: string = "timeout 3s prlimit --as=134217728 --cpu=2 --fsize=8192 -- " + jail
+        + "--ro-bind build/one-sandbox/out /program /program >build/one-sandbox/output";
+    return system(run) == 0 && ep_trim_raw(read_file("build/one-sandbox/output")) == expected;
+}
+fn v1_arithmetic(q: string) -> V1Turn {
+    var raw: string = ep_trim_lower(q);
+    let miss: V1Turn = v1_turn(q,"","","","");
+    var code: bool = false;
+    var plan: bool = false;
+    var prefixes: Array<string> = ["write and run a cordon program to calculate ","write a cordon program to compute ","write a cordon program to calculate ","/code ","code ","calculate ","compute ","what is ","what's ","/calc ","plan "];
+    for i in 0..len(prefixes) {
+        if nodus_starts_with(raw,prefixes[i]) {
+            raw = ep_trim_raw(substring(raw,len(prefixes[i]),len(raw)-len(prefixes[i])));
+            code = i < 5; plan = i == 10;
+            break;
+        }
+    }
+    if plan && nodus_ends_with(raw," minutes") { raw = ep_trim_raw(substring(raw,0,len(raw)-8)); }
+    if len(raw) == 0 || len(raw) > 160 || (!inf_is_digit(raw[0]) && raw[0] != 40 && raw[0] != 45) { return miss; }
+    var p: Array<i64> = [0];
+    let x: V1Value = v1_calc(raw,p,1,0);
+    if !x.ok || p[0] != len(raw) || len(x.expr) > 640 {
+        if code || plan || nodus_starts_with(ep_trim_lower(q),"calculate ") || nodus_starts_with(q,"/calc ") {
+            return v1_turn(q,"I need a bounded integer expression with exact division and no zero divisor.","execution","Cordon expression parser","rejected");
+        }
+        return miss;
+    }
+    let answer: string = str_i64(x.number);
+    if code {
+        let program: string = "fn main() {\n    print(str_i64(" + x.expr + "));\n}";
+        if !v1_sandbox(program,answer) {
+            return v1_turn(q,program + "\n\nExecution could not be verified.","execution","Cordon compiler","failed");
+        }
+        return v1_turn(q,program + "\n\nOutput\n" + answer,"execution","Cordon compiler · isolated process · " + substring(sha256(program),0,16),"output matched");
+    }
+    if plan && x.number >= 0 {
+        return v1_turn(q,answer + " minutes total (" + str_i64(x.number/60) + " h " + str_i64(x.number%60) + " min).","execution",x.expr,"integer calculation");
+    }
+    return v1_turn(q,answer,"execution",x.expr,"integer calculation");
+}
+fn v1_logic(q: string) -> V1Turn {
+    let low: string = ep_trim_lower(q);
+    let miss: V1Turn = v1_turn(q,"","","","");
+    if !nodus_starts_with(low,"if ") { return miss; }
+    var sentences: Array<string> = collab_split_by(low,". ");
+    if len(sentences) != 3 { return miss; }
+    var pair: Array<string> = collab_split_by(substring(sentences[0],3,len(sentences[0])-3)," then ");
+    if len(pair) != 2 || ep_trim_lower(pair[0]) != ep_trim_lower(sentences[1]) { return miss; }
+    let goal: string = ep_trim_raw(pair[1]);
+    let ask: string = sentences[2];
+    let ispos: i64 = ep_find_sub(goal," is ");
+    var yes: bool = ask == goal;
+    if ispos > 0 {
+        let query: string = "is " + substring(goal,0,ispos) + " " + substring(goal,ispos+4,len(goal)-ispos-4);
+        yes = yes || ask == query;
+    }
+    if yes || ask == "what follows" {
+        var prefix: string = "Yes. ";
+        if ask == "what follows" { prefix = ""; }
+        return v1_turn(q,prefix + goal + ".","execution","Given rule and premise · modus ponens","derived");
+    }
+    return miss;
+}

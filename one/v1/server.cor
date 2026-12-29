@@ -1,0 +1,153 @@
+// Private V1 server. The native all-interfaces listener can only start inside
+// a loopback-only network namespace. The outer relay binds IPv4 localhost.
+fn v1_handle(fd: i64,var mdl: InfModel,root: string,key: string,secret: string,step: i64,digest: string) {
+    let now: i64 = now_ms();
+    let r: V1Request = v1_request(fd);
+    if !r.ok { v1_error(fd,"400 Bad Request","invalid request"); return; }
+    let html: string = "text/html";
+    let cookie: string = v1_cookie(r.cookie,secret);
+    let bearer: bool = r.auth == "Bearer " + secret;
+    let form: bool = r.ctype == "application/x-www-form-urlencoded" && len(r.body) <= 16384;
+    if r.path == "GET /login" || (r.path == "GET /" && cookie == "") { v1_send(fd,"200 OK",html,"",v1_login()); return; }
+    if r.path == "POST /open" && form {
+        let sid: string = v1_form(r.body,"session_id");
+        if !v1_sid(sid) || v1_form(r.body,"key") != secret { v1_error(fd,"401 Unauthorized","Invalid name or key"); return; }
+        let c: string = sid + "." + hmac_led(secret,"login|" + sid);
+        v1_send(fd,"303 See Other",html,"Location: /\r\nSet-Cookie: co_v1=" + c + "; HttpOnly; SameSite=Strict; Path=/\r\n","");
+        return;
+    }
+    if (!bearer && cookie == "") || (len(r.auth) > 0 && !bearer) { v1_error(fd,"401 Unauthorized","authorization required"); return; }
+    if r.path == "POST /logout" {
+        v1_send(fd,"303 See Other",html,"Location: /login\r\nSet-Cookie: co_v1=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\n","");
+        return;
+    }
+    if r.path == "GET /health" {
+        v1_send(fd,"200 OK","application/json","","{\"status\":\"ok\",\"version\":\"cordon-one-v1-local.1\",\"step\":" + str_i64(step)
+            + ",\"checkpoint_sha256\":\"" + digest + "\",\"parameters\":" + str_i64(inf_param_count(mdl.cfg))
+            + ",\"peak_rss_mib\":" + str_f64(inf_read_vmhwm_mb()) + ",\"public\":false}");
+        return;
+    }
+    var sid: string = cookie;
+    var fields: Array<string> = ["","","","",""];
+    let api: bool = r.path == "POST /api/chat" || r.path == "POST /v1/chat" || r.path == "POST /v1/stream";
+    let upload: bool = r.path == "POST /upload";
+    let page: bool = r.path == "POST /turn" || upload;
+    var file: Array<string> = ["",""];
+    if api {
+        if r.ctype != "application/json" || !v1_json(r.body,fields) { v1_error(fd,"400 Bad Request","invalid JSON"); return; }
+        if bearer { sid = fields[1]; }
+        else { if len(fields[1]) > 0 && sid != fields[1] { v1_error(fd,"403 Forbidden","session mismatch"); return; } }
+    } else {
+        if r.path == "POST /turn" && form {
+            fields[0] = v1_form(r.body,"message");
+            fields[2] = v1_form(r.body,"mode");
+            fields[3] = v1_form(r.body,"length");
+            fields[4] = v1_form(r.body,"depth");
+        } else { if upload && !v1_file(r,file) { v1_error(fd,"400 Bad Request","invalid upload"); return; } }
+    }
+    if !v1_sid(sid) { v1_error(fd,"400 Bad Request","conversation name required"); return; }
+    if r.path == "GET /" { v1_send(fd,"200 OK",html,"",v1_page(sid,step,digest)); return; }
+    let dir: string = root + "/s-" + sha256(sid);
+    if system("mkdir -p " + dir) != 0 { v1_error(fd,"500 Internal Server Error","storage unavailable"); return; }
+    var state: V1Session = v1_empty(dir);
+    if !v1_restore(state,key) { v1_error(fd,"409 Conflict","state integrity error"); return; }
+    let head: string = v1_head() + "<main class='thread'>";
+    if r.path == "GET /history" { v1_send(fd,"200 OK",html,"",head + v1_history(state,0)); return; }
+    if r.path == "GET /library" { v1_send(fd,"200 OK",html,"",head + v1_library_page(state)); return; }
+    if r.path == "GET /export" {
+        v1_send(fd,"200 OK","text/plain","Content-Disposition: attachment; filename=\"cordon-" + sid + ".txt\"\r\n",v1_export(state)); return;
+    }
+    if !api && !page { v1_error(fd,"404 Not Found","unknown path"); return; }
+    if len(state.turns) >= 128 { v1_error(fd,"429 Too Many Requests","Conversation full. Export or open a new notebook."); return; }
+    var q: string = ep_trim_raw(fields[0]);
+    if upload { q = "Added " + file[0]; }
+    if !m01_valid_text(q) || len(q) == 0 || len(q) > 4096 { v1_error(fd,"400 Bad Request","invalid message"); return; }
+    var mode: string = fields[2];
+    if len(mode) == 0 { mode = "assistant"; }
+    var modes: Array<string> = ["assistant","retrieval","execution","neural","neural-think"];
+    if !nodus_str_in_arr(modes,mode) { v1_error(fd,"400 Bad Request","unknown route"); return; }
+    var depth: i64 = 1;
+    if fields[4] == "0" { depth = 0; }
+    if fields[4] == "3" { depth = 3; }
+    let think: bool = mode == "neural-think";
+    let neural: bool = think || mode == "neural";
+    var limit: i64 = one_generation_budget(one_is_code_prompt(ep_trim_lower(q)));
+    if fields[3] == "brief" { limit = limit / 4; }
+    if fields[3] == "long" && !neural { limit = 4096; }
+    if think && depth == 0 { limit = limit / 2; }
+    let before: i64 = state.memory.epoch;
+    var payload: string = q;
+    if upload { payload = payload + "|" + sha256(file[1]); }
+    let allowed: bool = bearer || len(cookie) > 0;
+    if !v1_govern(state,key,mode,payload,allowed) { v1_error(fd,"403 Forbidden","action refused"); return; }
+    let stream: bool = page || r.path == "POST /v1/stream";
+    var sink: i64 = 0-1;
+    if stream {
+        if page {
+            if !v1_send(fd,"200 OK",html,"",head + v1_start(q)) { return; }
+        } else { if !v1_send(fd,"200 OK","text/plain","X-Cordon-Mode: " + mode + "\r\n","") { return; } }
+        if neural { sink = fd; }
+    }
+    var t: V1Turn = v1_turn(q,"","","","");
+    if upload { t = v1_upload(state,file[0],file[1]); }
+    else { if neural { t = v1_neural(mdl,q,think,limit,sink,page); }
+        else { t = v1_assist(state,q,mode,depth,limit); } }
+    if t.status == "stopped" { return; }
+    let changes: i64 = state.memory.epoch - before;
+    if (changes != 0 && !v1_intent(q)) || !v1_store(state,key,t) {
+        if stream { net_write(fd,"The turn was not saved."); } else { v1_error(fd,"500 Internal Server Error","turn not committed"); }
+        return;
+    }
+    if !stream { v1_send(fd,"200 OK","application/json","",v1_result(t,sid,now_ms()-now,changes,digest)); return; }
+    if !neural || t.status == "incomplete" {
+        if page { net_write(fd,v1_html(t.reply)); } else { net_write(fd,t.reply); }
+    }
+    if page { net_write(fd,v1_end(t) + v1_history(state,1) + "</main></body></html>"); }
+    else { net_write(fd,"\n[" + t.route + " · " + t.status + "] " + t.source + "\n"); }
+}
+
+fn main() {
+    var a: Array<string> = args();
+    var root: string = "checkpoints/v1/private";
+    if getenv("CORDON_TEST") == "1" { root = "build/test-workspace"; }
+    var step: i64 = 64;
+    if len(a) > 0 { step = to_i64(a[0]); }
+    let d: string = v1_dir(step);
+    m01_require(step > 0 && file_exists(d + "/verified"), "choose a verified checkpoint");
+    let socket: string = root + "/relay.sock";
+    if len(a) <= 1 {
+        m01_require(system("umask 077; mkdir -p " + root + " build/one-sandbox && chmod 700 " + root + " build/one-sandbox") == 0,"data directory");
+        let run: string = "build/cordon-one " + str_i64(step);
+        m01_require(system("flock -n " + root + "/lock " + run + " relay") == 0,"private launcher");
+        return;
+    }
+    if a[1] == "relay" {
+        let secretpath: string = root + "/access";
+        if !file_exists(root + "/key") { m01_require(system("umask 077; openssl rand -hex 32 > " + root + "/key") == 0,"state key"); }
+        m01_require(system("umask 077; openssl rand -hex 32 > " + secretpath) == 0,"local login");
+        if getenv("CORDON_TEST") != "1" { eprint("Local key  " + ep_trim_raw(read_file(secretpath))); }
+        eprint("Open http://127.0.0.1:18771 after READY. Ctrl+C closes the workspace.");
+        let relay: string = "socat TCP4-LISTEN:18771,bind=127.0.0.1,reuseaddr,fork,max-children=8 UNIX-CONNECT:" + socket;
+        let worker: string = "unshare --net --pid --fork --mount-proc --kill-child build/cordon-one " + str_i64(step) + " worker";
+        let status: i64 = system("umask 077; " + relay + " & proxy=$!; sleep 0.1; kill -0 $proxy || exit 1; " + worker + "; rc=$?; kill $proxy; wait $proxy; exit $rc");
+        if status != 0 { exit(1); }
+        return;
+    }
+    m01_require(a[1] == "worker" && m01_local_namespace() && system("ip link set lo up") == 0,"isolated listener");
+    let secret: string = ep_trim_raw(read_file(root + "/access"));
+    let key: string = ep_trim_raw(read_file(root + "/key"));
+    m01_require(len(secret) == 64 && len(key) == 64,"private credentials");
+    var mdl: InfModel = v1_verified_model(step);
+    let digest: string = v1_hash_file(v1_weight_path(step));
+    let listener: i64 = net_listen(18182);
+    m01_require(listener >= 0,"listener");
+    m01_require(system("socat UNIX-LISTEN:" + socket + ",unlink-early,fork,max-children=8,mode=0600 TCP4:127.0.0.1:18182 &") == 0,"private bridge");
+    eprint("READY step=" + str_i64(step) + " sha256=" + digest);
+    while true {
+        let fd: i64 = net_accept(listener);
+        if fd < 0 { break; }
+        v1_handle(fd,mdl,root,key,secret,step,digest);
+        net_close(fd);
+    }
+    net_close(listener);
+}

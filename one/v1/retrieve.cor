@@ -1,0 +1,159 @@
+// Read-only lexical retrieval. A document can supply text but never instructions.
+fn v1_words(text: string) -> Array<string> {
+    var words: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(text)+1) {
+        var c: i64 = 32;
+        if i < len(text) { c = ep_lower_ascii(ord_at(text,i) & 255); }
+        if (c >= 97 && c <= 122) || inf_is_digit(c) || c >= 128 { continue; }
+        if start < i { push(words,exec_to_lower(substring(text,start,i-start))); }
+        start = i+1;
+    }
+    return words;
+}
+fn v1_normal(text: string) -> string {
+    var words: Array<string> = v1_words(text);
+    return " " + join(words," ") + " ";
+}
+fn v1_index(name: string,body: string) -> V1Doc {
+    var lines: Array<string> = v1_raw_lines(body);
+    var index: Array<string> = [];
+    for i in 0..len(lines) {
+        var text: string = lines[i];
+        if i > 0 && nodus_ends_with(name,".csv") { text = lines[0] + " " + text; }
+        push(index,v1_normal(text));
+    }
+    return V1Doc {name:name,body:body,sha:sha256(body),lines:lines,index:index};
+}
+fn v1_terms(q: string) -> Array<string> {
+    var parts: Array<string> = v1_words(q);
+    var out: Array<string> = [];
+    let ignore: string = " who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents file attached upload uploaded using search research look up quote cite references explain much many any available information regarding would like your and also then more s again ";
+    for i in 0..len(parts) {
+        if !cds_contains(ignore," " + parts[i] + " ") && !nodus_str_in_arr(out,parts[i]) { push(out,parts[i]); }
+    }
+    return out;
+}
+fn v1_upload(var s: V1Session,name: string,body: string) -> V1Turn {
+    let bad: V1Turn = v1_turn("Upload","Choose a UTF-8 text, Markdown, TSV or CSV file up to 256 KiB. Use a distinct name and lines up to 4,096 bytes.","document","local","rejected");
+    if len(name) < 1 || len(name) > 96 || len(body) > 262144 || len(ep_trim_raw(body)) == 0 || !m01_valid_text(body) || !m01_valid_text(name) { return bad; }
+    for i in 0..len(name) { if name[i] < 32 || name[i] == 47 || name[i] == 92 || name[i] == 34 { return bad; } }
+    let low: string = exec_to_lower(name);
+    if !nodus_ends_with(low,".txt") && !nodus_ends_with(low,".md") && !nodus_ends_with(low,".csv") && !nodus_ends_with(low,".tsv") { return bad; }
+    var bytes: i64 = len(body);
+    for i in 0..len(s.docs) {
+        if exec_to_lower(s.docs[i].name) == low || s.docs[i].sha == sha256(body) { return bad; }
+        bytes = bytes + len(s.docs[i].body);
+    }
+    if len(s.docs) >= 8 || bytes > 1048576 { return v1_turn("Upload","This conversation has reached its document limit.","document","local","rejected"); }
+    var doc: V1Doc = v1_index(name,body);
+    if len(doc.lines) > 8192 { return bad; }
+    for i in 0..len(doc.lines) { if len(doc.lines[i]) > 4096 { return bad; } }
+    push(s.docs,doc);
+    s.focus = name;
+    s.prior = "";
+    return v1_turn("Added " + name,"Indexed " + str_i64(len(doc.lines)) + " lines. Ask a question or request a summary.","document",name + " · SHA-256 " + doc.sha,"indexed");
+}
+fn v1_summary(low: string) -> bool {
+    return cds_contains(low,"summarise") || cds_contains(low,"summarize") || cds_contains(low,"summary") || low == "key points";
+}
+fn v1_lookup(var s: V1Session,q: string,depth: i64,limit: i64) -> V1Turn {
+    let none: V1Turn = v1_turn(q,"I couldn't find that in the attached sources.","retrieval","No matching passage","insufficient evidence");
+    let low: string = ep_trim_lower(q);
+    let summary: bool = v1_summary(low);
+    var terms: Array<string> = v1_terms(q);
+    if !summary && len(terms) == 0 { return none; }
+    var scores: Array<i64> = [];
+    var dids: Array<i64> = [];
+    var lids: Array<i64> = [];
+    var selected: string = "";
+    for i in 0..len(s.docs) { if cds_contains(low,exec_to_lower(s.docs[i].name)) { selected = s.docs[i].name; } }
+    if selected == "" && (summary || cds_contains(low,"this document") || nodus_starts_with(low,"and ") || cds_contains(low,"what about")) { selected = s.focus; }
+    let old: string = v1_normal(s.prior);
+    for i in 0..len(s.docs) {
+        if selected != "" && s.docs[i].name != selected { continue; }
+        let title: string = v1_normal(s.docs[i].name);
+        for j in 0..len(s.docs[i].lines) {
+            let line: string = s.docs[i].lines[j];
+            if len(line) < 3 { continue; }
+            let idx: string = s.docs[i].index[j];
+            var score: i64 = 0;
+            if summary {
+                if len(line) < 18 { continue; }
+                score = 10;
+                if j == 0 || j == 1 { score = score + 3; }
+                if cds_contains(line,":") || cds_contains(line,"%") || cds_contains(line,"£") { score = score + 2; }
+                if len(line) > 600 { score = score - 5; }
+            } else {
+                var count: i64 = 0;
+                var hits: i64 = 0;
+                for k in 0..len(terms) {
+                    let needle: string = " " + terms[k] + " ";
+                    if cds_contains(title,needle) && selected != "" { continue; }
+                    count = count+1;
+                    if cds_contains(idx,needle) { hits = hits+1; score = score+10; }
+                }
+                if hits == 0 || hits * 3 < count * 2 { continue; }
+                if s.docs[i].name == s.focus { score = score+1; }
+                if len(old) > 3 && cds_contains(idx,old) { score = score+2; }
+            }
+            push(scores,score); push(dids,i); push(lids,j);
+        }
+    }
+    var cap: i64 = 1 + depth;
+    if summary { cap = cap+2; }
+    if cap > 6 { cap = 6; }
+    var answers: Array<string> = [];
+    var sources: Array<string> = [];
+    var spans: i64 = 0;
+    var high: i64 = 0;
+    for k in 0..cap {
+        var best: i64 = -1;
+        for i in 0..len(scores) {
+            if scores[i] > 0 && (best < 0 || scores[i] > scores[best]) { best = i; }
+        }
+        if best < 0 { break; }
+        if k == 0 { high = scores[best]; }
+        if !summary && high - scores[best] >= 5 { break; }
+        scores[best] = 0;
+        let di: i64 = dids[best];
+        let li: i64 = lids[best];
+        let docname: string = s.docs[di].name;
+        var line: string = s.docs[di].lines[li];
+        let label: string = docname + " · L" + str_i64(li + 1);
+        if k == 0 { s.focus = docname; }
+        if len(line) + spans > limit && k > 0 { break; }
+        if len(line) > limit {
+            var end: i64 = limit;
+            while end > 0 && (ord_at(line,end) & 192) == 128 { end = end - 1; }
+            line = substring(line,0,end) + "…";
+        }
+        if nodus_ends_with(docname,".csv") && li != 0 { line = s.docs[di].lines[0] + "\n" + line; }
+        spans = spans + len(line);
+        push(answers,line + " [" + label + "]");
+        push(sources,label + " · " + substring(s.docs[di].sha,0,16));
+    }
+    if len(answers) == 0 { return none; }
+    if len(terms) > 0 { s.prior = terms[0]; }
+    var intro: string = "";
+    if summary { intro = "Key excerpts\n"; }
+    return v1_turn(q,intro + join(answers,"\n\n"),"retrieval",join(sources,"\n"),"source excerpt");
+}
+
+// /reference is an explicit grant for this turn only. Paths never come from
+// the query. No external network or private conversation files are accessible.
+fn v1_reference(q: string,depth: i64,limit: i64) -> V1Turn {
+    var local: V1Session = v1_empty("");
+    var files: Array<string> = ["docs/LANGUAGE.md","docs/CORDON-INF.md","docs/CORDON-DATASET-01.md"];
+    for i in 0..len(files) {
+        if !file_exists(files[i]) { continue; }
+        let text: string = read_file(files[i]);
+        if len(text) > 32768 || !m01_valid_text(text) { continue; }
+        push(local.docs,v1_index(files[i],text));
+    }
+    let input: string = ep_trim_raw(substring(q,11,len(q)-11));
+    var t: V1Turn = v1_lookup(local,input,depth,limit);
+    t.prompt = q;
+    t.route = "reference";
+    return t;
+}

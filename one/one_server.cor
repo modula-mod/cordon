@@ -143,3 +143,97 @@ fn one_cmd_serve(port: i64, core_path: string, binder_path: string, exec_path: s
     let _cl: i64 = net_close(lfd);
     print("CORDON_ONE_SERVER_STOPPED served=" + str_i64(served));
 }
+// Local Cordon One qualification server. Native net_listen binds all interfaces,
+// so refuse to open a socket outside a loopback-only network namespace.
+fn m01_local_namespace() -> bool {
+    var lines: Array<string> = collab_split_by(read_file("/proc/net/dev"), "\n");
+    return len(lines) == 3 && nodus_starts_with(lines[2], "lo:");
+}
+
+fn m01_skip_space(s: string, var off: Array<i64>) {
+    while off[0] < len(s) && ep_is_ws(ord_at(s, off[0])) { off[0] = off[0] + 1; }
+}
+
+// The local contract accepts direct UTF-8 and simple JSON escapes.
+// A partial body, duplicate field or unsupported escape must not reach Nodus.
+fn m01_json_string(s: string, var off: Array<i64>) -> string {
+    m01_skip_space(s, off);
+    if off[0] >= len(s) || s[off[0]] != 34 { return ""; }
+    off[0] = off[0] + 1;
+    var parts: Array<string> = [];
+    while off[0] < len(s) {
+        var c: i64 = ord_at(s, off[0]) & 255;
+        off[0] = off[0] + 1;
+        if c == 34 { return join(parts, ""); }
+        if c < 32 { return ""; }
+        if c == 92 {
+            if off[0] >= len(s) { return ""; }
+            c = ord_at(s, off[0]);
+            off[0] = off[0] + 1;
+            if c == 110 { c = 10; }
+            else { if c == 114 { c = 13; }
+            else { if c == 116 { c = 9; }
+            else { if c != 34 && c != 92 && c != 47 { return ""; } } } }
+        }
+        push(parts, chr(c));
+    }
+    return "";
+}
+
+fn m01_valid_text(s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        i = i + 1;
+        if c < 32 && c != 9 && c != 10 && c != 13 { return false; }
+        if c < 128 { continue; }
+        if c < 194 || c > 244 { return false; }
+        var n: i64 = 1;
+        if c >= 224 { n = 2; }
+        if c >= 240 { n = 3; }
+        if i + n > len(s) { return false; }
+        let b: i64 = ord_at(s, i) & 255;
+        if (c == 224 && b < 160) || (c == 237 && b > 159) || (c == 240 && b < 144) || (c == 244 && b > 143) { return false; }
+        for j in 0..n {
+            let d: i64 = ord_at(s, i + j) & 255;
+            if d < 128 || d >= 192 { return false; }
+        }
+        i = i + n;
+    }
+    return true;
+}
+
+fn m01_parse_chat(body: string, var fields: Array<string>) -> bool {
+    if len(body) > 16384 || !m01_valid_text(body) { return false; }
+    var off: Array<i64> = [0];
+    m01_skip_space(body, off);
+    if off[0] >= len(body) || body[off[0]] != 123 { return false; }
+    off[0] = off[0] + 1;
+    for k in 0..2 {
+        let name: string = m01_json_string(body, off);
+        if name != "message" && name != "session_id" { return false; }
+        m01_skip_space(body, off);
+        if off[0] >= len(body) || body[off[0]] != 58 { return false; }
+        off[0] = off[0] + 1;
+        let s: string = m01_json_string(body, off);
+        if len(ep_trim_raw(s)) == 0 { return false; }
+        if name == "session_id" {
+            if len(s) > 64 { return false; }
+            for j in 0..len(s) {
+                let c: i64 = ord_at(s, j) & 255;
+                if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false; }
+            }
+            fields[0] = s;
+        } else {
+            if len(s) > 4096 { return false; }
+            fields[1] = s;
+        }
+        m01_skip_space(body, off);
+        var end: i64 = 44;
+        if k == 1 { end = 125; }
+        if off[0] >= len(body) || body[off[0]] != end { return false; }
+        off[0] = off[0] + 1;
+    }
+    m01_skip_space(body, off);
+    return off[0] == len(body) && len(fields[0]) > 0 && len(fields[1]) > 0;
+}

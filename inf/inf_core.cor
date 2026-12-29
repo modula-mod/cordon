@@ -1054,6 +1054,12 @@ fn inf_rope_apply_pos(var vec: Array<f32>, base_off: i64, pos: i64, var inv_freq
 // =========================================================================
 
 fn inf_step_token(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: InfStepScratch) {
+    inf_step_stream(m,tok_id,st,sc,true);
+}
+
+// Input-only tokens update all persistent state. After the last attention
+// layer writes K/V, its query, attention read, FFN and LM head are dead.
+fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: InfStepScratch, emit: bool) {
     let D: i64 = m.cfg.D;
     let H: i64 = m.cfg.H;
     let HD: i64 = D / H;
@@ -1084,7 +1090,8 @@ fn inf_step_token(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: 
         }
 
         // Q, K, V projections
-        inf_gemv(sc.xn, m.layers[l].wq, sc.q, D, D);
+        let kv_only: bool = !emit && l + 1 == m.cfg.L && m.layers[l].kind == 1;
+        if !kv_only { inf_gemv(sc.xn, m.layers[l].wq, sc.q, D, D); }
         inf_gemv(sc.xn, m.layers[l].wk, sc.k, D, D);
         inf_gemv(sc.xn, m.layers[l].wv, sc.v, D, D);
 
@@ -1150,7 +1157,7 @@ fn inf_step_token(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: 
             }
         } else {
             // --- Sliding-Window Local Attention with Analytical RoPE (O(W) Ring Buffer!) ---
-            inf_rope_apply_pos(sc.q, 0, pos, m.rope_inv_freq, H, HD, 1.0);
+            if !kv_only { inf_rope_apply_pos(sc.q, 0, pos, m.rope_inv_freq, H, HD, 1.0); }
             inf_rope_apply_pos(sc.k, 0, pos, m.rope_inv_freq, H, HD, 1.0);
 
             // Write rotated K and V into ring buffer slot = pos % W
@@ -1166,6 +1173,7 @@ fn inf_step_token(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: 
             }
             st.layers[l].kv_len = n_valid;
 
+            if kv_only { st.stream_pos = pos + 1; return; }
             // Attend over all n_valid slots in the ring buffer
             for h in 0..H {
                 let hoff: i64 = h * HD;
@@ -1233,6 +1241,7 @@ fn inf_step_token(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc: 
         }
     }
 
+    if !emit { st.stream_pos = pos + 1; return; }
     // Final RMSNorm + tied LM head logits
     var ssf: f32 = 0.0;
     for d in 0..D {

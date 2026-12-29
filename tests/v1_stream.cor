@@ -1,0 +1,50 @@
+// Input capacity, logit parity and decode throughput. No recall score is implied.
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) == 1, "checkpoint step");
+    let step: i64 = to_i64(a[0]);
+    var mdl: InfModel = v1_verified_model(step);
+    var tbl: CdsBpeTable = cds_bpe_build_table(mdl.tok);
+    var ids: Array<i64> = cds_fast_bpe_encode(tbl,read_file("datasets/eval/heldout.txt") + "\n" + read_file("datasets/eval/audit.txt"));
+    m01_require(len(ids) >= 100352,"stream input");
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var logits: Array<f32> = [];
+    for k in 0..2 {
+        inf_reset_state(st);
+        let t: i64 = now_ms();
+        for i in 0..512 {
+            if k == 0 { inf_step_token(mdl,ids[i],st,sc); }
+            else { inf_step_stream(mdl,ids[i],st,sc,i % 64 == 63); }
+            if i % 64 == 63 {
+                for j in 0..768 {
+                    if k == 0 { push(logits,sc.logits[j]); }
+                    else { m01_require(sc.logits[j] == logits[(i / 64) * 768 + j],"stream parity"); }
+                }
+            }
+        }
+        eprint("PARITY pass=" + str_i64(k) + " ms=" + str_i64(now_ms() - t));
+    }
+    inf_reset_state(st);
+    let begin: i64 = now_ms();
+    for i in 0..100352 {
+        inf_step_stream(mdl,ids[i],st,sc,i == 100351);
+        if (i + 1) % 8192 == 0 {
+            m01_require(inf_state_nonfinite(st) == 0,"stream state");
+            eprint("INPUT tokens=" + str_i64(st.stream_pos) + " ms=" + str_i64(now_ms() - begin) + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+        }
+    }
+    m01_require(st.stream_pos == 100352 && inf_state_nonfinite(st) == 0 && inf_count_nonfinite(sc.logits) == 0,"stream length");
+    eprint("STREAM_PASS step=" + str_i64(step) + " tokens=100352 state_bytes=" + str_i64(inf_state_bytes(mdl.cfg))
+        + " ms=" + str_i64(now_ms() - begin) + " peak_mib=" + str_f64(inf_read_vmhwm_mb()));
+    inf_reset_state(st);
+    let start: i64 = now_ms();
+    for i in 0..32 { inf_step_stream(mdl,ids[i],st,sc,i == 31); }
+    let first: i64 = now_ms();
+    for t in 0..256 {
+        var top: i64 = 0;
+        for i in 1..768 { if sc.logits[i] > sc.logits[top] { top = i; } }
+        inf_step_token(mdl,top,st,sc);
+    }
+    eprint("DECODE tokens=256 prompt=32 first_logit_ms=" + str_i64(first - start) + " tok_s=" + str_f64(256000.0 / (now_ms() - first)));
+}

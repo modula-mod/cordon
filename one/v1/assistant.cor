@@ -1,0 +1,139 @@
+// Route labels are part of the public record. The assistant never silently
+// substitutes a retrieval or tool answer in an explicitly neural request.
+fn v1_html(s: string) -> string {
+    var a: Array<string> = [];
+    var p: i64 = 0;
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s,i);
+        if c == 60 || c == 62 || c == 38 || c == 34 || c == 39 {
+            push(a,substring(s,p,i-p)); push(a,"&#" + str_i64(c) + ";"); p = i+1;
+        }
+    }
+    push(a,substring(s,p,len(s)-p));
+    return join(a,"");
+}
+fn v1_intent(q: string) -> bool {
+    let low: string = ep_trim_lower(q);
+    if nodus_has_refusal(low) || cds_contains(q,"?") || cds_contains(q,"\n") || cds_contains(q,"\t") { return false; }
+    var starts: Array<string> = ["remember ","remember: ","please remember ","store ","save ","update ","update: ","correct ","correction: ","actually, ","forget ","please forget ","delete ","remove ","change ","replace ","note that "];
+    for i in 0..len(starts) { if nodus_starts_with(low,starts[i]) { return true; } }
+    return nodus_ends_with(low,"remember that") || nodus_ends_with(low,"remember this");
+}
+fn v1_memory(var s: V1Session,q: string) -> V1Turn {
+    let low: string = ep_trim_lower(q);
+    let intent: bool = v1_intent(q);
+    let epoch: i64 = s.memory.epoch;
+    if low == "/memory" || low == "what do you remember" || low == "list my memories" {
+        var facts: Array<string> = [];
+        for i in 0..len(s.memory.recs) {
+            let r: NodusRecord = s.memory.recs[i];
+            if r.status == 0 { push(facts,r.key + " = " + r.val + " (v" + str_i64(r.version) + ")"); }
+        }
+        if len(facts) == 0 { push(facts,"There are no active memories in this conversation."); }
+        return v1_turn(q,join(facts,"\n"),"memory","Nodus · current session","active records");
+    }
+    if intent {
+        var ns: NodusStore = s.memory;
+        let r: OneTurnResult = m01_assist(ns,q,"");
+        if r.verified && ns.epoch > epoch && len(ns.recs) <= 128 {
+            s.memory = ns;
+            if r.route == "nodus_delete" {
+                for j in 0..len(s.memory.recs) {
+                    if nodus_was_deleted(s.memory,s.memory.recs[j].key) { s.memory.recs[j].val = ""; }
+                }
+            }
+            return v1_turn(q,r.reply,"memory","Nodus · revision " + str_i64(ns.epoch),"state changed");
+        }
+        return v1_turn(q,"No memory changed. Try “Remember that my city is York” or “Forget my city”.","memory","Nodus","unchanged");
+    }
+    // Query-only path never calls ingest, including bare statements with 'is'.
+    if low == "what was it before" || low == "what was the previous value" {
+        let prev: string = nodus_get_prev_val(s.memory,s.prior);
+        if len(prev) > 0 && !nodus_was_deleted(s.memory,s.prior) { return v1_turn(q,prev,"memory","Nodus · superseded value","historical"); }
+    }
+    if nodus_is_query_sentence(q) || nodus_starts_with(low,"and ") || nodus_starts_with(low,"do you remember ") {
+        var hits: Array<i64> = nodus_query_relevant(s.memory,q,6);
+        for i in 0..len(hits) {
+            let rec: NodusRecord = s.memory.recs[hits[i]];
+            if rec.status != 0 || nodus_has_conflict(s.memory,rec.key) { continue; }
+            var terms: Array<string> = v1_terms(rec.key);
+            let line: string = v1_normal(q);
+            var matched: i64 = 0;
+            for k in 0..len(terms) { if cds_contains(line," " + terms[k] + " ") { matched = matched+1; } }
+            if matched == 0 || matched != len(terms) { continue; }
+            s.prior = rec.key;
+            return v1_turn(q,rec.key + " is " + rec.val + ".","memory","Nodus · user · v" + str_i64(rec.version),"active record");
+        }
+    }
+    if nodus_is_query_sentence(q) && (cds_contains(v1_normal(q)," my ") || cds_contains(low,"do you remember")
+        || len(nodus_find_deleted_in_query(s.memory,q)) > 0) {
+        return v1_turn(q,"I don't have an active memory for that.","memory","Nodus · current session","insufficient evidence");
+    }
+    return v1_turn(q,"","","","");
+}
+
+fn v1_neural(var mdl: InfModel,q: string,think: bool,limit: i64,fd: i64,html: bool) -> V1Turn {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var prompt: string = "User: " + q + "\nAssistant: ";
+    var mode: string = "neural";
+    if think { prompt = prompt + "<|think|>"; mode = "neural-think"; }
+    var ids: Array<i64> = inf_tok_encode(mdl.tok,prompt);
+    for i in 0..len(ids) { inf_step_stream(mdl,ids[i],st,sc,i+1 == len(ids)); }
+    var result: V1Turn = v1_turn(q,"",mode,"Cordon-Inf · no tools","unverified");
+    var piece: Array<i64> = [0];
+    var pending: string = "";
+    var raw: string = "";
+    var visible: bool = !think;
+    for i in 0..limit {
+        var top: i64 = 0;
+        for v in 1..mdl.cfg.V { if sc.logits[v] > sc.logits[top] { top = v; } }
+        if !inf_is_finite(sc.logits[top]) || top == inf_eos_id() { break; }
+        piece[0] = top;
+        result.generated = i+1;
+        let txt: string = inf_tok_decode(mdl.tok,piece);
+        raw = raw + txt;
+        if !visible {
+            let at: i64 = ep_find_sub(raw,"<|answer|>");
+            if at >= 0 { visible = true; pending = substring(raw,at+10,len(raw)-at-10); }
+        } else { pending = pending + txt; }
+        if visible && len(pending) > 0 && m01_valid_text(pending) {
+            if fd >= 0 {
+                var chunk: string = pending;
+                if html { chunk = v1_html(chunk); }
+                if net_write(fd,chunk) != len(chunk) { result.status = "stopped"; return result; }
+            }
+            result.reply = result.reply + pending; pending = "";
+        }
+        inf_step_token(mdl,top,st,sc);
+    }
+    if result.generated == limit { result.status = "budget exhausted"; }
+    if len(ep_trim_raw(result.reply)) == 0 { result.reply = "No usable final answer."; result.status = "incomplete"; }
+    return result;
+}
+
+fn v1_assist(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V1Turn {
+    let low: string = ep_trim_lower(q);
+    if mode == "assistant" && nodus_starts_with(low,"/reference ") { return v1_reference(q,depth,limit); }
+    if mode == "retrieval" || v1_summary(low) || cds_contains(low,"according to the document") || nodus_starts_with(low,"search ") {
+        return v1_lookup(s,q,depth,limit);
+    }
+    if mode == "assistant" {
+        let mem: V1Turn = v1_memory(s,q);
+        if len(mem.route) > 0 { return mem; }
+    }
+    let math: V1Turn = v1_arithmetic(q);
+    if len(math.route) > 0 { return math; }
+    let logic: V1Turn = v1_logic(q);
+    if len(logic.route) > 0 { return logic; }
+    if mode == "execution" { return v1_turn(q,"I cannot run that request. I accept integer expressions, simple rules and generated arithmetic programs.","execution","Cordon tools","unsupported"); }
+    if low == "hello" || low == "hi" || low == "hey" || low == "help" {
+        return v1_turn(q,"I can find passages in your documents, keep and correct facts, and check calculations. What are you working on?","assistant","Local guide","guide");
+    }
+    if low == "thanks" || low == "thank you" { return v1_turn(q,"You're welcome.","assistant","Local guide","guide"); }
+    if low == "what did i just ask" || low == "repeat my last question" {
+        if len(s.turns) > 0 { return v1_turn(q,s.turns[len(s.turns)-1].prompt,"history","Previous turn","exact"); }
+    }
+    if len(s.docs) > 0 { return v1_lookup(s,q,depth,limit); }
+    return v1_turn(q,"I don't have enough information to answer that. You can attach a source or tell me a fact to remember.","assistant","No supporting evidence","abstained");
+}

@@ -1,0 +1,174 @@
+struct V1Request {
+    path: string;
+    body: string;
+    ctype: string;
+    auth: string;
+    cookie: string;
+    origin: string;
+    host: string;
+    ok: bool;
+}
+
+fn v1_request(fd: i64) -> V1Request {
+    let raw: string = net_read(fd,286720);
+    let at: i64 = ep_find_sub(raw,"\r\n\r\n");
+    var r: V1Request = V1Request {path:"",body:"",ctype:"",auth:"",cookie:"",origin:"",host:"",ok:false};
+    if at < 1 || at > 8192 { return r; }
+    var lines: Array<string> = collab_split_by(substring(raw,0,at),"\r\n");
+    if len(lines) < 2 { return r; }
+    var request: Array<string> = collab_split_by(lines[0]," ");
+    if len(request) != 3 || request[2] != "HTTP/1.1" { return r; }
+    r.path = request[0] + " " + request[1];
+    r.body = substring(raw,at+4,len(raw)-at-4);
+    var known: Array<string> = [];
+    var size: string = "";
+    for i in 1..len(lines) {
+        let p: i64 = ep_find_sub(lines[i],":");
+        if p <= 0 { return r; }
+        let k: string = exec_to_lower(ep_trim_raw(substring(lines[i],0,p)));
+        let v: string = ep_trim_raw(substring(lines[i],p+1,len(lines[i])-p-1));
+        if nodus_str_in_arr(known,k) || k == "transfer-encoding" { return r; }
+        push(known,k);
+        if k == "content-length" { size = v; }
+        if k == "content-type" { r.ctype = v; }
+        if k == "authorization" { r.auth = v; }
+        if k == "cookie" { r.cookie = v; }
+        if k == "origin" { r.origin = v; }
+        if k == "host" { r.host = v; }
+    }
+    if r.host != "127.0.0.1:18771" && r.host != "localhost:18771" { return r; }
+    if r.origin != "" && r.origin != "http://" + r.host { return r; }
+    if request[0] == "POST" && size != str_i64(len(r.body)) { return r; }
+    if request[0] == "GET" && len(r.body) > 0 { return r; }
+    r.ok = true;
+    return r;
+}
+fn v1_send(fd: i64,status: string,kind: string,extra: string,body: string) -> bool {
+    let h: string = "HTTP/1.1 " + status + "\r\nContent-Type: " + kind + "; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'\r\n" + extra + "\r\n";
+    return net_write(fd,h + body) == len(h) + len(body);
+}
+fn v1_error(fd: i64,status: string,msg: string) {
+    v1_send(fd,status,"application/json","","{\"error\":\"" + json_escape(msg) + "\"}");
+}
+fn v1_sid(s: string) -> bool {
+    if len(s) == 0 || len(s) > 48 { return false; }
+    for i in 0..len(s) {
+        let c: i64 = ep_lower_ascii(ord_at(s,i));
+        if !(c >= 97 && c <= 122) && !inf_is_digit(c) && c != 45 && c != 95 { return false; }
+    }
+    return true;
+}
+fn v1_unescape(s: string) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        if s[i] == 43 { push(parts," "); }
+        else { if s[i] == 37 {
+            if i+2 >= len(s) { return ""; }
+            let hex: string = exec_to_lower(substring(s,i+1,2));
+            if !cds_contains("0123456789abcdef",substring(hex,0,1)) || !cds_contains("0123456789abcdef",substring(hex,1,1)) { return ""; }
+            push(parts,hex_to_bytes_led(hex)); i = i+2;
+        } else { push(parts,substring(s,i,1)); } }
+        i = i+1;
+    }
+    return join(parts,"");
+}
+fn v1_form(s: string,k: string) -> string {
+    var parts: Array<string> = collab_split_by(s,"&");
+    var value: string = "";
+    for i in 0..len(parts) {
+        if nodus_starts_with(parts[i],k + "=") {
+            if len(value) > 0 { return ""; }
+            value = v1_unescape(substring(parts[i],len(k)+1,len(parts[i])-len(k)-1));
+        }
+    }
+    return value;
+}
+fn v1_json(s: string,var fields: Array<string>) -> bool {
+    // The existing website sends history as up to six strings. Only server
+    // history is authoritative. Never replay a client-supplied memory command.
+    if len(s) > 16384 || !m01_valid_text(s) { return false; }
+    var p: Array<i64> = [0];
+    m01_skip_space(s,p);
+    if p[0] >= len(s) || s[p[0]] != 123 { return false; }
+    p[0] = p[0]+1;
+    var keys: Array<string> = ["message","session_id","mode","length","depth","history"];
+    var seen: Array<string> = [];
+    while p[0] < len(s) {
+        let k: string = m01_json_string(s,p);
+        if !nodus_str_in_arr(keys,k) || nodus_str_in_arr(seen,k) { return false; }
+        push(seen,k);
+        m01_skip_space(s,p);
+        if p[0] >= len(s) || s[p[0]] != 58 { return false; }
+        p[0] = p[0]+1;
+        if k == "history" {
+            m01_skip_space(s,p);
+            if p[0] >= len(s) || s[p[0]] != 91 { return false; }
+            p[0] = p[0]+1;
+            m01_skip_space(s,p);
+            var n: i64 = 0;
+            while p[0] < len(s) && s[p[0]] != 93 {
+                if n > 0 {
+                    if s[p[0]] != 44 { return false; }
+                    p[0] = p[0]+1;
+                }
+                let v: string = m01_json_string(s,p);
+                if n >= 6 || len(v) == 0 { return false; }
+                n = n+1;
+                m01_skip_space(s,p);
+            }
+            if p[0] >= len(s) { return false; }
+            p[0] = p[0]+1;
+        } else {
+            let v: string = m01_json_string(s,p);
+            if len(v) == 0 { return false; }
+            for i in 0..5 { if k == keys[i] { fields[i] = v; } }
+        }
+        m01_skip_space(s,p);
+        if p[0] >= len(s) { return false; }
+        let c: i64 = s[p[0]];
+        p[0] = p[0]+1;
+        if c == 125 {
+            m01_skip_space(s,p);
+            return p[0] == len(s) && len(fields[0]) > 0;
+        }
+        if c != 44 { return false; }
+    }
+    return false;
+}
+fn v1_file(r: V1Request,var file: Array<string>) -> bool {
+    let prefix: string = "multipart/form-data; boundary=";
+    if !nodus_starts_with(r.ctype,prefix) { return false; }
+    let marker: string = "--" + substring(r.ctype,len(prefix),len(r.ctype)-len(prefix));
+    if len(marker) < 3 || len(marker) > 100 || !nodus_starts_with(r.body,marker + "\r\n") { return false; }
+    let first: i64 = ep_find_sub(r.body,"\r\n\r\n");
+    if first < 0 || first > 512 { return false; }
+    let head: string = substring(r.body,0,first);
+    let tag: string = "name=\"document\"; filename=\"";
+    let p: i64 = ep_find_sub(head,tag);
+    if p < 0 { return false; }
+    let start: i64 = p+len(tag);
+    let end: i64 = cds_find_sub(head,"\"",start);
+    if end <= start { return false; }
+    let close: i64 = cds_find_sub(r.body,"\r\n" + marker,first+4);
+    if close <= first+4 || ep_trim_raw(substring(r.body,close,len(r.body)-close)) != marker + "--" { return false; }
+    file[0] = substring(head,start,end-start);
+    file[1] = substring(r.body,first+4,close-first-4);
+    return true;
+}
+fn v1_cookie(header: string,key: string) -> string {
+    var cookies: Array<string> = collab_split_by(header,";");
+    for i in 0..len(cookies) {
+        if nodus_starts_with(cookies[i],"co_v1=") {
+            var a: Array<string> = collab_split_by(substring(cookies[i],6,len(cookies[i])-6),".");
+            if len(a) == 2 && v1_sid(a[0]) && hmac_led(key,"login|" + a[0]) == a[1] { return a[0]; }
+        }
+    }
+    return "";
+}
+fn v1_result(t: V1Turn,sid: string,ms: i64,mutations: i64,digest: string) -> string {
+    return "{\"session_id\":\"" + sid + "\",\"reply\":\"" + json_escape(t.reply) + "\",\"route\":\"" + t.route
+        + "\",\"source\":\"" + json_escape(t.source) + "\",\"status\":\"" + t.status + "\",\"ms\":" + str_i64(ms)
+        + ",\"generated_tokens\":" + str_i64(t.generated) + ",\"memory_mutations\":" + str_i64(mutations)
+        + ",\"checkpoint_sha256\":\"" + digest + "\"}";
+}
