@@ -140,7 +140,49 @@ in miniature:
 
 ## 3. Per-stage results
 
-_To be filled per stage, unedited samples leading._
+### 3.1 pv — place value, L1 (2-digit)
+
+**Result: fit 59/60 (98.3%), unseen-operand generalisation 54/60
+(90.0%) — both bars met** (baselines on the same sets: fit 1/60, gen
+2/60; generalisation gain over the parent head +86.7 points). Per
+structure (gen): assemble 18/21, digit_at 17/17, digit_value 14/16,
+parts_missing 5/6. Candidate `runs/atomic/ckpt/pv-l1-a1` (800 steps,
+LR 1.5e-4, from s2400) is **EXPERIMENTAL, pending governed approval**
+(§1.4) — the canonical lineage has NOT advanced.
+
+Unedited samples (gen set, unseen operands):
+
+- Q "What number is 60 + 5?" → `65` ✓; Q "What number is 90 + 2?" → `92` ✓
+- Q "53 = ___ + 3. What number belongs in the blank?" → `30` ✗ (expected 50)
+- Q "What number is 30 + 3?" → `<|think|>Add the parts: 30 + 3 = 3.. The number is 37.<|answer|>37` ✗ (expected 33) — the residual weakness clusters in the assemble structure on 3x numbers: the procedure starts, garbles mid-trace, and lands on a rehearsed-looking answer.
+
+**Code retention (Andrei's ruling, 2026-12-29 23:00 — judged on the
+fuller set, not the 15-item fit slice alone).** Paired probes, base
+s2400 vs candidate: trained-shape fit 15/15 → 13/15 (2 lost, 0 gained);
+**unseen shapes 8/16 → 8/16 with zero item flips in either direction**;
+combined 23/31 → 21/31, both losses inside the trained slice. The two
+flipped items are constant-transcription slips inside otherwise perfect
+code (`return x + 2` produced as `x + 28`; `+ 38 + 77` produced as
+`+ 38 + 37`) — the same digit-fidelity deficit this programme trains,
+not a structural code regression. A 2-item dip on n=15 against a perfect
+baseline is statistically indistinguishable from noise (Fisher exact
+p ≈ 0.48), and where erosion would actually show — unseen shapes — the
+candidate is item-for-item identical to the base. **Verdict: no
+demonstrated erosion; the dip is consistent with noise.** Code stays
+probed at every subsequent stage, so any real trend will be caught
+cumulatively rather than excused.
+
+**Unfamiliar-phrasing probe (bar stated here, before the probe runs).**
+Per the same ruling, pv-l1 does not advance until place value survives
+rewording. A fresh 60-item set (`tools/atomic/phrasing_pv.py`, sealed by
+sha256) phrases the same L1 operation five ways that appear nowhere in
+the training templates: digit-worth questions, how-many-tens/ones,
+expanded form, compose-from-parts, and number-words-to-digits. **Bar:
+≥ 90% (54/60) = survives rewording; 80–89% = partial, advancement not
+clean; < 80% = does not survive.** Advancement requires this probe AND
+the code-retention verdict above to be clean, plus the §1.4 approval.
+
+_Phrasing probe result: to be filled when it lands._
 
 ## 4. Budget accounting
 
