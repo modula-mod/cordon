@@ -111,6 +111,21 @@ builtins `exp`, `read_bytes`, `write_bytes`, `zeros_f32`, `zeros_i64`,
 `zeros_u8`, `hw_threads`. The compiler source itself stays inside the
 bootstrap subset so the seed can still light the first build.
 
+Networking (TCP): `net_listen(port) -> i64` listens on all interfaces
+(INADDR_ANY); `net_accept(lfd) -> i64` accepts a connection (accepted
+sockets get a 5-second receive timeout); `net_read(fd, max_bytes) ->
+string`; `net_write(fd, data) -> i64`; `net_close(fd) -> i64`. Two
+further builtins serve local / client use:
+
+- `net_listen_local(port) -> i64` — identical to `net_listen` except it
+  binds 127.0.0.1 only, so the listener is reachable from this host
+  alone. Returns the listening fd, or -1 on failure.
+- `net_connect(host, port) -> i64` — TCP client connect to `host`
+  (an IPv4 literal such as `"127.0.0.1"`, or the name `"localhost"`,
+  resolved via `getaddrinfo`). The connected socket gets 5-second
+  send/receive timeouts and SIGPIPE is ignored. Returns the connected
+  fd, or -1 on failure (for example a closed port).
+
 ## Not yet in v0.1 (spec-proposed, unimplemented)
 
 Traits/generics/effects checking,

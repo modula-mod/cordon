@@ -1,0 +1,111 @@
+// pandora_net_smoke.cor — smoke test for the net_connect / net_listen_local
+// builtins (Pandora DB workstream). One binary, two modes:
+//   pandora_net_smoke            client mode: launches a server copy of
+//                                itself, exchanges framed messages over
+//                                "localhost" and over 127.0.0.1, and checks
+//                                that net_connect to a closed port is -1.
+//   pandora_net_smoke server P   server mode: net_listen_local(P), serves
+//                                two connections, writes the done file.
+// Messages are framed HTTP-style because net_read returns early once a
+// Content-Length body is complete. Run: build with `cordon build`, then
+// execute the binary with no arguments; it prints PANDORA_NET_SMOKE PASS.
+
+fn frame(body: string) -> string {
+    let crlf: string = chr(13) + chr(10);
+    return "POST / HTTP/1.1" + crlf + "Content-Length: " + str_i64(len(body)) + crlf + crlf + body;
+}
+
+fn serve_conn(cfd: i64) {
+    let req: string = net_read(cfd, 65536);
+    let _w1: i64 = net_write(cfd, frame("pong"));
+    let req2: string = net_read(cfd, 65536);
+    let _w2: i64 = net_write(cfd, frame("cya"));
+    let _c: i64 = net_close(cfd);
+}
+
+fn run_server(port: i64) {
+    let lfd: i64 = net_listen_local(port);
+    if lfd < 0 {
+        eprint("server: net_listen_local failed on port " + str_i64(port));
+        exit(3);
+    }
+    var served: i64 = 0;
+    while served < 2 {
+        let cfd: i64 = net_accept(lfd);
+        if cfd < 0 {
+            eprint("server: net_accept failed");
+            exit(4);
+        }
+        serve_conn(cfd);
+        served = served + 1;
+    }
+    let _cl: i64 = net_close(lfd);
+    let _d: bool = write_file("/tmp/pandora_net_smoke_done.txt", "done");
+    print("SERVER_DONE");
+}
+
+fn exchange(host: string, port: i64) -> bool {
+    let fd: i64 = net_connect(host, port);
+    if fd < 0 { return false; }
+    let _w1: i64 = net_write(fd, frame("ping"));
+    let r1: string = net_read(fd, 65536);
+    if r1 != frame("pong") {
+        let _c1: i64 = net_close(fd);
+        return false;
+    }
+    let _w2: i64 = net_write(fd, frame("bye"));
+    let r2: string = net_read(fd, 65536);
+    let _c2: i64 = net_close(fd);
+    return r2 == frame("cya");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) >= 1 {
+        if a[0] == "server" {
+            run_server(to_i64(a[1]));
+            return;
+        }
+    }
+    let port: i64 = 18299;
+    let _rm: i64 = system("rm -f /tmp/pandora_net_smoke_done.txt /tmp/pandora_net_smoke_server.log");
+    let _launch: i64 = system(exe_path() + " server " + str_i64(port) + " > /tmp/pandora_net_smoke_server.log 2>&1 &");
+    let _sleep: i64 = system("sleep 1");
+    var ok: bool = true;
+    if exchange("localhost", port) {
+        print("SMOKE localhost_exchange=OK");
+    } else {
+        print("SMOKE localhost_exchange=FAIL");
+        ok = false;
+    }
+    if exchange("127.0.0.1", port) {
+        print("SMOKE ipv4_exchange=OK");
+    } else {
+        print("SMOKE ipv4_exchange=FAIL");
+        ok = false;
+    }
+    let bad: i64 = net_connect("127.0.0.1", 18398);
+    if bad == -1 {
+        print("SMOKE closed_port=-1 OK");
+    } else {
+        print("SMOKE closed_port=FAIL fd=" + str_i64(bad));
+        ok = false;
+    }
+    var tries: i64 = 0;
+    while !file_exists("/tmp/pandora_net_smoke_done.txt") && tries < 10 {
+        let _s: i64 = system("sleep 1");
+        tries = tries + 1;
+    }
+    if file_exists("/tmp/pandora_net_smoke_done.txt") {
+        print("SMOKE server_done=OK");
+    } else {
+        print("SMOKE server_done=FAIL");
+        ok = false;
+    }
+    if ok {
+        print("PANDORA_NET_SMOKE PASS");
+    } else {
+        print("PANDORA_NET_SMOKE FAIL");
+        exit(1);
+    }
+}
