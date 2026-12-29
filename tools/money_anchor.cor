@@ -1,0 +1,280 @@
+// money_anchor.cor — Cordon side of the modula Money x DIMON linkage.
+//
+// Purpose: take a canonical modula Money anchor record (written by the
+// Greenfield server, see docs/MONEY-ANCHOR.md and the linkage design),
+// hash its exact bytes, prepare the digest for anchoring into the DIMON
+// chain, and verify a record against a previously produced anchor
+// bundle.
+//
+// Design (see docs/MONEY-ANCHOR.md):
+//   * This tool is the Cordon side of the linkage. It recomputes and
+//     checks record hashes locally; it never talks to the chain itself.
+//     The chain submission is done by the dimond CLI (DIMON's own
+//     interface), driven by tools/dimon-anchor.sh — shell orchestration
+//     is the recorded ADR-004 blocker, named here rather than hidden.
+//     This tool mirrors tools/dimon_anchor.cor's idioms and bundle
+//     format exactly; it extends the same machinery to Money records
+//     rather than inventing a parallel one.
+//   * The anchor vehicle on DIMON is asset_create's metadata_sha256
+//     field: a permanent, immutable on-chain record of a caller-supplied
+//     SHA-256 digest, committed by CometBFT consensus and provable via
+//     DIMON's sparse-Merkle state proofs (dimon-proof-verify). Only the
+//     32-byte digest and the cordon-anchor:money-... edition label go
+//     on-chain — no amounts, no account ids, no provider references.
+//   * Anchoring proves existence + integrity of the exact record bytes
+//     at a chain height/time. It does NOT prove the underlying payment
+//     was legitimate, that the provider's record is correct, that the
+//     amount was right, or who authorised anything.
+//
+// Subcommands (positional args, govern.cor conventions):
+//   prepare <record.json> <label>
+//       Validate the record's scheme fields ("v":1 and
+//       "scheme":"modula-money-anchor/v1" present in the exact bytes),
+//       then print the canonical anchor record and the bare digest:
+//           anchor_digest <hex>
+//           anchor_record cordon-anchor-v1 kind=money label=<label> event_sha256=<hex>
+//       Exit 1 (refusal, reason on stderr) on a missing file or a
+//       scheme mismatch — the tool hashes stored bytes and refuses to
+//       anchor anything that is not a v1 Money anchor record.
+//   verify <record.json> <bundle> [prev-record.json]
+//       Recompute the digest; require the bundle header's `record` line
+//       to name it as event_sha256; require the bundle's .asset.json
+//       metadata_sha256 to equal it; require .proof-verify.txt to be
+//       non-empty and to carry the proof verifier's success output
+//       (see the marker note in money_proof_ok below); if a previous
+//       record is given, require this record's "prevHash" field to
+//       equal the SHA-256 of the previous file's exact bytes.
+//       <bundle> is the bundle path the driver wrote (header file at
+//       <bundle>, siblings at <bundle>.receipt.json / .asset.json /
+//       .proof.json / .proof-verify.txt); a directory containing a
+//       `bundle` header file is also accepted. Prints MATCH or
+//       MISMATCH; exit 0 only on MATCH.
+//   hashfile <path>
+//       Print sha256 of any file's bytes (same helper as the sibling
+//       tool, for chaining).
+
+fn money_file_sha(path: string) -> string {
+    return sha256(read_file(path));
+}
+
+// Index of the first occurrence of needle in content, or -1
+// (tools/dataset.cor idiom).
+fn money_find_sub(content: string, needle: string) -> i64 {
+    var i: i64 = 0;
+    let mlen: i64 = len(needle);
+    while i + mlen <= len(content) {
+        if substring(content, i, mlen) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn money_contains(content: string, needle: string) -> bool {
+    return money_find_sub(content, needle) >= 0;
+}
+
+// Minimal JSON string-field extraction, govern.cor style: find
+// "key", then the ':' after it, skip spaces, and capture the quoted
+// value. Returns "" when the field is absent or not a string. This is
+// deliberately minimal — the record's canonical form is fixed by the
+// scheme, and prepare() has already refused anything off-scheme.
+fn money_json_str(content: string, key: string) -> string {
+    let kidx: i64 = money_find_sub(content, "\"" + key + "\"");
+    if kidx < 0 {
+        return "";
+    }
+    var i: i64 = kidx + len(key) + 2;
+    // skip to ':'
+    while i < len(content) && substring(content, i, 1) != ":" {
+        i = i + 1;
+    }
+    if i >= len(content) {
+        return "";
+    }
+    i = i + 1;
+    // skip spaces
+    while i < len(content) && substring(content, i, 1) == " " {
+        i = i + 1;
+    }
+    if i >= len(content) || substring(content, i, 1) != "\"" {
+        return "";
+    }
+    i = i + 1;
+    var out: string = "";
+    while i < len(content) && substring(content, i, 1) != "\"" {
+        out = out + substring(content, i, 1);
+        i = i + 1;
+    }
+    if i >= len(content) {
+        return "";
+    }
+    return out;
+}
+
+// A record is on-scheme only when the exact canonical bytes carry
+// "v":1 and "scheme":"modula-money-anchor/v1".
+fn money_scheme_ok(content: string) -> bool {
+    if !money_contains(content, "\"v\":1") {
+        return false;
+    }
+    if money_json_str(content, "scheme") != "modula-money-anchor/v1" {
+        return false;
+    }
+    return true;
+}
+
+// Resolve the bundle header path: the driver writes the header at
+// $BUNDLE itself, with siblings at $BUNDLE.asset.json etc. A directory
+// holding a `bundle` header is accepted as a convenience.
+fn money_bundle_prefix(bundle: string) -> string {
+    if file_exists(bundle) {
+        return bundle;
+    }
+    if file_exists(bundle + "/bundle") {
+        return bundle + "/bundle";
+    }
+    return bundle;
+}
+
+// The bundle header must carry a `record ...` line naming this digest
+// as event_sha256=<digest>. Lines are scanned by hand (this tool is
+// built standalone, like dimon_anchor.cor, without runtime/lm.cor's
+// string helpers).
+fn money_header_ok(header: string, digest: string) -> bool {
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(header) {
+        if i == len(header) || ord_at(header, i) == 10 {
+            let line: string = substring(header, start, i - start);
+            if len(line) > 7 && substring(line, 0, 7) == "record " {
+                if money_contains(line, "event_sha256=" + digest) {
+                    return true;
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// proof-verify.txt holds the stdout of dimon-proof-verify. Per
+// DIMON's docs/PROOF-VERIFY.md, that tool exits non-zero with nothing
+// on stdout for every refusal, and on success prints exactly one JSON
+// object naming what was verified — including the AppHash in canonical
+// lower-case hex under the "app_hash" key. ASSUMPTION (recorded in
+// docs/MONEY-ANCHOR.md): a non-empty proof-verify.txt containing
+// "app_hash" is the success marker. The exact JSON field spelling was
+// taken from PROOF-VERIFY.md's output description; the sibling track's
+// pipeline has not yet run, so this marker must be re-confirmed
+// against the first real bundle.
+fn money_proof_ok(text: string) -> bool {
+    if len(text) == 0 {
+        return false;
+    }
+    return money_contains(text, "\"app_hash\"");
+}
+
+fn money_anchor_main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: money_anchor <prepare|verify|hashfile> ...");
+        exit(2);
+    }
+    let cmd: string = a[0];
+
+    if cmd == "prepare" {
+        if len(a) != 3 {
+            eprint("usage: money_anchor prepare <record.json> <label>");
+            exit(2);
+        }
+        if !file_exists(a[1]) {
+            eprint("money_anchor: no such file: " + a[1]);
+            exit(1);
+        }
+        let content: string = read_file(a[1]);
+        if !money_scheme_ok(content) {
+            eprint("money_anchor: refusing to anchor a record that is not scheme modula-money-anchor/v1 (\"v\":1 and \"scheme\":\"modula-money-anchor/v1\" required): " + a[1]);
+            exit(1);
+        }
+        let h: string = sha256(content);
+        print("anchor_digest " + h);
+        print("anchor_record cordon-anchor-v1 kind=money label=" + a[2] + " event_sha256=" + h);
+        return;
+    }
+
+    if cmd == "verify" {
+        if len(a) != 3 && len(a) != 4 {
+            eprint("usage: money_anchor verify <record.json> <bundle> [prev-record.json]");
+            exit(2);
+        }
+        if !file_exists(a[1]) {
+            print("MISMATCH record file not found: " + a[1]);
+            exit(1);
+        }
+        let digest: string = money_file_sha(a[1]);
+        let prefix: string = money_bundle_prefix(a[2]);
+        if !file_exists(prefix) {
+            print("MISMATCH bundle header not found: " + a[2]);
+            exit(1);
+        }
+        if !money_header_ok(read_file(prefix), digest) {
+            print("MISMATCH bundle record line does not name event_sha256 " + digest);
+            exit(1);
+        }
+        let asset_path: string = prefix + ".asset.json";
+        if !file_exists(asset_path) {
+            print("MISMATCH bundle asset record not found: " + asset_path);
+            exit(1);
+        }
+        if money_json_str(read_file(asset_path), "metadata_sha256") != digest {
+            print("MISMATCH asset metadata_sha256 does not equal event_sha256 " + digest);
+            exit(1);
+        }
+        let proof_path: string = prefix + ".proof-verify.txt";
+        if !file_exists(proof_path) {
+            print("MISMATCH bundle proof verification not found: " + proof_path);
+            exit(1);
+        }
+        if !money_proof_ok(read_file(proof_path)) {
+            print("MISMATCH proof-verify output does not show a verified proof");
+            exit(1);
+        }
+        if len(a) == 4 {
+            if !file_exists(a[3]) {
+                print("MISMATCH previous record file not found: " + a[3]);
+                exit(1);
+            }
+            let prev_digest: string = money_file_sha(a[3]);
+            let prev_hash: string = money_json_str(read_file(a[1]), "prevHash");
+            if prev_hash != prev_digest {
+                print("MISMATCH prevHash " + prev_hash + " does not equal sha256 of previous record " + prev_digest);
+                exit(1);
+            }
+        }
+        print("MATCH event_sha256 " + digest);
+        return;
+    }
+
+    if cmd == "hashfile" {
+        if len(a) != 2 {
+            eprint("usage: money_anchor hashfile <path>");
+            exit(2);
+        }
+        if !file_exists(a[1]) {
+            eprint("money_anchor: no such file: " + a[1]);
+            exit(1);
+        }
+        print("sha256 " + money_file_sha(a[1]));
+        return;
+    }
+
+    eprint("money_anchor: unknown subcommand: " + cmd);
+    exit(2);
+}
+
+fn main() {
+    money_anchor_main();
+}
