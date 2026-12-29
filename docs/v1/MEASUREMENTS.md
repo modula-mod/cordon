@@ -49,6 +49,22 @@ All 200 mode/item pairs were logged separately. Each column covers ten public de
 
 V1 got 17 answers through execution and one through a verified memory operation. The old strict contract rejects some of the new memory wording, including answers with field names. Scores are unchanged. The suite does not measure document retrieval. The default route does not use a neural fallback. No Stress Point evaluation was run. No general reasoning, model compression or product acceptance claim follows from these numbers.
 
+## Strict suite re-measured at step 81920 (Phase 5, 2026-12-29)
+
+The same public RC5 development battery was re-run against a copy of the
+verified step 81920 checkpoint (model.cinf SHA-256
+`7511ff1b3d1f94097e7c7cd10987cdafbd064e2fbe996353c0833878a4e4f584`), before
+and after the Phase 5 natural-routing changes. Scores were identical in
+both runs: neural only 0/50, neural with thinking 1/50, Model-01 assisted
+reference 8/50, V1 default assistant 18/50, with zero unintended memory
+writes (GATE0=0). The workspace UI capability line cites these step 81920
+numbers. Item log: `evidence/p5-eval-s81920-items-2026-12-29.log`; scores:
+`evidence/p5-eval-s81920-scores-2026-12-29.log`. Unedited live
+conversations against this checkpoint, including a verbatim neural reply,
+are in `evidence/unedited-conversations-2026-12-29-p5.txt`. The scripted
+product suite now covers 26 turns (eight added for natural-language
+routing) and still passes with unintended_mutations=0.
+
 ## Practical checks
 
 * All 18 scripted turns passed, including source lines, follow-ups, memory correction and deletion, missing information, integer arithmetic, single-rule logic, a generated Cordon calculation and two restores. These are targeted regression checks using substrings and memory deltas. Additional tests cover denied authority, isolation, local manual search, stale ledger or snapshot, and modified state.
