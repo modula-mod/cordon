@@ -4,8 +4,8 @@
 # pure function of its recorded inputs.
 #   nova.sh govern   PARENTDIR REGISTRY
 #   nova.sh verify   CHILDDIR REGISTRY
-#   nova.sh generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE AMP OUTDIR
-#   nova.sh batch    PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT AMP OUTROOT
+#   nova.sh generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE OUTDIR
+#   nova.sh batch    PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT OUTROOT
 # NOVA_BIN overrides the tool path (default build/nova-gen).
 set -e
 BIN="${NOVA_BIN:-build/nova-gen}"

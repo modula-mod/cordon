@@ -1,29 +1,42 @@
-// tools/nova/nova_gen.cor — Cordon Nova generation tool: govern + generate
-// + verify + batch.
+// tools/nova/nova_gen.cor — Cordon Nova generation tool v1: govern +
+// generate + verify + batch.
 //
 //   govern   PARENTDIR REGISTRY
 //       Verify a checkpoint's integrity and print its lineage status and
 //       the Nova parenting decision (ALLOW / DENY). Exits non-zero on DENY.
 //
-//   generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE AMP OUTDIR BORN_AT
-//       Generate ONE Nova child from a canonical-lineage parent. The child
-//       initialisation is a pure function of (parent weights, seed), where
-//       seed = fold(sha256(parent_manifest | moliboo_id | character_sha256
-//       | nonce)). The transform is a seeded multiplicative perturbation
-//       (factor in [1-amp, 1+amp]) applied in a fixed order to every learned
-//       parameter array; rope_inv_freq (derived constants) is excluded.
+//   generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE OUTDIR BORN_AT
+//       Generate ONE Nova child from a canonical-lineage parent, under the
+//       v1 mechanism (docs/v1/CORDON-NOVA.md §3):
+//         - BACKBONE: the parent's model.cinf is copied BYTE-IDENTICALLY.
+//           No learned parameter of the parent is altered, anywhere, for
+//           any reason. The child inherits the parent's verified skills
+//           exactly, hash-proven at generation and at verification.
+//         - ADAPTERS: the child's only unique parameters. Low-rank pairs
+//           (A seeded uniquely per child, B exactly zero) on wo and w2 of
+//           every layer. Because B is zero, every effective weight change
+//           B*A is exactly zero at birth: the newborn's behaviour is the
+//           parent's behaviour, identically. Uniqueness at birth is
+//           potential — distinct, re-derivable adapter parameters whose
+//           effect is zero until the child's own training develops them.
+//         - MEMORY: a per-child memory store, empty at birth, private to
+//           the child (Pandora shared / Nodus private: never merged).
 //       Freezes a birth artefact under house discipline (manifest +
-//       verified mark): model.cinf + birth_certificate.json + cursor.txt.
+//       verified mark): model.cinf + adapters.bin + adapters.json +
+//       birth_certificate.json + memory.jsonl + cursor.txt.
 //
 //   verify   CHILDDIR REGISTRY
-//       Re-derive the child from parent + certificate seed fields and
-//       require byte-identity with both the certificate's recorded init
-//       hash and the weights on disk; re-check the parent's governance
-//       status at verification time.
+//       Re-check everything: artefact integrity; parent integrity and
+//       CURRENT registry status; backbone byte-identity against both the
+//       certificate and the parent's live model.cinf; seed reproduction
+//       from the certificate's own fields; adapter re-derivation from
+//       (parent manifest, child seed) byte-identical to the certificate
+//       and to disk; adapter effective delta exactly zero.
 //
-//   batch    PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT AMP OUTROOT BORN_AT
-//       Generate COUNT children (nonces 1..COUNT), require all init hashes
-//       distinct, re-derive every child, and write batch_report.json.
+//   batch    PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT OUTROOT BORN_AT
+//       Generate COUNT children (nonces 1..COUNT), require every backbone
+//       identical to the parent's, all adapter init hashes distinct,
+//       re-derive every child, and write batch_report.json.
 //
 // Governance (Lineage Doctrine, Andrei 2026-12-29): only a checkpoint whose
 // manifest hash is recorded as "canonical" in the lineage registry may
@@ -31,6 +44,12 @@
 // quarantined candidates never parent; unregistered checkpoints are
 // unknown and unknown cannot parent. Generation is a governed, recorded
 // act: every birth writes a certificate carrying the full provenance.
+//
+// RETIRED (v0): the seeded multiplicative perturbation of every learned
+// parameter (amp 0.02) is removed. Andrei's correction, 2026-12-29 23:40:
+// randomly perturbing every weight risks destroying skills the parent
+// already learned; uniqueness should come from individual development,
+// not arbitrary damage. The v1 mechanism above replaces it in full.
 //
 // Privacy boundary: the generation inputs are the parent's model lineage
 // and the parent's DECLARED character descriptor (hashed into the seed).
@@ -78,7 +97,7 @@ fn nova_verify_parent(dir: string) -> string {
 }
 
 fn nova_birth_manifest(dir: string) -> string {
-    var files: Array<string> = ["model.cinf", "birth_certificate.json", "cursor.txt"];
+    var files: Array<string> = ["model.cinf", "adapters.bin", "adapters.json", "birth_certificate.json", "memory.jsonl", "cursor.txt"];
     var s: string = "";
     for i in 0..len(files) {
         s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
@@ -94,7 +113,7 @@ fn nova_verify_birth(dir: string) -> string {
 }
 
 // ---------------------------------------------------------------------------
-// Governance — the lineage registry
+// Governance — the lineage registry (unchanged from v0)
 // ---------------------------------------------------------------------------
 
 fn nova_registry_lookup(registry_path: string, manifest_hash: string) -> NovaReg {
@@ -159,63 +178,159 @@ fn nova_seed_from_hash(h: string) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// The generation transform
+// Adapters — the child's only unique parameters (v1 mechanism)
+//
+// Placement: every transformer layer, two points — the attention output
+// projection wo (out=D, in=D) and the FFN down-projection w2 (out=D,
+// in=MLP). Each point carries a low-rank pair (A, B) with effective
+// weight change delta = B * A:
+//   A: rank x fan_in, drawn from the child's seeded stream,
+//      uniform in (-1/sqrt(fan_in), +1/sqrt(fan_in)).
+//   B: out x rank, EXACT ZEROS — not drawn from the stream.
+// With B zero, delta is exactly the zero matrix for every input, so the
+// newborn's behaviour is the parent's behaviour identically. The child's
+// uniqueness lives in the seeded A parameters (and the B parameters it
+// will grow): distinct, re-derivable, and of zero effect until the
+// child's own training develops them.
 // ---------------------------------------------------------------------------
 
-fn nova_perturb(var a: Array<f32>, var rng: InfRng, amp: f64) -> i64 {
-    var changed: i64 = 0;
-    for i in 0..len(a) {
-        let u: f64 = inf_rng_uniform(rng);
-        let f: f64 = 1.0 + amp * (2.0 * u - 1.0);
-        let old: f32 = a[i];
-        a[i] = old * f;
-        if a[i] != old { changed = changed + 1; }
-    }
-    return changed;
+struct NovaGeom {
+    L: i64;
+    D: i64;
+    MLP: i64;
+    R: i64;
+    per_layer: i64;
+    total: i64;
 }
 
-fn nova_save_model(var mdl: InfModel, path: string) {
-    var st: InfStreamState = inf_alloc_state(mdl.cfg);
-    var mem: InfEpisodicMem = ep_alloc(1);
-    m01_require(inf_save_cinf(mdl, st, 0, mem, 0, path), "save " + path);
-}
+fn nova_adapter_rank() -> i64 { return 8; }
 
-// Load the parent's weights, apply the seeded transform in a fixed array
-// order (wte; per layer: rms_mix, wq, wk, wv, wo, w_decay, b_decay,
-// w_beta, b_beta, rms_ffn, w1, w3, w2; rms_final), save the child
-// initialisation and return its sha256. counts[0] = elements changed,
-// counts[1] = elements processed. rope_inv_freq is never touched: it
-// holds derived constants, not learned parameters.
-fn nova_generate_weights(parent_dir: string, seed: i64, amp: f64, out_path: string, var counts: Array<i64>) -> string {
-    var mdl: InfModel = v1_read_model(parent_dir + "/model.cinf");
-    var rng: InfRng = inf_rng_make(seed);
-    var changed: i64 = 0;
-    var total: i64 = 0;
-    var a: Array<f32> = mdl.wte;
-    changed = changed + nova_perturb(a, rng, amp); total = total + len(a); mdl.wte = a;
+// Geometry is derived from the parent's own config and checked against
+// its actual weight arrays — measured from the parent, never assumed.
+fn nova_geometry(mdl: InfModel) -> NovaGeom {
+    let c: InfConfig = mdl.cfg;
+    let R: i64 = nova_adapter_rank();
+    m01_require(len(mdl.layers) == c.L, "parent layer count vs its cfg");
     for li in 0..len(mdl.layers) {
-        var layer: InfLayer = mdl.layers[li];
-        a = layer.rms_mix; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.rms_mix = a;
-        a = layer.wq; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wq = a;
-        a = layer.wk; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wk = a;
-        a = layer.wv; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wv = a;
-        a = layer.wo; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.wo = a;
-        a = layer.w_decay; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w_decay = a;
-        a = layer.b_decay; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.b_decay = a;
-        a = layer.w_beta; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w_beta = a;
-        a = layer.b_beta; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.b_beta = a;
-        a = layer.rms_ffn; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.rms_ffn = a;
-        a = layer.w1; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w1 = a;
-        a = layer.w3; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w3 = a;
-        a = layer.w2; changed = changed + nova_perturb(a, rng, amp); total = total + len(a); layer.w2 = a;
-        mdl.layers[li] = layer;
+        m01_require(len(mdl.layers[li].wo) == c.D * c.D, "parent wo shape vs its cfg");
+        m01_require(len(mdl.layers[li].w2) == c.D * c.MLP, "parent w2 shape vs its cfg");
     }
-    a = mdl.rms_final;
-    changed = changed + nova_perturb(a, rng, amp); total = total + len(a); mdl.rms_final = a;
-    nova_save_model(mdl, out_path);
-    counts[0] = changed;
-    counts[1] = total;
-    return v1_hash_file(out_path);
+    // per layer: A_wo R*D + B_wo D*R + A_w2 R*MLP + B_w2 D*R
+    let per: i64 = R * c.D + c.D * R + R * c.MLP + c.D * R;
+    return NovaGeom { L: c.L, D: c.D, MLP: c.MLP, R: R, per_layer: per, total: per * c.L };
+}
+
+fn nova_draw_a(var rng: InfRng, n: i64, fan_in: i64) -> Array<f32> {
+    let k: f64 = 1.0 / sqrt(fan_in * 1.0);
+    var a: Array<f32> = [];
+    for i in 0..n {
+        let u: f64 = inf_rng_uniform(rng);
+        let v: f64 = (2.0 * u - 1.0) * k;
+        let av: f32 = v;
+        push(a, av);
+    }
+    return a;
+}
+
+fn nova_zeros(n: i64) -> Array<f32> {
+    var a: Array<f32> = [];
+    let z: f32 = 0.0;
+    for i in 0..n { push(a, z); }
+    return a;
+}
+
+// Largest absolute entry of the effective delta B*A for one adapter
+// point. B is [out x R] row-major, A is [R x in] row-major. Computed in
+// full — the zero at birth is measured, not assumed.
+fn nova_delta_max(var b: Array<f32>, var a: Array<f32>, out_dim: i64, in_dim: i64, r: i64) -> f64 {
+    var m: f64 = 0.0;
+    for o in 0..out_dim {
+        for i in 0..in_dim {
+            var s: f64 = 0.0;
+            for k in 0..r {
+                let bv: f64 = b[o * r + k] * 1.0;
+                let av: f64 = a[k * in_dim + i] * 1.0;
+                s = s + bv * av;
+            }
+            var mag: f64 = s;
+            if mag < 0.0 { mag = 0.0 - mag; }
+            if mag > m { m = mag; }
+        }
+    }
+    return m;
+}
+
+// Generate the child's complete adapter set from the seed, in the fixed
+// stream order (layer 0..L-1; per layer A_wo, B_wo, A_w2, B_w2 — the B
+// blocks are exact zeros and are not drawn from the stream). Returns the
+// flat parameter list in file order; delta_max[0] receives the largest
+// absolute effective-delta entry across all points.
+fn nova_gen_adapters(mdl: InfModel, seed: i64, var delta_max: Array<f64>) -> Array<f32> {
+    let g: NovaGeom = nova_geometry(mdl);
+    var rng: InfRng = inf_rng_make(seed);
+    var flat: Array<f32> = [];
+    var dmax: f64 = 0.0;
+    for li in 0..g.L {
+        var a_wo: Array<f32> = nova_draw_a(rng, g.R * g.D, g.D);
+        var b_wo: Array<f32> = nova_zeros(g.D * g.R);
+        var a_w2: Array<f32> = nova_draw_a(rng, g.R * g.MLP, g.MLP);
+        var b_w2: Array<f32> = nova_zeros(g.D * g.R);
+        let d1: f64 = nova_delta_max(b_wo, a_wo, g.D, g.D, g.R);
+        if d1 > dmax { dmax = d1; }
+        let d2: f64 = nova_delta_max(b_w2, a_w2, g.D, g.MLP, g.R);
+        if d2 > dmax { dmax = d2; }
+        for i in 0..len(a_wo) { push(flat, a_wo[i]); }
+        for i in 0..len(b_wo) { push(flat, b_wo[i]); }
+        for i in 0..len(a_w2) { push(flat, a_w2[i]); }
+        for i in 0..len(b_w2) { push(flat, b_w2[i]); }
+    }
+    delta_max[0] = dmax;
+    return flat;
+}
+
+// adapters.bin: 24-byte header (magic CNVA, u32 version=1, u32 L, u32 D,
+// u32 MLP, u32 rank, all little-endian), then the flat f32 parameters,
+// little-endian, in stream order.
+fn nova_adapters_bytes(var flat: Array<f32>, g: NovaGeom) -> Array<u8> {
+    var b: Array<u8> = [];
+    let total_bytes: i64 = 24 + 4 * len(flat);
+    for i in 0..total_bytes { push(b, 0); }
+    b[0] = 67; b[1] = 78; b[2] = 86; b[3] = 65;
+    cinf_put_u32(b, 4, 1);
+    cinf_put_u32(b, 8, g.L);
+    cinf_put_u32(b, 12, g.D);
+    cinf_put_u32(b, 16, g.MLP);
+    cinf_put_u32(b, 20, g.R);
+    var p: i64 = 24;
+    for i in 0..len(flat) {
+        cinf_put_u32(b, p, cinf_f32_to_u32(flat[i]));
+        p = p + 4;
+    }
+    return b;
+}
+
+fn nova_adapters_json(g: NovaGeom, delta_is_zero: bool) -> string {
+    var s: string = "{\n";
+    s = s + "  \"format\": \"cordon-nova-adapters-v1\",\n";
+    s = s + "  \"file\": \"adapters.bin\",\n";
+    s = s + "  \"binary_layout\": \"header 24B: magic CNVA, u32 version=1, u32 L, u32 D, u32 MLP, u32 rank (little-endian); then f32 little-endian in stream order\",\n";
+    s = s + "  \"points\": \"per layer: wo (out=D, in=D), w2 (out=D, in=MLP); effective change delta = B*A added to the frozen backbone matrix\",\n";
+    s = s + "  \"rank\": \"" + str_i64(g.R) + "\",\n";
+    s = s + "  \"model_L\": \"" + str_i64(g.L) + "\",\n";
+    s = s + "  \"model_D\": \"" + str_i64(g.D) + "\",\n";
+    s = s + "  \"model_MLP\": \"" + str_i64(g.MLP) + "\",\n";
+    s = s + "  \"stream_order\": \"layer 0..L-1; per layer A_wo, B_wo, A_w2, B_w2; B blocks are exact zeros, not drawn from the stream\",\n";
+    s = s + "  \"a_init\": \"uniform(-1/sqrt(fan_in), +1/sqrt(fan_in)) drawn from the child InfRng stream\",\n";
+    s = s + "  \"b_init\": \"exact zeros - zero effective weight change at birth\",\n";
+    s = s + "  \"adapter_parameters\": " + str_i64(g.total) + ",\n";
+    s = s + "  \"adapter_parameters_per_layer\": " + str_i64(g.per_layer) + ",\n";
+    if delta_is_zero {
+        s = s + "  \"adapter_delta_max_abs\": 0\n";
+    } else {
+        s = s + "  \"adapter_delta_max_abs\": -1\n";
+    }
+    s = s + "}\n";
+    return s;
 }
 
 // ---------------------------------------------------------------------------
@@ -244,39 +359,66 @@ fn nova_json_get(json: string, key: string) -> string {
 // generate / verify / batch
 // ---------------------------------------------------------------------------
 
-fn nova_generate(parent_dir: string, registry: string, moliboo_id: string, character_file: string, nonce: string, amp_s: string, outdir: string, born_at: string) -> string {
+fn nova_generate(parent_dir: string, registry: string, moliboo_id: string, character_file: string, nonce: string, outdir: string, born_at: string) -> string {
     let parent_hash: string = nova_verify_parent(parent_dir);
     let reg: NovaReg = nova_governance_gate(registry, parent_hash);
     let character_hash: string = sha256(read_file(character_file));
     let seed_material: string = parent_hash + "|" + moliboo_id + "|" + character_hash + "|" + nonce;
     let seed_hash: string = sha256(seed_material);
     let seed: i64 = nova_seed_from_hash(seed_hash);
-    let amp: f64 = to_f64(amp_s);
-    m01_require(amp > 0.0 && amp <= 0.25, "amp must be in (0, 0.25]");
+    var mdl: InfModel = v1_read_model(parent_dir + "/model.cinf");
+    let g: NovaGeom = nova_geometry(mdl);
+    var delta: Array<f64> = [0.0];
+    var flat: Array<f32> = nova_gen_adapters(mdl, seed, delta);
+    m01_require(delta[0] == 0.0, "adapter effective delta at birth must be exactly zero (zero-B init)");
+    let backbone_hash: string = v1_hash_file(parent_dir + "/model.cinf");
     let tmp: string = outdir + ".partial";
     m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "birth target exists or cannot be created: " + outdir);
-    var counts: Array<i64> = [0, 0];
-    let init_hash: string = nova_generate_weights(parent_dir, seed, amp, tmp + "/model.cinf", counts);
-    m01_require(init_hash != v1_hash_file(parent_dir + "/model.cinf"), "child initialisation must differ from the parent's weights");
+    // Backbone: byte-identical copy of the parent's model.cinf. Nothing
+    // is transformed, rescaled or re-saved — the bytes are the parent's.
+    m01_require(system("cp " + parent_dir + "/model.cinf " + tmp + "/model.cinf") == 0, "copy backbone");
+    m01_require(v1_hash_file(tmp + "/model.cinf") == backbone_hash, "backbone copy is not byte-identical to the parent");
+    var abytes: Array<u8> = nova_adapters_bytes(flat, g);
+    m01_require(write_bytes(tmp + "/adapters.bin", abytes), "write adapters.bin");
+    let adapter_hash: string = v1_hash_file(tmp + "/adapters.bin");
+    m01_require(write_file(tmp + "/adapters.json", nova_adapters_json(g, delta[0] == 0.0)), "write adapters.json");
     let child_id: string = moliboo_id + "-nova-" + nonce;
+    // Memory: the child's own store, private to the child. It opens with
+    // a genesis record (the birth entry); episodic entries at birth: 0.
+    // (The house hash tool refuses empty files — a store with a genesis
+    // record is also the better design: the child's first memory is its
+    // own birth.)
+    let genesis: string = "{\"kind\": \"genesis\", \"child_id\": \"" + child_id + "\", \"born_at_utc\": \"" + born_at + "\"}\n";
+    m01_require(write_file(tmp + "/memory.jsonl", genesis), "write memory store");
+    let memory_hash: string = v1_hash_file(tmp + "/memory.jsonl");
     var cert: string = "{\n";
     cert = cert + "  \"artefact\": \"cordon-nova-birth\",\n";
     cert = cert + "  \"nova_spec\": \"docs/v1/CORDON-NOVA.md\",\n";
-    cert = cert + "  \"nova_spec_version\": \"0.1\",\n";
+    cert = cert + "  \"nova_spec_version\": \"1.0\",\n";
+    cert = cert + "  \"mechanism\": \"backbone-copy+seeded-adapters-v1\",\n";
     cert = cert + "  \"child_id\": \"" + child_id + "\",\n";
     cert = cert + "  \"moliboo_id\": \"" + moliboo_id + "\",\n";
     cert = cert + "  \"parent_name\": \"" + reg.name + "\",\n";
     cert = cert + "  \"parent_manifest_sha256\": \"" + parent_hash + "\",\n";
     cert = cert + "  \"parent_checkpoint_dir\": \"" + parent_dir + "\",\n";
+    cert = cert + "  \"backbone_sha256\": \"" + backbone_hash + "\",\n";
+    cert = cert + "  \"backbone_source\": \"parent model.cinf, copied byte-identically; no learned parameter altered\",\n";
     cert = cert + "  \"character_sha256\": \"" + character_hash + "\",\n";
     cert = cert + "  \"birth_nonce\": \"" + nonce + "\",\n";
     cert = cert + "  \"seed_material_sha256\": \"" + seed_hash + "\",\n";
-    cert = cert + "  \"transform\": \"seeded-multiplicative-perturbation-v1\",\n";
-    cert = cert + "  \"amp\": \"" + amp_s + "\",\n";
-    cert = cert + "  \"excluded_arrays\": \"rope_inv_freq\",\n";
-    cert = cert + "  \"perturbed_elements\": " + str_i64(counts[0]) + ",\n";
-    cert = cert + "  \"parameter_elements\": " + str_i64(counts[1]) + ",\n";
-    cert = cert + "  \"child_init_sha256\": \"" + init_hash + "\",\n";
+    cert = cert + "  \"model_L\": \"" + str_i64(g.L) + "\",\n";
+    cert = cert + "  \"model_D\": \"" + str_i64(g.D) + "\",\n";
+    cert = cert + "  \"model_MLP\": \"" + str_i64(g.MLP) + "\",\n";
+    cert = cert + "  \"adapter_rank\": \"" + str_i64(g.R) + "\",\n";
+    cert = cert + "  \"adapter_points\": \"wo,w2 (every layer)\",\n";
+    cert = cert + "  \"adapter_a_init\": \"uniform(-1/sqrt(fan_in),+1/sqrt(fan_in)) from the child InfRng stream\",\n";
+    cert = cert + "  \"adapter_b_init\": \"exact zeros - zero effective weight change at birth\",\n";
+    cert = cert + "  \"adapter_parameters\": " + str_i64(g.total) + ",\n";
+    cert = cert + "  \"adapter_delta_max_abs\": 0,\n";
+    cert = cert + "  \"adapter_init_sha256\": \"" + adapter_hash + "\",\n";
+    cert = cert + "  \"memory_store\": \"memory.jsonl\",\n";
+    cert = cert + "  \"memory_genesis_sha256\": \"" + memory_hash + "\",\n";
+    cert = cert + "  \"memory_entries_at_birth\": 0,\n";
     cert = cert + "  \"born_at_utc\": \"" + born_at + "\",\n";
     cert = cert + "  \"governance_status_at_birth\": \"canonical\",\n";
     cert = cert + "  \"toolchain\": \"cordon-1.10.0\"\n";
@@ -289,51 +431,67 @@ fn nova_generate(parent_dir: string, registry: string, moliboo_id: string, chara
     m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "write verified mark");
     m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "freeze birth artefact");
     m01_require(nova_birth_manifest(outdir) == manifest, "cold manifest check");
-    eprint("NOVA BORN child=" + child_id + " parent=" + reg.name + " init=" + init_hash + " perturbed=" + str_i64(counts[0]) + "/" + str_i64(counts[1]) + " dir=" + outdir);
-    return init_hash;
+    eprint("NOVA BORN child=" + child_id + " parent=" + reg.name + " backbone=" + backbone_hash + " adapters=" + adapter_hash + " adapter_params=" + str_i64(g.total) + " delta_max=0 dir=" + outdir);
+    return adapter_hash;
 }
 
 fn nova_verify(child_dir: string, registry: string) -> bool {
     nova_verify_birth(child_dir);
     let cert: string = read_file(child_dir + "/birth_certificate.json");
+    m01_require(nova_json_get(cert, "mechanism") == "backbone-copy+seeded-adapters-v1", "not a v1 Nova birth artefact");
     let parent_dir: string = nova_json_get(cert, "parent_checkpoint_dir");
     let parent_hash: string = nova_json_get(cert, "parent_manifest_sha256");
     let actual_parent: string = nova_verify_parent(parent_dir);
     m01_require(actual_parent == parent_hash, "parent checkpoint no longer matches the certificate's parent hash");
     let reg: NovaReg = nova_governance_gate(registry, parent_hash);
+    // Backbone identity: the child's backbone, the certificate's record
+    // and the parent's live weights must all be the same bytes.
+    let backbone_cert: string = nova_json_get(cert, "backbone_sha256");
+    m01_require(v1_hash_file(child_dir + "/model.cinf") == backbone_cert, "child backbone does not match the certificate");
+    m01_require(v1_hash_file(parent_dir + "/model.cinf") == backbone_cert, "child backbone is not byte-identical to the parent's weights");
+    // Seed reproduction from the certificate's own fields.
     let moliboo_id: string = nova_json_get(cert, "moliboo_id");
     let character_hash: string = nova_json_get(cert, "character_sha256");
     let nonce: string = nova_json_get(cert, "birth_nonce");
-    let amp_s: string = nova_json_get(cert, "amp");
     let seed_material: string = parent_hash + "|" + moliboo_id + "|" + character_hash + "|" + nonce;
     m01_require(sha256(seed_material) == nova_json_get(cert, "seed_material_sha256"), "seed material does not reproduce from certificate fields");
     let seed: i64 = nova_seed_from_hash(sha256(seed_material));
-    let amp: f64 = to_f64(amp_s);
-    let tmp_model: string = child_dir + ".rederive.tmp.cinf";
-    var counts: Array<i64> = [0, 0];
-    let rederived: string = nova_generate_weights(parent_dir, seed, amp, tmp_model, counts);
-    let recorded: string = nova_json_get(cert, "child_init_sha256");
-    let on_disk: string = v1_hash_file(child_dir + "/model.cinf");
-    m01_require(system("rm -f " + tmp_model) == 0, "cleanup rederive tmp");
-    m01_require(rederived == recorded, "RE-DERIVATION MISMATCH: regenerated init " + rederived + " != certificate " + recorded);
-    m01_require(on_disk == recorded, "child weights on disk do not match the certificate");
-    eprint("NOVA VERIFY OK child=" + nova_json_get(cert, "child_id") + " init=" + recorded + " rederived=MATCH parent_status=" + reg.status);
+    // Adapter re-derivation from (parent manifest, child seed).
+    var mdl: InfModel = v1_read_model(parent_dir + "/model.cinf");
+    let g: NovaGeom = nova_geometry(mdl);
+    m01_require(nova_json_get(cert, "model_L") == str_i64(g.L) && nova_json_get(cert, "model_D") == str_i64(g.D) && nova_json_get(cert, "model_MLP") == str_i64(g.MLP) && nova_json_get(cert, "adapter_rank") == str_i64(g.R), "certificate geometry does not match the parent");
+    var delta: Array<f64> = [0.0];
+    var flat: Array<f32> = nova_gen_adapters(mdl, seed, delta);
+    m01_require(delta[0] == 0.0, "re-derived adapter effective delta is not exactly zero");
+    var abytes: Array<u8> = nova_adapters_bytes(flat, g);
+    let tmp_adapters: string = child_dir + ".adapters.tmp.bin";
+    m01_require(write_bytes(tmp_adapters, abytes), "write re-derived adapters");
+    let rederived: string = v1_hash_file(tmp_adapters);
+    let recorded: string = nova_json_get(cert, "adapter_init_sha256");
+    let on_disk: string = v1_hash_file(child_dir + "/adapters.bin");
+    m01_require(system("rm -f " + tmp_adapters) == 0, "cleanup rederive tmp");
+    m01_require(rederived == recorded, "ADAPTER RE-DERIVATION MISMATCH: regenerated " + rederived + " != certificate " + recorded);
+    m01_require(on_disk == recorded, "adapters on disk do not match the certificate");
+    eprint("NOVA VERIFY OK child=" + nova_json_get(cert, "child_id") + " backbone=MATCH adapters=" + recorded + " rederived=MATCH delta_max=0 parent_status=" + reg.status);
     return true;
 }
 
-fn nova_batch(parent_dir: string, registry: string, moliboo_id: string, character_file: string, count_s: string, amp_s: string, outroot: string, born_at: string) {
+fn nova_batch(parent_dir: string, registry: string, moliboo_id: string, character_file: string, count_s: string, outroot: string, born_at: string) {
     let count: i64 = to_i64(count_s);
     m01_require(count >= 1 && count <= 64, "batch count bound 1..64");
     m01_require(system("mkdir -p " + outroot) == 0, "batch outroot");
-    var hashes: Array<string> = [];
+    let parent_backbone: string = v1_hash_file(parent_dir + "/model.cinf");
+    var adapter_hashes: Array<string> = [];
     var i: i64 = 1;
     while i <= count {
         let nonce: string = str_i64(i);
-        let h: string = nova_generate(parent_dir, registry, moliboo_id, character_file, nonce, amp_s, outroot + "/child-" + nonce, born_at);
-        for k in 0..len(hashes) {
-            m01_require(hashes[k] != h, "UNIQUENESS VIOLATION: child nonce " + nonce + " duplicates an earlier init hash");
+        let child_dir: string = outroot + "/child-" + nonce;
+        let ah: string = nova_generate(parent_dir, registry, moliboo_id, character_file, nonce, child_dir, born_at);
+        m01_require(v1_hash_file(child_dir + "/model.cinf") == parent_backbone, "BACKBONE VIOLATION: child nonce " + nonce + " backbone differs from the parent");
+        for k in 0..len(adapter_hashes) {
+            m01_require(adapter_hashes[k] != ah, "UNIQUENESS VIOLATION: child nonce " + nonce + " duplicates an earlier adapter init hash");
         }
-        push(hashes, h);
+        push(adapter_hashes, ah);
         i = i + 1;
     }
     var j: i64 = 1;
@@ -341,17 +499,17 @@ fn nova_batch(parent_dir: string, registry: string, moliboo_id: string, characte
         nova_verify(outroot + "/child-" + str_i64(j), registry);
         j = j + 1;
     }
-    var report: string = "{\n  \"batch\": \"cordon-nova-prototype\",\n  \"parent_manifest_sha256\": \"" + nova_verify_parent(parent_dir) + "\",\n  \"children\": [\n";
+    var report: string = "{\n  \"batch\": \"cordon-nova-v1\",\n  \"mechanism\": \"backbone-copy+seeded-adapters-v1\",\n  \"parent_manifest_sha256\": \"" + nova_verify_parent(parent_dir) + "\",\n  \"backbone_sha256\": \"" + parent_backbone + "\",\n  \"children\": [\n";
     var m: i64 = 0;
-    while m < len(hashes) {
-        report = report + "    {\"nonce\": \"" + str_i64(m + 1) + "\", \"child_init_sha256\": \"" + hashes[m] + "\"}";
-        if m + 1 < len(hashes) { report = report + ","; }
+    while m < len(adapter_hashes) {
+        report = report + "    {\"nonce\": \"" + str_i64(m + 1) + "\", \"adapter_init_sha256\": \"" + adapter_hashes[m] + "\"}";
+        if m + 1 < len(adapter_hashes) { report = report + ","; }
         report = report + "\n";
         m = m + 1;
     }
-    report = report + "  ],\n  \"all_init_hashes_distinct\": true,\n  \"all_rederived_byte_identical\": true\n}\n";
+    report = report + "  ],\n  \"all_backbones_byte_identical_to_parent\": true,\n  \"all_adapter_hashes_distinct\": true,\n  \"all_rederived_byte_identical\": true,\n  \"all_adapter_deltas_zero\": true\n}\n";
     m01_require(write_file(outroot + "/batch_report.json", report), "write batch report");
-    eprint("NOVA BATCH DONE children=" + str_i64(count) + " distinct=YES rederived=ALL dir=" + outroot);
+    eprint("NOVA BATCH DONE children=" + str_i64(count) + " backbones=ALL-IDENTICAL adapters=DISTINCT rederived=ALL dir=" + outroot);
 }
 
 fn main() {
@@ -363,8 +521,8 @@ fn main() {
         return;
     }
     if a[0] == "generate" {
-        m01_require(len(a) == 9, "generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE AMP OUTDIR BORN_AT");
-        nova_generate(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        m01_require(len(a) == 8, "generate PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE NONCE OUTDIR BORN_AT");
+        nova_generate(a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
         return;
     }
     if a[0] == "verify" {
@@ -373,8 +531,8 @@ fn main() {
         return;
     }
     if a[0] == "batch" {
-        m01_require(len(a) == 9, "batch PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT AMP OUTROOT BORN_AT");
-        nova_batch(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        m01_require(len(a) == 8, "batch PARENTDIR REGISTRY MOLIBOO_ID CHARACTER_FILE COUNT OUTROOT BORN_AT");
+        nova_batch(a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
         return;
     }
     m01_require(false, "unknown subcommand");
