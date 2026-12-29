@@ -16,6 +16,16 @@ it would be a file / engine which would add guardrails." Concept note:
 > engine (§7), and (2) enforcement of the engine's verdict in the
 > serving path (§11). The status of each is recorded in §10; the label
 > stays until both read *live and proven*.
+>
+> **Removal conditions met — 2026-12-29 23:52 UTC.** (1) Signing is
+> live and proven: the signed proof run (§9) lands every case,
+> including the consistent body+digest rewrite, on its expected
+> verdict. (2) Serving-path enforcement is live and proven: the
+> preview's unit starts the artefact only through the Seal guard, the
+> guard's first verdict on the live artefact is SERVE, and the preview
+> answers through the proxy (§11). The INTEGRITY PROTOTYPE label is
+> therefore lifted by its own condition; this block remains as the
+> record of what the label required and when it was satisfied.
 
 ## 0. What a Seal is — and is not
 
@@ -346,15 +356,79 @@ exit code.
 | Condition | Status |
 |---|---|
 | (1) Ed25519 signing, trusted key pinned in the engine | **Live and proven** — §7, signed proof run (§9) |
-| (2) Enforcement in the serving path | **See §11** |
+| (2) Enforcement in the serving path | **Live and proven** — wired 2026-12-29 23:52 UTC (§11); guard verdict SERVE on the live artefact, preview healthy through the proxy |
 
 - The Bleed policy is referenced, not implemented, here; Bleed is its
   own engine (docs/v1/CORDON-BLEED.md).
 - Foundation-era (v1) material remains in the record: the unsigned
   seals are revoked, not deleted — history is evidence.
 
-## 11. Serving-path enforcement
+## 11. Serving-path enforcement — the preview wiring (2026-12-29)
 
-*(Completed and recorded by the v1 wiring step; see the wiring commit.
-The runtime layout, the guard's refusal semantics, and the exact
-rollback live here once the wiring is in place.)*
+Wired 2026-12-29 23:52 UTC, after Phase 1 (signing) proved out, per
+Andrei's ordering. The Cordon One preview (`cordon-one.service`,
+127.0.0.1:18771, serving s90163 behind the proxy at 18772) now loads its
+artefact **only through the Seal engine**.
+
+**Runtime layout** — `/srv/cordon-one/seal/` holds installed copies of
+the engine, the tool module it imports, the registry, the artefact's
+signed seal, and the guard; this repo remains the source of truth and
+the copies are refreshed from it on any change:
+
+| Path | Role |
+|---|---|
+| `/srv/cordon-one/seal/seal_guard.sh` | The guard — the unit's `ExecStart` |
+| `/srv/cordon-one/seal/seal_engine.py` | The engine (verify-only; pinned public key) |
+| `/srv/cordon-one/seal/seal_tool.py` | Imported by the engine for manifest computation — no signing happens here; the tool's signing path is never invoked by the serving path and the issuer key is not present |
+| `/srv/cordon-one/seal/lineage_registry.json` | The registry copy the guard enforces (revocation redeploys land here, §7) |
+| `/srv/cordon-one/seal/s90163.canonical.seal.json` | The served artefact's signed canonical seal (issued in the signed proof run, §9) |
+| `/srv/cordon-one/seal/cordon-one.service.pre-seal.bak` | The pre-wiring unit file (rollback) |
+| `/srv/cordon-one/logs/seal-guard.log` | Every guard verdict, in full, per start |
+
+**How it works.** The unit's `ExecStart` is the guard script. On every
+service start the guard runs the engine against the artefact directory,
+the seal and the registry, appends the full verdict to the guard log
+(and a one-line summary to the launcher log), and **only on SERVE
+(engine exit 0) execs the real server binary** with the same arguments.
+The server process systemd tracks is therefore the genuine artefact
+server, started only after verification.
+
+**Refusal semantics.** Any non-SERVE outcome — RESTRICTED included,
+since this unit serves a canonical artefact or nothing — means the
+artefact is **not served**: the guard logs the refusal and exits 0
+without starting the server, so the unit goes inactive rather than
+entering a `Restart=on-failure` loop re-hashing the artefact every few
+seconds. The preview's HTTP surface is then down, which is the loud,
+honest state for an artefact that may not serve; the refusal and its
+reason code are on record in the guard log. A revoked key (§7) lands
+here the moment the updated registry copy is deployed: every start is
+refused as `KEY_REVOKED` until the artefact is re-sealed.
+
+**Separation, again.** The serving tree contains no private key and no
+reference to one (§7): the guard invokes the engine in check mode only,
+and the engine is verify-only by construction. Signing s90163's seal
+happened in the operator context before installation; the installed
+seal file is data, not authority — the engine re-verifies its signature
+against the pinned key at every start.
+
+**Post-wiring evidence (2026-12-29 23:52 UTC).** Guard verdict on the
+live artefact at service start: **SERVE** (engine exit 0, signature
+verified, logged in `seal-guard.log`). `systemctl is-active` → active;
+the tracked process is the real `/srv/cordon-one/build/cordon-one
+90163`. Backend `GET /` on 18771 → 200; proxy `GET /` on 18772 → 200;
+a real session-open through the proxy (`POST /open`, the workspace's
+own flow) → 303, the session-established redirect.
+
+**Rollback (exact).** The wiring is a wrapper around the artefact, not
+a change to it:
+
+```
+cp /srv/cordon-one/seal/cordon-one.service.pre-seal.bak \
+   /etc/systemd/system/cordon-one.service
+systemctl daemon-reload && systemctl restart cordon-one.service
+```
+
+That restores the pre-seal unit (direct `ExecStart` of the server
+binary). The artefact, its seal and the `/srv/cordon-one/seal/`
+directory are untouched by rollback; removing the wiring removes only
+the check.

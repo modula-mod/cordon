@@ -35,6 +35,11 @@ live and proven. Their status is recorded in §10 of the spec.
   canonical, s2400 experimental, s90163 canonical).
 - `run_proofs.sh` — the foundation (v1) proof run; log at
   `evidence/foundation-proof.log`.
+- `serve_guard.sh` — the serving guard wired into the preview's
+  `cordon-one.service` as its `ExecStart` (spec §11): runs the engine
+  on every service start and starts the server only on a SERVE verdict;
+  the installed copy lives at `/srv/cordon-one/seal/seal_guard.sh` and
+  carries the exact rollback in its header.
 - `run_proofs2.sh` — the signed (v1) proof run: signed issuance and
   verdicts, the three foundation tamper cases, the consistent
   body+digest rewrite attack, untrusted-key forgeries, the unsigned-seal
