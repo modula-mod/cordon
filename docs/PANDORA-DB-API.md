@@ -198,3 +198,17 @@ The service logs queries locally to
 the growth path for the database: real questions that miss — especially
 abstention failures and ranking misses from the probe set — are the
 evidence for what to add or re-rank next.
+
+## Live update log
+
+The database grows by addition, without retraining or service code
+changes (full record: docs/PANDORA-DB-CHANGELOG.md and
+/srv/pandora-db/CHANGELOG.md on the host).
+
+- 2026-12-29: + Meditations (Marcus Aurelius, Long trans., PG #2680,
+  public domain) via the documented update path. Live stats after the
+  addition: 106 sources, 102,731 chunks, 94,813 terms, 8,645,298
+  postings; atoms unchanged (102,751). Coverage re-measured on the
+  fixed probe set after the addition: answerable 23/32, abstain 3/8 —
+  unchanged. The /health and /v1/stats examples above predate the
+  addition (105 sources) and are kept as the v1 build record.
