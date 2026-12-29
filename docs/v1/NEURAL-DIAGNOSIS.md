@@ -23,7 +23,9 @@ transferable operations: the strict battery is a family-split
 generalisation test, and on genuinely novel values, surfaces and
 compositions the model has memorised templates where the skills should
 be.** The binding constraint is the supervised data (ten template
-families, 0.73% of tokens), compounded by digit-wise tokenisation and a
+families — 0.73% of the *stored* corpus; ~19x replay made those same
+blocks ~11% of loss positions, so the exposure was repetition, not
+breadth), compounded by digit-wise tokenisation and a
 small, thinly-margined training configuration — not a bug.
 
 ## Scoreboard separation
@@ -256,12 +258,17 @@ Evidence: `diagnosis-optstat-2026-12-29.log`, `one/v1/train.cor`,
 Evidence: `one/model01_curriculum.cor`, `one/v1/corpus.cor`,
 `one/v1/train.cor` (sampler), cursor counters, Hypotheses 1–3.
 
-- **Scale and share.** Controls total 394,231 tokens of 53,833,428 stored
-  (0.73%). By loss positions across the run: 2,593,747 of 23,663,571
-  (11.0%) — replay, not breadth, creates the share: from step 1,024,
-  lane 1 draws a controls block 3 steps in 4, cycling sequentially, so
-  each of the 5,120 blocks is seen **~19 times** while book windows are
-  sampled sparsely from 49.5M tokens. The first 1,024 steps (262,144
+- **Scale and share — two different figures, not to be conflated.**
+  *Stored corpus share:* controls total 394,231 tokens of 53,833,428
+  stored (0.73%). *Training exposure:* by loss positions across the run,
+  2,593,747 of 23,663,571 (11.0%) — a far larger share, created entirely
+  by replay: from step 1,024, lane 1 draws a controls block 3 steps in
+  4, cycling sequentially, so each of the 5,120 blocks is seen
+  **~19 times** while book windows are sampled sparsely from 49.5M
+  tokens. The 0.73% must never be quoted as the training share, and the
+  11.0% must never be mistaken for breadth — it is the same 5,120 blocks
+  again and again. That is precisely why curriculum diversity matters:
+  exposure was ample; variety was not. The first 1,024 steps (262,144
   tokens) are language-only.
 - **Breadth.** The entire supervised universe is **10 template families**
   from one generator (division, remainder, fee, discount, logic_yes,
