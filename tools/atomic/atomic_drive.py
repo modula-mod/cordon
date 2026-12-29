@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""tools/atomic/atomic_drive.py — Atomic Competence programme driver.
+
+Runs the operations curriculum on the ACE interfaces (ace-model burst /
+probe) one operation at a time, one level at a time. A level advances
+only when its sealed micro-gate passes BOTH bars stated in advance:
+
+  fit >= 95% on trained items (fit set, sampled from the stage pool)
+  gen >= 90% on unseen operands (gen set, operand-disjoint, sealed)
+
+A failed level gets ONE stress burst (edge-weighted share, lower LR),
+then is marked FAILED. Core operations (pv, carry, borrow, muld) failing
+at level <= 2 trigger the programme STOP rule (Andrei, 2026-12-29):
+no more dataset changes; the deliverable becomes the representation
+investigation. Code is present in every mix and probed at every stage.
+
+Lineage: bursts chain only through hash-verified checkpoint dirs
+(ACE burst enforces this); the lineage root is the V2 gate s2400
+checkpoint (manifest 40ba5809...), the same root ACE uses.
+"""
+import hashlib, json, os, random, subprocess, sys, time
+
+ROOT = "/root/cordon-diagnosis"
+RUN = os.path.join(ROOT, "runs/atomic")
+POOLS = os.path.join(RUN, "pools")
+SETS = os.path.join(RUN, "sets")
+MIXES = os.path.join(RUN, "mixes")
+CKPT = os.path.join(RUN, "ckpt")
+LOGS = os.path.join(RUN, "logs")
+RESULTS = os.path.join(RUN, "results")
+STATE = os.path.join(RUN, "state.json")
+ACE_BIN = "/root/cordon-ace/build/ace-model"
+ACE_CWD = "/workspace/cordon-one-v1"
+ACE_DIFF = "/root/cordon-ace/tools/ace/ace_diff.py"
+GATE_DIR = os.path.join(ROOT, "runs/v2gate")
+CERT_DIR = os.path.join(ROOT, "tools/certification/forms")
+GEN = os.path.join(ROOT, "tools/atomic/atomic_gen.py")
+LINEAGE_ROOT = os.path.join(GATE_DIR, "checkpoints/s2400")
+ROOT_BASE_STEP = 2400
+
+OPS = [("pv", 3), ("cmp", 3), ("carry", 3), ("borrow", 3),
+       ("muld", 3), ("chain", 2)]
+CORE = {"pv", "carry", "borrow", "muld"}
+FIT_BAR, GEN_BAR = 0.95, 0.90
+CODE_FIT_BAR, CODE_VAR_BAR = 13, 6     # of 15 / of 16 (gate: 15/15, 8/16)
+REGR_BAR = 0.80
+POOL_N, GEN_N, FIT_N = 900, 60, 60
+
+
+def sh(cmd, cwd=None, log=None, check=True):
+    print("+ " + " ".join(cmd), flush=True)
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    out = (r.stdout or "") + (r.stderr or "")
+    if log:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("+ " + " ".join(cmd) + "\n" + out + "\n")
+    if check and r.returncode != 0:
+        print(out[-3000:])
+        raise SystemExit("command failed (%d): %s" % (r.returncode, cmd))
+    return out
+
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+
+def load_state():
+    if os.path.exists(STATE):
+        with open(STATE) as f:
+            return json.load(f)
+    return {"lineage": [{"dir": LINEAGE_ROOT, "stage": "root-v2gate-s2400"}],
+            "canonical": LINEAGE_ROOT,
+            "base_step": ROOT_BASE_STEP, "stages": {}, "mastered": [],
+            "failed": [], "quarantine": [], "stopped": None}
+
+
+def save_state(st):
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def head_dir(st):
+    return st["canonical"]
+
+
+def check_seals():
+    seals = {}
+    with open(os.path.join(RUN, "SEAL.txt")) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            name, h = line.rsplit(" ", 1)
+            seals[name] = h
+    for name, h in seals.items():
+        p = os.path.join(RUN, name)
+        if sha256_file(p) != h:
+            raise SystemExit("SEAL MISMATCH: " + name)
+    return seals
+
+
+def read_rows(path):
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line:
+                rows.append(line)
+    return rows
+
+
+def probe(ckpt_dir, set_path, tag):
+    out = os.path.join(RESULTS, tag + ".tsv")
+    model = os.path.join(ckpt_dir, "model.cinf")
+    sh([ACE_BIN, "probe", model, set_path, out], cwd=ACE_CWD,
+       log=os.path.join(LOGS, "probe.log"))
+    set_rows = read_rows(set_path)
+    res_rows = read_rows(out)
+    assert len(res_rows) == len(set_rows), "probe row count"
+    per = {}
+    hits = 0
+    raws = []
+    for srow, rrow in zip(set_rows, res_rows):
+        sf = srow.split("\t")
+        rf = rrow.split("\t")
+        ok = rf[3] == "1"
+        struct = sf[2].replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+        per.setdefault(struct, [0, 0])
+        per[struct][1] += 1
+        if ok:
+            hits += 1
+            per[struct][0] += 1
+        raws.append({"structure": struct, "ok": ok, "raw": rf[6] if len(rf) > 6 else ""})
+    return {"n": len(set_rows), "hits": hits,
+            "acc": hits / len(set_rows) if set_rows else 0.0,
+            "per_structure": {k: "%d/%d" % (v[0], v[1]) for k, v in sorted(per.items())},
+            "raws": raws}
+
+
+def wait_for_box():
+    while True:
+        r = subprocess.run(["pgrep", "-f", "ace-model burst"],
+                           capture_output=True, text=True)
+        if not r.stdout.strip():
+            return
+        print("waiting for a running burst to finish...", flush=True)
+        time.sleep(60)
+
+
+def burst(src_dir, mix_path, out_dir, steps, lr, seed, base_step):
+    wait_for_box()
+    log = os.path.join(LOGS, "burst-" + os.path.basename(out_dir) + ".log")
+    sh(["nice", "-n", "5", ACE_BIN, "burst", src_dir, mix_path, out_dir,
+        str(steps), str(lr), str(seed), str(base_step)],
+       cwd=ACE_CWD, log=log)
+    with open(os.path.join(out_dir, "cursor.txt")) as f:
+        cursor = f.read()
+    return {"dir": out_dir, "cursor": cursor}
+
+
+def sample_rows(rows, n, seed, offset=0):
+    idx = list(range(len(rows)))
+    random.Random(seed).shuffle(idx)
+    idx = idx[offset:offset + n]
+    return [rows[i] for i in idx]
+
+
+def code_pool_rows():
+    rows = read_rows(os.path.join(GATE_DIR, "curriculum.txt"))
+    return [r for r in rows if r.split("\t")[0] == "code"]
+
+
+def build_mix(st, op, level, attempt, stage_no):
+    mix = []
+    pool = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (op, level)))
+    mix += pool  # the full level pool is the stage's core
+    if level > 1:
+        prev = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (op, level - 1)))
+        mix += sample_rows(prev, 120, 4000 + stage_no)
+    attempted = []
+    for (o, mx) in OPS:
+        for l in range(1, mx + 1):
+            key = "%s-l%d" % (o, l)
+            if key in st["stages"] and not (o == op and l == level):
+                attempted.append((o, l))
+    per = 140 if attempt == 1 else 80
+    for (o, l) in attempted:
+        rows = read_rows(os.path.join(POOLS, "pool-%s-l%d.txt" % (o, l)))
+        mix += sample_rows(rows, per, 5000 + stage_no * 10 + l)
+    code = code_pool_rows()
+    mix += sample_rows(code, 150, 6000 + stage_no)
+    random.Random(7000 + stage_no).shuffle(mix)
+    path = os.path.join(MIXES, "mix-%s-l%d-a%d.tsv" % (op, level, attempt))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(mix) + "\n")
+    return path, len(mix)
+
+
+def diff_mix(mix_path, gen_path):
+    out = sh([sys.executable, ACE_DIFF, "--gate-dir", GATE_DIR,
+              "--cert-dir", CERT_DIR, "--candidate", mix_path], check=False)
+    if "collisions=0" not in out and "CLEAN" not in out.upper():
+        print(out[-2000:])
+        raise SystemExit("ace_diff failed on mix (see above)")
+    out2 = sh([sys.executable, ACE_DIFF, "--gate-dir", GATE_DIR,
+               "--cert-dir", CERT_DIR, "--candidate", mix_path,
+               "--also", gen_path], check=False)
+    if "collisions=0" not in out2:
+        print(out2[-2000:])
+        raise SystemExit("ace_diff overlap failed on mix vs genset (see above)")
+
+
+def judge(st, op, level, ckpt_dir, tag):
+    res = {}
+    res["fit"] = probe(ckpt_dir, os.path.join(SETS, "fit-%s-l%d.txt" % (op, level)),
+                       tag + "-fit")
+    res["gen"] = probe(ckpt_dir, os.path.join(SETS, "gen-%s-l%d.txt" % (op, level)),
+                       tag + "-gen")
+    res["code_fit"] = probe(ckpt_dir, os.path.join(SETS, "code-fit.txt"),
+                            tag + "-codefit")
+    res["code_var"] = probe(ckpt_dir, os.path.join(SETS, "code-var.txt"),
+                            tag + "-codevar")
+    res["regression"] = {}
+    for key in st["mastered"]:
+        o, l = key.split("-l")
+        if o == op and int(l) == level:
+            continue
+        r = probe(ckpt_dir, os.path.join(SETS, "gen-%s-l%s.txt" % (o, l)),
+                  tag + "-regr-" + key)
+        res["regression"][key] = r["acc"]
+    passed = res["fit"]["acc"] >= FIT_BAR and res["gen"]["acc"] >= GEN_BAR
+    code_ok = (res["code_fit"]["hits"] >= CODE_FIT_BAR
+               and res["code_var"]["hits"] >= CODE_VAR_BAR)
+    regr_ok = all(v >= REGR_BAR for v in res["regression"].values())
+    return {"passed": passed, "code_ok": code_ok, "regr_ok": regr_ok,
+            "fit": res["fit"]["acc"], "gen": res["gen"]["acc"],
+            "fit_hits": "%d/%d" % (res["fit"]["hits"], res["fit"]["n"]),
+            "gen_hits": "%d/%d" % (res["gen"]["hits"], res["gen"]["n"]),
+            "code_fit": "%d/%d" % (res["code_fit"]["hits"], res["code_fit"]["n"]),
+            "code_var": "%d/%d" % (res["code_var"]["hits"], res["code_var"]["n"]),
+            "regression": res["regression"],
+            "fit_per_structure": res["fit"]["per_structure"],
+            "gen_per_structure": res["gen"]["per_structure"]}
+
+
+def run_stage(st, op, level):
+    key = "%s-l%d" % (op, level)
+    stage_no = len(st["stages"]) + 1
+    for attempt, steps, lr in ((1, 800, 0.00015), (2, 1000, 0.0001)):
+        mix_path, mix_n = build_mix(st, op, level, attempt, stage_no * 10 + attempt)
+        diff_mix(mix_path, os.path.join(SETS, "gen-%s-l%d.txt" % (op, level)))
+        out_dir = os.path.join(CKPT, "%s-a%d" % (key, attempt))
+        # Both attempts burst from the CANONICAL head (last mastered
+        # checkpoint). A failed attempt is quarantined, never a parent.
+        info = burst(head_dir(st), mix_path, out_dir, steps, lr,
+                     500000 + stage_no * 1000 + attempt, st["base_step"])
+        st["lineage"].append({"dir": out_dir, "stage": key,
+                              "attempt": attempt, "parent": head_dir(st)})
+        save_state(st)
+        verdict = judge(st, op, level, out_dir, "%s-a%d" % (key, attempt))
+        rec = st["stages"].setdefault(key, {"attempts": []})
+        rec["attempts"].append({"attempt": attempt, "steps": steps,
+                                "lr": lr, "mix_n": mix_n, **verdict})
+        save_state(st)
+        print("STAGE %s attempt %d: fit=%s gen=%s code=%s/%s passed=%s"
+              % (key, attempt, verdict["fit_hits"], verdict["gen_hits"],
+                 verdict["code_fit"], verdict["code_var"], verdict["passed"]),
+              flush=True)
+        if verdict["passed"]:
+            rec["status"] = "mastered"
+            st["mastered"].append(key)
+            st["canonical"] = out_dir
+            st["base_step"] += steps
+            save_state(st)
+            return True
+        st["quarantine"].append(out_dir)
+        save_state(st)
+    rec = st["stages"][key]
+    rec["status"] = "failed"
+    st["failed"].append(key)
+    save_state(st)
+    return False
+
+
+def precheck(st, op, level):
+    """Probe the lineage head: maybe the level is already mastered."""
+    key = "%s-l%d" % (op, level)
+    tag = "pre-" + key
+    fit = probe(head_dir(st), os.path.join(SETS, "fit-%s-l%d.txt" % (op, level)), tag + "-fit")
+    gen = probe(head_dir(st), os.path.join(SETS, "gen-%s-l%d.txt" % (op, level)), tag + "-gen")
+    return fit, gen
+
+
+def cmd_prep():
+    for d in (POOLS, SETS, MIXES, CKPT, LOGS, RESULTS):
+        os.makedirs(d, exist_ok=True)
+    idx = 0
+    seal_lines = []
+    for (op, mx) in OPS:
+        for level in range(1, mx + 1):
+            idx += 1
+            pool_p = os.path.join(POOLS, "pool-%s-l%d.txt" % (op, level))
+            sh([sys.executable, GEN, "pool", op, str(level), str(POOL_N),
+                str(31000 + idx), pool_p])
+            rows = read_rows(pool_p)
+            fit = sample_rows(rows, FIT_N, 91000 + idx)
+            fit_p = os.path.join(SETS, "fit-%s-l%d.txt" % (op, level))
+            with open(fit_p, "w", encoding="utf-8") as f:
+                f.write("\n".join(fit) + "\n")
+            gen_p = os.path.join(SETS, "gen-%s-l%d.txt" % (op, level))
+            sh([sys.executable, GEN, "genset", op, str(level), str(GEN_N),
+                str(77000 + idx), gen_p, "--exclude", pool_p, "--gen-names"])
+            for p in (pool_p, fit_p, gen_p):
+                sh([sys.executable, GEN, "verify", p])
+                rel = os.path.relpath(p, RUN)
+                seal_lines.append("%s %s" % (rel, sha256_file(p)))
+    # code probes: slices of the gate's own sealed sets (measurement only)
+    for src, dst in (("probe200.txt", "code-fit.txt"), ("var200.txt", "code-var.txt")):
+        rows = [r for r in read_rows(os.path.join(GATE_DIR, src))
+                if r.split("\t")[0] == "code"]
+        p = os.path.join(SETS, dst)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+        seal_lines.append("sets/%s %s" % (dst, sha256_file(p)))
+    with open(os.path.join(RUN, "SEAL.txt"), "w") as f:
+        f.write("\n".join(seal_lines) + "\n")
+    print("PREP DONE: %d files sealed" % len(seal_lines))
+
+
+def cmd_baseline():
+    check_seals()
+    st = load_state()
+    out = {}
+    for (op, mx) in OPS:
+        for level in range(1, mx + 1):
+            key = "%s-l%d" % (op, level)
+            g = probe(LINEAGE_ROOT, os.path.join(SETS, "gen-%s-l%d.txt" % (op, level)),
+                      "base-" + key)
+            out[key] = {"gen_acc": g["acc"], "gen_hits": "%d/%d" % (g["hits"], g["n"]),
+                        "per_structure": g["per_structure"]}
+            print("BASELINE %s gen=%s" % (key, out[key]["gen_hits"]), flush=True)
+    cf = probe(LINEAGE_ROOT, os.path.join(SETS, "code-fit.txt"), "base-codefit")
+    cv = probe(LINEAGE_ROOT, os.path.join(SETS, "code-var.txt"), "base-codevar")
+    out["code"] = {"fit": "%d/%d" % (cf["hits"], cf["n"]),
+                   "var": "%d/%d" % (cv["hits"], cv["n"])}
+    with open(os.path.join(RESULTS, "baseline.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    print("BASELINE DONE code fit=%s var=%s" % (out["code"]["fit"], out["code"]["var"]))
+
+
+def cmd_run_all():
+    check_seals()
+    st = load_state()
+    for (op, mx) in OPS:
+        if st.get("stopped"):
+            break
+        for level in range(1, mx + 1):
+            key = "%s-l%d" % (op, level)
+            if key in st["mastered"] or key in st["failed"]:
+                continue
+            if op == "chain":
+                prereq = [k for k in ("carry-l2", "borrow-l2", "muld-l2", "cmp-l1")]
+                if not all(k in st["mastered"] for k in prereq):
+                    st["stages"][key] = {"status": "blocked-prereq"}
+                    save_state(st)
+                    print("STAGE %s blocked: prerequisites not mastered" % key)
+                    continue
+            fit, gen = precheck(st, op, level)
+            if fit["acc"] >= FIT_BAR and gen["acc"] >= GEN_BAR:
+                st["stages"][key] = {"status": "mastered",
+                                     "attempts": [{"attempt": 0,
+                                                   "note": "passed on precheck (no training)",
+                                                   "fit": fit["acc"], "gen": gen["acc"],
+                                                   "fit_hits": "%d/%d" % (fit["hits"], fit["n"]),
+                                                   "gen_hits": "%d/%d" % (gen["hits"], gen["n"])}]}
+                st["mastered"].append(key)
+                save_state(st)
+                print("STAGE %s pre-mastered fit=%d/%d gen=%d/%d"
+                      % (key, fit["hits"], fit["n"], gen["hits"], gen["n"]), flush=True)
+                continue
+            ok = run_stage(st, op, level)
+            if not ok:
+                if op in CORE and level <= 2:
+                    st["stopped"] = ("STOP RULE: core operation %s failed at "
+                                      "level %d after stress burst" % (key, level))
+                    save_state(st)
+                    print(st["stopped"], flush=True)
+                    return
+                break  # do not climb a ladder whose rung failed
+    print("RUN-ALL DONE stopped=%s mastered=%s failed=%s"
+          % (st.get("stopped"), st["mastered"], st["failed"]), flush=True)
+
+
+def main():
+    cmd = sys.argv[1]
+    if cmd == "prep":
+        cmd_prep()
+    elif cmd == "baseline":
+        cmd_baseline()
+    elif cmd == "run-all":
+        cmd_run_all()
+    elif cmd == "status":
+        print(json.dumps(load_state(), indent=1))
+    else:
+        raise SystemExit("prep | baseline | run-all | status")
+
+
+if __name__ == "__main__":
+    main()
