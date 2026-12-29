@@ -1,0 +1,1108 @@
+// pandora_db.cor — Pandora DB live search service
+// (MISSION — CORDON REFINEMENT 01, child C).
+//
+// Long-running localhost HTTP service (API id "pandora-db/1") over the
+// Pandora DB data layer built by tools/pandora_build.cor:
+//   - Webster's 1913 Knowledge Atoms (/srv/pandora-db/staging/atoms.txt,
+//     sha256 pinned to the CAP v2 source hash; the service refuses to
+//     serve if the hash differs)
+//   - Library v2 passage chunks + inverted index in /srv/pandora-db/data
+//     (sources.txt, chunkmeta.txt, chunks.txt, index.txt, BUILD.txt;
+//     formats in docs/PANDORA-DB-DATA.md)
+//
+// Endpoints (listen 127.0.0.1:18773 via net_listen_local):
+//   GET  /health     service liveness + headline counts
+//   GET  /v1/stats   counts + postings + build info + uptime + counters
+//   POST /v1/atom    {"term":"aardvark"}   dictionary atoms + synonyms
+//   POST /v1/search  {"query":"...","limit":5}   ranked passage search
+//
+// Modes:
+//   pandora_db          serve forever (single-threaded accept loop)
+//   pandora_db bench    load, time 200 atom lookups + 200 searches
+//                       against the warm in-process indexes, print
+//                       p50/p95/max ms per class, exit.
+//
+// Query log: one JSON line per /v1/atom and /v1/search request is
+// appended (buffered) to /srv/pandora-db/logs/queries.jsonl; the file
+// is rewritten with the newest 4000 lines every 5 logged queries and
+// at least every 60 s (checked on each accept iteration).
+
+// ---------- constants ----------
+
+fn pd_atoms_path() -> string { return "/srv/pandora-db/staging/atoms.txt"; }
+fn pd_data_dir() -> string { return "/srv/pandora-db/data"; }
+fn pd_log_path() -> string { return "/srv/pandora-db/logs/queries.jsonl"; }
+fn pd_atoms_sha() -> string {
+    return "ac218ccf03d58a38af2a79381803e09a41e3a46e665d1cd28966b86dc7e003ac";
+}
+
+// ---------- small helpers ----------
+
+fn pd_find(s: string, needle: string, start: i64) -> i64 {
+    var i: i64 = start;
+    if i < 0 { i = 0; }
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pd_starts(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn pd_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && (s[lo] == 32 || s[lo] == 9 || s[lo] == 10 || s[lo] == 13) { lo = lo + 1; }
+    while hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9 || s[hi - 1] == 10 || s[hi - 1] == 13) { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+fn pd_lower(s: string) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        var b: i64 = s[i];
+        if b >= 65 && b <= 90 { b = b + 32; }
+        push(parts, chr(b));
+        i = i + 1;
+    }
+    return join(parts, "");
+}
+
+fn pd_replace(s: string, fb: i64, tb: i64) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        if s[i] == fb { push(parts, chr(tb)); } else { push(parts, chr(s[i])); }
+        i = i + 1;
+    }
+    return join(parts, "");
+}
+
+// split s on byte `code`, fields extracted with substring (no per-char
+// string building, so this stays linear on large lines)
+fn pd_split(s: string, code: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        if s[i] == code {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    push(out, substring(s, start, len(s) - start));
+    return out;
+}
+
+fn pd_atoi(s: string) -> i64 {
+    var v: i64 = 0;
+    var neg: i64 = 0;
+    var i: i64 = 0;
+    if len(s) > 0 && s[0] == 45 { neg = 1; i = 1; }
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); } else { return 0; }
+        i = i + 1;
+    }
+    if neg == 1 { return 0 - v; }
+    return v;
+}
+
+fn pd_hexdig(b: i64) -> string {
+    let hex: string = "0123456789abcdef";
+    return substring(hex, b, 1);
+}
+
+fn json_escape(s: string) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = s[i];
+        if b == 34 { push(parts, "\\\""); }
+        else { if b == 92 { push(parts, "\\\\"); }
+        else { if b == 10 { push(parts, "\\n"); }
+        else { if b == 13 { push(parts, "\\r"); }
+        else { if b == 9 { push(parts, "\\t"); }
+        else { if b < 32 {
+            push(parts, "\\u00" + pd_hexdig(b / 16) + pd_hexdig(b % 16));
+        } else { push(parts, chr(b)); } } } } } }
+        i = i + 1;
+    }
+    return join(parts, "");
+}
+
+fn pd_vmhwm_kb() -> i64 {
+    if !file_exists("/proc/self/status") { return -1; }
+    let t: string = read_file("/proc/self/status");
+    let i: i64 = pd_find(t, "VmHWM:", 0);
+    if i < 0 { return -1; }
+    var v: i64 = 0;
+    var j: i64 = i + 6;
+    while j < len(t) && t[j] != 10 {
+        let b: i64 = t[j];
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); }
+        j = j + 1;
+    }
+    return v;
+}
+
+// sha256 hex-prefix slot (same scheme as pandora_build's StrSet)
+fn pd_slot(s: string, cap: i64) -> i64 {
+    let h: string = sha256(s);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        let b: i64 = h[i];
+        var d: i64 = 0;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        if b >= 97 && b <= 102 { d = b - 87; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    var r: i64 = v % cap;
+    if r < 0 { r = 0 - r; }
+    return r;
+}
+
+// ---------- mergesorts ----------
+
+// sort (key string, val i64) pairs ascending by key, ties by val
+fn pd_msort_sv(var ks: Array<string>, var vs: Array<i64>, var tk: Array<string>, var tv: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo < 2 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    pd_msort_sv(ks, vs, tk, tv, lo, mid);
+    pd_msort_sv(ks, vs, tk, tv, mid, hi);
+    var i: i64 = lo;
+    var j: i64 = mid;
+    var k: i64 = lo;
+    while i < mid && j < hi {
+        var take_j: bool = false;
+        if ks[j] < ks[i] { take_j = true; }
+        if ks[j] == ks[i] && vs[j] < vs[i] { take_j = true; }
+        if take_j { tk[k] = ks[j]; tv[k] = vs[j]; j = j + 1; }
+        else { tk[k] = ks[i]; tv[k] = vs[i]; i = i + 1; }
+        k = k + 1;
+    }
+    while i < mid { tk[k] = ks[i]; tv[k] = vs[i]; i = i + 1; k = k + 1; }
+    while j < hi { tk[k] = ks[j]; tv[k] = vs[j]; j = j + 1; k = k + 1; }
+    var m: i64 = lo;
+    while m < hi { ks[m] = tk[m]; vs[m] = tv[m]; m = m + 1; }
+}
+
+// sort candidate chunks: score desc, ties by ord asc.
+// arrays: ords[], scores[] sorted in place over [lo,hi)
+fn pd_msort_cand(var ords: Array<i64>, var scores: Array<i64>, var to: Array<i64>, var ts: Array<i64>, lo: i64, hi: i64) {
+    if hi - lo < 2 { return; }
+    let mid: i64 = (lo + hi) / 2;
+    pd_msort_cand(ords, scores, to, ts, lo, mid);
+    pd_msort_cand(ords, scores, to, ts, mid, hi);
+    var i: i64 = lo;
+    var j: i64 = mid;
+    var k: i64 = lo;
+    while i < mid && j < hi {
+        var take_j: bool = false;
+        if scores[j] > scores[i] { take_j = true; }
+        if scores[j] == scores[i] && ords[j] < ords[i] { take_j = true; }
+        if take_j { to[k] = ords[j]; ts[k] = scores[j]; j = j + 1; }
+        else { to[k] = ords[i]; ts[k] = scores[i]; i = i + 1; }
+        k = k + 1;
+    }
+    while i < mid { to[k] = ords[i]; ts[k] = scores[i]; i = i + 1; k = k + 1; }
+    while j < hi { to[k] = ords[j]; ts[k] = scores[j]; j = j + 1; k = k + 1; }
+    var m: i64 = lo;
+    while m < hi { ords[m] = to[m]; scores[m] = ts[m]; m = m + 1; }
+}
+
+fn pd_isort_i64(var a: Array<i64>) {
+    var i: i64 = 1;
+    while i < len(a) {
+        let v: i64 = a[i];
+        var j: i64 = i - 1;
+        while j >= 0 && a[j] > v { a[j + 1] = a[j]; j = j - 1; }
+        a[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+// ---------- the database ----------
+
+struct DB {
+    // atoms (one entry per ATOM line, file order)
+    a_id: Array<string>,
+    a_concept: Array<string>,
+    a_pos: Array<string>,
+    a_loc: Array<i64>,
+    a_meaning: Array<string>,
+    // concept index: concepts sorted unique; c_start/c_count index into
+    // pair_ord (atom ordinals grouped by concept, ascending)
+    c_name: Array<string>,
+    c_start: Array<i64>,
+    c_count: Array<i64>,
+    pair_ord: Array<i64>,
+    // synonym links: from atom ordinal -> neighbour concept/term name
+    lk_from: Array<i64>,
+    lk_name: Array<string>,
+    // sources
+    s_id: Array<string>,
+    s_title: Array<string>,
+    s_domain: Array<string>,
+    s_era: Array<string>,
+    // chunks
+    ch_src: Array<i64>,
+    ch_off: Array<i64>,
+    ch_blob: Array<i64>,
+    ch_len: Array<i64>,
+    blob: string,
+    // inverted index: term hash map -> range in post_ord/post_freq
+    tm_key: Array<string>,
+    tm_used: Array<i64>,
+    tm_start: Array<i64>,
+    tm_len: Array<i64>,
+    tm_cap: i64,
+    n_terms: i64,
+    post_ord: Array<i64>,
+    post_freq: Array<i64>,
+    // search scratch (stamp technique: no clearing between queries)
+    sc_score: Array<i64>,
+    sc_dist: Array<i64>,
+    sc_stamp: Array<i64>,
+    sc_qid: i64,
+    // stats / bookkeeping
+    data_bytes: i64,
+    build_txt: string,
+    start_ms: i64,
+    q_served: i64,
+    q_hit: i64,
+    q_miss: i64,
+    // query log buffer
+    log_lines: Array<string>,
+    log_pending: i64,
+    log_last_flush: i64,
+}
+
+fn db_new() -> DB {
+    var e1: Array<string> = [];
+    var e2: Array<string> = [];
+    var e3: Array<string> = [];
+    var e4: Array<string> = [];
+    var e5: Array<string> = [];
+    var g1: Array<i64> = [];
+    var g2: Array<i64> = [];
+    var g3: Array<i64> = [];
+    var g4: Array<i64> = [];
+    var g5: Array<i64> = [];
+    var g6: Array<i64> = [];
+    var g7: Array<i64> = [];
+    var g8: Array<i64> = [];
+    var g9: Array<i64> = [];
+    var ga: Array<i64> = [];
+    var gb: Array<i64> = [];
+    var gc: Array<i64> = [];
+    var gd: Array<i64> = [];
+    var ge: Array<i64> = [];
+    var gf: Array<i64> = [];
+    var gg: Array<i64> = [];
+    var gh: Array<i64> = [];
+    var f1: Array<string> = [];
+    var f2: Array<string> = [];
+    var f3: Array<string> = [];
+    var f4: Array<string> = [];
+    var f5: Array<string> = [];
+    var f6: Array<string> = [];
+    var f7: Array<string> = [];
+    var f8: Array<string> = [];
+    return DB { a_id: e1, a_concept: e2, a_pos: e3, a_loc: g1, a_meaning: e4,
+        c_name: e5, c_start: g2, c_count: g3, pair_ord: g4,
+        lk_from: g5, lk_name: f1,
+        s_id: f2, s_title: f3, s_domain: f4, s_era: f5,
+        ch_src: g6, ch_off: g7, ch_blob: g8, ch_len: g9, blob: "",
+        tm_key: f6, tm_used: ga, tm_start: gb, tm_len: gc, tm_cap: 0,
+        n_terms: 0, post_ord: gd, post_freq: ge,
+        sc_score: gf, sc_dist: gg, sc_stamp: gh, sc_qid: 0,
+        data_bytes: 0, build_txt: "", start_ms: 0,
+        q_served: 0, q_hit: 0, q_miss: 0,
+        log_lines: f7, log_pending: 0, log_last_flush: 0 };
+}
+
+// ---------- loading ----------
+
+// iterate lines of a big string by byte scan; line content is copied
+// once via substring. `which` selects the per-line handler.
+fn pd_load_atoms(var db: DB) {
+    let raw: string = read_file(pd_atoms_path());
+    db.data_bytes = db.data_bytes + len(raw);
+    let digest: string = sha256(raw);
+    if digest != pd_atoms_sha() {
+        eprint("pandora_db: atoms.txt sha256 mismatch: got " + digest);
+        eprint("pandora_db: refusing to serve");
+        exit(2);
+    }
+    // temporary link records, resolved after all atoms are known
+    var tmp_from: Array<string> = [];
+    var tmp_to: Array<string> = [];
+    var pos: i64 = 0;
+    while pos < len(raw) {
+        var eol: i64 = pos;
+        while eol < len(raw) && raw[eol] != 10 { eol = eol + 1; }
+        let line: string = substring(raw, pos, eol - pos);
+        pos = eol + 1;
+        if pd_starts(line, "ATOM|") {
+            // ATOM|id=<id>|concept=<c>|pos=<p>|loc=<n>|meaning=<text>
+            let pc: i64 = pd_find(line, "|concept=", 5);
+            let pp: i64 = pd_find(line, "|pos=", pc);
+            let pl: i64 = pd_find(line, "|loc=", pp);
+            let pm: i64 = pd_find(line, "|meaning=", pl);
+            if pc < 0 || pp < 0 || pl < 0 || pm < 0 {
+                eprint("pandora_db: malformed ATOM line, refusing to serve");
+                exit(2);
+            }
+            push(db.a_id, substring(line, 8, pc - 8));
+            push(db.a_concept, substring(line, pc + 9, pp - pc - 9));
+            push(db.a_pos, substring(line, pp + 5, pl - pp - 5));
+            push(db.a_loc, pd_atoi(substring(line, pl + 5, pd_find(line, "|", pl + 5) - pl - 5)));
+            push(db.a_meaning, substring(line, pm + 9, len(line) - pm - 9));
+        } else { if pd_starts(line, "LINK|") {
+            // LINK|from=<id>|rel=synonym|note=<n>|to=<id or term:text>
+            let pr: i64 = pd_find(line, "|rel=", 5);
+            let pt: i64 = pd_find(line, "|to=", pr);
+            if pr < 0 || pt < 0 {
+                eprint("pandora_db: malformed LINK line, refusing to serve");
+                exit(2);
+            }
+            push(tmp_from, substring(line, 10, pr - 10));
+            push(tmp_to, substring(line, pt + 4, len(line) - pt - 4));
+        } }
+    }
+    // atom id -> ordinal hash map (for LINK resolution)
+    let cap: i64 = 524288;
+    var ik: Array<string> = [];
+    var iu: Array<i64> = [];
+    var iv: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap { push(ik, ""); push(iu, 0); push(iv, -1); i = i + 1; }
+    i = 0;
+    while i < len(db.a_id) {
+        var idx: i64 = pd_slot(db.a_id[i], cap);
+        while iu[idx] == 1 { idx = (idx + 1) % cap; }
+        iu[idx] = 1; ik[idx] = db.a_id[i]; iv[idx] = i;
+        i = i + 1;
+    }
+    // concept index: sort (concept, atom ordinal) pairs, take runs
+    var ks: Array<string> = [];
+    var vs: Array<i64> = [];
+    i = 0;
+    while i < len(db.a_concept) { push(ks, db.a_concept[i]); push(vs, i); i = i + 1; }
+    var tk: Array<string> = [];
+    var tv: Array<i64> = [];
+    i = 0;
+    while i < len(ks) { push(tk, ""); push(tv, 0); i = i + 1; }
+    pd_msort_sv(ks, vs, tk, tv, 0, len(ks));
+    i = 0;
+    while i < len(ks) {
+        var j: i64 = i;
+        while j < len(ks) && ks[j] == ks[i] { j = j + 1; }
+        push(db.c_name, ks[i]);
+        push(db.c_start, len(db.pair_ord));
+        push(db.c_count, j - i);
+        var m: i64 = i;
+        while m < j { push(db.pair_ord, vs[m]); m = m + 1; }
+        i = j;
+    }
+    // resolve links: from id -> atom ordinal; to id -> its concept,
+    // to term:<text> -> the literal text
+    i = 0;
+    while i < len(tmp_from) {
+        var fi: i64 = pd_slot(tmp_from[i], cap);
+        var ford: i64 = -1;
+        var searching: bool = true;
+        while searching && iu[fi] == 1 {
+            if ik[fi] == tmp_from[i] { ford = iv[fi]; searching = false; }
+            else { fi = (fi + 1) % cap; }
+        }
+        if ford >= 0 {
+            let to: string = tmp_to[i];
+            var name: string = "";
+            if pd_starts(to, "term:") {
+                name = substring(to, 5, len(to) - 5);
+            } else { if pd_starts(to, "w1913:") {
+                var ti: i64 = pd_slot(to, cap);
+                var tord: i64 = -1;
+                var searching2: bool = true;
+                while searching2 && iu[ti] == 1 {
+                    if ik[ti] == to { tord = iv[ti]; searching2 = false; }
+                    else { ti = (ti + 1) % cap; }
+                }
+                if tord >= 0 { name = db.a_concept[tord]; }
+            } else { name = to; } }
+            if len(name) > 0 {
+                push(db.lk_from, ford);
+                push(db.lk_name, name);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn pd_load_sources(var db: DB) {
+    let raw: string = read_file(pd_data_dir() + "/sources.txt");
+    db.data_bytes = db.data_bytes + len(raw);
+    var lines: Array<string> = pd_split(raw, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let line: string = pd_trim(lines[i]);
+        if pd_starts(line, "SRC|") {
+            var f: Array<string> = pd_split(line, 124);
+            if len(f) >= 6 {
+                push(db.s_id, f[1]);
+                push(db.s_title, f[2]);
+                push(db.s_domain, f[3]);
+                push(db.s_era, f[4]);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn pd_src_index(db: DB, id: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(db.s_id) {
+        if db.s_id[i] == id { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pd_load_chunks(var db: DB) {
+    let meta: string = read_file(pd_data_dir() + "/chunkmeta.txt");
+    db.data_bytes = db.data_bytes + len(meta);
+    db.blob = read_file(pd_data_dir() + "/chunks.txt");
+    db.data_bytes = db.data_bytes + len(db.blob);
+    var pos: i64 = 0;
+    while pos < len(meta) {
+        var eol: i64 = pos;
+        while eol < len(meta) && meta[eol] != 10 { eol = eol + 1; }
+        let line: string = substring(meta, pos, eol - pos);
+        pos = eol + 1;
+        if pd_starts(line, "C|") {
+            var f: Array<string> = pd_split(line, 124);
+            if len(f) >= 6 {
+                push(db.ch_src, pd_src_index(db, f[2]));
+                push(db.ch_off, pd_atoi(f[3]));
+                push(db.ch_blob, pd_atoi(f[4]));
+                push(db.ch_len, pd_atoi(f[5]));
+            }
+        }
+    }
+    var i: i64 = 0;
+    while i < len(db.ch_src) {
+        push(db.sc_score, 0);
+        push(db.sc_dist, 0);
+        push(db.sc_stamp, 0);
+        i = i + 1;
+    }
+}
+
+fn pd_load_index(var db: DB) {
+    let raw: string = read_file(pd_data_dir() + "/index.txt");
+    db.data_bytes = db.data_bytes + len(raw);
+    db.tm_cap = 524288;
+    var i: i64 = 0;
+    while i < db.tm_cap {
+        push(db.tm_key, "");
+        push(db.tm_used, 0);
+        push(db.tm_start, 0);
+        push(db.tm_len, 0);
+        i = i + 1;
+    }
+    var pos: i64 = 0;
+    while pos < len(raw) {
+        var eol: i64 = pos;
+        while eol < len(raw) && raw[eol] != 10 { eol = eol + 1; }
+        // TERM|<term>|<ord>:<freq>,...
+        if eol - pos > 6 && substring(raw, pos, 5) == "TERM|" {
+            var bar: i64 = pos + 5;
+            while bar < eol && raw[bar] != 124 { bar = bar + 1; }
+            let term: string = substring(raw, pos + 5, bar - pos - 5);
+            let start: i64 = len(db.post_ord);
+            var p: i64 = bar + 1;
+            var cnt: i64 = 0;
+            while p < eol {
+                var ordv: i64 = 0;
+                while p < eol && raw[p] >= 48 && raw[p] <= 57 {
+                    ordv = ordv * 10 + (raw[p] - 48);
+                    p = p + 1;
+                }
+                p = p + 1; // ':'
+                var freq: i64 = 0;
+                while p < eol && raw[p] >= 48 && raw[p] <= 57 {
+                    freq = freq * 10 + (raw[p] - 48);
+                    p = p + 1;
+                }
+                p = p + 1; // ',' or EOL
+                push(db.post_ord, ordv);
+                push(db.post_freq, freq);
+                cnt = cnt + 1;
+            }
+            var idx: i64 = pd_slot(term, db.tm_cap);
+            while db.tm_used[idx] == 1 { idx = (idx + 1) % db.tm_cap; }
+            db.tm_used[idx] = 1;
+            db.tm_key[idx] = term;
+            db.tm_start[idx] = start;
+            db.tm_len[idx] = cnt;
+            db.n_terms = db.n_terms + 1;
+        }
+        pos = eol + 1;
+    }
+}
+
+fn pd_term_range(db: DB, term: string, var out: Array<i64>) {
+    var idx: i64 = pd_slot(term, db.tm_cap);
+    var probes: i64 = 0;
+    while db.tm_used[idx] == 1 && probes < db.tm_cap {
+        if db.tm_key[idx] == term {
+            out[0] = db.tm_start[idx];
+            out[1] = db.tm_len[idx];
+            return;
+        }
+        idx = (idx + 1) % db.tm_cap;
+        probes = probes + 1;
+    }
+    out[0] = -1;
+    out[1] = 0;
+}
+
+fn pd_load_all(var db: DB) {
+    db.start_ms = now_ms();
+    pd_load_atoms(db);
+    pd_load_sources(db);
+    pd_load_chunks(db);
+    pd_load_index(db);
+    db.build_txt = read_file(pd_data_dir() + "/BUILD.txt");
+    db.data_bytes = db.data_bytes + len(db.build_txt);
+    let _mk: i64 = system("mkdir -p /srv/pandora-db/logs");
+    if file_exists(pd_log_path()) {
+        let old: string = read_file(pd_log_path());
+        var lines: Array<string> = pd_split(old, 10);
+        var i: i64 = 0;
+        while i < len(lines) {
+            if len(pd_trim(lines[i])) > 0 { push(db.log_lines, lines[i]); }
+            i = i + 1;
+        }
+        while len(db.log_lines) > 4000 {
+            // drop the oldest line (rebuild without it)
+            var keep: Array<string> = [];
+            var k: i64 = 1;
+            while k < len(db.log_lines) { push(keep, db.log_lines[k]); k = k + 1; }
+            db.log_lines = keep;
+        }
+    }
+    db.log_last_flush = now_ms();
+}
+
+// ---------- query log ----------
+
+fn pd_log_flush(var db: DB) {
+    while len(db.log_lines) > 4000 {
+        var keep: Array<string> = [];
+        var k: i64 = 1;
+        while k < len(db.log_lines) { push(keep, db.log_lines[k]); k = k + 1; }
+        db.log_lines = keep;
+    }
+    let _w: bool = write_file(pd_log_path(), join(db.log_lines, "\n") + "\n");
+    db.log_pending = 0;
+    db.log_last_flush = now_ms();
+}
+
+fn pd_log(var db: DB, ep: string, q: string, hits: i64, ms: i64) {
+    let line: string = "{\"ts\":" + str_i64(now_ms()) + ",\"ep\":\"" + ep
+        + "\",\"q\":\"" + json_escape(q) + "\",\"hits\":" + str_i64(hits)
+        + ",\"ms\":" + str_i64(ms) + "}";
+    push(db.log_lines, line);
+    db.log_pending = db.log_pending + 1;
+    if db.log_pending >= 5 { pd_log_flush(db); }
+}
+
+fn pd_log_maybe_flush(var db: DB) {
+    if db.log_pending > 0 && now_ms() - db.log_last_flush >= 60000 {
+        pd_log_flush(db);
+    }
+}
+
+// ---------- atom lookup ----------
+
+fn pd_cq_range(db: DB, cq: string, var out: Array<i64>) {
+    var lo: i64 = 0;
+    var hi: i64 = len(db.c_name);
+    while lo < hi {
+        let mid: i64 = (lo + hi) / 2;
+        if db.c_name[mid] < cq { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo < len(db.c_name) && db.c_name[lo] == cq {
+        out[0] = db.c_start[lo];
+        out[1] = db.c_count[lo];
+        return;
+    }
+    out[0] = -1;
+    out[1] = 0;
+}
+
+fn pd_synonyms(db: DB, atom_ord: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(db.lk_from) && len(out) < 12 {
+        if db.lk_from[i] == atom_ord {
+            let nm: string = db.lk_name[i];
+            var dup: bool = false;
+            var k: i64 = 0;
+            while k < len(out) { if out[k] == nm { dup = true; } k = k + 1; }
+            if !dup { push(out, nm); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// returns (json body, hit count); term is normalised inside
+fn pd_atom_query(db: DB, raw_term: string, var res: Array<i64>) -> string {
+    var term: string = pd_lower(pd_trim(raw_term));
+    var range: Array<i64> = [0 - 1, 0];
+    pd_cq_range(db, term, range);
+    if range[1] == 0 {
+        let v1: string = pd_replace(term, 32, 45);
+        if v1 != term {
+            term = v1;
+            pd_cq_range(db, term, range);
+        }
+    }
+    if range[1] == 0 {
+        let v2: string = pd_replace(term, 45, 32);
+        if v2 != term {
+            term = v2;
+            pd_cq_range(db, term, range);
+        }
+    }
+    res[0] = range[1];
+    var hits: Array<string> = [];
+    var n: i64 = 0;
+    while n < range[1] {
+        let ord: i64 = db.pair_ord[range[0] + n];
+        var syns: Array<string> = pd_synonyms(db, ord);
+        var sj: Array<string> = [];
+        var k: i64 = 0;
+        while k < len(syns) {
+            push(sj, "\"" + json_escape(syns[k]) + "\"");
+            k = k + 1;
+        }
+        push(hits, "{\"atom\":\"" + json_escape(db.a_id[ord])
+            + "\",\"concept\":\"" + json_escape(db.a_concept[ord])
+            + "\",\"pos\":\"" + json_escape(db.a_pos[ord])
+            + "\",\"meaning\":\"" + json_escape(db.a_meaning[ord])
+            + "\",\"source\":\"websters-1913\",\"source_title\":\"Webster's Revised Unabridged Dictionary\",\"era\":\"1913\",\"loc\":"
+            + str_i64(db.a_loc[ord])
+            + ",\"synonyms\":[" + join(sj, ",") + "]}");
+        n = n + 1;
+    }
+    return "{\"api\":\"pandora-db/1\",\"type\":\"atom\",\"term\":\""
+        + json_escape(term) + "\",\"count\":" + str_i64(range[1])
+        + ",\"hits\":[" + join(hits, ",") + "]}";
+}
+
+// ---------- passage search ----------
+
+fn pd_tokenise(q: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: Array<string> = [];
+    var i: i64 = 0;
+    while i <= len(q) {
+        var b: i64 = 0;
+        if i < len(q) { b = q[i]; }
+        if b >= 65 && b <= 90 { b = b + 32; }
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 39;
+        if ok { push(cur, chr(b)); }
+        else {
+            if len(cur) >= 3 {
+                let t: string = join(cur, "");
+                var dup: bool = false;
+                var k: i64 = 0;
+                while k < len(out) { if out[k] == t { dup = true; } k = k + 1; }
+                if !dup { push(out, t); }
+            }
+            cur = [];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// returns (json body, hit count)
+fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64>) -> string {
+    if limit < 1 { limit = 1; }
+    if limit > 10 { limit = 10; }
+    var terms: Array<string> = pd_tokenise(query);
+    db.sc_qid = db.sc_qid + 1;
+    let qid: i64 = db.sc_qid;
+    var touched: Array<i64> = [];
+    var range: Array<i64> = [0 - 1, 0];
+    var ti: i64 = 0;
+    while ti < len(terms) {
+        pd_term_range(db, terms[ti], range);
+        if range[0] >= 0 {
+            var p: i64 = 0;
+            while p < range[1] {
+                let ord: i64 = db.post_ord[range[0] + p];
+                if db.sc_stamp[ord] != qid {
+                    db.sc_stamp[ord] = qid;
+                    db.sc_score[ord] = 0;
+                    db.sc_dist[ord] = 0;
+                    push(touched, ord);
+                }
+                // postings hold exactly one entry per (term, chunk),
+                // so one pass increments both freq-sum and distinct count
+                db.sc_score[ord] = db.sc_score[ord] + db.post_freq[range[0] + p];
+                db.sc_dist[ord] = db.sc_dist[ord] + 1;
+                p = p + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    // final scores
+    var cands: Array<i64> = [];
+    var scores: Array<i64> = [];
+    var ci: i64 = 0;
+    while ci < len(touched) {
+        let ord: i64 = touched[ci];
+        push(cands, ord);
+        push(scores, db.sc_score[ord] + 25 * db.sc_dist[ord]);
+        ci = ci + 1;
+    }
+    var to: Array<i64> = [];
+    var ts: Array<i64> = [];
+    ci = 0;
+    while ci < len(cands) { push(to, 0); push(ts, 0); ci = ci + 1; }
+    if len(cands) > 1 { pd_msort_cand(cands, scores, to, ts, 0, len(cands)); }
+    res[0] = len(cands);
+    var hits: Array<string> = [];
+    var n: i64 = 0;
+    while n < len(cands) && n < limit {
+        let ord: i64 = cands[n];
+        let si: i64 = db.ch_src[ord];
+        var sid: string = "";
+        var title: string = "";
+        var domain: string = "";
+        var era: string = "";
+        if si >= 0 {
+            sid = db.s_id[si];
+            title = db.s_title[si];
+            domain = db.s_domain[si];
+            era = db.s_era[si];
+        }
+        var tlen: i64 = db.ch_len[ord];
+        if tlen > 700 { tlen = 700; }
+        let text: string = substring(db.blob, db.ch_blob[ord], tlen);
+        push(hits, "{\"chunk\":\"" + json_escape(sid) + ":" + str_i64(ord)
+            + "\",\"ord\":" + str_i64(ord)
+            + ",\"source\":\"" + json_escape(sid)
+            + "\",\"title\":\"" + json_escape(title)
+            + "\",\"domain\":\"" + json_escape(domain)
+            + "\",\"era\":\"" + json_escape(era)
+            + "\",\"score\":" + str_i64(scores[n])
+            + ",\"off\":" + str_i64(db.ch_off[ord])
+            + ",\"text\":\"" + json_escape(text) + "\"}");
+        n = n + 1;
+    }
+    res[1] = len(cands);
+    res[0] = n;
+    return "{\"api\":\"pandora-db/1\",\"type\":\"search\",\"query\":\""
+        + json_escape(query) + "\",\"count\":" + str_i64(n)
+        + ",\"hits\":[" + join(hits, ",") + "]}";
+}
+
+// ---------- minimal JSON extraction ----------
+
+struct JRes {
+    s: string,
+    n: i64,
+    ok: bool,
+}
+
+fn pd_json_string(body: string, key: string) -> JRes {
+    var r: JRes = JRes { s: "", n: 0, ok: false };
+    let needle: string = "\"" + key + "\"";
+    let at: i64 = pd_find(body, needle, 0);
+    if at < 0 { return r; }
+    var p: i64 = pd_find(body, ":", at + len(needle));
+    if p < 0 { return r; }
+    p = p + 1;
+    while p < len(body) && (body[p] == 32 || body[p] == 9 || body[p] == 10 || body[p] == 13) { p = p + 1; }
+    if p >= len(body) || body[p] != 34 { return r; }
+    p = p + 1;
+    var parts: Array<string> = [];
+    while p < len(body) {
+        let b: i64 = body[p];
+        if b == 34 {
+            r.s = join(parts, "");
+            r.ok = true;
+            return r;
+        }
+        if b == 92 {
+            if p + 1 >= len(body) { return r; }
+            let e: i64 = body[p + 1];
+            if e == 110 { push(parts, chr(10)); }
+            else { if e == 116 { push(parts, chr(9)); }
+            else { if e == 114 { push(parts, chr(13)); }
+            else { if e == 117 {
+                // \uXXXX: keep ASCII, else '?'
+                if p + 5 >= len(body) { return r; }
+                var v: i64 = 0;
+                var k: i64 = 0;
+                while k < 4 {
+                    let hb: i64 = body[p + 2 + k];
+                    var d: i64 = 0;
+                    if hb >= 48 && hb <= 57 { d = hb - 48; }
+                    if hb >= 97 && hb <= 102 { d = hb - 87; }
+                    if hb >= 65 && hb <= 70 { d = hb - 55; }
+                    v = v * 16 + d;
+                    k = k + 1;
+                }
+                if v > 0 && v < 128 { push(parts, chr(v)); } else { push(parts, "?"); }
+                p = p + 4;
+            } else { push(parts, chr(e)); } } } }
+            p = p + 2;
+        } else {
+            push(parts, chr(b));
+            p = p + 1;
+        }
+    }
+    return r;
+}
+
+fn pd_json_int(body: string, key: string) -> JRes {
+    var r: JRes = JRes { s: "", n: 0, ok: false };
+    let needle: string = "\"" + key + "\"";
+    let at: i64 = pd_find(body, needle, 0);
+    if at < 0 { return r; }
+    var p: i64 = pd_find(body, ":", at + len(needle));
+    if p < 0 { return r; }
+    p = p + 1;
+    while p < len(body) && (body[p] == 32 || body[p] == 9) { p = p + 1; }
+    var neg: bool = false;
+    if p < len(body) && body[p] == 45 { neg = true; p = p + 1; }
+    var v: i64 = 0;
+    var digits: i64 = 0;
+    while p < len(body) && body[p] >= 48 && body[p] <= 57 {
+        v = v * 10 + (body[p] - 48);
+        digits = digits + 1;
+        p = p + 1;
+    }
+    if digits == 0 { return r; }
+    if neg { v = 0 - v; }
+    r.n = v;
+    r.ok = true;
+    return r;
+}
+
+fn pd_body_is_object(body: string) -> bool {
+    let t: string = pd_trim(body);
+    if len(t) < 2 { return false; }
+    return t[0] == 123 && t[len(t) - 1] == 125;
+}
+
+// ---------- HTTP layer ----------
+
+fn pd_send(fd: i64, status: string, body: string) {
+    let h: string = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+        + str_i64(len(body)) + "\r\nConnection: close\r\n\r\n";
+    let _w: i64 = net_write(fd, h + body);
+}
+
+fn pd_health(db: DB) -> string {
+    return "{\"api\":\"pandora-db/1\",\"status\":\"ok\",\"atoms\":"
+        + str_i64(len(db.a_id)) + ",\"concepts\":" + str_i64(len(db.c_name))
+        + ",\"chunks\":" + str_i64(len(db.ch_src)) + ",\"terms\":"
+        + str_i64(db.n_terms) + ",\"sources\":" + str_i64(len(db.s_id)) + "}";
+}
+
+fn pd_stats(db: DB) -> string {
+    return "{\"api\":\"pandora-db/1\",\"status\":\"ok\",\"atoms\":"
+        + str_i64(len(db.a_id)) + ",\"concepts\":" + str_i64(len(db.c_name))
+        + ",\"chunks\":" + str_i64(len(db.ch_src)) + ",\"terms\":"
+        + str_i64(db.n_terms) + ",\"sources\":" + str_i64(len(db.s_id))
+        + ",\"postings\":" + str_i64(len(db.post_ord))
+        + ",\"data_bytes\":" + str_i64(db.data_bytes)
+        + ",\"build\":\"" + json_escape(db.build_txt) + "\""
+        + ",\"uptime_s\":" + str_i64((now_ms() - db.start_ms) / 1000)
+        + ",\"queries_served\":" + str_i64(db.q_served)
+        + ",\"queries_hit\":" + str_i64(db.q_hit)
+        + ",\"queries_miss\":" + str_i64(db.q_miss) + "}";
+}
+
+fn pd_handle(var db: DB, fd: i64) {
+    let raw: string = net_read(fd, 65536);
+    let eol: i64 = pd_find(raw, "\r\n", 0);
+    if eol < 0 {
+        pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+        return;
+    }
+    let line: string = substring(raw, 0, eol);
+    var parts: Array<string> = pd_split(line, 32);
+    if len(parts) < 2 {
+        pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+        return;
+    }
+    let method: string = parts[0];
+    let path: string = parts[1];
+    let sep: i64 = pd_find(raw, "\r\n\r\n", 0);
+    var body: string = "";
+    if sep >= 0 { body = substring(raw, sep + 4, len(raw) - sep - 4); }
+
+    if method == "GET" && path == "/health" {
+        pd_send(fd, "200 OK", pd_health(db));
+        return;
+    }
+    if method == "GET" && path == "/v1/stats" {
+        pd_send(fd, "200 OK", pd_stats(db));
+        return;
+    }
+    if method == "POST" && path == "/v1/atom" {
+        if !pd_body_is_object(body) {
+            pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+            return;
+        }
+        let jr: JRes = pd_json_string(body, "term");
+        if !jr.ok {
+            pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+            return;
+        }
+        let t0: i64 = now_ms();
+        var res: Array<i64> = [0];
+        let out: string = pd_atom_query(db, jr.s, res);
+        let ms: i64 = now_ms() - t0;
+        db.q_served = db.q_served + 1;
+        if res[0] > 0 { db.q_hit = db.q_hit + 1; } else { db.q_miss = db.q_miss + 1; }
+        pd_send(fd, "200 OK", out);
+        pd_log(db, "atom", pd_lower(pd_trim(jr.s)), res[0], ms);
+        return;
+    }
+    if method == "POST" && path == "/v1/search" {
+        if !pd_body_is_object(body) {
+            pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+            return;
+        }
+        let jr: JRes = pd_json_string(body, "query");
+        if !jr.ok {
+            pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+            return;
+        }
+        var limit: i64 = 5;
+        let jl: JRes = pd_json_int(body, "limit");
+        if jl.ok { limit = jl.n; }
+        else {
+            if pd_find(body, "\"limit\"", 0) >= 0 {
+                pd_send(fd, "400 Bad Request", "{\"error\":\"bad request\"}");
+                return;
+            }
+        }
+        let t0: i64 = now_ms();
+        var res: Array<i64> = [0, 0];
+        let out: string = pd_search_query(db, jr.s, limit, res);
+        let ms: i64 = now_ms() - t0;
+        db.q_served = db.q_served + 1;
+        if res[1] > 0 { db.q_hit = db.q_hit + 1; } else { db.q_miss = db.q_miss + 1; }
+        pd_send(fd, "200 OK", out);
+        pd_log(db, "search", jr.s, res[0], ms);
+        return;
+    }
+    pd_send(fd, "404 Not Found", "{\"error\":\"unknown endpoint\"}");
+}
+
+// ---------- bench ----------
+
+fn pd_bench(var db: DB) {
+    var concepts: Array<string> = ["aam", "abandon", "zephyr", "house", "love",
+        "time", "water", "fire", "earth", "king", "queen", "word", "light",
+        "sun", "moon", "star", "sea", "cat", "dog", "horse"];
+    var queries: Array<string> = ["captain ship sea", "king queen crown",
+        "love light heart", "fire water earth", "house door window",
+        "sun moon stars", "time and tide", "dog horse cat",
+        "war sword battle", "garden flowers spring", "winter snow wind",
+        "river mountain valley", "city streets people", "book words reading",
+        "gold silver treasure", "storm clouds rain", "music song dance",
+        "bread wine table", "forest trees animals", "voyage island shore"];
+    var atimes: Array<i64> = [];
+    var stimes: Array<i64> = [];
+    var res: Array<i64> = [0, 0];
+    var rep: i64 = 0;
+    while rep < 10 {
+        var i: i64 = 0;
+        while i < len(concepts) {
+            let t0: i64 = now_ms();
+            let _o: string = pd_atom_query(db, concepts[i], res);
+            push(atimes, now_ms() - t0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(queries) {
+            let t0: i64 = now_ms();
+            var lim: i64 = 5;
+            let _o: string = pd_search_query(db, queries[i], lim, res);
+            push(stimes, now_ms() - t0);
+            i = i + 1;
+        }
+        rep = rep + 1;
+    }
+    pd_isort_i64(atimes);
+    pd_isort_i64(stimes);
+    print("BENCH atoms n=" + str_i64(len(atimes))
+        + " p50_ms=" + str_i64(atimes[len(atimes) / 2])
+        + " p95_ms=" + str_i64(atimes[(len(atimes) * 95) / 100])
+        + " max_ms=" + str_i64(atimes[len(atimes) - 1]));
+    print("BENCH search n=" + str_i64(len(stimes))
+        + " p50_ms=" + str_i64(stimes[len(stimes) / 2])
+        + " p95_ms=" + str_i64(stimes[(len(stimes) * 95) / 100])
+        + " max_ms=" + str_i64(stimes[len(stimes) - 1]));
+    print("BENCH note: now_ms() resolution is 1 ms; sub-ms medians read as 0.");
+}
+
+// ---------- main ----------
+
+fn main() {
+    var db: DB = db_new();
+    let t0: i64 = now_ms();
+    pd_load_all(db);
+    let load_ms: i64 = now_ms() - t0;
+    eprint("READY api=pandora-db/1 atoms=" + str_i64(len(db.a_id))
+        + " concepts=" + str_i64(len(db.c_name))
+        + " links=" + str_i64(len(db.lk_from))
+        + " chunks=" + str_i64(len(db.ch_src))
+        + " terms=" + str_i64(db.n_terms)
+        + " postings=" + str_i64(len(db.post_ord))
+        + " sources=" + str_i64(len(db.s_id))
+        + " data_bytes=" + str_i64(db.data_bytes)
+        + " load_ms=" + str_i64(load_ms)
+        + " peak_rss_kb=" + str_i64(pd_vmhwm_kb()));
+    var a: Array<string> = args();
+    if len(a) >= 1 && a[0] == "bench" {
+        pd_bench(db);
+        return;
+    }
+    let listener: i64 = net_listen_local(18773);
+    if listener < 0 {
+        eprint("pandora_db: net_listen_local(18773) failed");
+        exit(3);
+    }
+    eprint("LISTENING 127.0.0.1:18773");
+    while true {
+        let fd: i64 = net_accept(listener);
+        if fd < 0 { break; }
+        pd_handle(db, fd);
+        net_close(fd);
+        pd_log_maybe_flush(db);
+    }
+    net_close(listener);
+}
