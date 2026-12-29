@@ -3,13 +3,17 @@
 Ordered by Andrei, 2026-12-29 20:30: *"Go in with the model, use all the
 engines/technologies, everything. Build the best model."*
 
-This spec is Phase A of that order. It assembles every proven Pandora
-technology into ONE model, under all of the doctrine recorded on
-2026-12-29: the Fraction Plan (incl. Rung 3.5, the Pandora Adoption
-Mission), the Lineage Doctrine (AUTONOMY-DECISION.md), the born-compressed
-doctrine, and the V2 target contract (FRACTION-SCOREBOARD.md). It is a
-specification, not a result: nothing in it is claimed until Phase B
-measures it.
+Andrei's ruling on the training path, 2026-12-29 21:05: *"Right now, we
+need a smarter model, not another smaller one."* Intelligence is
+prioritised over compression in every trade-off this spec makes (see §3).
+
+This spec is Phase A of that order, revised at 21:05 the same evening.
+It assembles every proven Pandora technology into ONE model, under all
+of the doctrine recorded on 2026-12-29: the Fraction Plan (incl. Rung
+3.5, the Pandora Adoption Mission), the Lineage Doctrine
+(AUTONOMY-DECISION.md), and the V2 target contract
+(FRACTION-SCOREBOARD.md). It is a specification, not a result: nothing
+in it is claimed until Phase B measures it.
 
 ## 0. Sequencing — the hard gates before any training (non-negotiable)
 
@@ -24,19 +28,24 @@ Phase B (the full run) begins ONLY when ALL of the following hold:
    there is no Phase B: the failure is reported and the curriculum goes
    back for fixing. No exceptions, no "train anyway and see."
 2. **The born-compressed calibration report exists**
-   (`docs/v1/BORN-COMPRESSED-CALIBRATION.md`) with a per-component
-   verdict (adopt / adopt-with-limits / not-yet) for each of: compressed
-   dataset path, compressed optimiser state, born-compressed weights.
-   Phase B adopts exactly what the calibration verdicts say — no more.
+   (`docs/v1/BORN-COMPRESSED-CALIBRATION.md`, landed @ `927fcd6`) with a
+   per-component verdict for each of: compressed dataset path,
+   compressed optimiser state, born-compressed weights. **DONE.** Its
+   verdicts are inputs to §3, as amended by Andrei's 21:05 decision,
+   which is binding where the two differ.
 3. **The box is free.** One heavy job at a time (the 2026-12-29 wedge
-   rule). The gate run and the calibration run must both be finished;
-   the V2 run never shares the box with another heavy trainer.
+   rule). The gate run must be finished; the V2 run never shares the box
+   with another heavy trainer.
 
-At spec-writing time (2026-12-29 ~20:55): the gate run is IN PROGRESS
-(`/root/cordon-diagnosis`, `v2-gate train runs/v2gate 2400`, durable
-checkpoints landing, per-family losses logging); the calibration is IN
-PROGRESS (`/root/borncomp-ws`, paired f32 / bc / bc-resume runs at 300
-steps). Neither verdict exists yet. Phase B is therefore NOT started.
+Phase B itself then begins with the compressed-Adam pre-flight proof
+(§3.3); its result decides the main run's optimiser before the main run
+launches.
+
+Status at revision time (2026-12-29 ~21:10): the calibration is COMPLETE
+(@ `927fcd6`); the gate run is IN PROGRESS (`/root/cordon-diagnosis`,
+`v2-gate train runs/v2gate 2400`, durable checkpoints landing,
+per-family losses logging) and no gate verdict exists yet. Phase B is
+therefore NOT started.
 
 ## 1. Configuration — the gate-proven 19.69M, unchanged
 
@@ -86,8 +95,11 @@ configuration, none in the architecture):**
   frozen evaluation corpora). Licence allowlist unchanged: public
   domain / CC0 / CC-BY only; Simple English Wikipedia stays quarantined.
 - **Compiled form (Pandora Train):** training consumes the compiled
-  `.cds` datasets, as V1 already did — the compiled dataset IS the
-  training medium, per the born-compressed doctrine.
+  `.cds` datasets end-to-end — the compiled dataset IS the training
+  medium. Calibration-verified (BORN-COMPRESSED-CALIBRATION.md): data
+  RAM 177 MiB streaming vs 576.5 MiB flat; the Dataset-01 3× CPU claim
+  did NOT reproduce (primitive ratio 1.41×), and the path is adopted on
+  its RAM and hygiene merits, not CPU.
 - **Dataset isolation (toolchain-enforced, no override):** training
   refuses any input whose hash matches the frozen evaluation corpora
   (heldout *The Time Machine* `1fbc3321…`, audit *A Christmas Carol*
@@ -98,36 +110,78 @@ configuration, none in the architecture):**
   never as stored-corpus share — the 0.73% vs ~11% correction of
   2026-12-29 is the standing example of why.
 
-## 3. Born-compressed training path — per the calibration verdicts
+## 3. Training path — FP32 master, verified .cds, conditional compressed Adam
 
-Components (calibration workspace `/root/borncomp-ws`; code
-`one/bc/bc_quant.cor`, `one/bc/bc_train.cor`):
+Andrei's decision of 2026-12-29 21:05, applied in full: **prioritise
+intelligence.** V2 trains with FP32 master weights on the verified .cds
+path; the serving artefact is quantised separately after training;
+compressed Adam is adopted only if it independently preserves learning
+quality; born-compressed training stays a research branch and is NOT
+used in this build.
 
-| Component | Adoption rule |
-|---|---|
-| Compressed dataset path | Adopt if calibration verdict is adopt / adopt-with-limits; throughput and peak RAM from the calibration are the expected figures, re-measured in the full run |
-| Compressed optimiser state (Dataset-01 class, 22.4×) | Adopt where verified; checkpoints remain COMPLETE and resumable regardless |
-| Born-compressed weights | Adopt ONLY in the exact form the calibration proved |
+### 3.1 Weights — FP32 master (the honest checkpoint scheme)
 
-**Checkpoint scheme (Andrei's master-weights ruling, 2026-12-29 20:17 —
-binding):** int8 weights alone cannot guarantee exact training resume.
-Therefore exactly one of:
+- Training state is **FP32 master weights**. There is no
+  quantised-weight training in V2: the calibration measured the
+  born-compressed drag at **+0.30 mean loss / +0.51 held-out NLL** at
+  600 steps, growing over the run — too significant to ignore just to
+  save storage.
+- Born-compressed-native training (the calibration's variant (a))
+  remains research evidence: its bit-exact kill/resume proof stands,
+  and the branch is revisited only once V2 demonstrates real
+  generalisation.
+- Checkpoints are therefore the honest scheme: **FP32 master weights
+  (~79 MB) + optimiser state (§3.3) + cursor**, hash-verified
+  (`SHA256SUMS.txt` + `verified` marker, the V1 checkpoint format), at
+  least every 2,048 steps. A run that can only save at the end does not
+  launch.
 
-- **(a) int8-native:** training genuinely designed around quantised
-  weights, resume exact *by construction* — permitted ONLY if the
-  calibration's kill/resume proof passed (train N, checkpoint, kill,
-  resume, train to 2N, agreement reported). Checkpoint ≈ weights (int8)
-  + compressed optimiser + cursor, every byte counted.
-- **(b) FP32 master:** FP32 master weights retained (~79 MB) +
-  compressed optimiser + cursor. The honest figure is stated wherever
-  the checkpoint size is stated. No number from scheme (a) may ever be
-  quoted for a run that used scheme (b).
+### 3.2 Data path — .cds, adopted
 
-**Durable checkpoints (standing rule, 2026-12-29 11:34):** periodic
-checkpoints throughout the run — weights + optimiser + cursor,
-hash-verified (`SHA256SUMS.txt` + `verified` marker, the V1 checkpoint
-format) — at least every 2,048 steps. A run that can only save at the
-end does not launch.
+As §2: end-to-end `.cds` consumption, calibration-verified. No
+amendment.
+
+### 3.3 Optimiser — compressed Adam only through a pre-flight proof
+
+Phase B begins with a paired pre-flight, before the main run launches:
+
+- **Two arms, identical in everything except optimiser-state
+  representation:** (i) standard FP32 Adam (m, v stored raw);
+  (ii) compressed Adam — the calibration codec (int8 codes + per-512-
+  block scales; m deterministic round-to-nearest; v as codes of
+  sqrt(v); measured **4.34×**, m rel. err 0.76%, v rel. err 0.85%).
+- **Identical across arms:** the main-run configuration (§1, including
+  effective batch 16 and the LR schedule), the main-run data mixture
+  (§2, .cds), the from-scratch initialisation seed, and **2,048 steps**
+  (past the supervised-lane threshold, at the checkpoint cadence).
+- **Adoption criteria — fixed here, before the run, and not adjustable
+  afterwards.** Compressed Adam is adopted for the main run ONLY if
+  ALL THREE hold:
+  1. Held-out NLL (V1 verify protocol: 2,048 tokens of `heldout.txt`,
+     mean per-token NLL over 16 chunks) at step 2,048: gap
+     (compressed − standard) **≤ +0.05**.
+  2. Mean train loss over the final 512 steps: gap **≤ +0.05**.
+  3. Trained-probe spot check (probe200 items, mechanical scoring):
+     the compressed arm scores no more than **2 percentage points**
+     below the standard arm.
+- All three pass → compressed Adam is adopted (checkpoint ≈ 79 MB
+  master + ~36 MB optimiser + cursor ≈ **115 MB**). Any one fails →
+  standard Adam for the main run (checkpoint ≈ **236 MB**), and the
+  pre-flight's verdict is recorded as the result. **Storage never
+  justifies adoption, and there is no retest under a relaxed
+  tolerance.**
+
+### 3.4 Serving quantisation — separate, after training
+
+- The trained FP32 master is quantised to **int8 as a separate
+  post-training step** (Weight Engine rule, Rung 3.5: INT8 first; more
+  aggressive formats only if capability survives, measured).
+- Serving-artefact targets: **~20 MB** weights, **<150 MB** serving RAM
+  (measured on the preview host under the real service).
+- The paired compression-regression check (§5.4) is **mandatory before
+  any promotion**: capability before vs after quantisation on the same
+  items; any regression is reported as measured and the quantised
+  artefact does not serve.
 
 ## 4. The run
 
@@ -144,6 +198,9 @@ end does not launch.
   baseline 766 tok/s post-Phase-3). Measured from token deltas over
   wall-clock windows (the preview panel's method), never from the
   trainer's cumulative average.
+- **Checkpoint size (honest, per §3):** ≈115 MB with compressed Adam,
+  ≈236 MB with standard Adam. The final report states the scheme the
+  pre-flight selected and the measured checkpoint size.
 - **Lineage (the Lineage Doctrine, AUTONOMY-DECISION.md §3):** the
   canonical ancestry of this run is a single chain of verified
   checkpoints, each descending only from a verified checkpoint of this
@@ -235,3 +292,17 @@ a built model, and this spec authorises no one to call it one.
 
 - 2026-12-29 ~20:55 — spec written (Phase A). Gate run and calibration
   in progress; Phase B blocked on §0 by design.
+- 2026-12-29 21:05 — **Andrei's training-path decision applied**
+  (revision by the Phase B coordinator). Intelligence prioritised over
+  compression throughout: FP32 master weights (§3.1); the .cds dataset
+  path adopted with its corrected figures (§2, §3.2 — the 3× CPU claim
+  did not reproduce, 1.41×); the serving artefact quantised separately
+  after training (§3.4, paired check in §5.4 mandatory); compressed
+  Adam made conditional on the §3.3 pre-flight paired proof, with the
+  adoption tolerances fixed in the spec before the proof runs;
+  born-compressed weights REMOVED from V2 (§3.1 — calibration drag
+  +0.30 loss / +0.51 NLL; the bit-exact resume proof stands as
+  research evidence, branch revisited after V2 demonstrates real
+  generalisation). §0 condition 2 marked complete (calibration
+  @ `927fcd6`). Gate verdict still outstanding; Phase B remains
+  blocked on §0 conditions 1 and 3.
