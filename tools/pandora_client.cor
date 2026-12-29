@@ -12,10 +12,23 @@
 // passage search. A count of 0 from the service is an explicit empty
 // result and means abstain — it is never papered over.
 //
+// FOUR-STATES DOCTRINE (Andrei, 2026-12-29; docs/PANDORA-DB-API.md):
+// UNKNOWN, UNVERIFIED, UNAVAILABLE and DENIED are four different states.
+// Never confuse them with one another. PandoraResult.state expresses
+// them: "OK" = evidence found (kind "atom"/"search"); "UNKNOWN" = the
+// service answered with count:0 — no evidence found, abstain;
+// "UNAVAILABLE" = the service could not be reached (connect failure,
+// non-200, malformed body). An abstention (UNKNOWN) and a service-down
+// failure (UNAVAILABLE) were previously folded into the same "none"
+// result; they are now separated in `state` while `kind` keeps its old
+// values, so existing callers that branch on kind are unaffected.
+//
 // Result design:
 //   PandoraHit    — one atom sense or one passage excerpt, with the
 //                   provenance fields the service returned.
 //   PandoraResult — kind: "atom" | "search" | "none";
+//                   state: "OK" | "UNKNOWN" | "UNAVAILABLE"
+//                   (Four-States Doctrine — see header);
 //                   pass_used: 1-based pass that produced the hits
 //                   (0 when kind == "none"); attempts: passes tried;
 //                   query_used: the term/query of the producing pass;
@@ -36,6 +49,7 @@ struct PandoraHit {
 
 struct PandoraResult {
     kind: string;
+    state: string;
     pass_used: i64;
     attempts: i64;
     query_used: string;
@@ -47,7 +61,11 @@ fn pj_empty_hit() -> PandoraHit {
 }
 
 fn pj_none_result() -> PandoraResult {
-    return PandoraResult {kind:"none",pass_used:0,attempts:0,query_used:"",hits:[]};
+    return PandoraResult {kind:"none",state:"UNKNOWN",pass_used:0,attempts:0,query_used:"",hits:[]};
+}
+
+fn pj_unavailable_result() -> PandoraResult {
+    return PandoraResult {kind:"none",state:"UNAVAILABLE",pass_used:0,attempts:0,query_used:"",hits:[]};
 }
 
 // ---------- small string helpers (own copies; no cross-file deps) ----------
@@ -369,23 +387,27 @@ fn pandora_search_raw(query: string, limit: i64) -> string {
 
 // Parsed single calls (no retry).
 fn pandora_atom(term: string) -> PandoraResult {
-    var r: PandoraResult = pj_none_result();
     let body: string = pandora_atom_raw(term);
-    if len(body) == 0 || pj_count(body) == 0 { return r; }
+    if len(body) == 0 { return pj_unavailable_result(); }
+    if pj_count(body) == 0 { return pj_none_result(); }
+    var r: PandoraResult = pj_none_result();
     r.hits = pj_atom_hits(body);
-    if len(r.hits) == 0 { return pj_none_result(); }
+    if len(r.hits) == 0 { return pj_unavailable_result(); }
     r.kind = "atom";
+    r.state = "OK";
     r.query_used = term;
     return r;
 }
 
 fn pandora_search(query: string, limit: i64) -> PandoraResult {
-    var r: PandoraResult = pj_none_result();
     let body: string = pandora_search_raw(query,limit);
-    if len(body) == 0 || pj_count(body) == 0 { return r; }
+    if len(body) == 0 { return pj_unavailable_result(); }
+    if pj_count(body) == 0 { return pj_none_result(); }
+    var r: PandoraResult = pj_none_result();
     r.hits = pj_search_hits(body);
-    if len(r.hits) == 0 { return pj_none_result(); }
+    if len(r.hits) == 0 { return pj_unavailable_result(); }
     r.kind = "search";
+    r.state = "OK";
     r.query_used = query;
     return r;
 }
@@ -406,6 +428,7 @@ fn pandora_ask(question: string) -> PandoraResult {
         var r2: PandoraResult = pandora_search(target,5);
         if r2.kind == "search" { r2.pass_used = 2; r2.attempts = 2; return r2; }
         var none: PandoraResult = pj_none_result();
+        if r.state == "UNAVAILABLE" || r2.state == "UNAVAILABLE" { none.state = "UNAVAILABLE"; }
         none.attempts = 2;
         return none;
     }
@@ -414,20 +437,24 @@ fn pandora_ask(question: string) -> PandoraResult {
     let q1: string = join(terms," ");
     var a: PandoraResult = pandora_search(q1,5);
     if a.kind == "search" { a.pass_used = 1; a.attempts = 1; return a; }
+    var unavail: bool = a.state == "UNAVAILABLE";
     var reduced: string = "";
     if len(terms) >= 2 { reduced = terms[0] + " " + terms[1]; } else { reduced = pj_longest(terms); }
     if reduced != q1 {
         var b: PandoraResult = pandora_search(reduced,5);
         if b.kind == "search" { b.pass_used = 2; b.attempts = 2; return b; }
+        if b.state == "UNAVAILABLE" { unavail = true; }
     }
     if len(terms) >= 3 {
         let longest: string = pj_longest(terms);
         if longest != q1 && longest != reduced {
             var c: PandoraResult = pandora_search(longest,5);
             if c.kind == "search" { c.pass_used = 3; c.attempts = 3; return c; }
+            if c.state == "UNAVAILABLE" { unavail = true; }
         }
     }
     var out: PandoraResult = pj_none_result();
+    if unavail { out.state = "UNAVAILABLE"; }
     out.attempts = 3;
     return out;
 }

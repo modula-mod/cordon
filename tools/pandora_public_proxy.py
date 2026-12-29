@@ -12,6 +12,11 @@ this proxy is the only public path to it and enforces:
  - public query log: /srv/pandora-public/logs/public-queries.jsonl
    (public traffic only; separate from the preview's private log)
  - /v1/stats build field stripped (internal paths/hashes not public)
+ - Four-States Doctrine (docs/PANDORA-DB-API.md): every JSON body carries
+   an explicit "state": OK (evidence found), UNKNOWN (the DB answered,
+   count:0 - nothing there), UNAVAILABLE (upstream 18773 unreachable or
+   in error: HTTP 503, never a count:0 body), DENIED (rate-limit,
+   method/path or request refusal: 429/404/405/400/413).
 """
 import json, time, threading, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,8 +78,25 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
-    def reject(self, code, msg):
-        self.send_json(code, {"api": "pandora-public/1", "error": msg, "count": 0, "hits": []})
+    def reject(self, code, msg, state="DENIED"):
+        self.send_json(code, {"api": "pandora-public/1", "error": msg, "state": state, "count": 0, "hits": []})
+    def unavailable(self):
+        # UNAVAILABLE is a distinct state: HTTP 503 and NO count:0 body -
+        # an unreachable upstream must never look like an empty result.
+        self.send_json(503, {"api": "pandora-public/1", "error": "upstream unavailable", "state": "UNAVAILABLE"})
+    def forward_ok(self, code, data):
+        # Successful upstream answer: make the state explicit.
+        try:
+            obj = json.loads(data)
+            if isinstance(obj, dict):
+                if "count" in obj:
+                    obj["state"] = "OK" if (obj.get("count") or 0) > 0 else "UNKNOWN"
+                else:
+                    obj.setdefault("state", "OK")
+                return self.send_json(code, obj)
+        except Exception:
+            pass
+        self.send_response(code); self.send_header("Content-Type","application/json; charset=utf-8"); d=data; self.send_header("Content-Length",str(len(d))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(d)
     def do_GET(self):
         ip = self.client_ip()
         if not rate_ok(ip):
@@ -83,19 +105,20 @@ class H(BaseHTTPRequestHandler):
             try:
                 st, data = upstream("GET", "/health")
                 log_public(ip, "health", "", -1)
-                self.send_response(st); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(data))); self.end_headers(); self.wfile.write(data)
+                return self.forward_ok(st, data)
             except Exception:
-                return self.reject(502, "upstream unavailable")
+                return self.unavailable()
             return
         if self.path == "/v1/stats":
             try:
                 st, data = upstream("GET", "/v1/stats")
                 obj = json.loads(data)
                 obj.pop("build", None)
+                obj["state"] = "OK"
                 log_public(ip, "stats", "", -1)
                 return self.send_json(200, obj)
             except Exception:
-                return self.reject(502, "upstream unavailable")
+                return self.unavailable()
         return self.reject(404, "not found")
     def do_POST(self):
         ip = self.client_ip()
@@ -136,13 +159,13 @@ class H(BaseHTTPRequestHandler):
         try:
             st, data = upstream("POST", self.path, fwd)
         except Exception:
-            return self.reject(502, "upstream unavailable")
+            return self.unavailable()
         try:
             cnt = json.loads(data).get("count", -1)
         except Exception:
             cnt = -1
         log_public(ip, kind, detail, cnt)
-        self.send_response(st); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(data))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(data)
+        return self.forward_ok(st, data)
     def _method_not_allowed(self):
         return self.reject(405, "method not allowed: Pandora is read-only")
     do_PUT = _method_not_allowed

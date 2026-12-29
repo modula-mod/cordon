@@ -26,6 +26,37 @@ https://pandora.modula.digital/ (API docs at /api.html).
   source". The public page renders that as "No reliable source" — never
   an error, never a fabricated answer.
 
+## The Four-States Doctrine on the public surface
+
+> **UNKNOWN, UNVERIFIED, UNAVAILABLE and DENIED are four different states.
+> Never confuse them with one another.**
+
+The doctrine (full definitions: docs/PANDORA-DB-API.md) is a standard
+across Cordon, AKI and Moliboo, and the public surface expresses it
+explicitly — every JSON body from the proxy carries a `state` field:
+
+- **OK** — evidence found: 200, `count > 0`, hits with citations.
+- **UNKNOWN** — no evidence found: 200, `count: 0`, `hits: []`,
+  `state: "UNKNOWN"`. The page renders this as "No reliable source".
+- **UNVERIFIED** — evidence exists but is not proven: derived /
+  enhancement data stays UNVERIFIED until its admission gates pass
+  and is not served as established evidence on this surface.
+- **UNAVAILABLE** — the service/source could not be reached: if the
+  upstream on 18773 is unreachable or returns an error, the proxy
+  returns HTTP **503** with `state: "UNAVAILABLE"` and **no**
+  `count: 0` body — an outage is never disguised as an empty result.
+  The page renders this as "Knowledge service unavailable — try
+  again", never as "No reliable source".
+- **DENIED** — policy or permission refused: rate limit (429),
+  unknown path (404) and read-only method refusals (405), plus
+  malformed/oversized requests (400/413), carry `state: "DENIED"`.
+  The page shows its own refusal message for these.
+
+The internal `pandora-db.service` was not changed or restarted to
+achieve this: the distinction is made entirely in the public proxy
+(`tools/pandora_public_proxy.py`), which is the only component that
+can observe an unreachable upstream.
+
 ## Public-surface design
 
 - DNS: `pandora.modula.digital` A record -> the VPS public IP
@@ -98,3 +129,23 @@ label, location) and provenance, abstention shown honestly as
   before 0.84s / 0.55s / 0.77s (HTTP 404 — that path's normal response);
   after 0.61s / 0.74s / 0.58s — no regression. nginx -t passed before
   every reload.
+
+## Verification — Four-States Doctrine (2026-12-29)
+
+- Proxy patched and `pandora-public.service` restarted (the DB service
+  was not restarted). Deployed hashes match the repo files (sha256).
+- Live on the proxy: search with hits returns `state: "OK"`; a nonsense
+  query returns 200 with `count: 0` and `state: "UNKNOWN"`; a PUT write
+  attempt returns 405 and a POST to an unknown path 404, both with
+  `state: "DENIED"`; rate-limit excess on a test instance returned 429
+  with `state: "DENIED"`.
+- UNAVAILABLE demonstrated safely without touching the DB service: a
+  throwaway proxy instance on port 18798 pointed at a dead upstream
+  port returned HTTP 503 with `state: "UNAVAILABLE"` and no `count`
+  field. The same code path was unit-tested locally before deployment.
+- Public page renders the three reachable states distinctly ("No
+  reliable source" / "Knowledge service unavailable" / "Request
+  refused"); a browser-level fetch failure now shows UNAVAILABLE, not
+  the abstention message. api.html documents all four states.
+- Cordon preview still returns 401 unauthenticated; api.modula.digital
+  /health unchanged (404, 0.07–0.09 s from the host).

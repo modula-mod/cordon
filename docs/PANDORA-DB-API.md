@@ -11,6 +11,43 @@ has no write endpoints.
 - V1 route: `one/v1/pandora.cor`, route label `pandora`
   (displayed as `retrieval · Pandora`)
 
+## The Four-States Doctrine
+
+> **UNKNOWN, UNVERIFIED, UNAVAILABLE and DENIED are four different states.
+> Never confuse them with one another.**
+
+This doctrine (Andrei, 2026-12-29) is a standard across Cordon, AKI and
+Moliboo. Applied to this contract:
+
+- **UNKNOWN** — no evidence found. The service answered and there was
+  nothing there. Expressed as a successful response with `count: 0` and
+  `hits: []`. An abstention is UNKNOWN; it is never an error.
+- **UNVERIFIED** — evidence exists but is not proven. Derived /
+  enhancement-layer data is UNVERIFIED until its admission gates pass
+  (the enhancement pipeline in `tools/pandora_enhance.py` records a
+  `gates` field on every derived artefact and admits only artefacts
+  marked `abcd-pass`); unverified data must not be presented or served
+  as established evidence.
+- **UNAVAILABLE** — the service/source could not be reached. Expressed
+  as a distinct error response, NEVER serialised as `count: 0`: on the
+  public surface this is HTTP 503 with `state: "UNAVAILABLE"` and no
+  `count` field (see docs/PANDORA-PUBLIC.md). A client that cannot reach
+  this service reports UNAVAILABLE, not an empty answer.
+- **DENIED** — policy or permission refused. Rate-limit, method and
+  auth refusals are DENIED (on the public surface: HTTP 429 / 405 /
+  404 with `state: "DENIED"`). This service itself is read-only and has
+  no write endpoints to deny; the public proxy expresses DENIED for the
+  refusals it enforces.
+
+How a successful answer expresses state: a `/v1/search` or `/v1/atom`
+response with `count > 0` is evidence found — the state is implicit in
+the hits on this internal service, and the public proxy makes it
+explicit with `"state": "OK"` (and `"state": "UNKNOWN"` on a
+`count: 0` response). Clients must branch on the state, not merely on
+`count`: UNKNOWN means abstain; UNAVAILABLE means retry later, not
+abstain-as-if-empty; DENIED means stop and respect the refusal;
+UNVERIFIED means do not cite it as proven.
+
 ## Endpoints
 
 ### GET /health
@@ -65,12 +102,22 @@ by the lower chunk ordinal. The freq cap of 2 (lowered from an initial
 
 ## Abstention semantics
 
-`count: 0` is an explicit empty result: the correct client behaviour is to
-abstain, never to guess. The client (`pandora_ask`) returns kind `"none"`
-and the V1 wrapper returns an empty-route turn, so the assistant falls
-through exactly as if Pandora did not exist. The same happens on any
-transport failure (service down, non-200, malformed body): all client
-calls return `""` / `"none"`.
+`count: 0` is an explicit empty result — state **UNKNOWN** under the
+Four-States Doctrine above: the correct client behaviour is to abstain,
+never to guess. The client (`pandora_ask`) returns kind `"none"` with
+`state: "UNKNOWN"`, and the V1 wrapper returns an empty-route turn, so
+the assistant falls through exactly as if Pandora did not exist.
+
+A transport failure is a different state, **UNAVAILABLE** — it is no
+longer folded into the same result as an empty answer. Since
+2026-12-29 the client separates them: a connection failure, non-200
+status or malformed body yields kind `"none"` with
+`state: "UNAVAILABLE"` (the low-level raw calls still return `""`,
+but the parsed calls and `pandora_ask` preserve the distinction in the
+result's `state` field). Callers that only check `kind` see the old
+fall-through behaviour; callers that check `state` can tell "nothing
+there" (UNKNOWN — abstain) from "could not reach it" (UNAVAILABLE —
+retry later).
 
 Abstention rule (service-side, final tuning 2026-12-29): a hit is
 returned only if it matched **≥ 2 distinct query terms AND at least
