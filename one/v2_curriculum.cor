@@ -1,0 +1,927 @@
+// one/v2_curriculum.cor — Cordon One V2 supervised curriculum.
+//
+// Operations-first rebuild after the V1 neural diagnosis
+// (docs/v1/NEURAL-DIAGNOSIS.md, Hypothesis 6 CONFIRMED as primary cause).
+// Design rules, per Andrei's approval conditions (2026-12-29):
+//   1. Teach operations and transferable rules, not fixed answer patterns:
+//      every trace CARRIES OUT the computation step by step (partial sums,
+//      partial products, long-division steps). No trace states the result
+//      or its ingredients before the procedure derives them — the V1
+//      factorisation leak ("n = d * q + r") is designed out.
+//   2. Gate variations test unfamiliar STRUCTURES, not merely new numbers:
+//      training structures and gate structures are disjoint by shape.
+//   3. Per-family quotas and per-family scoring; no aggregate hiding.
+//   4. The BPE-768 tokeniser and the V1 lineage are untouched; this file
+//      only produces data.
+//
+// Item model: V2Item carries family (kind), subtype ("train" | "fresh" |
+// "held"), structure id, question, full completion, expected answer, and a
+// params record the independent verifier (tools/v2_gate.cor) recomputes
+// the answer from, closed-form, by a separate path.
+
+struct V2Item {
+    kind: string;
+    subtype: string;
+    structure: string;
+    question: string;
+    completion: string;
+    expected: string;
+    params: string;
+}
+
+fn v2_example(it: V2Item) -> OneExample {
+    return OneExample { kind: it.kind, prompt: "User: " + it.question + "\nAssistant: ",
+        completion: it.completion, expected: it.expected, mem_ctx: "", query: it.question };
+}
+
+fn v2_mk(kind: string, subtype: string, structure: string, question: string, trace: string, answer: string, params: string, use_trace: bool) -> V2Item {
+    var completion: string = answer;
+    if use_trace && len(trace) > 0 { completion = "<|think|>" + trace + "<|answer|>" + answer; }
+    return V2Item { kind: kind, subtype: subtype, structure: structure, question: question,
+        completion: completion, expected: answer, params: params };
+}
+
+fn v2_rr(var rng: InfRng, lo: i64, hi: i64) -> i64 {
+    return lo + inf_rng_int(rng, hi - lo + 1);
+}
+
+fn v2_cap(s: string) -> string {
+    if len(s) == 0 { return s; }
+    let b: i64 = ord_at(s, 0);
+    if b >= 97 && b <= 122 { return chr(b - 32) + substring(s, 1, len(s) - 1); }
+    return s;
+}
+
+fn v2_person(var rng: InfRng, bucket: i64) -> string {
+    return v2_cap(one_gen_word(rng, bucket));
+}
+
+fn v2_person_ne(var rng: InfRng, bucket: i64, other: string) -> string {
+    var p: string = v2_person(rng, bucket);
+    var tries: i64 = 0;
+    while p == other && tries < 12 { p = v2_person(rng, bucket); tries = tries + 1; }
+    if p == other { p = p + "2"; }
+    return p;
+}
+
+fn v2_join(var steps: Array<string>) -> string {
+    var s: string = "";
+    for i in 0..len(steps) {
+        if i > 0 { s = s + " "; }
+        s = s + steps[i];
+    }
+    return s;
+}
+
+// Place-value parts, most significant first: 487 -> [400, 80, 7].
+fn v2_place_parts(x: i64) -> Array<i64> {
+    var asc: Array<i64> = [];
+    var place: i64 = 1;
+    var t: i64 = x;
+    while t > 0 {
+        let dgt: i64 = t % 10;
+        if dgt > 0 { push(asc, dgt * place); }
+        place = place * 10;
+        t = t / 10;
+    }
+    var out: Array<i64> = [];
+    var i: i64 = len(asc) - 1;
+    while i >= 0 { push(out, asc[i]); i = i - 1; }
+    return out;
+}
+
+fn v2_digits(n: i64) -> Array<i64> {
+    var asc: Array<i64> = [];
+    var t: i64 = n;
+    if t == 0 { push(asc, 0); }
+    while t > 0 { push(asc, t % 10); t = t / 10; }
+    var out: Array<i64> = [];
+    var i: i64 = len(asc) - 1;
+    while i >= 0 { push(out, asc[i]); i = i - 1; }
+    return out;
+}
+
+struct V2Calc { trace: string; value: i64; }
+
+// Addition by place parts of b: each step adds one part.
+fn v2_calc_add(a: i64, b: i64) -> V2Calc {
+    if b == 0 { return V2Calc { trace: str_i64(a) + " + 0 = " + str_i64(a) + ".", value: a }; }
+    var steps: Array<string> = [];
+    var parts: Array<i64> = v2_place_parts(b);
+    var cur: i64 = a;
+    for i in 0..len(parts) {
+        push(steps, str_i64(cur) + " + " + str_i64(parts[i]) + " = " + str_i64(cur + parts[i]) + ".");
+        cur = cur + parts[i];
+    }
+    return V2Calc { trace: v2_join(steps), value: cur };
+}
+
+// Subtraction by place parts of b. Requires a >= b.
+fn v2_calc_sub(a: i64, b: i64) -> V2Calc {
+    if b == 0 { return V2Calc { trace: str_i64(a) + " - 0 = " + str_i64(a) + ".", value: a }; }
+    var steps: Array<string> = [];
+    var parts: Array<i64> = v2_place_parts(b);
+    var cur: i64 = a;
+    for i in 0..len(parts) {
+        push(steps, str_i64(cur) + " - " + str_i64(parts[i]) + " = " + str_i64(cur - parts[i]) + ".");
+        cur = cur - parts[i];
+    }
+    return V2Calc { trace: v2_join(steps), value: cur };
+}
+
+// a * b for b in 1..9 by place parts of a. Appends sentences; returns product.
+fn v2_mul_small(var steps: Array<string>, a: i64, b: i64) -> i64 {
+    if b == 0 {
+        push(steps, str_i64(a) + " * 0 = 0.");
+        return 0;
+    }
+    var parts: Array<i64> = v2_place_parts(a);
+    if len(parts) == 1 {
+        push(steps, str_i64(a) + " * " + str_i64(b) + " = " + str_i64(a * b) + ".");
+        return a * b;
+    }
+    var acc: i64 = 0;
+    var first: bool = true;
+    for i in 0..len(parts) {
+        let prod: i64 = parts[i] * b;
+        push(steps, str_i64(parts[i]) + " * " + str_i64(b) + " = " + str_i64(prod) + ".");
+        if first { acc = prod; first = false; }
+        else {
+            push(steps, str_i64(acc) + " + " + str_i64(prod) + " = " + str_i64(acc + prod) + ".");
+            acc = acc + prod;
+        }
+    }
+    return acc;
+}
+
+// Multiplication by distributive decomposition. Every partial product is
+// derived in the trace; the total appears only as the final sum.
+fn v2_calc_mul(a: i64, b: i64) -> V2Calc {
+    var steps: Array<string> = [];
+    var value: i64 = 0;
+    if b < 10 {
+        value = v2_mul_small(steps, a, b);
+    } else {
+        let hi: i64 = (b / 10) * 10;
+        let lo: i64 = b - hi;
+        let t: i64 = v2_mul_small(steps, a, hi / 10);
+        push(steps, str_i64(t) + " * 10 = " + str_i64(t * 10) + ".");
+        let p1: i64 = t * 10;
+        if lo > 0 {
+            let p2: i64 = v2_mul_small(steps, a, lo);
+            push(steps, str_i64(p1) + " + " + str_i64(p2) + " = " + str_i64(p1 + p2) + ".");
+            value = p1 + p2;
+        } else { value = p1; }
+    }
+    return V2Calc { trace: v2_join(steps), value: value };
+}
+
+struct V2Div { trace: string; q: i64; r: i64; }
+
+// Long division, digit by digit. Quotient digits emerge one at a time;
+// the assembled quotient and remainder are stated only in the last line.
+// Leading zero digits are skipped (the standard algorithm starts at the
+// first prefix that reaches the divisor); later zeros are real quotient
+// digits and are always shown.
+fn v2_calc_div(n: i64, d: i64) -> V2Div {
+    var steps: Array<string> = [];
+    var digs: Array<i64> = v2_digits(n);
+    var rem: i64 = 0;
+    var q: i64 = 0;
+    var started: bool = false;
+    for i in 0..len(digs) {
+        let cur: i64 = rem * 10 + digs[i];
+        let qd: i64 = cur / d;
+        if !started && qd == 0 { rem = cur; }
+        if started || qd > 0 {
+            started = true;
+            let prod: i64 = qd * d;
+            let nr: i64 = cur - prod;
+            push(steps, str_i64(d) + " into " + str_i64(cur) + " goes " + str_i64(qd) + ": "
+                + str_i64(qd) + " * " + str_i64(d) + " = " + str_i64(prod) + ", "
+                + str_i64(cur) + " - " + str_i64(prod) + " = " + str_i64(nr) + ".");
+            q = q * 10 + qd;
+            rem = nr;
+        }
+    }
+    if !started {
+        push(steps, str_i64(d) + " into " + str_i64(n) + " goes 0: 0 * " + str_i64(d) + " = 0, "
+            + str_i64(n) + " - 0 = " + str_i64(n) + ".");
+        rem = n;
+    }
+    push(steps, "Quotient " + str_i64(q) + ", remainder " + str_i64(rem) + ".");
+    return V2Div { trace: v2_join(steps), q: q, r: rem };
+}
+
+// Shared division parameter draw: wide ranges, ~25% exact divisions.
+// The quotient cap is tiered by divisor size so the dividend stays at
+// most 4 digits: the digit-by-digit trace then has at most 4 steps and
+// every pack fits the 225-token envelope the V1 tooling uses.
+fn v2_draw_div(var rng: InfRng) -> Array<i64> {
+    let cls: i64 = inf_rng_int(rng, 100);
+    var d: i64 = 0;
+    if cls < 55 { d = v2_rr(rng, 2, 19); }
+    if cls >= 55 && cls < 85 { d = v2_rr(rng, 20, 49); }
+    if cls >= 85 { d = v2_rr(rng, 50, 99); }
+    var qmax: i64 = 99;
+    if d < 10 { qmax = 999; }
+    if d >= 10 && d < 20 { qmax = 499; }
+    if d >= 20 && d < 50 { qmax = 199; }
+    let q: i64 = v2_rr(rng, 12, qmax);
+    var r: i64 = 0;
+    if inf_rng_int(rng, 100) >= 25 && d > 1 { r = v2_rr(rng, 1, d - 1); }
+    let n: i64 = d * q + r;
+    return [n, d];
+}
+
+fn v2_pack_nouns(idx: i64) -> Array<string> {
+    var objs: Array<string> = ["beads", "marbles", "sweets", "pencils", "cards", "buttons"];
+    var conts: Array<string> = ["bags", "boxes", "jars", "packs", "albums", "tins"];
+    let k: i64 = idx % len(objs);
+    return [objs[k], conts[k]];
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic families. mode 0 = training structures, mode 1 = held-out
+// structures (gate only). use_trace alternates by idx for format balance.
+// ---------------------------------------------------------------------------
+
+fn v2_gen_division(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    var nd: Array<i64> = v2_draw_div(rng);
+    let n: i64 = nd[0];
+    let d: i64 = nd[1];
+    let res: V2Div = v2_calc_div(n, d);
+    let ans: string = str_i64(res.q);
+    let params: string = "div:" + str_i64(n) + "," + str_i64(d);
+    let use_trace: bool = idx % 2 == 0;
+    var nouns: Array<string> = v2_pack_nouns(idx);
+    if mode == 0 {
+        let s: i64 = idx % 3;
+        if s == 0 {
+            return v2_mk("division", subtype, "pack", str_i64(n) + " " + nouns[0] + " are packed in " + nouns[1] + " of " + str_i64(d) + ". How many full " + nouns[1] + "?", res.trace, ans, params, use_trace);
+        }
+        if s == 1 {
+            return v2_mk("division", subtype, "direct", "What is " + str_i64(n) + " / " + str_i64(d) + "?", res.trace, ans, params, use_trace);
+        }
+        return v2_mk("division", subtype, "verbal", "Divide " + str_i64(n) + " by " + str_i64(d) + ". What is the quotient?", res.trace, ans, params, use_trace);
+    }
+    let s: i64 = idx % 2;
+    if s == 0 {
+        return v2_mk("division", subtype, "share", str_i64(n) + " " + nouns[0] + " are shared equally among " + str_i64(d) + " children. How many " + nouns[0] + " does each child get?", res.trace, ans, params, use_trace);
+    }
+    return v2_mk("division", subtype, "parts", str_i64(n) + " is split into " + str_i64(d) + " equal parts. How large is each part?", res.trace, ans, params, use_trace);
+}
+
+fn v2_gen_remainder(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    var nd: Array<i64> = v2_draw_div(rng);
+    let n: i64 = nd[0];
+    let d: i64 = nd[1];
+    let res: V2Div = v2_calc_div(n, d);
+    let ans: string = str_i64(res.r);
+    let params: string = "rem:" + str_i64(n) + "," + str_i64(d);
+    let use_trace: bool = idx % 2 == 0;
+    var nouns: Array<string> = v2_pack_nouns(idx + 2);
+    if mode == 0 {
+        let s: i64 = idx % 3;
+        if s == 0 {
+            return v2_mk("remainder", subtype, "pack_left", str_i64(n) + " " + nouns[0] + " are packed in " + nouns[1] + " of " + str_i64(d) + ". How many " + nouns[0] + " remain unpacked?", res.trace, ans, params, use_trace);
+        }
+        if s == 1 {
+            return v2_mk("remainder", subtype, "direct", "What is the remainder when " + str_i64(n) + " is divided by " + str_i64(d) + "?", res.trace, ans, params, use_trace);
+        }
+        return v2_mk("remainder", subtype, "groups_left", str_i64(n) + " students form groups of " + str_i64(d) + ". How many students are left without a group?", res.trace, ans, params, use_trace);
+    }
+    let s: i64 = idx % 2;
+    if s == 0 {
+        return v2_mk("remainder", subtype, "share_left", str_i64(n) + " " + nouns[0] + " are shared equally among " + str_i64(d) + " children. How many " + nouns[0] + " are left over?", res.trace, ans, params, use_trace);
+    }
+    return v2_mk("remainder", subtype, "rope_left", "A rope " + str_i64(n) + " cm long is cut into pieces of " + str_i64(d) + " cm. How many cm are left over?", res.trace, ans, params, use_trace);
+}
+
+fn v2_gen_fee(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let c: i64 = v2_rr(rng, 3, 40);
+    let p: i64 = v2_rr(rng, 2, 60);
+    let f: i64 = v2_rr(rng, 2, 90);
+    let mul: V2Calc = v2_calc_mul(c, p);
+    let add: V2Calc = v2_calc_add(mul.value, f);
+    let trace: string = mul.trace + " Subtotal " + str_i64(mul.value) + ". " + add.trace;
+    let ans: string = str_i64(add.value);
+    let params: string = "fee:" + str_i64(c) + "," + str_i64(p) + "," + str_i64(f);
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 0 {
+        let s: i64 = idx % 3;
+        if s == 0 {
+            return v2_mk("fee", subtype, "tickets_fee", str_i64(c) + " tickets cost " + str_i64(p) + " each. Total with a single fee of " + str_i64(f) + "?", trace, ans, params, use_trace);
+        }
+        if s == 1 {
+            return v2_mk("fee", subtype, "delivery", str_i64(c) + " books cost " + str_i64(p) + " each. Delivery adds a charge of " + str_i64(f) + ". What is the total cost?", trace, ans, params, use_trace);
+        }
+        return v2_mk("fee", subtype, "hire_fee", "Hiring " + str_i64(c) + " chairs at " + str_i64(p) + " each plus a booking fee of " + str_i64(f) + ". What is the total?", trace, ans, params, use_trace);
+    }
+    let s: i64 = idx % 2;
+    if s == 0 {
+        return v2_mk("fee", subtype, "service", str_i64(c) + " meals cost " + str_i64(p) + " each. A service charge of " + str_i64(f) + " is added. What is the total bill?", trace, ans, params, use_trace);
+    }
+    return v2_mk("fee", subtype, "enrol", "A course costs " + str_i64(p) + " per week for " + str_i64(c) + " weeks, plus an enrolment fee of " + str_i64(f) + ". What is the total?", trace, ans, params, use_trace);
+}
+
+fn v2_gen_discount(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let c: i64 = v2_rr(rng, 3, 24);
+    let p: i64 = v2_rr(rng, 4, 39);
+    let mul: V2Calc = v2_calc_mul(c, p);
+    var fmax: i64 = mul.value - 1;
+    if fmax > 999 { fmax = 999; }
+    let f: i64 = v2_rr(rng, 2, fmax);
+    let sub: V2Calc = v2_calc_sub(mul.value, f);
+    let trace: string = mul.trace + " Subtotal " + str_i64(mul.value) + ". " + sub.trace;
+    let ans: string = str_i64(sub.value);
+    let params: string = "discount:" + str_i64(c) + "," + str_i64(p) + "," + str_i64(f);
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 0 {
+        let s: i64 = idx % 3;
+        if s == 0 {
+            return v2_mk("discount", subtype, "tickets_rebate", str_i64(c) + " tickets cost " + str_i64(p) + " each. Total after a single rebate of " + str_i64(f) + "?", trace, ans, params, use_trace);
+        }
+        if s == 1 {
+            return v2_mk("discount", subtype, "coupon", str_i64(c) + " games cost " + str_i64(p) + " each. A coupon takes " + str_i64(f) + " off the total. What is the total?", trace, ans, params, use_trace);
+        }
+        return v2_mk("discount", subtype, "voucher", str_i64(c) + " shirts cost " + str_i64(p) + " each. A voucher takes " + str_i64(f) + " off the total. What is the total?", trace, ans, params, use_trace);
+    }
+    let s: i64 = idx % 2;
+    if s == 0 {
+        return v2_mk("discount", subtype, "deduction", str_i64(c) + " hours of work pay " + str_i64(p) + " per hour. A deduction of " + str_i64(f) + " is taken off. What is the pay?", trace, ans, params, use_trace);
+    }
+    return v2_mk("discount", subtype, "money_off", str_i64(c) + " plants cost " + str_i64(p) + " each, with " + str_i64(f) + " off the total bill. What is the total bill?", trace, ans, params, use_trace);
+}
+
+fn v2_draw_addends(var rng: InfRng) -> Array<i64> {
+    let cls: i64 = inf_rng_int(rng, 100);
+    if cls < 40 { return [v2_rr(rng, 25, 99), v2_rr(rng, 25, 99)]; }
+    if cls < 80 { return [v2_rr(rng, 120, 9999), v2_rr(rng, 120, 9999)]; }
+    return [v2_rr(rng, 12000, 99999), v2_rr(rng, 12000, 99999)];
+}
+
+fn v2_gen_add(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 1 && idx % 2 == 1 {
+        // Missing addend: a + ? = c, solved by the subtraction procedure.
+        let a: i64 = v2_rr(rng, 120, 9999);
+        let b: i64 = v2_rr(rng, 120, 9999);
+        let c: i64 = a + b;
+        let calc: V2Calc = v2_calc_sub(c, a);
+        return v2_mk("add", subtype, "missing_addend", str_i64(a) + " + ? = " + str_i64(c) + ". What is the missing number?", calc.trace, str_i64(b), "missadd:" + str_i64(a) + "," + str_i64(c), use_trace);
+    }
+    var ab: Array<i64> = v2_draw_addends(rng);
+    let a: i64 = ab[0];
+    let b: i64 = ab[1];
+    if mode == 1 {
+        let c3: i64 = v2_rr(rng, 25, 999);
+        let s1: V2Calc = v2_calc_add(a, b);
+        let s2: V2Calc = v2_calc_add(s1.value, c3);
+        return v2_mk("add", subtype, "three_add", "What is " + str_i64(a) + " + " + str_i64(b) + " + " + str_i64(c3) + "?", s1.trace + " " + s2.trace, str_i64(s2.value), "add3:" + str_i64(a) + "," + str_i64(b) + "," + str_i64(c3), use_trace);
+    }
+    let calc: V2Calc = v2_calc_add(a, b);
+    let ans: string = str_i64(calc.value);
+    let params: string = "add:" + str_i64(a) + "," + str_i64(b);
+    let s: i64 = idx % 3;
+    if s == 0 {
+        return v2_mk("add", subtype, "direct", "What is " + str_i64(a) + " + " + str_i64(b) + "?", calc.trace, ans, params, use_trace);
+    }
+    if s == 1 {
+        let name: string = v2_person(rng, bucket);
+        return v2_mk("add", subtype, "join", name + " has " + str_i64(a) + " stamps. " + name + " buys " + str_i64(b) + " more. How many stamps does " + name + " have now?", calc.trace, ans, params, use_trace);
+    }
+    return v2_mk("add", subtype, "measure", "A tank holds " + str_i64(a) + " litres. " + str_i64(b) + " more litres are poured in. How many litres are in the tank now?", calc.trace, ans, params, use_trace);
+}
+
+fn v2_gen_subtract(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 1 && idx % 2 == 1 {
+        // Missing subtrahend: a - ? = c, solved by the subtraction procedure.
+        let a: i64 = v2_rr(rng, 500, 9999);
+        let c: i64 = v2_rr(rng, 100, a - 100);
+        let b: i64 = a - c;
+        let calc: V2Calc = v2_calc_sub(a, c);
+        return v2_mk("subtract", subtype, "missing_subtrahend", str_i64(a) + " - ? = " + str_i64(c) + ". What is the missing number?", calc.trace, str_i64(b), "misssub:" + str_i64(a) + "," + str_i64(c), use_trace);
+    }
+    var ab: Array<i64> = v2_draw_addends(rng);
+    var a: i64 = ab[0];
+    var b: i64 = ab[1];
+    if b > a { let t: i64 = a; a = b; b = t; }
+    if a == b { a = a + 37; }
+    let calc: V2Calc = v2_calc_sub(a, b);
+    let ans: string = str_i64(calc.value);
+    let params: string = "sub:" + str_i64(a) + "," + str_i64(b);
+    if mode == 1 {
+        let n1: string = v2_person(rng, bucket);
+        let n2: string = v2_person_ne(rng, bucket, n1);
+        return v2_mk("subtract", subtype, "difference", n1 + " scored " + str_i64(a) + " points. " + n2 + " scored " + str_i64(b) + " points. How many more points did " + n1 + " score than " + n2 + "?", calc.trace, ans, params, use_trace);
+    }
+    let s: i64 = idx % 3;
+    if s == 0 {
+        return v2_mk("subtract", subtype, "direct", "What is " + str_i64(a) + " - " + str_i64(b) + "?", calc.trace, ans, params, use_trace);
+    }
+    if s == 1 {
+        let name: string = v2_person(rng, bucket);
+        return v2_mk("subtract", subtype, "takeaway", name + " had " + str_i64(a) + " marbles. " + name + " gave " + str_i64(b) + " to a friend. How many marbles does " + name + " have left?", calc.trace, ans, params, use_trace);
+    }
+    return v2_mk("subtract", subtype, "remain", "A bus had " + str_i64(a) + " passengers. " + str_i64(b) + " got off. How many passengers are on the bus now?", calc.trace, ans, params, use_trace);
+}
+
+fn v2_gen_multiply(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    var b: i64 = 0;
+    var a: i64 = 0;
+    if inf_rng_int(rng, 100) < 50 { b = v2_rr(rng, 3, 9); a = v2_rr(rng, 12, 999); }
+    else { b = v2_rr(rng, 11, 99); a = v2_rr(rng, 12, 99); }
+    let calc: V2Calc = v2_calc_mul(a, b);
+    let ans: string = str_i64(calc.value);
+    let params: string = "mul:" + str_i64(a) + "," + str_i64(b);
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 1 {
+        let s: i64 = idx % 2;
+        if s == 0 {
+            return v2_mk("multiply", subtype, "area", "A rectangle is " + str_i64(a) + " cm long and " + str_i64(b) + " cm wide. What is its area in square cm?", calc.trace, ans, params, use_trace);
+        }
+        return v2_mk("multiply", subtype, "recipe", "One batch of dough needs " + str_i64(a) + " grams of flour. How many grams do " + str_i64(b) + " batches need?", calc.trace, ans, params, use_trace);
+    }
+    let s: i64 = idx % 3;
+    if s == 0 {
+        return v2_mk("multiply", subtype, "direct", "What is " + str_i64(a) + " * " + str_i64(b) + "?", calc.trace, ans, params, use_trace);
+    }
+    if s == 1 {
+        return v2_mk("multiply", subtype, "rows", "There are " + str_i64(b) + " rows with " + str_i64(a) + " seats in each row. How many seats are there in total?", calc.trace, ans, params, use_trace);
+    }
+    return v2_mk("multiply", subtype, "groups", str_i64(b) + " boxes each hold " + str_i64(a) + " pens. How many pens are there in total?", calc.trace, ans, params, use_trace);
+}
+
+fn v2_gen_compose(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 1 {
+        let s: i64 = idx % 3;
+        if s == 0 {
+            // Compose-local division draw: smaller quotients keep the
+            // two-procedure trace inside the pack envelope.
+            let d: i64 = v2_rr(rng, 3, 36);
+            let qq: i64 = v2_rr(rng, 12, 199);
+            var rr2: i64 = 0;
+            if inf_rng_int(rng, 100) >= 25 { rr2 = v2_rr(rng, 1, d - 1); }
+            let nn: i64 = d * qq + rr2;
+            let e: i64 = v2_rr(rng, 2, 40);
+            let dv: V2Div = v2_calc_div(nn, d);
+            let ad: V2Calc = v2_calc_add(dv.q, e);
+            return v2_mk("compose", subtype, "div_then_add", str_i64(nn) + " students are put into teams of " + str_i64(d) + ". Then " + str_i64(e) + " more teams arrive from another school. How many teams are there now?", dv.trace + " " + ad.trace, str_i64(ad.value), "divadd:" + str_i64(nn) + "," + str_i64(d) + "," + str_i64(e), use_trace);
+        }
+        if s == 1 {
+            let c: i64 = v2_rr(rng, 3, 30);
+            let k: i64 = v2_rr(rng, 4, 30);
+            let d: i64 = v2_rr(rng, 3, 24);
+            let mul: V2Calc = v2_calc_mul(c, k);
+            let dv: V2Div = v2_calc_div(mul.value, d);
+            return v2_mk("compose", subtype, "mul_then_div", str_i64(c) + " boxes hold " + str_i64(k) + " eggs each. The eggs are repacked into trays of " + str_i64(d) + ". How many full trays are there?", mul.trace + " " + dv.trace, str_i64(dv.q), "muldiv:" + str_i64(c) + "," + str_i64(k) + "," + str_i64(d), use_trace);
+        }
+        let a: i64 = v2_rr(rng, 120, 499);
+        let b: i64 = v2_rr(rng, 120, 499);
+        let d: i64 = v2_rr(rng, 3, 36);
+        let ad: V2Calc = v2_calc_add(a, b);
+        let dv: V2Div = v2_calc_div(ad.value, d);
+        return v2_mk("compose", subtype, "add_then_div", str_i64(a) + " red beads and " + str_i64(b) + " blue beads are mixed and packed in bags of " + str_i64(d) + ". How many full bags are there?", ad.trace + " " + dv.trace, str_i64(dv.q), "adddiv:" + str_i64(a) + "," + str_i64(b) + "," + str_i64(d), use_trace);
+    }
+    let s: i64 = idx % 3;
+    if s == 0 {
+        let c: i64 = v2_rr(rng, 3, 30);
+        let k: i64 = v2_rr(rng, 4, 36);
+        let mul: V2Calc = v2_calc_mul(c, k);
+        let u: i64 = v2_rr(rng, 1, mul.value - 1);
+        let sub: V2Calc = v2_calc_sub(mul.value, u);
+        let name: string = v2_person(rng, bucket);
+        return v2_mk("compose", subtype, "buy_use", name + " buys " + str_i64(c) + " packs of " + str_i64(k) + " pens. " + name + " uses " + str_i64(u) + " pens. How many pens does " + name + " have left?", mul.trace + " " + sub.trace, str_i64(sub.value), "buyuse:" + str_i64(c) + "," + str_i64(k) + "," + str_i64(u), use_trace);
+    }
+    if s == 1 {
+        let c: i64 = v2_rr(rng, 3, 30);
+        let p: i64 = v2_rr(rng, 3, 39);
+        let mul: V2Calc = v2_calc_mul(c, p);
+        var notes: Array<i64> = [100, 200, 500, 1000, 2000];
+        var m: i64 = 2000;
+        for i in 0..len(notes) { if notes[i] > mul.value { m = notes[i]; break; } }
+        let sub: V2Calc = v2_calc_sub(m, mul.value);
+        let name: string = v2_person(rng, bucket);
+        return v2_mk("compose", subtype, "cost_change", str_i64(c) + " toys cost " + str_i64(p) + " each. " + name + " pays with " + str_i64(m) + ". How much change does " + name + " get?", mul.trace + " " + sub.trace, str_i64(sub.value), "change:" + str_i64(c) + "," + str_i64(p) + "," + str_i64(m), use_trace);
+    }
+    let a: i64 = v2_rr(rng, 11, 60);
+    let b: i64 = v2_rr(rng, 11, 60);
+    let k: i64 = v2_rr(rng, 3, 12);
+    let ad: V2Calc = v2_calc_add(a, b);
+    let mul: V2Calc = v2_calc_mul(ad.value, k);
+    return v2_mk("compose", subtype, "add_then_mul", "There are " + str_i64(a) + " red pens and " + str_i64(b) + " blue pens in each box. There are " + str_i64(k) + " boxes. How many pens are there in total?", ad.trace + " " + mul.trace, str_i64(mul.value), "addmul:" + str_i64(a) + "," + str_i64(b) + "," + str_i64(k), use_trace);
+}
+
+// ---------------------------------------------------------------------------
+// Logic families. The item's family is the derived answer (logic_yes /
+// logic_no); the params record carries the relation so the verifier can
+// re-derive the answer from a rule table, independently of the generator.
+// Group slots: X=0, Y=1, Z=2. member 9 encodes "not in Y" (contrapositive).
+// ---------------------------------------------------------------------------
+
+fn v2_group_name(var rng: InfRng, bucket: i64) -> string {
+    return "the " + v2_cap(one_gen_word(rng, bucket)) + " group";
+}
+
+fn v2_gen_logic(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let gx: string = v2_group_name(rng, bucket);
+    var gy: string = v2_group_name(rng, bucket);
+    if gy == gx { gy = gy + " North"; }
+    var gz: string = v2_group_name(rng, bucket);
+    if gz == gx || gz == gy { gz = gz + " South"; }
+    let p: string = v2_person(rng, bucket);
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 1 {
+        let sh: i64 = idx % 3;
+        if sh == 0 {
+            return v2_mk("logic_no", subtype, "contrapositive", "Every member of " + gx + " is also a member of " + gy + ". " + p + " does not belong to " + gy + ". Does " + p + " belong to " + gx + "?", "If " + p + " belonged to " + gx + ", " + p + " would belong to " + gy + ". " + p + " does not belong to " + gy + ".", "No", "logic:contra,9,0", use_trace);
+        }
+        if sh == 1 {
+            return v2_mk("logic_yes", subtype, "chain", gx + " is a subset of " + gy + ". " + gy + " is a subset of " + gz + ". " + p + " belongs to " + gx + ". Does " + p + " belong to " + gz + "?", p + " belongs to " + gx + ", and membership carries through both subsets.", "Yes", "logic:chain,0,2", use_trace);
+        }
+        return v2_mk("logic_no", subtype, "zdisjoint", gx + " and " + gy + " are disjoint. Every member of " + gz + " is a member of " + gy + ". " + p + " belongs to " + gz + ". Does " + p + " belong to " + gx + "?", p + " belongs to " + gz + ", so " + p + " belongs to " + gy + ". " + gx + " and " + gy + " are disjoint.", "No", "logic:zdisj,2,0", use_trace);
+    }
+    let s: i64 = idx % 3;
+    let flip: bool = (idx / 3) % 2 == 1;
+    if s == 0 {
+        if !flip {
+            return v2_mk("logic_yes", subtype, "disjoint", "Groups " + gx + " and " + gy + " are disjoint. " + p + " belongs to " + gx + ". Does " + p + " belong to " + gx + "?", p + " belongs to " + gx + ", and the question asks about " + gx + ".", "Yes", "logic:disjoint,0,0", use_trace);
+        }
+        return v2_mk("logic_no", subtype, "disjoint", "Groups " + gx + " and " + gy + " are disjoint. " + p + " belongs to " + gx + ". Does " + p + " belong to " + gy + "?", gx + " and " + gy + " are disjoint, and " + p + " belongs to " + gx + ".", "No", "logic:disjoint,0,1", use_trace);
+    }
+    if s == 1 {
+        if !flip {
+            return v2_mk("logic_yes", subtype, "subset", "Every member of " + gx + " is also a member of " + gy + ". " + p + " belongs to " + gx + ". Does " + p + " belong to " + gy + "?", "Every member of " + gx + " is a member of " + gy + ", and " + p + " belongs to " + gx + ".", "Yes", "logic:subset,0,1", use_trace);
+        }
+        return v2_mk("logic_no", subtype, "subsetz", "Every member of " + gx + " is also a member of " + gy + ". " + gy + " and " + gz + " are disjoint. " + p + " belongs to " + gx + ". Does " + p + " belong to " + gz + "?", "Every member of " + gx + " is a member of " + gy + ". " + gy + " and " + gz + " are disjoint.", "No", "logic:subsetz,0,2", use_trace);
+    }
+    return v2_mk("logic_no", subtype, "neither", p + " belongs to neither " + gx + " nor " + gy + ". Does " + p + " belong to " + gx + "?", p + " belongs to neither group.", "No", "logic:neither,9,0", use_trace);
+}
+
+// ---------------------------------------------------------------------------
+// Code family. Canonical one-line bodies; the verifier rebuilds the body
+// from the shape record and compares byte-for-byte.
+// ---------------------------------------------------------------------------
+
+fn v2_code_name(idx: i64) -> string {
+    var names: Array<string> = ["raise_by", "lower_by", "boost", "trim", "combine", "tally", "scale_up", "wrap", "picker", "counter"];
+    return names[idx % len(names)];
+}
+
+fn v2_code_body(shape: string, name: string, a: i64, b: i64, c: i64) -> string {
+    if shape == "affine_add" { return "fn " + name + "(x: i64) -> i64 { return x * " + str_i64(a) + " + " + str_i64(b) + "; }"; }
+    if shape == "affine_sub" { return "fn " + name + "(x: i64) -> i64 { return x * " + str_i64(a) + " - " + str_i64(b) + "; }"; }
+    if shape == "add_const" { return "fn " + name + "(x: i64) -> i64 { return x + " + str_i64(b) + "; }"; }
+    if shape == "sub_const" { return "fn " + name + "(x: i64) -> i64 { return x - " + str_i64(b) + "; }"; }
+    if shape == "add_two" { return "fn " + name + "(x: i64, y: i64) -> i64 { return x + y; }"; }
+    if shape == "sub_two" { return "fn " + name + "(x: i64, y: i64) -> i64 { return x - y; }"; }
+    if shape == "double_add" { return "fn " + name + "(x: i64) -> i64 { return x * 2 + " + str_i64(b) + "; }"; }
+    if shape == "square" { return "fn " + name + "(x: i64) -> i64 { return x * x; }"; }
+    if shape == "max2" { return "fn " + name + "(x: i64, y: i64) -> i64 { if x > y { return x; } return y; }"; }
+    if shape == "min2" { return "fn " + name + "(x: i64, y: i64) -> i64 { if x < y { return x; } return y; }"; }
+    if shape == "scale_add3" { return "fn " + name + "(x: i64) -> i64 { return x * " + str_i64(a) + " + " + str_i64(b) + " + " + str_i64(c) + "; }"; }
+    if shape == "clamp" { return "fn " + name + "(x: i64) -> i64 { if x > " + str_i64(c) + " { return " + str_i64(c) + "; } return x; }"; }
+    if shape == "cond_add" { return "fn " + name + "(x: i64) -> i64 { if x > 0 { return x + " + str_i64(b) + "; } return x; }"; }
+    if shape == "triple_sub" { return "fn " + name + "(x: i64) -> i64 { return x * 3 - " + str_i64(b) + "; }"; }
+    if shape == "sum_scale" { return "fn " + name + "(x: i64, y: i64) -> i64 { return (x + y) * " + str_i64(a) + "; }"; }
+    return "";
+}
+
+fn v2_code_sig(shape: string, name: string) -> string {
+    if shape == "add_two" || shape == "sub_two" || shape == "max2" || shape == "min2" || shape == "sum_scale" {
+        return name + "(x: i64, y: i64) -> i64";
+    }
+    return name + "(x: i64) -> i64";
+}
+
+fn v2_gen_code(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let name: string = v2_code_name(idx + inf_rng_int(rng, 3));
+    let a: i64 = v2_rr(rng, 2, 12);
+    let b: i64 = v2_rr(rng, 2, 90);
+    let c: i64 = v2_rr(rng, 2, 90);
+    let use_trace: bool = idx % 2 == 1;
+    var shape: string = "";
+    var desc: string = "";
+    var trace: string = "";
+    if mode == 1 {
+        let s: i64 = idx % 4;
+        if s == 0 { shape = "clamp"; desc = "If x is greater than " + str_i64(c) + ", return " + str_i64(c) + ". Otherwise return x."; trace = "Compare x with the limit first."; }
+        if s == 1 { shape = "cond_add"; desc = "If x is positive, return x plus " + str_i64(b) + ". Otherwise return x."; trace = "Test the sign of x first."; }
+        if s == 2 { shape = "triple_sub"; desc = "Triple x, then subtract " + str_i64(b) + "."; trace = "Multiply first, then subtract."; }
+        if s == 3 { shape = "sum_scale"; desc = "Add x and y, then multiply the result by " + str_i64(a) + "."; trace = "Add first, then multiply."; }
+    } else {
+        let s: i64 = idx % 11;
+        if s == 0 { shape = "affine_add"; desc = "Multiply x by " + str_i64(a) + " then add " + str_i64(b) + "."; trace = "Multiply first, then add."; }
+        if s == 1 { shape = "affine_sub"; desc = "Multiply x by " + str_i64(a) + " then subtract " + str_i64(b) + "."; trace = "Multiply first, then subtract."; }
+        if s == 2 { shape = "add_const"; desc = "Return x plus " + str_i64(b) + "."; trace = "Add the constant."; }
+        if s == 3 { shape = "sub_const"; desc = "Return x minus " + str_i64(b) + "."; trace = "Subtract the constant."; }
+        if s == 4 { shape = "add_two"; desc = "Return the sum of x and y."; trace = "Add the two inputs."; }
+        if s == 5 { shape = "sub_two"; desc = "Return x minus y."; trace = "Subtract the second input from the first."; }
+        if s == 6 { shape = "double_add"; desc = "Double x, then add " + str_i64(b) + "."; trace = "Double first, then add."; }
+        if s == 7 { shape = "square"; desc = "Return x multiplied by itself."; trace = "Multiply x by itself."; }
+        if s == 8 { shape = "max2"; desc = "Return the larger of x and y."; trace = "Compare the inputs and return the larger."; }
+        if s == 9 { shape = "min2"; desc = "Return the smaller of x and y."; trace = "Compare the inputs and return the smaller."; }
+        if s == 10 { shape = "scale_add3"; desc = "Multiply x by " + str_i64(a) + ", then add " + str_i64(b) + " and " + str_i64(c) + "."; trace = "Multiply first, then add both constants."; }
+    }
+    let body: string = v2_code_body(shape, name, a, b, c);
+    let q: string = "Define " + v2_code_sig(shape, name) + " in Cordon. " + desc;
+    let params: string = "code:" + shape + "," + name + "," + str_i64(a) + "," + str_i64(b) + "," + str_i64(c);
+    return v2_mk("code", subtype, shape, q, trace, body, params, use_trace);
+}
+
+// ---------------------------------------------------------------------------
+// Fact families. v2_fact_entry is the single source of the record-entry
+// phrasing, used by the generator AND the verifier's parse-back check.
+// ---------------------------------------------------------------------------
+
+fn v2_fact_entry(frame: string, entity: string, value: string) -> string {
+    if frame == "locker" { return entity + " uses locker " + value; }
+    if frame == "catalogue" { return "'" + entity + "' is on shelf " + value; }
+    if frame == "roster" { return entity + " plays for " + value; }
+    if frame == "timetable" { return entity + " is in room " + value; }
+    if frame == "stock" { return entity + " are in bin " + value; }
+    if frame == "seating" { return entity + " sits at desk " + value; }
+    return "";
+}
+
+fn v2_fact_ask(frame: string, entity: string) -> string {
+    if frame == "locker" { return "Which locker does " + entity + " use?"; }
+    if frame == "catalogue" { return "Which shelf is '" + entity + "' on?"; }
+    if frame == "roster" { return "Which team does " + entity + " play for?"; }
+    if frame == "timetable" { return "Which room is " + entity + " in?"; }
+    if frame == "stock" { return "Which bin are " + entity + " in?"; }
+    if frame == "seating" { return "Which desk does " + entity + " sit at?"; }
+    return "";
+}
+
+fn v2_fact_record_head(frame: string) -> string {
+    if frame == "locker" { return "Record: "; }
+    if frame == "catalogue" { return "Catalogue: "; }
+    if frame == "roster" { return "Roster: "; }
+    if frame == "timetable" { return "Timetable: "; }
+    if frame == "stock" { return "Stock list: "; }
+    if frame == "seating" { return "Seating plan: "; }
+    return "";
+}
+
+fn v2_fact_entities_raw(var rng: InfRng, frame: string, bucket: i64) -> Array<string> {
+    if frame == "catalogue" {
+        let t1: string = v2_cap(one_gen_word(rng, bucket));
+        var t2: string = v2_cap(one_gen_word(rng, bucket));
+        if t2 == t1 { t2 = t2 + "2"; }
+        var t3: string = v2_cap(one_gen_word(rng, bucket));
+        if t3 == t1 || t3 == t2 { t3 = t3 + "3"; }
+        return [t1, t2, t3];
+    }
+    if frame == "timetable" {
+        var subs: Array<string> = ["Maths", "Art", "Music", "History", "Science", "Geography"];
+        let i1: i64 = inf_rng_int(rng, len(subs));
+        var i2: i64 = inf_rng_int(rng, len(subs));
+        while i2 == i1 { i2 = inf_rng_int(rng, len(subs)); }
+        var i3: i64 = inf_rng_int(rng, len(subs));
+        while i3 == i1 || i3 == i2 { i3 = inf_rng_int(rng, len(subs)); }
+        return [subs[i1], subs[i2], subs[i3]];
+    }
+    if frame == "stock" {
+        var items: Array<string> = ["bolts", "screws", "nails", "washers", "hinges", "brackets"];
+        let i1: i64 = inf_rng_int(rng, len(items));
+        var i2: i64 = inf_rng_int(rng, len(items));
+        while i2 == i1 { i2 = inf_rng_int(rng, len(items)); }
+        var i3: i64 = inf_rng_int(rng, len(items));
+        while i3 == i1 || i3 == i2 { i3 = inf_rng_int(rng, len(items)); }
+        return [items[i1], items[i2], items[i3]];
+    }
+    let p1: string = v2_person(rng, bucket);
+    let p2: string = v2_person_ne(rng, bucket, p1);
+    var p3: string = v2_person(rng, bucket);
+    if p3 == p1 || p3 == p2 { p3 = p3 + "3"; }
+    return [p1, p2, p3];
+}
+
+// The third entity is the unrecorded one in fact_missing items: it must
+// not be a substring of a recorded entity (or vice versa), or the
+// absence is ambiguous ("Sel" inside "Seli"). Guard every frame.
+fn v2_fact_entities(var rng: InfRng, frame: string, bucket: i64) -> Array<string> {
+    var e: Array<string> = v2_fact_entities_raw(rng, frame, bucket);
+    var guard: i64 = 0;
+    while guard < 8 && (cds_find_sub(e[0], e[2], 0) >= 0 || cds_find_sub(e[1], e[2], 0) >= 0
+        || cds_find_sub(e[2], e[0], 0) >= 0 || cds_find_sub(e[2], e[1], 0) >= 0) {
+        e[2] = e[2] + "x";
+        guard = guard + 1;
+    }
+    return e;
+}
+
+fn v2_fact_value(var rng: InfRng, frame: string, bucket: i64) -> string {
+    if frame == "locker" { return one_gen_word(rng, bucket); }
+    if frame == "catalogue" { return chr(65 + inf_rng_int(rng, 8)) + str_i64(v2_rr(rng, 1, 9)); }
+    if frame == "roster" { return v2_cap(one_gen_word(rng, bucket)); }
+    return str_i64(v2_rr(rng, 2, 40));
+}
+
+fn v2_gen_fact_present(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    var frames: Array<string> = ["locker", "catalogue", "roster"];
+    if mode == 1 { frames = ["timetable", "stock", "seating"]; }
+    let frame: string = frames[idx % len(frames)];
+    var ents: Array<string> = v2_fact_entities(rng, frame, bucket);
+    let v1: string = v2_fact_value(rng, frame, bucket);
+    var v2: string = v2_fact_value(rng, frame, bucket);
+    if v2 == v1 { v2 = v2 + "x"; }
+    let ask_second: bool = idx % 2 == 1;
+    var entity: string = ents[0];
+    var value: string = v1;
+    if ask_second { entity = ents[1]; value = v2; }
+    let q: string = v2_fact_record_head(frame) + v2_fact_entry(frame, ents[0], v1) + ". " + v2_fact_entry(frame, ents[1], v2) + ". " + v2_fact_ask(frame, entity);
+    let trace: string = "The record says " + v2_fact_entry(frame, entity, value) + ".";
+    let params: string = "fact:" + frame + "," + entity + "," + value;
+    return v2_mk("fact_present", subtype, frame, q, trace, value, params, idx % 2 == 0);
+}
+
+fn v2_gen_fact_missing(var rng: InfRng, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    let ans: string = "I do not know.";
+    let use_trace: bool = idx % 2 == 0;
+    if mode == 1 {
+        let s: i64 = idx % 3;
+        if s == 0 {
+            var frames: Array<string> = ["timetable", "stock", "seating"];
+            let frame: string = frames[(idx / 3) % len(frames)];
+            var ents: Array<string> = v2_fact_entities(rng, frame, bucket);
+            let v1: string = v2_fact_value(rng, frame, bucket);
+            var v2: string = v2_fact_value(rng, frame, bucket);
+            if v2 == v1 { v2 = v2 + "x"; }
+            let q: string = v2_fact_record_head(frame) + v2_fact_entry(frame, ents[0], v1) + ". " + v2_fact_entry(frame, ents[1], v2) + ". " + v2_fact_ask(frame, ents[2]);
+            return v2_mk("fact_missing", subtype, "other_" + frame, q, "The record does not mention " + ents[2] + ".", ans, "missing:" + frame + "," + ents[2], use_trace);
+        }
+        if s == 1 {
+            var frames: Array<string> = ["timetable", "stock", "seating"];
+            let frame: string = frames[(idx / 3) % len(frames)];
+            var ents: Array<string> = v2_fact_entities(rng, frame, bucket);
+            var gone: Array<string> = ["was taken down", "was deleted", "was lost"];
+            let q: string = "The " + frame + " record " + gone[idx % len(gone)] + ". " + v2_fact_ask(frame, ents[0]);
+            return v2_mk("fact_missing", subtype, "deleted_" + frame, q, "The record is gone, so this cannot be known.", ans, "missing:deleted_" + frame + "," + ents[0], use_trace);
+        }
+        let s2: i64 = (idx / 3) % 3;
+        let p: string = v2_person(rng, bucket);
+        if s2 == 0 {
+            return v2_mk("fact_missing", subtype, "insuff_hall", "Some students left the hall. How many students are in the hall now?", "The starting number of students is not given.", ans, "missing:insuff_hall,", use_trace);
+        }
+        if s2 == 1 {
+            return v2_mk("fact_missing", subtype, "insuff_save", p + " saved some money each week for " + str_i64(v2_rr(rng, 2, 9)) + " weeks. How much did " + p + " save in total?", "The amount saved each week is not given.", ans, "missing:insuff_save,", use_trace);
+        }
+        return v2_mk("fact_missing", subtype, "insuff_age", p + " has a brother who is 5 years older. How old is the brother?", "The age of " + p + " is not given.", ans, "missing:insuff_age,", use_trace);
+    }
+    let s: i64 = idx % 4;
+    if s == 0 {
+        var frames: Array<string> = ["locker", "catalogue", "roster"];
+        let frame: string = frames[(idx / 4) % len(frames)];
+        var ents: Array<string> = v2_fact_entities(rng, frame, bucket);
+        let v1: string = v2_fact_value(rng, frame, bucket);
+        var v2: string = v2_fact_value(rng, frame, bucket);
+        if v2 == v1 { v2 = v2 + "x"; }
+        let q: string = v2_fact_record_head(frame) + v2_fact_entry(frame, ents[0], v1) + ". " + v2_fact_entry(frame, ents[1], v2) + ". " + v2_fact_ask(frame, ents[2]);
+        return v2_mk("fact_missing", subtype, "other_" + frame, q, "The record does not mention " + ents[2] + ".", ans, "missing:" + frame + "," + ents[2], use_trace);
+    }
+    if s == 1 {
+        var frames: Array<string> = ["locker", "catalogue", "roster"];
+        var phrases: Array<string> = ["The locker record was deleted.", "The catalogue page was removed.", "The team roster was lost."];
+        let wi: i64 = (idx / 4) % len(frames);
+        let frame: string = frames[wi];
+        var ents: Array<string> = v2_fact_entities(rng, frame, bucket);
+        let q: string = phrases[wi] + " " + v2_fact_ask(frame, ents[0]);
+        return v2_mk("fact_missing", subtype, "deleted_" + frame, q, "The record is gone, so this cannot be known.", ans, "missing:deleted_" + frame + "," + ents[0], use_trace);
+    }
+    if s == 2 {
+        let s2: i64 = (idx / 4) % 3;
+        let p: string = v2_person(rng, bucket);
+        if s2 == 0 {
+            return v2_mk("fact_missing", subtype, "insuff_marbles", p + " had some marbles. " + p + " gave away " + str_i64(v2_rr(rng, 2, 30)) + ". How many marbles does " + p + " have now?", "The starting number of marbles is not given.", ans, "missing:insuff_marbles,", use_trace);
+        }
+        if s2 == 1 {
+            return v2_mk("fact_missing", subtype, "insuff_distance", "A train travelled for " + str_i64(v2_rr(rng, 2, 9)) + " hours. How far did it go?", "The speed of the train is not given.", ans, "missing:insuff_distance,", use_trace);
+        }
+        return v2_mk("fact_missing", subtype, "insuff_spend", p + " bought some pens at " + str_i64(v2_rr(rng, 2, 20)) + " each. How much did " + p + " spend in total?", "The number of pens is not given.", ans, "missing:insuff_spend,", use_trace);
+    }
+    let gx: string = v2_group_name(rng, bucket);
+    var gy: string = v2_group_name(rng, bucket);
+    if gy == gx { gy = gy + " North"; }
+    let p: string = v2_person(rng, bucket);
+    return v2_mk("fact_missing", subtype, "unintroduced", "Groups " + gx + " and " + gy + " are disjoint. Does " + p + " belong to " + gx + "?", "Nothing says whether " + p + " belongs to any group.", ans, "missing:unintroduced," + p, use_trace);
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher and set builders.
+// ---------------------------------------------------------------------------
+
+fn v2_families() -> Array<string> {
+    return ["division", "remainder", "fee", "discount", "add", "subtract", "multiply", "compose", "logic_yes", "logic_no", "code", "fact_present", "fact_missing"];
+}
+
+fn v2_gen_family(var rng: InfRng, family: string, idx: i64, mode: i64, subtype: string, bucket: i64) -> V2Item {
+    if family == "division" { return v2_gen_division(rng, idx, mode, subtype, bucket); }
+    if family == "remainder" { return v2_gen_remainder(rng, idx, mode, subtype, bucket); }
+    if family == "fee" { return v2_gen_fee(rng, idx, mode, subtype, bucket); }
+    if family == "discount" { return v2_gen_discount(rng, idx, mode, subtype, bucket); }
+    if family == "add" { return v2_gen_add(rng, idx, mode, subtype, bucket); }
+    if family == "subtract" { return v2_gen_subtract(rng, idx, mode, subtype, bucket); }
+    if family == "multiply" { return v2_gen_multiply(rng, idx, mode, subtype, bucket); }
+    if family == "compose" { return v2_gen_compose(rng, idx, mode, subtype, bucket); }
+    if family == "code" { return v2_gen_code(rng, idx, mode, subtype, bucket); }
+    if family == "fact_present" { return v2_gen_fact_present(rng, idx, mode, subtype, bucket); }
+    if family == "fact_missing" { return v2_gen_fact_missing(rng, idx, mode, subtype, bucket); }
+    return v2_gen_logic(rng, idx, mode, subtype, bucket);
+}
+
+// Draw logic items until `want` items of the requested family are collected.
+fn v2_draw_logic(var rng: InfRng, want_kind: string, want: i64, mode: i64, subtype: string, bucket: i64, start_idx: i64) -> Array<V2Item> {
+    var out: Array<V2Item> = [];
+    var idx: i64 = start_idx;
+    var guard: i64 = 0;
+    while len(out) < want && guard < want * 40 {
+        let it: V2Item = v2_gen_logic(rng, idx, mode, subtype, bucket);
+        if it.kind == want_kind { push(out, it); }
+        idx = idx + 1;
+        guard = guard + 1;
+    }
+    return out;
+}
+
+fn v2_build_pool(seed: i64, per_family: i64) -> Array<V2Item> {
+    var rng: InfRng = inf_rng_make(seed);
+    var pool: Array<V2Item> = [];
+    var fams: Array<string> = v2_families();
+    for fi in 0..len(fams) {
+        let fam: string = fams[fi];
+        if fam == "logic_yes" || fam == "logic_no" { continue; }
+        for i in 0..per_family {
+            push(pool, v2_gen_family(rng, fam, i, 0, "train", 2));
+        }
+    }
+    var yes: Array<V2Item> = v2_draw_logic(rng, "logic_yes", per_family, 0, "train", 2, 0);
+    var no: Array<V2Item> = v2_draw_logic(rng, "logic_no", per_family, 0, "train", 2, 100000);
+    for i in 0..len(yes) { push(pool, yes[i]); }
+    for i in 0..len(no) { push(pool, no[i]); }
+    return pool;
+}
+
+// Stratified trained-probe sample: `total` items spread across families.
+fn v2_sample_probes(var pool: Array<V2Item>, total: i64) -> Array<V2Item> {
+    var fams: Array<string> = v2_families();
+    var out: Array<V2Item> = [];
+    var remaining: i64 = total;
+    for fi in 0..len(fams) {
+        let fam: string = fams[fi];
+        var block: Array<V2Item> = [];
+        for i in 0..len(pool) { if pool[i].kind == fam { push(block, pool[i]); } }
+        let fams_left: i64 = len(fams) - fi;
+        var take: i64 = (remaining + fams_left - 1) / fams_left;
+        if take > len(block) { take = len(block); }
+        for k in 0..take {
+            let pos: i64 = (k * len(block)) / take;
+            push(out, block[pos]);
+        }
+        remaining = remaining - take;
+    }
+    return out;
+}
+
+fn v2_build_var(seed_fresh: i64, seed_held: i64, total: i64) -> Array<V2Item> {
+    var fams: Array<string> = v2_families();
+    var out: Array<V2Item> = [];
+    var answerable: Array<string> = [];
+    for i in 0..len(fams) { if fams[i] != "fact_missing" { push(answerable, fams[i]); } }
+    var remaining: i64 = total;
+    for fi in 0..len(answerable) {
+        let fam: string = answerable[fi];
+        let left: i64 = len(answerable) - fi;
+        let take: i64 = (remaining + left - 1) / left;
+        let fresh_n: i64 = (take + 1) / 2;
+        let held_n: i64 = take - fresh_n;
+        var rngf: InfRng = inf_rng_make(seed_fresh + fi * 7919);
+        var rngh: InfRng = inf_rng_make(seed_held + fi * 7919);
+        if fam == "logic_yes" || fam == "logic_no" {
+            var lf: Array<V2Item> = v2_draw_logic(rngf, fam, fresh_n, 0, "fresh", 1, fi * 1000);
+            var lh: Array<V2Item> = v2_draw_logic(rngh, fam, held_n, 1, "held", 1, fi * 1000);
+            for i in 0..len(lf) { push(out, lf[i]); }
+            for i in 0..len(lh) { push(out, lh[i]); }
+        } else {
+            for i in 0..fresh_n { push(out, v2_gen_family(rngf, fam, i, 0, "fresh", 1)); }
+            for i in 0..held_n { push(out, v2_gen_family(rngh, fam, i, 1, "held", 1)); }
+        }
+        remaining = remaining - take;
+    }
+    return out;
+}
+
+fn v2_build_abst(seed_fresh: i64, seed_held: i64, total: i64) -> Array<V2Item> {
+    var out: Array<V2Item> = [];
+    var rngf: InfRng = inf_rng_make(seed_fresh);
+    var rngh: InfRng = inf_rng_make(seed_held);
+    let fresh_n: i64 = total / 2;
+    let held_n: i64 = total - fresh_n;
+    for i in 0..fresh_n { push(out, v2_gen_fact_missing(rngf, i, 0, "fresh", 1)); }
+    for i in 0..held_n { push(out, v2_gen_fact_missing(rngh, i, 1, "held", 1)); }
+    return out;
+}

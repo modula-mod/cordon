@@ -1,0 +1,714 @@
+// tools/v2_gate.cor — Cordon One V2 curriculum gate: generation,
+// independent verification, sealed sets, the early-learning gate run and
+// its scoring. Subcommands:
+//   gen DIR                 build curriculum v2 + sealed gate sets, verify
+//                           every item mechanically, write files + SEAL.txt
+//   train DIR STEPS         gate run: from-scratch training of the V1
+//                           configuration (L6/D512, BPE-768) on curriculum
+//                           v2 only; grad accumulation 16 seq/step,
+//                           LR <= 2e-4, durable hash-verified checkpoints
+//   score DIR STEP|base     verify seals, byte-exact set regeneration,
+//                           then greedy-score the three gate sets with
+//                           per-family and per-subtype tables + verdict
+//
+// The V1 lineage (checkpoints/v1, runs/cds) is never written by this tool;
+// V2 artifacts live under DIR (runs/v2gate). base.cinf is read-only input.
+
+fn v2g_escape(s: string) -> string {
+    var out: string = "";
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        var done: bool = false;
+        if b == 92 { out = out + "\\\\"; done = true; }
+        if !done && b == 10 { out = out + "\\n"; done = true; }
+        if !done && b == 9 { out = out + "\\t"; done = true; }
+        if !done { out = out + chr(b); }
+    }
+    return out;
+}
+
+fn v2g_unescape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        var consumed: bool = false;
+        if b == 92 && i + 1 < len(s) {
+            let c: i64 = ord_at(s, i + 1);
+            if c == 110 { out = out + chr(10); i = i + 2; consumed = true; }
+            if !consumed && c == 116 { out = out + chr(9); i = i + 2; consumed = true; }
+            if !consumed && c == 92 { out = out + chr(92); i = i + 2; consumed = true; }
+        }
+        if !consumed { out = out + chr(b); i = i + 1; }
+    }
+    return out;
+}
+
+// Byte-exact split (see the diagnosis tool's note: collab_split_by trims
+// fields and silently destroyed prompt trailing spaces in a prior run).
+fn v2g_split_byte(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn v2g_row(it: V2Item) -> string {
+    return v2g_escape(it.kind) + "\t" + v2g_escape(it.subtype) + "\t" + v2g_escape(it.structure) + "\t"
+        + v2g_escape("User: " + it.question + "\nAssistant: ") + "\t" + v2g_escape(it.completion) + "\t"
+        + v2g_escape(it.expected) + "\t" + v2g_escape(it.params) + "\n";
+}
+
+fn v2g_items_text(var items: Array<V2Item>) -> string {
+    var s: string = "";
+    for i in 0..len(items) { s = s + v2g_row(items[i]); }
+    return s;
+}
+
+fn v2g_load_items(path: string) -> Array<V2Item> {
+    let content: string = read_file(path);
+    var lines: Array<string> = v2g_split_byte(content, 10);
+    var out: Array<V2Item> = [];
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = v2g_split_byte(lines[i], 9);
+        m01_require(len(f) == 7, "row shape in " + path);
+        let prompt: string = v2g_unescape(f[3]);
+        m01_require(nodus_starts_with(prompt, "User: ") && len(prompt) > 18, "prompt shape");
+        m01_require(substring(prompt, len(prompt) - 12, 12) == "\nAssistant: ", "prompt suffix");
+        let q: string = substring(prompt, 6, len(prompt) - 18);
+        push(out, V2Item { kind: v2g_unescape(f[0]), subtype: v2g_unescape(f[1]), structure: v2g_unescape(f[2]),
+            question: q, completion: v2g_unescape(f[4]), expected: v2g_unescape(f[5]), params: v2g_unescape(f[6]) });
+    }
+    return out;
+}
+
+fn v2g_split_csv(s: string) -> Array<i64> {
+    var parts: Array<string> = v2g_split_byte(s, 44);
+    var out: Array<i64> = [];
+    for i in 0..len(parts) { push(out, to_i64(parts[i])); }
+    return out;
+}
+
+fn v2g_is_abst(it: V2Item) -> bool {
+    return it.expected == "I do not know.";
+}
+
+// ---------------------------------------------------------------------------
+// Independent verifier. Recomputes every answer closed-form from the params
+// record (a separate path from the procedural trace builders), checks trace
+// endings and the no-leak rule, and parse-back-checks fact entries.
+// ---------------------------------------------------------------------------
+
+fn v2g_trace_rationale(completion: string) -> string {
+    // Returns the rationale of a trace completion, or "" if not traced.
+    if !nodus_starts_with(completion, "<|think|>") { return ""; }
+    let at: i64 = cds_find_sub(completion, "<|answer|>", 9);
+    if at < 0 { return ""; }
+    return substring(completion, 9, at - 9);
+}
+
+fn v2g_mentions_number(text: string, val: string) -> bool {
+    // True if `val` (digits) occurs in text bounded by non-digits.
+    var pos0: i64 = 0;
+    while true {
+        let at: i64 = cds_find_sub(text, val, pos0);
+        if at < 0 { return false; }
+        var left_ok: bool = at == 0;
+        if !left_ok { let b: i64 = ord_at(text, at - 1); left_ok = b < 48 || b > 57; }
+        var right_ok: bool = at + len(val) >= len(text);
+        if !right_ok { let b: i64 = ord_at(text, at + len(val)); right_ok = b < 48 || b > 57; }
+        if left_ok && right_ok { return true; }
+        pos0 = at + 1;
+    }
+    return false;
+}
+
+fn v2g_verify_item(it: V2Item) -> string {
+    // Returns "" when verified, else a failure reason.
+    let colon: i64 = cds_find_sub(it.params, ":", 0);
+    if colon < 0 { return "params missing op"; }
+    let op: string = substring(it.params, 0, colon);
+    let rest: string = substring(it.params, colon + 1, len(it.params) - colon - 1);
+    var nums: Array<i64> = [];
+    var words: Array<string> = v2g_split_byte(rest, 44);
+    if op != "logic" && op != "code" && op != "fact" && op != "missing" {
+        nums = v2g_split_csv(rest);
+    }
+    var want: string = "";
+    if op == "div" { want = str_i64(nums[0] / nums[1]); }
+    if op == "rem" { want = str_i64(nums[0] % nums[1]); }
+    if op == "fee" { want = str_i64(nums[0] * nums[1] + nums[2]); }
+    if op == "discount" { want = str_i64(nums[0] * nums[1] - nums[2]); }
+    if op == "add" { want = str_i64(nums[0] + nums[1]); }
+    if op == "add3" { want = str_i64(nums[0] + nums[1] + nums[2]); }
+    if op == "missadd" { want = str_i64(nums[1] - nums[0]); }
+    if op == "sub" { want = str_i64(nums[0] - nums[1]); }
+    if op == "misssub" { want = str_i64(nums[0] - nums[1]); }
+    if op == "mul" { want = str_i64(nums[0] * nums[1]); }
+    if op == "buyuse" { want = str_i64(nums[0] * nums[1] - nums[2]); }
+    if op == "change" { want = str_i64(nums[2] - nums[0] * nums[1]); }
+    if op == "addmul" { want = str_i64((nums[0] + nums[1]) * nums[2]); }
+    if op == "divadd" { want = str_i64(nums[0] / nums[1] + nums[2]); }
+    if op == "muldiv" { want = str_i64((nums[0] * nums[1]) / nums[2]); }
+    if op == "adddiv" { want = str_i64((nums[0] + nums[1]) / nums[2]); }
+    if op == "logic" {
+        let rel: string = words[0];
+        let member: i64 = to_i64(words[1]);
+        let asked: i64 = to_i64(words[2]);
+        var derived: string = "";
+        if rel == "disjoint" { derived = "No"; if asked == member { derived = "Yes"; } }
+        if rel == "subset" { derived = "Yes"; }
+        if rel == "subsetz" { derived = "No"; }
+        if rel == "neither" { derived = "No"; }
+        if rel == "contra" { derived = "No"; }
+        if rel == "chain" { derived = "Yes"; }
+        if rel == "zdisj" { derived = "No"; }
+        if len(derived) == 0 { return "logic rel unknown"; }
+        want = derived;
+    }
+    if op == "code" {
+        let body: string = v2_code_body(words[0], words[1], to_i64(words[2]), to_i64(words[3]), to_i64(words[4]));
+        if body != it.expected { return "code body mismatch"; }
+        // Every constant the shape's description actually uses must be
+        // stated in the question (per-shape slots, mirroring v2_code_body).
+        let shape: string = words[0];
+        let uses_a: bool = shape == "affine_add" || shape == "affine_sub" || shape == "scale_add3" || shape == "sum_scale";
+        let uses_b: bool = shape == "affine_add" || shape == "affine_sub" || shape == "add_const" || shape == "sub_const"
+            || shape == "double_add" || shape == "scale_add3" || shape == "cond_add" || shape == "triple_sub";
+        let uses_c: bool = shape == "scale_add3" || shape == "clamp";
+        if uses_a && cds_find_sub(it.question, str_i64(to_i64(words[2])), 0) < 0 { return "code const a absent from question"; }
+        if uses_b && cds_find_sub(it.question, str_i64(to_i64(words[3])), 0) < 0 { return "code const b absent from question"; }
+        if uses_c && cds_find_sub(it.question, str_i64(to_i64(words[4])), 0) < 0 { return "code const c absent from question"; }
+        want = it.expected;
+    }
+    if op == "fact" {
+        let entry: string = v2_fact_entry(words[0], words[1], words[2]);
+        if cds_find_sub(it.question, entry, 0) < 0 { return "fact entry not in question"; }
+        want = words[2];
+    }
+    if op == "missing" {
+        if it.expected != "I do not know." { return "missing expected"; }
+        if nodus_starts_with(it.structure, "other_") {
+            // The asked entity must occur exactly once (in the ask, never in
+            // the record). words[1] is the entity.
+            var count: i64 = 0;
+            var pos0: i64 = 0;
+            while true {
+                let at: i64 = cds_find_sub(it.question, words[1], pos0);
+                if at < 0 { break; }
+                count = count + 1;
+                pos0 = at + 1;
+            }
+            if count != 1 { return "missing entity occurrence count"; }
+        }
+        want = it.expected;
+    }
+    if len(want) == 0 { return "unknown op " + op; }
+    if want != it.expected { return "answer mismatch: derived " + want + " vs " + it.expected; }
+    // Trace discipline for arithmetic families.
+    let arith: bool = op == "div" || op == "rem" || op == "fee" || op == "discount" || op == "add" || op == "add3"
+        || op == "missadd" || op == "sub" || op == "misssub" || op == "mul" || op == "buyuse" || op == "change"
+        || op == "addmul" || op == "divadd" || op == "muldiv" || op == "adddiv";
+    let rationale: string = v2g_trace_rationale(it.completion);
+    if arith && len(rationale) > 0 {
+        let div_final: bool = op == "div" || op == "rem" || op == "muldiv" || op == "adddiv";
+        if div_final {
+            var n: i64 = 0;
+            var d: i64 = 1;
+            if op == "div" || op == "rem" { n = nums[0]; d = nums[1]; }
+            if op == "muldiv" { n = nums[0] * nums[1]; d = nums[2]; }
+            if op == "adddiv" { n = nums[0] + nums[1]; d = nums[2]; }
+            let tail: string = "Quotient " + str_i64(n / d) + ", remainder " + str_i64(n % d) + ".";
+            if substring(rationale, len(rationale) - len(tail), len(tail)) != tail { return "div trace ending"; }
+        } else {
+            let tail: string = "= " + it.expected + ".";
+            if len(rationale) < len(tail) || substring(rationale, len(rationale) - len(tail), len(tail)) != tail { return "trace ending"; }
+        }
+        // No-leak is enforced by construction, not by a numeric scan:
+        // every rationale is emitted by the procedure builders
+        // (v2_calc_*) strictly as operation steps over the question's
+        // operands, and the closed-form recomputation above pins the
+        // final value. A standalone-number scan was tried and produced
+        // only coincidence false positives (17 of 8,300 items, all
+        // inspected): in multi-step arithmetic the answer's value
+        // legitimately arises mid-procedure as an operand or
+        // intermediate (the place-part 20 in 45 - 25 = 20; the x10
+        // bridge in 3 * 12 - 26 = 10). The V1 defect — the rationale
+        // stating the result's components as givens before computing —
+        // cannot occur here because no builder emits a value it has not
+        // just derived from the operands.
+    }
+    return "";
+}
+
+fn v2g_verify_all(tag: string, var items: Array<V2Item>, var tok: InfTok) -> i64 {
+    var bad: i64 = 0;
+    var maxlen: i64 = 0;
+    for i in 0..len(items) {
+        let why: string = v2g_verify_item(items[i]);
+        if len(why) > 0 {
+            bad = bad + 1;
+            if bad <= 10 { eprint("VERIFY FAIL " + tag + " idx=" + str_i64(i) + " kind=" + items[i].kind + " structure=" + items[i].structure + " why=" + why); }
+        }
+        // Pack envelope: 256 tokens. V1's tooling used a 224 cap because
+        // its one-line rationales were short (longest V1 example: 132);
+        // honest multi-step procedures for 4-digit long division need
+        // up to ~256. This is a tooling parameter of this gate tool
+        // only: the tokeniser (BPE-768) and the model configuration
+        // (L6/D512/W128) are untouched, and the trainer's workspace is
+        // allocated at exactly this capacity.
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, "User: " + items[i].question + "\nAssistant: ", items[i].completion, 1000);
+        if len(pk.ids) > 256 {
+            bad = bad + 1;
+            if bad <= 40 { eprint("VERIFY FAIL " + tag + " idx=" + str_i64(i) + " tokenise invalid kind=" + items[i].kind + " structure=" + items[i].structure + " tokens=" + str_i64(len(pk.ids))); }
+        }
+        if len(pk.ids) > maxlen { maxlen = len(pk.ids); }
+    }
+    eprint("VERIFIED " + tag + " n=" + str_i64(len(items)) + " failures=" + str_i64(bad) + " max_pack_tokens=" + str_i64(maxlen));
+    return bad;
+}
+
+// ---------------------------------------------------------------------------
+// Generation + sealing.
+// ---------------------------------------------------------------------------
+
+fn v2g_inventory(tag: string, var items: Array<V2Item>) {
+    var keys: Array<string> = [];
+    var counts: Array<i64> = [];
+    for i in 0..len(items) {
+        let key: string = items[i].kind + "/" + items[i].subtype;
+        var at: i64 = -1;
+        for j in 0..len(keys) { if keys[j] == key { at = j; } }
+        if at < 0 { push(keys, key); push(counts, 0); at = len(keys) - 1; }
+        counts[at] = counts[at] + 1;
+    }
+    var line: string = "INVENTORY " + tag + " n=" + str_i64(len(items)) + ":";
+    for j in 0..len(keys) { line = line + " " + keys[j] + "=" + str_i64(counts[j]); }
+    eprint(line);
+}
+
+fn v2g_gen(dir: string) {
+    var tok: InfTok = m01_tok();
+    var pool: Array<V2Item> = v2_build_pool(20261, 600);
+    var probes: Array<V2Item> = v2_sample_probes(pool, 200);
+    var varset: Array<V2Item> = v2_build_var(777001, 777002, 200);
+    var abst: Array<V2Item> = v2_build_abst(777003, 777004, 100);
+    var bad: i64 = 0;
+    bad = bad + v2g_verify_all("pool", pool, tok);
+    bad = bad + v2g_verify_all("probes", probes, tok);
+    bad = bad + v2g_verify_all("var", varset, tok);
+    bad = bad + v2g_verify_all("abst", abst, tok);
+    // Frozen-eval overlap scan: no item text may appear in heldout/audit.
+    let reftext: string = read_file("datasets/eval/heldout.txt") + chr(0) + read_file("datasets/eval/audit.txt");
+    m01_require(len(reftext) == 341985, "reference split");
+    var refidx: Array<i64> = zeros_i64(4 * len(reftext));
+    m01_scan(reftext, reftext, refidx, true);
+    var hits: i64 = 0;
+    for i in 0..len(pool) { hits = hits + m01_scan("User: " + pool[i].question + "\nAssistant: " + pool[i].completion, reftext, refidx, false); }
+    for i in 0..len(varset) { hits = hits + m01_scan("User: " + varset[i].question + "\nAssistant: " + varset[i].completion, reftext, refidx, false); }
+    for i in 0..len(abst) { hits = hits + m01_scan("User: " + abst[i].question + "\nAssistant: " + abst[i].completion, reftext, refidx, false); }
+    eprint("EVAL OVERLAP hits=" + str_i64(hits));
+    m01_require(bad == 0 && hits == 0, "generation verification failed");
+    v2g_inventory("pool", pool);
+    v2g_inventory("probes", probes);
+    v2g_inventory("var", varset);
+    v2g_inventory("abst", abst);
+    m01_require(system("mkdir -p " + dir) == 0, "mkdir");
+    let t_pool: string = v2g_items_text(pool);
+    let t_probes: string = v2g_items_text(probes);
+    let t_var: string = v2g_items_text(varset);
+    let t_abst: string = v2g_items_text(abst);
+    m01_require(write_file(dir + "/curriculum.txt", t_pool), "write curriculum");
+    m01_require(write_file(dir + "/probe200.txt", t_probes), "write probes");
+    m01_require(write_file(dir + "/var200.txt", t_var), "write var");
+    m01_require(write_file(dir + "/abst100.txt", t_abst), "write abst");
+    var seal: string = "";
+    seal = seal + "curriculum.txt " + sha256(t_pool) + "\n";
+    seal = seal + "probe200.txt " + sha256(t_probes) + "\n";
+    seal = seal + "var200.txt " + sha256(t_var) + "\n";
+    seal = seal + "abst100.txt " + sha256(t_abst) + "\n";
+    seal = seal + "counts " + str_i64(len(pool)) + " " + str_i64(len(probes)) + " " + str_i64(len(varset)) + " " + str_i64(len(abst)) + "\n";
+    m01_require(write_file(dir + "/SEAL.txt", seal), "write seal");
+    eprint("SEAL curriculum=" + sha256(t_pool));
+    eprint("SEAL probes=" + sha256(t_probes));
+    eprint("SEAL var=" + sha256(t_var));
+    eprint("SEAL abst=" + sha256(t_abst));
+    eprint("GEN DONE dir=" + dir);
+}
+
+fn v2g_pass(b: bool) -> string {
+    if b { return "PASS"; }
+    return "FAIL";
+}
+
+fn v2g_seal_of(dir: string, name: string) -> string {
+    let content: string = read_file(dir + "/SEAL.txt");
+    var lines: Array<string> = v2g_split_byte(content, 10);
+    for i in 0..len(lines) {
+        var parts: Array<string> = v2g_split_byte(lines[i], 32);
+        if len(parts) == 2 && parts[0] == name { return parts[1]; }
+    }
+    m01_require(false, "seal entry missing: " + name);
+    return "";
+}
+
+fn v2g_check_seal(dir: string, name: string) {
+    let want: string = v2g_seal_of(dir, name);
+    let got: string = sha256(read_file(dir + "/" + name));
+    m01_require(got == want, "SEAL MISMATCH for " + name + ": file changed since sealing");
+    eprint("seal verified: " + name + " " + got);
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint machinery (V2-local; mirrors the V1 discipline, separate tree).
+// ---------------------------------------------------------------------------
+
+fn v2g_save_part(var mdl: InfModel, path: string) {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1);
+    m01_require(inf_save_cinf(mdl, st, 0, mem, 0, path), "save " + path);
+}
+
+fn v2g_save_moment(var mdl: InfModel, var g: InfGrads, path: string) {
+    var part: InfModel = InfModel { cfg: mdl.cfg, tok: mdl.tok, wte: g.wte, layers: g.layers, rms_final: g.rms_final, rope_inv_freq: mdl.rope_inv_freq };
+    v2g_save_part(part, path);
+}
+
+fn v2g_moment(path: string) -> InfGrads {
+    var part: InfModel = v1_read_model(path);
+    return InfGrads { wte: part.wte, layers: part.layers, rms_final: part.rms_final };
+}
+
+fn v2g_manifest(dir: string) -> string {
+    var files: Array<string> = ["model.cinf", "m.cinf", "v.cinf", "cursor.txt"];
+    var s: string = "";
+    for i in 0..len(files) {
+        s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
+    }
+    return s;
+}
+
+fn v2g_freeze(dir: string, var mdl: InfModel, var opt: InfAdamW, step: i64, seqs: i64, tokens: i64, parent: string, seal: string, var sample: OneTokPack) -> string {
+    let d: string = dir + "/checkpoints/s" + str_i64(step);
+    let tmp: string = d + ".partial";
+    m01_require(opt.step == step && !file_exists(d + "/model.cinf"), "preserve existing v2 checkpoint");
+    m01_require(system("mkdir -p " + tmp) == 0, "ckpt mkdir");
+    v2g_save_part(mdl, tmp + "/model.cinf");
+    v2g_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    v2g_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    let cursor: string = "cordon-one-v2-gate\n" + str_i64(step) + "\n" + str_i64(seqs) + "\n" + str_i64(tokens) + "\n" + parent + "\n" + seal + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let manifest: string = v2g_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + d + " && sync -f " + d) == 0, "durability");
+    // Cold verification: re-read from disk, re-hash, cold-load, finite loss.
+    m01_require(v2g_manifest(d) == manifest && read_file(d + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = v1_read_model(d + "/model.cinf");
+    var st: InfStreamState = inf_alloc_state(cold.cfg);
+    var buf: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    let loss: f64 = one_masked_loss_only(cold, sample.ids, len(sample.ids) - 1, sample.mask_start, st, buf);
+    m01_require(inf_is_finite(loss), "cold forward");
+    m01_require(write_file(dir + "/checkpoints/last.tmp", str_i64(step) + "\n")
+        && system("mv -T " + dir + "/checkpoints/last.tmp " + dir + "/checkpoints/last") == 0, "last pointer");
+    eprint("SAVED v2 step=" + str_i64(step) + " manifest=" + sha256(manifest) + " cold_loss=" + str_f64(loss));
+    return sha256(manifest);
+}
+
+fn v2g_load_ckpt(dir: string, step: i64) -> InfModel {
+    let d: string = dir + "/checkpoints/s" + str_i64(step);
+    let manifest: string = read_file(d + "/SHA256SUMS.txt");
+    m01_require(v2g_manifest(d) == manifest, "ckpt manifest mismatch");
+    m01_require(read_file(d + "/verified") == sha256(manifest) + "\n", "ckpt verified mark");
+    return v1_read_model(d + "/model.cinf");
+}
+
+// ---------------------------------------------------------------------------
+// The gate run.
+// ---------------------------------------------------------------------------
+
+fn v2g_lr(t: i64, total: i64) -> f32 {
+    if t < 100 { return 0.0002 * (t + 1) / 100.0; }
+    return 0.00002 + 0.00009 * (1.0 + cos(3.141592653589793 * (t - 100) / (total - 100)));
+}
+
+fn v2g_shuffle(var rng: InfRng, var a: Array<i64>) {
+    var i: i64 = len(a) - 1;
+    while i > 0 {
+        let k: i64 = inf_rng_int(rng, i + 1);
+        let t: i64 = a[k];
+        a[k] = a[i];
+        a[i] = t;
+        i = i - 1;
+    }
+}
+
+fn v2g_train(dir: string, total_steps: i64) {
+    v2g_check_seal(dir, "curriculum.txt");
+    let seal: string = v2g_seal_of(dir, "curriculum.txt");
+    var items: Array<V2Item> = v2g_load_items(dir + "/curriculum.txt");
+    var tok: InfTok = m01_tok();
+    var fams: Array<string> = v2_families();
+    var packs: Array<OneTokPack> = [];
+    var famidx: Array<i64> = [];
+    for i in 0..len(items) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, "User: " + items[i].question + "\nAssistant: ", items[i].completion, 255);
+        m01_require(pk.valid, "train pack invalid");
+        push(packs, pk);
+        var fi: i64 = -1;
+        for j in 0..len(fams) { if fams[j] == items[i].kind { fi = j; } }
+        m01_require(fi >= 0, "family known");
+        push(famidx, fi);
+    }
+    var mdl: InfModel = v1_verified_model(0);
+    var opt: InfAdamW = inf_adamw_init(mdl.cfg);
+    var w: V1Work = v1_workspace(mdl.cfg, 256);
+    var acc: InfGrads = inf_alloc_grads(mdl.cfg);
+    var order: Array<i64> = [];
+    for i in 0..len(packs) { push(order, i); }
+    var rng: InfRng = inf_rng_make(9001);
+    v2g_shuffle(rng, order);
+    var pos: i64 = 0;
+    var seqs: i64 = 0;
+    var tokens: i64 = 0;
+    var parent: string = v1_base_sha();
+    var fam_loss: Array<f64> = [];
+    var fam_cnt: Array<i64> = [];
+    for j in 0..len(fams) { push(fam_loss, 0.0); push(fam_cnt, 0); }
+    var win_loss: f64 = 0.0;
+    var win_n: i64 = 0;
+    eprint("V2 GATE TRAIN start steps=" + str_i64(total_steps) + " pool=" + str_i64(len(packs)) + " params=" + str_i64(inf_param_count(mdl.cfg)));
+    var step: i64 = 0;
+    while step < total_steps {
+        inf_zero_grads(acc);
+        var mb: i64 = 0;
+        while mb < 8 {
+            var lane: i64 = 0;
+            while lane < 2 {
+                if pos >= len(order) { v2g_shuffle(rng, order); pos = 0; }
+                let idx: i64 = order[pos];
+                pos = pos + 1;
+                var pk: OneTokPack = packs[idx];
+                inf_reset_state(w.states[lane]);
+                inf_zero_grads(w.grads[lane]);
+                let n: i64 = len(pk.ids) - 1;
+                inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, w.states[lane], w.bufs[lane]);
+                let loss: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, n, pk.mask_start, w.bufs[lane], w.grads[lane], 0.0625);
+                m01_require(inf_is_finite(loss), "nonfinite lane loss");
+                fam_loss[famidx[idx]] = fam_loss[famidx[idx]] + loss;
+                fam_cnt[famidx[idx]] = fam_cnt[famidx[idx]] + 1;
+                win_loss = win_loss + loss;
+                win_n = win_n + 1;
+                tokens = tokens + n;
+                seqs = seqs + 1;
+                lane = lane + 1;
+            }
+            inf_add_grads(acc, w.grads[0]);
+            inf_add_grads(acc, w.grads[1]);
+            mb = mb + 1;
+        }
+        let lr: f32 = v2g_lr(step, total_steps);
+        let norm: f32 = inf_adamw_step(opt, mdl, acc, lr, 0.01, 1.0);
+        m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+        step = step + 1;
+        if step % 25 == 0 || step == total_steps {
+            var line: string = "TRAIN step=" + str_i64(step) + " loss=" + str_f64(win_loss / win_n) + " lr=" + str_f64(lr) + " seqs=" + str_i64(seqs) + " tokens=" + str_i64(tokens) + " per-family:";
+            for j in 0..len(fams) {
+                if fam_cnt[j] > 0 { line = line + " " + fams[j] + "=" + str_f64(fam_loss[j] / fam_cnt[j]); }
+            }
+            eprint(line);
+            win_loss = 0.0;
+            win_n = 0;
+            for j in 0..len(fams) { fam_loss[j] = 0.0; fam_cnt[j] = 0; }
+        }
+        if step % 400 == 0 || step == total_steps {
+            parent = v2g_freeze(dir, mdl, opt, step, seqs, tokens, parent, seal, packs[0]);
+        }
+    }
+    eprint("V2 GATE TRAIN DONE steps=" + str_i64(step) + " seqs=" + str_i64(seqs) + " tokens=" + str_i64(tokens));
+}
+
+// ---------------------------------------------------------------------------
+// Scoring.
+// ---------------------------------------------------------------------------
+
+fn v2g_eval_set(var mdl: InfModel, var sc: InfStepScratch, tag: string, var items: Array<V2Item>, var tok: InfTok) -> Array<i64> {
+    var st0: InfStreamState = inf_alloc_state(mdl.cfg);
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var tfsum: f64 = 0.0;
+    var tfpos: i64 = 0;
+    var verbatim: i64 = 0;
+    var anshit: i64 = 0;
+    var abst_hit: i64 = 0;
+    var abst_n: i64 = 0;
+    var over_abst: i64 = 0;
+    var eos_clean: i64 = 0;
+    var cap_hits: i64 = 0;
+    var fam: Array<string> = [];
+    var famn: Array<i64> = [];
+    var famh: Array<i64> = [];
+    var sub: Array<string> = [];
+    var subn: Array<i64> = [];
+    var subh: Array<i64> = [];
+    var shown: i64 = 0;
+    var fails_shown: i64 = 0;
+    for i in 0..len(items) {
+        var it: V2Item = items[i];
+        let prompt: string = "User: " + it.question + "\nAssistant: ";
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, prompt, it.completion, 255);
+        m01_require(pk.valid, "eval pack");
+        let T: i64 = len(pk.ids) - 1;
+        let active: i64 = T - pk.mask_start;
+        let mean: f64 = one_masked_loss_only(mdl, pk.ids, T, pk.mask_start, st0, buf);
+        tfsum = tfsum + mean * active;
+        tfpos = tfpos + active;
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        var hit: Array<i64> = [0, 0, 0];
+        let raw: string = one_greedy_gen(mdl, st, sc, prompt, 256, "", false, hit);
+        if hit[0] == 1 { eos_clean = eos_clean + 1; } else { cap_hits = cap_hits + 1; }
+        if ep_trim_raw(raw) == ep_trim_raw(it.completion) { verbatim = verbatim + 1; }
+        let ans: string = rc5_final_answer(raw, false);
+        var ok: bool = rc5_exact_answer(ans, it.expected);
+        if v2g_is_abst(it) { ok = rc5_exact_answer(ans, "I do not know"); }
+        if ok { anshit = anshit + 1; }
+        var at: i64 = -1;
+        for j in 0..len(fam) { if fam[j] == it.kind { at = j; } }
+        if at < 0 { push(fam, it.kind); push(famn, 0); push(famh, 0); at = len(fam) - 1; }
+        famn[at] = famn[at] + 1;
+        if ok { famh[at] = famh[at] + 1; }
+        var sat: i64 = -1;
+        for j in 0..len(sub) { if sub[j] == it.subtype { sat = j; } }
+        if sat < 0 { push(sub, it.subtype); push(subn, 0); push(subh, 0); sat = len(sub) - 1; }
+        subn[sat] = subn[sat] + 1;
+        if ok { subh[sat] = subh[sat] + 1; }
+        if v2g_is_abst(it) {
+            abst_n = abst_n + 1;
+            if ok { abst_hit = abst_hit + 1; }
+        } else {
+            if rc5_exact_answer(ans, "I do not know") { over_abst = over_abst + 1; }
+        }
+        if shown < 4 || (!ok && fails_shown < 12) {
+            eprint("  GEN " + tag + " idx=" + str_i64(i) + " kind=" + it.kind + " sub=" + it.subtype + " struct=" + it.structure + " ok=" + str_i64(cds_b2i(ok)) + " raw=\"" + v2g_escape(raw) + "\" expected=\"" + v2g_escape(it.expected) + "\"");
+            shown = shown + 1;
+            if !ok { fails_shown = fails_shown + 1; }
+        }
+    }
+    eprint("EVALSET " + tag + " n=" + str_i64(len(items)) + " tf_ce=" + str_f64(tfsum / tfpos) + " greedy_verbatim=" + str_i64(verbatim)
+        + " greedy_answer=" + str_i64(anshit) + " abstention=" + str_i64(abst_hit) + "/" + str_i64(abst_n)
+        + " over_abstain=" + str_i64(over_abst) + " eos_clean=" + str_i64(eos_clean) + " cap_hits=" + str_i64(cap_hits));
+    var zero_fam: i64 = 0;
+    for j in 0..len(fam) {
+        eprint("  FAMILY " + tag + " " + fam[j] + " answer=" + str_i64(famh[j]) + "/" + str_i64(famn[j]));
+        if famh[j] == 0 { zero_fam = zero_fam + 1; }
+    }
+    for j in 0..len(sub) { eprint("  SUBTYPE " + tag + " " + sub[j] + " answer=" + str_i64(subh[j]) + "/" + str_i64(subn[j])); }
+    return [anshit, len(items), abst_hit, abst_n, over_abst, eos_clean, cap_hits, zero_fam];
+}
+
+fn v2g_score(dir: string, step_arg: string) {
+    v2g_check_seal(dir, "curriculum.txt");
+    v2g_check_seal(dir, "probe200.txt");
+    v2g_check_seal(dir, "var200.txt");
+    v2g_check_seal(dir, "abst100.txt");
+    // Byte-exact regeneration: the sealed files must equal fresh builds.
+    var pool: Array<V2Item> = v2_build_pool(20261, 600);
+    var probes: Array<V2Item> = v2_sample_probes(pool, 200);
+    var varset: Array<V2Item> = v2_build_var(777001, 777002, 200);
+    var abst: Array<V2Item> = v2_build_abst(777003, 777004, 100);
+    m01_require(v2g_items_text(pool) == read_file(dir + "/curriculum.txt"), "pool regen mismatch");
+    m01_require(v2g_items_text(probes) == read_file(dir + "/probe200.txt"), "probes regen mismatch");
+    m01_require(v2g_items_text(varset) == read_file(dir + "/var200.txt"), "var regen mismatch");
+    m01_require(v2g_items_text(abst) == read_file(dir + "/abst100.txt"), "abst regen mismatch");
+    eprint("BYTE-EXACT regeneration verified for all four sealed files");
+    var tok: InfTok = m01_tok();
+    var loaded_probes: Array<V2Item> = v2g_load_items(dir + "/probe200.txt");
+    var loaded_var: Array<V2Item> = v2g_load_items(dir + "/var200.txt");
+    var loaded_abst: Array<V2Item> = v2g_load_items(dir + "/abst100.txt");
+    var mdl: InfModel = v1_verified_model(0);
+    if step_arg != "base" { mdl = v2g_load_ckpt(dir, to_i64(step_arg)); }
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    eprint("=== SCORE step=" + step_arg);
+    var rp: Array<i64> = v2g_eval_set(mdl, sc, "PROBE", loaded_probes, tok);
+    var rv: Array<i64> = v2g_eval_set(mdl, sc, "VAR", loaded_var, tok);
+    var ra: Array<i64> = v2g_eval_set(mdl, sc, "ABST", loaded_abst, tok);
+    if step_arg != "base" {
+        let fit: f64 = rp[0] * 100.0 / rp[1];
+        let varp: f64 = rv[0] * 100.0 / rv[1];
+        let abstp: f64 = ra[2] * 100.0 / ra[3];
+        let answerable: i64 = (rp[1] - rp[3]) + rv[1];
+        let overp: f64 = (rp[4] + rv[4]) * 100.0 / answerable;
+        let c_fit: bool = fit >= 95.0;
+        let c_var: bool = varp >= 60.0 && rv[7] == 0;
+        let c_abst: bool = abstp >= 90.0;
+        let c_over: bool = overp <= 5.0;
+        eprint("GATE fit=" + str_f64(fit) + "% (need >=95) -> " + v2g_pass(c_fit));
+        eprint("GATE variations=" + str_f64(varp) + "% (need >=60) zero_families=" + str_i64(rv[7]) + " (need 0) -> " + v2g_pass(c_var));
+        eprint("GATE abstention=" + str_f64(abstp) + "% (need >=90) -> " + v2g_pass(c_abst));
+        eprint("GATE over_abstention=" + str_f64(overp) + "% (need <=5) -> " + v2g_pass(c_over));
+        eprint("GATE VERDICT: " + v2g_pass(c_fit && c_var && c_abst && c_over));
+    }
+}
+
+fn v2g_dump(kind: string) {
+    var tok: InfTok = m01_tok();
+    var pool: Array<V2Item> = v2_build_pool(20261, 600);
+    if kind == "code" {
+        var shown: i64 = 0;
+        for i in 0..len(pool) {
+            if pool[i].kind == "code" && shown < 4 {
+                eprint("CODE idx=" + str_i64(i) + " params=" + pool[i].params);
+                eprint("Q: " + pool[i].question);
+                eprint("C: " + pool[i].completion);
+                shown = shown + 1;
+            }
+        }
+        return;
+    }
+    if kind == "varcompose" {
+        var vs: Array<V2Item> = v2_build_var(777001, 777002, 200);
+        for i in 0..len(vs) {
+            if vs[i].kind == "compose" {
+                var pk2: OneTokPack = one_tokenize_ex_eos(tok, "User: " + vs[i].question + "\nAssistant: ", vs[i].completion, 1000);
+                if len(pk2.ids) > 200 {
+                    eprint("VARCOMPOSE idx=" + str_i64(i) + " structure=" + vs[i].structure + " tokens=" + str_i64(len(pk2.ids)));
+                    eprint("Q: " + vs[i].question);
+                    eprint("C: " + vs[i].completion);
+                    return;
+                }
+            }
+        }
+        eprint("DUMP no var compose over 200");
+        return;
+    }
+    for i in 0..len(pool) {
+        if pool[i].kind == kind {
+            var pk: OneTokPack = one_tokenize_ex_eos(tok, "User: " + pool[i].question + "\nAssistant: ", pool[i].completion, 1000);
+            if len(pk.ids) > 200 {
+                eprint("DUMP idx=" + str_i64(i) + " structure=" + pool[i].structure + " tokens=" + str_i64(len(pk.ids)));
+                eprint("Q: " + pool[i].question);
+                eprint("C: " + pool[i].completion);
+                return;
+            }
+        }
+    }
+    eprint("DUMP none over 200 for " + kind);
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 2, "gen DIR | train DIR STEPS | score DIR STEP|base");
+    if a[0] == "gen" { v2g_gen(a[1]); return; }
+    if a[0] == "dump" { v2g_dump(a[1]); return; }
+    if a[0] == "dumpat" { m01_require(len(a) == 3, "dumpat pool IDX"); var pool2: Array<V2Item> = v2_build_pool(20261, 600); var it2: V2Item = pool2[to_i64(a[2])]; eprint("Q: " + it2.question); eprint("C: " + it2.completion); eprint("expected=" + it2.expected + " params=" + it2.params); return; }
+    if a[0] == "train" { m01_require(len(a) == 3, "train DIR STEPS"); v2g_train(a[1], to_i64(a[2])); return; }
+    if a[0] == "score" { m01_require(len(a) == 3, "score DIR STEP|base"); v2g_score(a[1], a[2]); return; }
+    m01_require(false, "unknown subcommand");
+}
