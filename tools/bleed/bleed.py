@@ -1,42 +1,60 @@
 #!/usr/bin/env python3
-"""Cordon Bleed — prototype claim-checking pass (v0).
+"""Cordon Bleed — prototype claim-checking pass (v1).
 
 Takes a candidate answer, decomposes it into checkable claims, checks each
 claim against the verified estate, and emits the answer with every claim
 marked:
 
-  PROVEN   an independent check confirms the claim as stated
-  TESTING  the claim is present but unproven (unconfirmed, contradicted,
-           or uncheckable) — never silently promoted, never usable as a
-           premise for a PROVEN claim
-  UNKNOWN  the estate affirmatively has nothing for this claim's subject
-           and the claim class requires a source — the answer must refuse
-           rather than state it
-  DENIED   the only supporting source is access-denied (quarantined);
-           the claim is excluded, not emitted as content
+  PROVEN       an independent check confirms the claim as stated; the
+               mark carries a reproduction bundle (see `reproduce`)
+  TESTING      the claim is present but unproven (unconfirmed or
+               uncheckable) — never silently promoted, never usable as
+               a premise for a PROVEN claim
+  CONTRADICTED the verified estate affirmatively states otherwise — a
+               distinct verdict from TESTING, not a flavour of it: the
+               claim is known-false, and the estate's true value travels
+               with the mark as counter-evidence
+  UNKNOWN      the estate affirmatively has nothing for this claim's
+               subject and the claim class requires a source — the
+               answer must refuse rather than state it
+  DENIED       the only supporting source is access-denied
+               (quarantined); the claim is excluded, not emitted as
+               content
 
-Checkers (v0, tractable classes only):
+Checkers (tractable classes only):
   arithmetic   exact execution (AKI-style) of `a OP b = c` expressions
   record       entity->value bindings checked against a supplied record
   definitional term/predicate claims checked against Pandora atoms
                (POST /v1/atom on the local Pandora DB service)
 
-Anything outside the tractable classes is left unextracted in v0 and the
+Anything outside the tractable classes is left unextracted and the
 answer as a whole defaults to TESTING (present, unproven). Nothing is
-ever PROVEN by default; if a checker is unavailable its claims fall back
-to TESTING with state UNAVAILABLE — never PROVEN.
+ever PROVEN by default; if a checker is unavailable its claims fall
+back to TESTING with state UNAVAILABLE — never PROVEN.
+
+Reproduction bundles (v1): every PROVEN claim carries a bundle — the
+claim, checker identity/version, the evidence artefacts (Pandora atom
+ids + meaning hashes, the record text + its hash, or the execution
+operands/result) and a timestamp, sealed by a bundle hash. A PROVEN
+whose evidence cannot be independently reproduced does not stand.
 
 Usage:
   bleed.py check case.json        # case: {question?, record?, entity?, answer}
   bleed.py precheck case.json     # case: {record?, claims: [...]} — the
                                   # check-first pass, before any answer
-  bleed.py -                      # read case JSON from stdin
+  bleed.py reproduce bundles.json # re-derive every PROVEN verdict from
+                                  # its preserved bundle; exit 1 on any
+                                  # divergence
+  bleed.py -                      # read case JSON from stdin (check mode)
 
-Output: JSON with per-claim marks + evidence, a human-readable marked
-answer, and an answer-level verdict (CLEAN / STATED_WITH_FLAGS / REFUSE /
+Output (check/precheck): JSON with per-claim marks + evidence (+ bundle
+for PROVEN claims), a human-readable marked answer, and an answer-level
+verdict (CLEAN / STATED_WITH_FLAGS / REFUTED / REFUSE /
 NO_CHECKABLE_CLAIMS).
 """
 
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -47,10 +65,48 @@ import urllib.error
 PANDORA_URL = os.environ.get("BLEED_PANDORA_URL", "http://127.0.0.1:18773")
 PANDORA_TIMEOUT = 5
 
+BLEED_VERSION = "1.1.0"
+CHECKER_VERSION = "1.1.0"
+
 # Sources whose content may never ground a PROVEN mark (quarantine list).
 DENIED_SOURCES = {"simple-english-wikipedia", "simple-wikipedia"}
 
-PROVEN, TESTING, UNKNOWN, DENIED = "PROVEN", "TESTING", "UNKNOWN", "DENIED"
+PROVEN, TESTING, CONTRADICTED, UNKNOWN, DENIED = (
+    "PROVEN", "TESTING", "CONTRADICTED", "UNKNOWN", "DENIED")
+ALL_MARKS = (PROVEN, TESTING, CONTRADICTED, UNKNOWN, DENIED)
+
+
+# ---------------------------------------------------------------- helpers
+
+def sha256_text(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="seconds")
+
+
+def bundle_hash(bundle):
+    body = {k: v for k, v in bundle.items() if k != "bundle_id"}
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+
+def attach_bundle(c, artefacts):
+    """Seal a PROVEN claim with its reproduction bundle."""
+    bundle = {
+        "bleed_version": BLEED_VERSION,
+        "claim_text": c["text"],
+        "class": c["class"],
+        "checker": c["evidence"]["checker"],
+        "checker_version": CHECKER_VERSION,
+        "checked_at": utcnow(),
+        "artefacts": artefacts,
+    }
+    bundle["bundle_id"] = bundle_hash(bundle)
+    c["bundle"] = bundle
+    return c
 
 
 # ---------------------------------------------------------------- Pandora
@@ -113,31 +169,43 @@ def extract_arithmetic(text):
     return out
 
 
-def check_arithmetic(text, a, op, b, c):
+def execute(a, op, b):
+    """Exact execution. Returns (ok, value, note): ok False means the
+    expression has no exact integer value (division by zero, or an
+    inexact division claimed as exact)."""
     op = {"x": "*", "×": "*"}.get(op, op)
     if op == "+":
-        computed = a + b
-    elif op == "-":
-        computed = a - b
-    elif op == "*":
-        computed = a * b
-    elif op == "/":
+        return True, a + b, f"{a} + {b} = {a + b}"
+    if op == "-":
+        return True, a - b, f"{a} - {b} = {a - b}"
+    if op == "*":
+        return True, a * b, f"{a} * {b} = {a * b}"
+    if op == "/":
         if b == 0:
-            return claim(text, "arithmetic", TESTING, "UNVERIFIED", "aki-exec",
-                         "contradicted", "division by zero in claimed expression")
-        if a % b == 0 and a // b == c:
-            return claim(text, "arithmetic", PROVEN, "VERIFIED", "aki-exec",
-                         "confirmed", f"execution: {a} {op} {b} = {c}")
-        return claim(text, "arithmetic", TESTING, "UNVERIFIED", "aki-exec",
-                     "contradicted",
-                     f"execution: {a} / {b} = {a // b} remainder {a % b}, not {c}",
-                     {"computed": a // b})
-    if computed == c:
-        return claim(text, "arithmetic", PROVEN, "VERIFIED", "aki-exec",
-                     "confirmed", f"execution: {a} {op} {b} = {c}")
-    return claim(text, "arithmetic", TESTING, "UNVERIFIED", "aki-exec",
-                 "contradicted", f"execution: {a} {op} {b} = {computed}, not {c}",
-                 {"computed": computed})
+            return False, None, f"{a} / 0 is undefined"
+        if a % b != 0:
+            return False, a // b, f"{a} / {b} = {a // b} remainder {a % b}"
+        return True, a // b, f"{a} / {b} = {a // b}"
+    raise ValueError(op)
+
+
+def check_arithmetic(text, a, op, b, c):
+    op = {"x": "*", "×": "*"}.get(op, op)
+    ok, computed, note = execute(a, op, b)
+    artefacts = {"a": a, "op": op, "b": b, "claimed": c, "computed": computed}
+    if ok and computed == c:
+        return attach_bundle(
+            claim(text, "arithmetic", PROVEN, "VERIFIED", "aki-exec",
+                  "confirmed", f"execution: {note}"),
+            artefacts)
+    if not ok and computed is None:
+        detail = f"execution: {note}; the claimed equality cannot hold"
+    elif not ok:
+        detail = f"execution: {note}, not {c}"
+    else:
+        detail = f"execution: {note}, not {c}"
+    return claim(text, "arithmetic", CONTRADICTED, "CONTRADICTED", "aki-exec",
+                 "contradicted", detail, {"computed": computed})
 
 
 # --- record bindings ----------------------------------------------------
@@ -177,8 +245,8 @@ def question_entity(question, supplied):
     return None
 
 
-def check_binding(text, entity, value, bindings, record_supplied):
-    if not record_supplied:
+def check_binding(text, entity, value, bindings, record):
+    if record is None:
         return claim(text, "record", TESTING, "UNVERIFIED", "record-check",
                      "no-record", "claim cites a record the checker was not given")
     key = entity.lower()
@@ -189,10 +257,13 @@ def check_binding(text, entity, value, bindings, record_supplied):
                      f"nothing to state — refuse, do not invent")
     actual = bindings[key]
     if actual.lower() == value.lower():
-        return claim(text, "record", PROVEN, "VERIFIED", "record-check",
-                     "confirmed", f"record states {entity} -> {actual}",
-                     {"record_value": actual})
-    return claim(text, "record", TESTING, "UNVERIFIED", "record-check",
+        return attach_bundle(
+            claim(text, "record", PROVEN, "VERIFIED", "record-check",
+                  "confirmed", f"record states {entity} -> {actual}",
+                  {"record_value": actual}),
+            {"entity": entity, "value": actual,
+             "record_sha256": sha256_text(record), "record_text": record})
+    return claim(text, "record", CONTRADICTED, "CONTRADICTED", "record-check",
                  "contradicted",
                  f"record states {entity} -> {actual}, not {value}",
                  {"record_value": actual})
@@ -211,13 +282,13 @@ def extract_record_claims(full_text, answer_text, question, entity_hint, record)
                 continue
             seen.add(key)
             out.append(check_binding(m.group(0), m.group(1), m.group(2),
-                                     bindings, record is not None))
+                                     bindings, record))
     # bare-token answer: <|answer|>fom or a one-token answer body
     bare = answer_text.strip().strip(".")
     if bare and re.fullmatch(r"\w+", bare) and not out:
         ent = question_entity(question, entity_hint)
         if ent:
-            out.append(check_binding(bare, ent, bare, bindings, record is not None))
+            out.append(check_binding(bare, ent, bare, bindings, record))
     return out
 
 
@@ -226,12 +297,36 @@ def extract_record_claims(full_text, answer_text, question, entity_hint, record)
 SYMBOL_RE = re.compile(r"symbol\s+for\s+(\w+)\s+is\s+(\w+)", re.I)
 IS_A_RE = re.compile(r"^([A-Za-z][\w'-]*)\s+is\s+(?:a\s+|an\s+|the\s+)?(.+?)\.?$",
                      re.I)
+STATED_SYMBOL_RE = re.compile(r"Symbol\s+([A-Z][a-z]?)\b")
 STOPWORDS = {"a", "an", "the", "of", "at", "in", "on", "and", "or", "is",
              "as", "by", "for", "to"}
 
 
 def content_words(s):
     return [w for w in re.findall(r"[a-z]+", s.lower()) if w not in STOPWORDS]
+
+
+def defn_support(meanings, predicate, symbol):
+    """Judge a definitional claim against joined atom meanings.
+    Returns (verdict, stated_symbol): verdict is confirmed | contradicted
+    | unconfirmed. Contradiction requires the estate to affirmatively
+    state an incompatible value for the same attribute — v1 implements
+    that for symbol claims (the atom states a different symbol); an
+    unsupported free predicate is unconfirmed, never contradicted."""
+    if symbol is not None:
+        stated = STATED_SYMBOL_RE.findall(meanings)
+        if symbol in stated:
+            return "confirmed", symbol
+        if stated:
+            return "contradicted", stated[0]
+        return "unconfirmed", None
+    pred = predicate.lower().strip()
+    words = content_words(predicate)
+    phrase_hit = pred and pred in meanings.lower()
+    words_hit = len(words) >= 2 and all(w in meanings.lower() for w in words)
+    if phrase_hit or words_hit:
+        return "confirmed", None
+    return "unconfirmed", None
 
 
 def check_definitional(text, term, predicate, pandora, symbol=None):
@@ -253,28 +348,27 @@ def check_definitional(text, term, predicate, pandora, symbol=None):
                      f"only denied sources attest '{term}': {sorted(sources)}")
     meanings = " ".join(h.get("meaning", "") for h in hits)
     atom_ids = [h.get("atom") for h in hits]
-    if symbol is not None:
-        if re.search(r"Symbol\s+" + re.escape(symbol) + r"\b", meanings):
-            return claim(text, "definitional", PROVEN, "VERIFIED", "pandora-atom",
-                         "confirmed", f"atom states symbol {symbol}",
-                         {"atoms": atom_ids})
-        return claim(text, "definitional", TESTING, "UNVERIFIED", "pandora-atom",
-                     "unconfirmed",
-                     f"estate has '{term}' but does not state symbol {symbol}",
-                     {"atoms": atom_ids})
-    pred = predicate.lower().strip()
-    words = content_words(predicate)
-    phrase_hit = pred and pred in meanings.lower()
-    words_hit = len(words) >= 2 and all(w in meanings.lower() for w in words)
-    if phrase_hit or words_hit:
-        return claim(text, "definitional", PROVEN, "VERIFIED", "pandora-atom",
-                     "confirmed",
-                     f"atom meaning supports '{predicate}'",
-                     {"atoms": atom_ids})
+    verdict, stated = defn_support(meanings, predicate, symbol)
+    if verdict == "confirmed":
+        detail = (f"atom states symbol {symbol}" if symbol is not None
+                  else f"atom meaning supports '{predicate}'")
+        return attach_bundle(
+            claim(text, "definitional", PROVEN, "VERIFIED", "pandora-atom",
+                  "confirmed", detail, {"atoms": atom_ids}),
+            {"term": term, "symbol": symbol, "predicate": predicate,
+             "atoms": [{"id": h.get("atom"),
+                        "meaning_sha256": sha256_text(h.get("meaning", ""))}
+                       for h in hits]})
+    if verdict == "contradicted":
+        return claim(text, "definitional", CONTRADICTED, "CONTRADICTED",
+                     "pandora-atom", "contradicted",
+                     f"atom states symbol {stated} for '{term}', not {symbol}",
+                     {"atoms": atom_ids, "stated_symbol": stated})
+    what = (f"does not state symbol {symbol}" if symbol is not None
+            else f"its meaning does not support '{predicate}'")
     return claim(text, "definitional", TESTING, "UNVERIFIED", "pandora-atom",
                  "unconfirmed",
-                 f"estate has '{term}' but its meaning does not support "
-                 f"'{predicate}'", {"atoms": atom_ids})
+                 f"estate has '{term}' but {what}", {"atoms": atom_ids})
 
 
 def extract_definitional(text, pandora):
@@ -351,6 +445,8 @@ def build_result(answer, claims):
     marks = [c["mark"] for c in claims]
     if any(c["mark"] == UNKNOWN for c in claims):
         verdict = "REFUSE"
+    elif any(c["mark"] == CONTRADICTED for c in claims):
+        verdict = "REFUTED"
     elif any(c["mark"] == DENIED for c in claims):
         verdict = "STATED_WITH_FLAGS"
     elif claims and all(m == PROVEN for m in marks):
@@ -361,8 +457,7 @@ def build_result(answer, claims):
         verdict = "NO_CHECKABLE_CLAIMS"
     result = {
         "verdict": verdict,
-        "counts": {m: marks.count(m) for m in (PROVEN, TESTING, UNKNOWN, DENIED)
-                   if marks.count(m)},
+        "counts": {m: marks.count(m) for m in ALL_MARKS if marks.count(m)},
         "claims": claims,
     }
     if answer is not None:
@@ -374,18 +469,135 @@ def mark_text(answer, claims):
     out = answer
     for c in sorted(claims, key=lambda c: -len(c["text"])):
         if c["text"] in out:
-            out = out.replace(c["text"], f'{c["text"]} [{c["mark"]}]', 1)
+            if c["mark"] == CONTRADICTED:
+                # The estate's true value travels with the mark.
+                tag = f'[{CONTRADICTED}: {c["evidence"]["detail"]}]'
+            else:
+                tag = f'[{c["mark"]}]'
+            out = out.replace(c["text"], f'{c["text"]} {tag}', 1)
     return out
 
 
+# ---------------------------------------------------------------- reproduce
+
+def reproduce_bundle(bundle, pandora=None):
+    """Independently re-derive a PROVEN verdict from its preserved
+    bundle. Returns {bundle_id, claim, status, detail} with status
+    REPRODUCED or NOT_REPRODUCED. A PROVEN whose evidence cannot be
+    reproduced does not stand."""
+    bid = bundle.get("bundle_id")
+    base = {"bundle_id": bid, "claim": bundle.get("claim_text")}
+    if bid is None or bundle_hash(bundle) != bid:
+        return {**base, "status": "NOT_REPRODUCED",
+                "detail": "bundle hash mismatch — the preserved evidence "
+                          "has been altered since the mark was issued"}
+    art = bundle.get("artefacts", {})
+    cls = bundle.get("class")
+    try:
+        if cls == "arithmetic":
+            ok, computed, note = execute(art["a"], art["op"], art["b"])
+            if ok and computed == art["claimed"] == art["computed"]:
+                return {**base, "status": "REPRODUCED",
+                        "detail": f"re-execution: {note}"}
+            return {**base, "status": "NOT_REPRODUCED",
+                    "detail": f"re-execution diverges: {note}; bundle "
+                              f"claims {art['claimed']}"}
+        if cls == "record":
+            if sha256_text(art["record_text"]) != art["record_sha256"]:
+                return {**base, "status": "NOT_REPRODUCED",
+                        "detail": "preserved record text does not match "
+                                  "its recorded hash"}
+            bindings = parse_record(art["record_text"])
+            actual = bindings.get(art["entity"].lower())
+            if actual is not None and actual.lower() == art["value"].lower():
+                return {**base, "status": "REPRODUCED",
+                        "detail": f"re-derived from preserved record: "
+                                  f"{art['entity']} -> {actual}"}
+            return {**base, "status": "NOT_REPRODUCED",
+                    "detail": f"re-derived binding is {actual}, bundle "
+                              f"claims {art['value']}"}
+        if cls == "definitional":
+            pandora = pandora or Pandora()
+            status, hits = pandora.atom(art["term"].lower())
+            if status != "ok":
+                return {**base, "status": "NOT_REPRODUCED",
+                        "detail": "checker unavailable at reproduction "
+                                  "time; the PROVEN cannot be re-derived "
+                                  "and does not stand on this evidence"}
+            by_id = {h.get("atom"): h for h in hits}
+            meanings = []
+            for a in art["atoms"]:
+                h = by_id.get(a["id"])
+                if h is None:
+                    return {**base, "status": "NOT_REPRODUCED",
+                            "detail": f"atom {a['id']} no longer in the "
+                                      f"estate"}
+                if sha256_text(h.get("meaning", "")) != a["meaning_sha256"]:
+                    return {**base, "status": "NOT_REPRODUCED",
+                            "detail": f"atom {a['id']} meaning has changed "
+                                      f"since the mark was issued"}
+                meanings.append(h.get("meaning", ""))
+            verdict, _ = defn_support(" ".join(meanings),
+                                       art.get("predicate"),
+                                       art.get("symbol"))
+            if verdict == "confirmed":
+                return {**base, "status": "REPRODUCED",
+                        "detail": "atoms re-fetched, hashes match, "
+                                  "support re-derived"}
+            return {**base, "status": "NOT_REPRODUCED",
+                    "detail": f"support no longer derives: {verdict}"}
+    except (KeyError, TypeError, ValueError) as e:
+        return {**base, "status": "NOT_REPRODUCED",
+                "detail": f"bundle malformed: {e}"}
+    return {**base, "status": "NOT_REPRODUCED",
+            "detail": f"no reproducer for class {cls}"}
+
+
+def collect_bundles(doc):
+    """Accept a bundle, a list of bundles, a bleed result, or
+    {"bundles": [...]} and return the bundle list."""
+    if isinstance(doc, list):
+        out = []
+        for item in doc:
+            out.extend(collect_bundles(item))
+        return out
+    if isinstance(doc, dict):
+        if "bundle_id" in doc:
+            return [doc]
+        out = []
+        for b in doc.get("bundles", []):
+            out.extend(collect_bundles(b))
+        for c in doc.get("claims", []):
+            if isinstance(c, dict) and "bundle" in c:
+                out.append(c["bundle"])
+        return out
+    return []
+
+
+def reproduce_doc(doc):
+    pandora = Pandora()
+    results = [reproduce_bundle(b, pandora) for b in collect_bundles(doc)]
+    bad = [r for r in results if r["status"] != "REPRODUCED"]
+    return {
+        "bundles": len(results),
+        "reproduced": len(results) - len(bad),
+        "not_reproduced": len(bad),
+        "results": results,
+    }, (0 if results and not bad else 1)
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("check", "precheck"):
+    if len(argv) < 3 or argv[1] not in ("check", "precheck", "reproduce"):
         print(__doc__)
         return 2
     mode, src = argv[1], argv[2]
     raw = sys.stdin.read() if src == "-" else open(src).read()
-    case = json.loads(raw)
-    result = check_answer(case) if mode == "check" else check_claims_precheck(case)
+    doc = json.loads(raw)
+    if mode == "reproduce":
+        summary, code = reproduce_doc(doc)
+        print(json.dumps(summary, indent=2))
+        return code
+    result = check_answer(doc) if mode == "check" else check_claims_precheck(doc)
     print(json.dumps(result, indent=2))
     return 0
 
