@@ -60,9 +60,8 @@ against the V2 gate sets and the sealed certification forms via ACE's
   generalisation < 80% at a later stage is flagged in this document.
 - **Stress rule:** a failed level gets exactly one stress burst (more
   steps, lower LR, less maintenance dilution), launched from the
-  canonical head (the last mastered checkpoint). Failed attempts are
-  quarantined and never become parents — the Lineage Doctrine, mechanised
-  in the driver (`tools/atomic/atomic_drive.py`).
+  canonical head (the last approved checkpoint). Failed attempts never
+  become parents (see §1.4).
 - **Programme stop rule (Andrei's):** if pv, carry, borrow or muld fails
   at L1 or L2 after its stress burst, or the budget is exhausted before
   chain, the programme STOPS changing datasets. The deliverable then
@@ -81,9 +80,57 @@ per burst, inside the gate run's class (2,400 steps / 3.63M tokens) per
 run and far below any scale run. Lineage root: the V2 gate checkpoint
 s2400 (hash-verified). No 60M-token run. No scale run of any kind.
 
+### 1.4 Lineage rule (Andrei, corrected 2026-12-29 22:15)
+
+Every burst checkpoint is **EXPERIMENTAL by default** — kept, labelled,
+fully evidenced, and never a parent. "No regression" is not advancement:
+a candidate that scores the same before and after a burst has earned
+nothing by merely not regressing. (The ACE proof-of-loop made this
+concrete: 2/240 → 2/240 across a burst whose fitted-mix loss fell
+1.53 → 0.20 — fit without learning, exposed early by the instrument
+instead of after a long run. The ACE iteration checkpoint `f7d360c8` is
+accordingly classified **EXPERIMENTAL, not canonical**.)
+
+The canonical lineage advances only when **both** hold:
+
+1. **Demonstrated improvement** — the candidate passes both micro-gate
+   bars (fit ≥ 95%, generalisation ≥ 90%) **and** its unseen-operand
+   generalisation beats the parent head's score on the same sealed set
+   by at least 10 points; and
+2. **Approval** — an explicit, recorded approval (the driver's
+   `approve` command, run as a governed act with the approver named).
+
+Advancement is never an automatic loop outcome: when a candidate earns
+eligibility, the driver stops and waits with the candidate labelled
+EXPERIMENTAL and `pending_approval` recorded in the run state.
+Quarantine is reserved for regressions — a candidate that breaks the
+code-preservation bar or a previously mastered level's regression bar
+is quarantined, as before. A non-regressing failure stays experimental:
+kept and evidenced, parent to nothing.
+
 ## 2. Baseline (s2400, before atomic training)
 
-_To be filled by the baseline probe run._
+Unseen-operand generalisation of the lineage root (V2 gate checkpoint
+s2400) on the sealed atomic gen sets — 8 hits in 1,020 items (0.8%):
+
+| Operation | L1 | L2 | L3 |
+|---|---|---|---|
+| pv | 2/60 | 0/60 | 1/60 |
+| cmp | 3/60 | 1/60 | 0/60 |
+| carry | 0/60 | 0/60 | 0/60 |
+| borrow | 0/60 | 0/60 | 0/60 |
+| muld | 0/60 | 0/60 | 0/60 |
+| chain | 0/60 | 1/60 | — |
+
+Code probes reproduce the gate exactly (fit 15/15, var 8/16), validating
+the probe slices. Unedited baseline output samples — the model imitates
+trace shapes while the arithmetic inside is wrong, the gate's diagnosis
+in miniature:
+
+- carry: `<|think|>111 + 1100 = 4111. 4111 + 10 = 4111. 4111 + 1 = 4111.<|answer|>4111`
+- carry: `<|think|>714 + 700 = 1114. 1114 + 90 = 1204. 1204 + 9 = 1204.<|answer|>1204`
+- muld: `<|think|>900 * 4 = 3600. 30 * 4 = 120. 3600 + 120 = 3620. 3 * 4 = 12. 3620 + 12 = 3622.<|answer|>3622`
+- pv (direct): `<|answer|>165` / `<|answer|>176` — bare wrong numbers, no procedure.
 
 ## 3. Per-stage results
 

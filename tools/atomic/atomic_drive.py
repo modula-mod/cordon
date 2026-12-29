@@ -17,6 +17,19 @@ investigation. Code is present in every mix and probed at every stage.
 Lineage: bursts chain only through hash-verified checkpoint dirs
 (ACE burst enforces this); the lineage root is the V2 gate s2400
 checkpoint (manifest 40ba5809...), the same root ACE uses.
+
+LINEAGE RULE (Andrei, corrected 2026-12-29 22:15): every burst
+checkpoint is EXPERIMENTAL by default — kept, labelled, fully
+evidenced, never a parent. "No regression" is NOT advancement: a
+candidate that scores the same before and after has earned nothing.
+The canonical lineage advances ONLY on (a) demonstrated improvement —
+the candidate passes both micro-gate bars AND its unseen-operand
+generalisation beats the parent head's by >= 10 points on the same
+sealed set — AND (b) an explicit approval recorded via the driver's
+approve command. Advancement is a governed act, never an automatic
+loop outcome: when a candidate earns eligibility, the driver stops
+and waits. Quarantine is reserved for regressions (code-preservation
+or prior-mastery bars broken), as before.
 """
 import hashlib, json, os, random, subprocess, sys, time
 
@@ -70,11 +83,17 @@ def sha256_file(p):
 def load_state():
     if os.path.exists(STATE):
         with open(STATE) as f:
-            return json.load(f)
-    return {"lineage": [{"dir": LINEAGE_ROOT, "stage": "root-v2gate-s2400"}],
+            st = json.load(f)
+        for k, v in (("experimental", []), ("pending_approval", None),
+                     ("quarantine", []), ("mastered", []), ("failed", [])):
+            st.setdefault(k, v)
+        return st
+    return {"lineage": [{"dir": LINEAGE_ROOT, "stage": "root-v2gate-s2400",
+                         "classification": "canonical"}],
             "canonical": LINEAGE_ROOT,
             "base_step": ROOT_BASE_STEP, "stages": {}, "mastered": [],
-            "failed": [], "quarantine": [], "stopped": None}
+            "failed": [], "quarantine": [], "experimental": [],
+            "pending_approval": None, "stopped": None}
 
 
 def save_state(st):
@@ -247,43 +266,113 @@ def judge(st, op, level, ckpt_dir, tag):
             "gen_per_structure": res["gen"]["per_structure"]}
 
 
-def run_stage(st, op, level):
+IMPROVEMENT_MIN = 0.10   # gen gain over the parent head required (same sealed set)
+
+
+def run_stage(st, op, level, pre=None):
     key = "%s-l%d" % (op, level)
     stage_no = len(st["stages"]) + 1
+    if pre is None:
+        pfit, pgen = precheck(st, op, level)
+    else:
+        pfit, pgen = pre
+    parent_gen, parent_fit = pgen["acc"], pfit["acc"]
     for attempt, steps, lr in ((1, 800, 0.00015), (2, 1000, 0.0001)):
         mix_path, mix_n = build_mix(st, op, level, attempt, stage_no * 10 + attempt)
         diff_mix(mix_path, os.path.join(SETS, "gen-%s-l%d.txt" % (op, level)))
         out_dir = os.path.join(CKPT, "%s-a%d" % (key, attempt))
-        # Both attempts burst from the CANONICAL head (last mastered
-        # checkpoint). A failed attempt is quarantined, never a parent.
+        # Both attempts burst from the CANONICAL head. A burst checkpoint
+        # is EXPERIMENTAL by default and never becomes a parent unless it
+        # is promoted by the governed approve step (see cmd_approve).
         info = burst(head_dir(st), mix_path, out_dir, steps, lr,
                      500000 + stage_no * 1000 + attempt, st["base_step"])
         st["lineage"].append({"dir": out_dir, "stage": key,
-                              "attempt": attempt, "parent": head_dir(st)})
+                              "attempt": attempt, "parent": head_dir(st),
+                              "classification": "experimental"})
+        st["experimental"].append(out_dir)
         save_state(st)
         verdict = judge(st, op, level, out_dir, "%s-a%d" % (key, attempt))
+        improvement = verdict["gen"] - parent_gen
+        eligible = bool(verdict["passed"] and improvement >= IMPROVEMENT_MIN)
         rec = st["stages"].setdefault(key, {"attempts": []})
         rec["attempts"].append({"attempt": attempt, "steps": steps,
-                                "lr": lr, "mix_n": mix_n, **verdict})
+                                "lr": lr, "mix_n": mix_n,
+                                "parent_fit": parent_fit,
+                                "parent_gen": parent_gen,
+                                "gen_improvement": improvement,
+                                "advancement_eligible": eligible,
+                                "classification": "experimental", **verdict})
         save_state(st)
-        print("STAGE %s attempt %d: fit=%s gen=%s code=%s/%s passed=%s"
+        print("STAGE %s attempt %d: fit=%s gen=%s (parent gen=%.3f, "
+              "improvement=%+.3f) code=%s/%s passed=%s eligible=%s"
               % (key, attempt, verdict["fit_hits"], verdict["gen_hits"],
-                 verdict["code_fit"], verdict["code_var"], verdict["passed"]),
+                 parent_gen, improvement, verdict["code_fit"],
+                 verdict["code_var"], verdict["passed"], eligible),
               flush=True)
-        if verdict["passed"]:
-            rec["status"] = "mastered"
-            st["mastered"].append(key)
-            st["canonical"] = out_dir
-            st["base_step"] += steps
+        if eligible:
+            # Demonstrated improvement is necessary but NOT sufficient:
+            # canonical advancement additionally requires approval. The
+            # candidate stays EXPERIMENTAL and the driver stops here.
+            rec["status"] = "awaiting_approval"
+            st["pending_approval"] = {"stage": key, "dir": out_dir,
+                                      "attempt": attempt, "steps": steps,
+                                      "fit": verdict["fit"],
+                                      "gen": verdict["gen"],
+                                      "parent_gen": parent_gen,
+                                      "gen_improvement": improvement}
             save_state(st)
-            return True
-        st["quarantine"].append(out_dir)
-        save_state(st)
+            print("STAGE %s candidate %s earned eligibility (fit=%.3f "
+                  "gen=%.3f, improvement %+.3f) and is EXPERIMENTAL, "
+                  "awaiting governed approval — canonical lineage NOT "
+                  "advanced." % (key, out_dir, verdict["fit"],
+                                 verdict["gen"], improvement), flush=True)
+            return "pending"
+        if not (verdict["code_ok"] and verdict["regr_ok"]):
+            # Regression: quarantine (never a parent, fenced off).
+            rec["attempts"][-1]["classification"] = "quarantined-regression"
+            st["quarantine"].append(out_dir)
+            save_state(st)
+        # Otherwise the attempt stays EXPERIMENTAL: kept, labelled,
+        # evidenced — "no regression" alone earns nothing more.
     rec = st["stages"][key]
     rec["status"] = "failed"
     st["failed"].append(key)
     save_state(st)
     return False
+
+
+def cmd_approve(key, approved_by):
+    """Governed promotion: the ONLY way the canonical lineage advances.
+
+    Requires a pending candidate for `key` that demonstrated improvement
+    (both bars + >= IMPROVEMENT_MIN gen gain over its parent). Records
+    who approved. This command is run by a human decision, never by the
+    loop itself.
+    """
+    st = load_state()
+    pend = st.get("pending_approval")
+    if not pend or pend["stage"] != key:
+        raise SystemExit("no pending candidate for %s" % key)
+    if not (pend["fit"] >= FIT_BAR and pend["gen"] >= GEN_BAR
+            and pend["gen_improvement"] >= IMPROVEMENT_MIN):
+        raise SystemExit("pending candidate does not meet the "
+                         "demonstrated-improvement rule; refusing promotion")
+    out_dir = pend["dir"]
+    st["canonical"] = out_dir
+    st["base_step"] += pend["steps"]
+    st["mastered"].append(key)
+    st["stages"][key]["status"] = "mastered"
+    st["stages"][key]["approved_by"] = approved_by
+    if out_dir in st["experimental"]:
+        st["experimental"].remove(out_dir)
+    st["lineage"].append({"dir": out_dir, "stage": key,
+                          "event": "promoted-canonical",
+                          "classification": "canonical",
+                          "approved_by": approved_by})
+    st["pending_approval"] = None
+    save_state(st)
+    print("APPROVED %s -> canonical %s (approved_by=%s)"
+          % (key, out_dir, approved_by), flush=True)
 
 
 def precheck(st, op, level):
@@ -371,6 +460,8 @@ def cmd_run_all():
                     continue
             fit, gen = precheck(st, op, level)
             if fit["acc"] >= FIT_BAR and gen["acc"] >= GEN_BAR:
+                # No burst, no new checkpoint: the canonical head itself
+                # already demonstrates this level. Nothing advances.
                 st["stages"][key] = {"status": "mastered",
                                      "attempts": [{"attempt": 0,
                                                    "note": "passed on precheck (no training)",
@@ -382,7 +473,13 @@ def cmd_run_all():
                 print("STAGE %s pre-mastered fit=%d/%d gen=%d/%d"
                       % (key, fit["hits"], fit["n"], gen["hits"], gen["n"]), flush=True)
                 continue
-            ok = run_stage(st, op, level)
+            ok = run_stage(st, op, level, pre=(fit, gen))
+            if ok == "pending":
+                print("RUN-ALL PAUSED: %s candidate awaits governed "
+                      "approval (see state.pending_approval). Canonical "
+                      "lineage unchanged: %s"
+                      % (key, st["canonical"]), flush=True)
+                return
             if not ok:
                 if op in CORE and level <= 2:
                     st["stopped"] = ("STOP RULE: core operation %s failed at "
@@ -403,10 +500,13 @@ def main():
         cmd_baseline()
     elif cmd == "run-all":
         cmd_run_all()
+    elif cmd == "approve":
+        # approve <stage-key> <approved-by...> — governed promotion only.
+        cmd_approve(sys.argv[2], " ".join(sys.argv[3:]) or "unspecified")
     elif cmd == "status":
         print(json.dumps(load_state(), indent=1))
     else:
-        raise SystemExit("prep | baseline | run-all | status")
+        raise SystemExit("prep | baseline | run-all | approve | status")
 
 
 if __name__ == "__main__":
