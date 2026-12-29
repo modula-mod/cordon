@@ -1,0 +1,94 @@
+// Corpus v2 additions builder (CORDON REFINEMENT 01, Task B).
+// Builds NEW .cds shards in the staging area only, bound to the SAME
+// BPE-768 tokenizer as the V1 corpus (m01_tok, merges sha
+// 0fda5a1b079480553fbb6bb5ed57ccd1e6a2685d260ce6f6932fd20333ef9abc).
+// It never opens the V1 shards for writing and never writes into
+// runs/cds/ of a live tree: output paths are absolute staging paths.
+// Text shards follow the prose-v1 construction in one/v1/corpus.cor
+// (1024-byte pieces, fast BPE, decode round-trip required, domain 0/3,
+// mask 0). The synthetic shard follows the controls construction
+// (prompt/completion split at "\nAssistant: ", one_tokenize_ex_eos,
+// mask at prompt end, domain 1).
+fn v2_pack_block(var blocks: Array<CdsDecodedBlock>, var freq: Array<i64>, var ids: Array<i64>, mask_at: i64, size: i64, domain: i64) {
+    var mask: Array<i64> = zeros_i64(len(ids));
+    for i in 0..len(ids) {
+        freq[ids[i]] = freq[ids[i]] + 1;
+        if i >= mask_at { mask[i] = 1; }
+    }
+    let meta: CdsBlockMeta = CdsBlockMeta { block_id: len(blocks), domain_id: domain, difficulty: 1,
+        origin_code: cds_b2i(mask_at > 0), source_idx: 0, raw_ntok: len(ids), raw_bytes: size,
+        comp_bytes: 0, mask_bytes: 0, flags: 2, payload_off: 0, checksum: 0, chain_hash: 0 };
+    push(blocks, CdsDecodedBlock { meta: meta, ids: ids, mask: mask });
+}
+
+fn v2_write_shard(path: string, var tok: InfTok, var blocks: Array<CdsDecodedBlock>, var freq: Array<i64>, var src: CdsSourceProv) {
+    var total: i64 = 0;
+    for i in 0..len(blocks) { total = total + blocks[i].meta.raw_bytes; }
+    var sources: Array<CdsSourceProv> = [src];
+    var atoms: Array<CdsKnowledgeAtom> = [];
+    var recipes: Array<CdsRecipe> = [];
+    var huff: CdsHuffModel = cds_build_huff_model(freq, 768);
+    let bind: string = cds_tok_merges_sha(tok);
+    m01_require(!file_exists(path) && cds_write_archive(path, 768, bind, total, sources, atoms, recipes, blocks, huff), "v2 archive write or existing path");
+    var ar: CdsArchive = cds_open_archive(path, bind);
+    m01_require(ar.ok && cds_verify_all_blocks(ar) == len(blocks), "v2 block verification");
+    eprint("CDS-V2 path=" + path + " tokens=" + str_i64(ar.total_tokens) + " bytes=" + str_i64(ar.file_bytes)
+        + " blocks=" + str_i64(len(blocks)) + " sha256=" + sha256(read_file(path)));
+}
+
+fn v2_text_shard(path: string, textfile: string, domain: i64, srcid: string, var tok: InfTok, var bpe: CdsBpeTable) {
+    let text: string = read_file(textfile);
+    var blocks: Array<CdsDecodedBlock> = [];
+    var freq: Array<i64> = zeros_i64(768);
+    var p: i64 = 0;
+    while p + 200 <= len(text) {
+        var n: i64 = 1024;
+        if p + n > len(text) { n = len(text) - p; }
+        let piece: string = substring(text, p, n);
+        var ids: Array<i64> = cds_fast_bpe_encode(bpe, piece);
+        m01_require(inf_tok_decode(tok, ids) == piece, "v2 BPE roundtrip");
+        v2_pack_block(blocks, freq, ids, 0, n, domain);
+        p = p + n;
+    }
+    var src: CdsSourceProv = CdsSourceProv { id: srcid, url: "local:///root/cordon-data-v2/text", revision: "corpus-v2-2026-12-29",
+        author: "Cordon", license: "Public Domain / first-party (see docs/datasets/corpus-v2.md)", era: "see manifest", origin_class: "human",
+        sha256_hex: sha256(text), attribution: "Corpus v2 staging, CORDON REFINEMENT 01 Task B", domain_id: domain,
+        admitted: len(blocks), rejected: 0, reject_reason: "" };
+    v2_write_shard(path, tok, blocks, freq, src);
+}
+
+fn main() {
+    var tok: InfTok = m01_tok();
+    var bpe: CdsBpeTable = cds_bpe_build_table(tok);
+    v2_text_shard("/root/cordon-data-v2/cds/dialogue-v2.cds", "/root/cordon-data-v2/text/dialogue-v2.txt", 0, "corpus-v2/dialogue", tok, bpe);
+    v2_text_shard("/root/cordon-data-v2/cds/reasoning-v2.cds", "/root/cordon-data-v2/text/reasoning-v2.txt", 0, "corpus-v2/reasoning", tok, bpe);
+    v2_text_shard("/root/cordon-data-v2/cds/code-v2.cds", "/root/cordon-data-v2/text/code-v2.txt", 3, "corpus-v2/cordon-code", tok, bpe);
+
+    // Synthetic verified set v2: supervised blocks, controls format.
+    let raw: string = read_file("/root/cordon-data-v2/synthetic-v2.txt");
+    var blocks: Array<CdsDecodedBlock> = [];
+    var freq: Array<i64> = zeros_i64(768);
+    var count: i64 = 0;
+    var p: i64 = 0;
+    while p < len(raw) {
+        var end: i64 = cds_find_sub(raw, "\n<|end|>\n", p);
+        var block: string = "";
+        if end < 0 { block = substring(raw, p, len(raw) - p); p = len(raw); }
+        else { block = substring(raw, p, end - p); p = end + 9; }
+        if len(block) < 10 { continue; }
+        let cut: i64 = cds_find_sub(block, "\nAssistant: ", 0);
+        m01_require(cut > 0, "v2 synthetic block format");
+        let prompt: string = substring(block, 0, cut + 12);
+        let completion: string = substring(block, cut + 12, len(block) - cut - 12);
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, prompt, completion, 224);
+        m01_require(pk.valid, "v2 synthetic tokenize");
+        v2_pack_block(blocks, freq, pk.ids, pk.mask_start + 1, len(block), 1);
+        count = count + 1;
+    }
+    var src: CdsSourceProv = CdsSourceProv { id: "corpus-v2/synthetic", url: "local:///root/cordon-data-v2/synthetic-v2.txt", revision: "synth-v2-2026-12-29",
+        author: "Cordon", license: "internal generated", era: "2026", origin_class: "procedural",
+        sha256_hex: sha256(raw), attribution: "Mechanically verified generator, seed 20261229 (see docs/datasets/corpus-v2.md)",
+        domain_id: 1, admitted: count, rejected: 0, reject_reason: "" };
+    v2_write_shard("/root/cordon-data-v2/cds/synth-v2.cds", tok, blocks, freq, src);
+    eprint("CDS-V2 DONE examples=" + str_i64(count));
+}
