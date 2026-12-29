@@ -15,6 +15,22 @@
 //   GET  /v1/stats   counts + postings + build info + uptime + counters
 //   POST /v1/atom    {"term":"aardvark"}   dictionary atoms + synonyms
 //   POST /v1/search  {"query":"...","limit":5}   ranked passage search
+//                       "count" in a search response == the number of
+//                       hits actually returned in "hits" (<= limit).
+//
+// Search ranking + abstention (2026-12-29):
+//   Per-term IDF weight computed at load: w(term) =
+//   round(100 * ln(1 + N/df)), N = chunk count, df = postings count.
+//   Score(chunk) = sum over distinct matched terms of
+//   w(term) * min(freq, 2) + 10 * (distinct matched terms).
+//   (The freq cap was lowered from 8 to 2 in iteration 3 so that
+//   term coverage dominates raw repetition — see the API doc.)
+//   Ranked by score desc, ties by lower chunk ord.
+//   Abstention: a hit is returned only if it matched >= 2 distinct
+//   query terms AND at least one of them has df <= 1023 (~1% of
+//   chunks, a discriminative term). If no hit satisfies the rule, the
+//   search returns count 0 / hits [] — the explicit empty result on
+//   which consumers abstain.
 //
 // Modes:
 //   pandora_db          serve forever (single-threaded accept loop)
@@ -264,6 +280,8 @@ struct DB {
     tm_used: Array<i64>,
     tm_start: Array<i64>,
     tm_len: Array<i64>,
+    tm_df: Array<i64>,
+    tm_w: Array<i64>,
     tm_cap: i64,
     n_terms: i64,
     post_ord: Array<i64>,
@@ -271,6 +289,7 @@ struct DB {
     // search scratch (stamp technique: no clearing between queries)
     sc_score: Array<i64>,
     sc_dist: Array<i64>,
+    sc_rare: Array<i64>,
     sc_stamp: Array<i64>,
     sc_qid: i64,
     // stats / bookkeeping
@@ -309,6 +328,9 @@ fn db_new() -> DB {
     var gf: Array<i64> = [];
     var gg: Array<i64> = [];
     var gh: Array<i64> = [];
+    var gi: Array<i64> = [];
+    var gj: Array<i64> = [];
+    var gk: Array<i64> = [];
     var f1: Array<string> = [];
     var f2: Array<string> = [];
     var f3: Array<string> = [];
@@ -322,9 +344,9 @@ fn db_new() -> DB {
         lk_from: g5, lk_name: f1,
         s_id: f2, s_title: f3, s_domain: f4, s_era: f5,
         ch_src: g6, ch_off: g7, ch_blob: g8, ch_len: g9, blob: "",
-        tm_key: f6, tm_used: ga, tm_start: gb, tm_len: gc, tm_cap: 0,
+        tm_key: f6, tm_used: ga, tm_start: gb, tm_len: gc, tm_df: gi, tm_w: gj, tm_cap: 0,
         n_terms: 0, post_ord: gd, post_freq: ge,
-        sc_score: gf, sc_dist: gg, sc_stamp: gh, sc_qid: 0,
+        sc_score: gf, sc_dist: gg, sc_rare: gk, sc_stamp: gh, sc_qid: 0,
         data_bytes: 0, build_txt: "", start_ms: 0,
         q_served: 0, q_hit: 0, q_miss: 0,
         log_lines: f7, log_pending: 0, log_last_flush: 0 };
@@ -503,6 +525,7 @@ fn pd_load_chunks(var db: DB) {
     while i < len(db.ch_src) {
         push(db.sc_score, 0);
         push(db.sc_dist, 0);
+        push(db.sc_rare, 0);
         push(db.sc_stamp, 0);
         i = i + 1;
     }
@@ -518,6 +541,8 @@ fn pd_load_index(var db: DB) {
         push(db.tm_used, 0);
         push(db.tm_start, 0);
         push(db.tm_len, 0);
+        push(db.tm_df, 0);
+        push(db.tm_w, 0);
         i = i + 1;
     }
     var pos: i64 = 0;
@@ -555,6 +580,13 @@ fn pd_load_index(var db: DB) {
             db.tm_key[idx] = term;
             db.tm_start[idx] = start;
             db.tm_len[idx] = cnt;
+            db.tm_df[idx] = cnt;
+            // IDF weight: w = round(100 * ln(1 + N/df)), N = chunk count
+            var wgt: i64 = 0;
+            if cnt > 0 {
+                wgt = ftrunc(100.0 * ln(1.0 + (len(db.ch_src) * 1.0) / (cnt * 1.0)) + 0.5);
+            }
+            db.tm_w[idx] = wgt;
             db.n_terms = db.n_terms + 1;
         }
         pos = eol + 1;
@@ -568,6 +600,8 @@ fn pd_term_range(db: DB, term: string, var out: Array<i64>) {
         if db.tm_key[idx] == term {
             out[0] = db.tm_start[idx];
             out[1] = db.tm_len[idx];
+            if len(out) > 2 { out[2] = db.tm_w[idx]; }
+            if len(out) > 3 { out[3] = db.tm_df[idx]; }
             return;
         }
         idx = (idx + 1) % db.tm_cap;
@@ -575,6 +609,8 @@ fn pd_term_range(db: DB, term: string, var out: Array<i64>) {
     }
     out[0] = -1;
     out[1] = 0;
+    if len(out) > 2 { out[2] = 0; }
+    if len(out) > 3 { out[3] = 0; }
 }
 
 fn pd_load_all(var db: DB) {
@@ -748,11 +784,13 @@ fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64
     db.sc_qid = db.sc_qid + 1;
     let qid: i64 = db.sc_qid;
     var touched: Array<i64> = [];
-    var range: Array<i64> = [0 - 1, 0];
+    var range: Array<i64> = [0 - 1, 0, 0, 0];
     var ti: i64 = 0;
     while ti < len(terms) {
         pd_term_range(db, terms[ti], range);
         if range[0] >= 0 {
+            let wgt: i64 = range[2];
+            let df: i64 = range[3];
             var p: i64 = 0;
             while p < range[1] {
                 let ord: i64 = db.post_ord[range[0] + p];
@@ -760,25 +798,30 @@ fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64
                     db.sc_stamp[ord] = qid;
                     db.sc_score[ord] = 0;
                     db.sc_dist[ord] = 0;
+                    db.sc_rare[ord] = 0;
                     push(touched, ord);
                 }
                 // postings hold exactly one entry per (term, chunk),
-                // so one pass increments both freq-sum and distinct count
-                db.sc_score[ord] = db.sc_score[ord] + db.post_freq[range[0] + p];
+                // so one pass increments both the IDF-weighted score
+                // (freq capped at 2) and the distinct-term count.
+                var fq: i64 = db.post_freq[range[0] + p];
+                if fq > 2 { fq = 2; }
+                db.sc_score[ord] = db.sc_score[ord] + wgt * fq;
                 db.sc_dist[ord] = db.sc_dist[ord] + 1;
+                if df <= 1023 { db.sc_rare[ord] = 1; }
                 p = p + 1;
             }
         }
         ti = ti + 1;
     }
-    // final scores
+    // final scores: sum of w(term)*min(freq,2) + 10 * distinct terms
     var cands: Array<i64> = [];
     var scores: Array<i64> = [];
     var ci: i64 = 0;
     while ci < len(touched) {
         let ord: i64 = touched[ci];
         push(cands, ord);
-        push(scores, db.sc_score[ord] + 25 * db.sc_dist[ord]);
+        push(scores, db.sc_score[ord] + 10 * db.sc_dist[ord]);
         ci = ci + 1;
     }
     var to: Array<i64> = [];
@@ -786,6 +829,28 @@ fn pd_search_query(var db: DB, query: string, var limit: i64, var res: Array<i64
     ci = 0;
     while ci < len(cands) { push(to, 0); push(ts, 0); ci = ci + 1; }
     if len(cands) > 1 { pd_msort_cand(cands, scores, to, ts, 0, len(cands)); }
+    // Abstention rule (per-hit form, iteration 3): keep only hits that
+    // match >= 2 distinct terms AND at least one discriminative term
+    // (df <= 1023). If no hit passes, the search returns count 0 /
+    // hits [] — the explicit empty result on which consumers abstain.
+    // (Iteration 1 vetoed the whole list when the top hit failed and
+    // iteration 2 used ">= 2 distinct OR one discriminative term";
+    // both left abstention at 0/8 because absent-topic queries still
+    // matched single rare terms or pairs of common terms — see
+    // docs/PANDORA-DB-API.md for the measured iteration history.)
+    var fcands: Array<i64> = [];
+    var fscores: Array<i64> = [];
+    ci = 0;
+    while ci < len(cands) {
+        let o2: i64 = cands[ci];
+        if db.sc_dist[o2] >= 2 && db.sc_rare[o2] == 1 {
+            push(fcands, o2);
+            push(fscores, scores[ci]);
+        }
+        ci = ci + 1;
+    }
+    cands = fcands;
+    scores = fscores;
     res[0] = len(cands);
     var hits: Array<string> = [];
     var n: i64 = 0;

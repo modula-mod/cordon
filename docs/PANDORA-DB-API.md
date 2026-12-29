@@ -52,6 +52,16 @@ Response shape (real excerpt, 2026-12-29):
 
 Hits are ranked by the service's lexical score, best first. `chunk` is
 `<source id>:<ordinal>`; `off` is the byte offset in the source text.
+`count` is the number of hits actually returned in `hits`
+(`count == len(hits) <= limit`); it is not a total-match count.
+
+Scoring (service-side, since 2026-12-29): each term has an IDF weight
+computed at load, `w(term) = round(100 * ln(1 + N/df))`, where
+`N = 102265` chunks and `df` is the term's postings count. A chunk's
+score is `sum over distinct matched terms of w(term) * min(freq, 2)
++ 10 * (distinct matched terms)`, ranked descending with ties broken
+by the lower chunk ordinal. The freq cap of 2 (lowered from an initial
+8 during tuning) makes term coverage dominate raw repetition.
 
 ## Abstention semantics
 
@@ -62,14 +72,40 @@ through exactly as if Pandora did not exist. The same happens on any
 transport failure (service down, non-200, malformed body): all client
 calls return `""` / `"none"`.
 
-Measured caveat (2026-12-29): passage search currently returns low-score
-lexical hits for almost any query whose words occur anywhere in the
-corpus, so out-of-corpus questions rarely produce `count: 0`. On the
-probe set below, abstention correctness was 0/8 for this reason — the
-service returned hits (scores as low as 27) for topics that are absent
-from every source. Abstention for absent topics therefore needs a
-service-side score threshold; the client follows the contract as
-specified and does not invent one.
+Abstention rule (service-side, final tuning 2026-12-29): a hit is
+returned only if it matched **≥ 2 distinct query terms AND at least
+one of them is discriminative (df ≤ 1023, ~1% of chunks)**. If no hit
+satisfies the rule, the search returns `count: 0` / `hits: []`. The
+client follows the contract as specified and does not invent its own
+threshold.
+
+Measured iteration history on the probe set below (service-side rule
+changes only; the probe set was not edited):
+
+- Pre-fix (score = sum(freq) + 25·distinct, no abstention rule):
+  answerable 22/32 (atoms 16/16, passages 6/16), abstain 0/8 — the
+  service returned hits with scores as low as 27 for absent topics.
+- Iteration 1 (IDF scoring, freq cap 8, abstention gated on the top
+  hit passing "≥2 distinct OR one df ≤ 1023 term", per-hit filter for
+  the rest): answerable 21/32 (passages 5/16), abstain 0/8. The
+  top-hit veto killed answerable queries whose top hit was a single
+  common term.
+- Iteration 2 (per-hit filter only, same "OR" rule): answerable
+  21/32 (passages 5/16), abstain 0/8. Absent-topic queries still
+  matched single rare terms (e.g. `password`, df 10) or pairs of
+  common terms.
+- Iteration 3, final (freq cap 2; rule strengthened to "≥2 distinct
+  AND ≥1 discriminative term"): answerable **23/32** (atoms 16/16,
+  passages 7/16), abstain **3/8**.
+
+Remaining failures are honest limits of lexical matching on this
+corpus, not contract violations: several expected passage chunks
+share only one query term with their question (e.g. the Paine
+"necessary evil" chunk matches only `government`), and several
+"absent" topics have period senses in a pre-1923 corpus
+(`apollo` + `moon` in mythology/astronomy, `double` + `helix` in
+geometry, `first` + `computer` in Babbage-era texts), so they
+legitimately satisfy the rule.
 
 ## Provenance and era labels
 
@@ -141,15 +177,19 @@ substrings occur (the library books overlap the training library; this
 is reported, not disqualifying — the disqualifying check is the frozen
 eval corpora above).
 
-Measured live (service up, 2026-12-29):
+Measured live (fixed service, 2026-12-29, after the IDF +
+abstention-rule fix; see the iteration history under
+"Abstention semantics"):
 
-- Answerable with retry: **22/32** (atoms 16/16, passages 6/16)
-- Answerable pass-1 only: **22/32** (retry passes added no wins)
-- Abstention correct: **0/8** (see the caveat above: the service
-  returns low-score hits for absent topics instead of `count: 0`)
+- Answerable with retry: **23/32** (atoms 16/16, passages 7/16)
+- Answerable pass-1 only: **23/32** (retry passes added no wins)
+- Abstention correct: **3/8** (probes 33, 36, 40 now return
+  `count: 0` on every pass)
 
-Passage misses are ranking misses: the expected chunk exists in the
-corpus but is not in the service's top-5 for the question's terms.
+Passage misses are ranking/coverage misses: the expected chunk
+exists in the corpus but is not in the service's returned top-5 for
+the question's terms — in several cases it shares only one query
+term with the question.
 
 ## Query log
 
