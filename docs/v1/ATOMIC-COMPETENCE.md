@@ -245,6 +245,21 @@ results.
 
 _To be filled at completion._
 
+## 4.5 Publish horizon (Andrei, 2026-12-29 23:19)
+
+Andrei: "I want to publish a model soon, very soon." The ladder's output
+is now explicitly the publish candidate. This changes the programme's
+priority, **never its standards**: the mastery bars (§1.5) and the
+lineage rule (§1.4) stand exactly as set — a publish with inflated
+claims would burn the only asset the Fraction Plan has, credibility. A
+separate release-packaging track is preparing the int8 pipeline,
+measurement pack and release notes in parallel, so an approved
+candidate can be packaged as a run, not a project. After the pv
+verdict lands, this document will carry a candidate assessment: what a
+release built on the current line could honestly claim (mastered
+operations, with their scores) versus what waiting for carrying and
+borrowing would add.
+
 ## 5. Verdict and path
 
 _Either the success path toward a re-run of the full V2 gate, or — if the
