@@ -213,8 +213,14 @@ fn inf_fill_norm(var a: Array<f32>, stdv: f32, var r: InfRng) {
 
 fn inf_fill_val(var a: Array<f32>, val: f32) {
     let n: i64 = len(a);
-    for i in 0..n {
-        a[i] = val;
+    if n >= 65536 {
+        parallel for i in 0..n {
+            a[i] = val;
+        }
+    } else {
+        for i in 0..n {
+            a[i] = val;
+        }
     }
 }
 
@@ -495,38 +501,52 @@ fn inf_tok_decode(var tok: InfTok, ids: Array<i64>) -> string {
 // =========================================================================
 
 // C[M, N] = (add ? C : 0) + A[M, K] @ B[K, N] (4-row cache-tiled for AVX-512)
+// One 4-row block of inf_mm_nn: rows [i, i+4) of C (+)= A @ B.
+// Blocks write disjoint C rows and only read A and B, so blocks can run in
+// parallel: every output element keeps its exact original accumulation
+// order, so results are bit-identical to the serial loop.
+fn inf_mm_nn_blk(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, i: i64, K: i64, N: i64) {
+    let a0: i64 = i * K;
+    let a1: i64 = (i + 1) * K;
+    let a2: i64 = (i + 2) * K;
+    let a3: i64 = (i + 3) * K;
+    let c0: i64 = i * N;
+    let c1: i64 = (i + 1) * N;
+    let c2: i64 = (i + 2) * N;
+    let c3: i64 = (i + 3) * N;
+    for k in 0..K {
+        let v0: f32 = A[a0 + k];
+        let v1: f32 = A[a1 + k];
+        let v2: f32 = A[a2 + k];
+        let v3: f32 = A[a3 + k];
+        let b_off: i64 = k * N;
+        for j in 0..N {
+            let bv: f32 = B[b_off + j];
+            C[c0 + j] = C[c0 + j] + v0 * bv;
+            C[c1 + j] = C[c1 + j] + v1 * bv;
+            C[c2 + j] = C[c2 + j] + v2 * bv;
+            C[c3 + j] = C[c3 + j] + v3 * bv;
+        }
+    }
+}
+
 fn inf_mm_nn(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, M: i64, K: i64, N: i64, add: i64) {
     if add == 0 {
         for idx in 0..(M * N) {
             C[idx] = 0.0;
         }
     }
-    var i: i64 = 0;
-    while i + 3 < M {
-        let a0: i64 = i * K;
-        let a1: i64 = (i + 1) * K;
-        let a2: i64 = (i + 2) * K;
-        let a3: i64 = (i + 3) * K;
-        let c0: i64 = i * N;
-        let c1: i64 = (i + 1) * N;
-        let c2: i64 = (i + 2) * N;
-        let c3: i64 = (i + 3) * N;
-        for k in 0..K {
-            let v0: f32 = A[a0 + k];
-            let v1: f32 = A[a1 + k];
-            let v2: f32 = A[a2 + k];
-            let v3: f32 = A[a3 + k];
-            let b_off: i64 = k * N;
-            for j in 0..N {
-                let bv: f32 = B[b_off + j];
-                C[c0 + j] = C[c0 + j] + v0 * bv;
-                C[c1 + j] = C[c1 + j] + v1 * bv;
-                C[c2 + j] = C[c2 + j] + v2 * bv;
-                C[c3 + j] = C[c3 + j] + v3 * bv;
-            }
+    let nb: i64 = M / 4;
+    if nb >= 4 {
+        parallel for b in 0..nb {
+            inf_mm_nn_blk(A, B, C, b * 4, K, N);
         }
-        i = i + 4;
+    } else {
+        for b in 0..nb {
+            inf_mm_nn_blk(A, B, C, b * 4, K, N);
+        }
     }
+    var i: i64 = nb * 4;
     while i < M {
         let a_off: i64 = i * K;
         let c_off: i64 = i * N;
@@ -543,26 +563,38 @@ fn inf_mm_nn(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, M: i64, K:
 }
 
 // dX[M, K] += dY[M, N] @ W[K, N]^T (blocked transpose + 4-row AVX-512 GEMM for M >= 8)
+// One 16-wide k-block of the W transpose inside inf_mm_nt_add. Blocks
+// write disjoint WT columns and only read W, so they can run in parallel
+// (pure copies: values are bit-identical by construction).
+fn inf_transpose_blk(var W: Array<f32>, var WT: Array<f32>, kb: i64, K: i64, N: i64) {
+    var k_end: i64 = kb + 16;
+    if k_end > K { k_end = K; }
+    var nb: i64 = 0;
+    while nb < N {
+        var n_end: i64 = nb + 16;
+        if n_end > N { n_end = N; }
+        for k in kb..k_end {
+            let w_off: i64 = k * N;
+            for j in nb..n_end {
+                WT[j * K + k] = W[w_off + j];
+            }
+        }
+        nb = nb + 16;
+    }
+}
+
 fn inf_mm_nt_add(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, M: i64, K: i64, N: i64) {
     if M >= 8 && K >= 16 && N >= 16 {
         var WT: Array<f32> = zeros_f32(N * K);
-        var kb: i64 = 0;
-        while kb < K {
-            var k_end: i64 = kb + 16;
-            if k_end > K { k_end = K; }
-            var nb: i64 = 0;
-            while nb < N {
-                var n_end: i64 = nb + 16;
-                if n_end > N { n_end = N; }
-                for k in kb..k_end {
-                    let w_off: i64 = k * N;
-                    for j in nb..n_end {
-                        WT[j * K + k] = W[w_off + j];
-                    }
-                }
-                nb = nb + 16;
+        let nkb: i64 = (K + 15) / 16;
+        if nkb >= 4 {
+            parallel for b in 0..nkb {
+                inf_transpose_blk(W, WT, b * 16, K, N);
             }
-            kb = kb + 16;
+        } else {
+            for b in 0..nkb {
+                inf_transpose_blk(W, WT, b * 16, K, N);
+            }
         }
         inf_mm_nn(dY, WT, dX, M, N, K, 1);
         return;
@@ -581,31 +613,44 @@ fn inf_mm_nt_add(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, M: i
     }
 }
 
+// One 4-row block of inf_mm_tn_add: dW rows [k, k+4) (+)= X^T @ dY.
+// Blocks write disjoint dW rows and only read X and dY, so blocks can run
+// in parallel with per-element accumulation order unchanged (bit-identical).
+fn inf_mm_tn_blk(var X: Array<f32>, var dY: Array<f32>, var dW: Array<f32>, k: i64, M: i64, K: i64, N: i64) {
+    let dw0: i64 = k * N;
+    let dw1: i64 = (k + 1) * N;
+    let dw2: i64 = (k + 2) * N;
+    let dw3: i64 = (k + 3) * N;
+    for i in 0..M {
+        let x_off: i64 = i * K;
+        let v0: f32 = X[x_off + k];
+        let v1: f32 = X[x_off + k + 1];
+        let v2: f32 = X[x_off + k + 2];
+        let v3: f32 = X[x_off + k + 3];
+        let dy_off: i64 = i * N;
+        for j in 0..N {
+            let dyv: f32 = dY[dy_off + j];
+            dW[dw0 + j] = dW[dw0 + j] + v0 * dyv;
+            dW[dw1 + j] = dW[dw1 + j] + v1 * dyv;
+            dW[dw2 + j] = dW[dw2 + j] + v2 * dyv;
+            dW[dw3 + j] = dW[dw3 + j] + v3 * dyv;
+        }
+    }
+}
+
 // dW[K, N] += X[M, K]^T @ dY[M, N] (4-row L1-resident k-outer tiling for AVX-512)
 fn inf_mm_tn_add(var X: Array<f32>, var dY: Array<f32>, var dW: Array<f32>, M: i64, K: i64, N: i64) {
-    var k: i64 = 0;
-    while k + 3 < K {
-        let dw0: i64 = k * N;
-        let dw1: i64 = (k + 1) * N;
-        let dw2: i64 = (k + 2) * N;
-        let dw3: i64 = (k + 3) * N;
-        for i in 0..M {
-            let x_off: i64 = i * K;
-            let v0: f32 = X[x_off + k];
-            let v1: f32 = X[x_off + k + 1];
-            let v2: f32 = X[x_off + k + 2];
-            let v3: f32 = X[x_off + k + 3];
-            let dy_off: i64 = i * N;
-            for j in 0..N {
-                let dyv: f32 = dY[dy_off + j];
-                dW[dw0 + j] = dW[dw0 + j] + v0 * dyv;
-                dW[dw1 + j] = dW[dw1 + j] + v1 * dyv;
-                dW[dw2 + j] = dW[dw2 + j] + v2 * dyv;
-                dW[dw3 + j] = dW[dw3 + j] + v3 * dyv;
-            }
+    let nb: i64 = K / 4;
+    if nb >= 4 {
+        parallel for b in 0..nb {
+            inf_mm_tn_blk(X, dY, dW, b * 4, M, K, N);
         }
-        k = k + 4;
+    } else {
+        for b in 0..nb {
+            inf_mm_tn_blk(X, dY, dW, b * 4, M, K, N);
+        }
     }
+    var k: i64 = nb * 4;
     while k < K {
         let dw_off: i64 = k * N;
         for i in 0..M {
@@ -964,8 +1009,14 @@ fn inf_zero_grads(var g: InfGrads) {
 
 fn inf_add_arr(var dst: Array<f32>, var src: Array<f32>) {
     let n: i64 = len(dst);
-    for i in 0..n {
-        dst[i] = dst[i] + src[i];
+    if n >= 65536 {
+        parallel for i in 0..n {
+            dst[i] = dst[i] + src[i];
+        }
+    } else {
+        for i in 0..n {
+            dst[i] = dst[i] + src[i];
+        }
     }
 }
 
@@ -995,20 +1046,33 @@ fn inf_add_grads(var dst: InfGrads, var src: InfGrads) {
 // Core Primitives: RMSNorm & Analytical Unbounded RoPE
 // =========================================================================
 
+// One row of inf_rmsnorm_fwd. Rows are independent (each reads one x row,
+// writes one y row and one inv_rms slot), so rows can run in parallel with
+// per-row accumulation order unchanged (bit-identical).
+fn inf_rmsnorm_fwd_row(var x: Array<f32>, var g: Array<f32>, var y: Array<f32>, var inv_rms: Array<f32>, t: i64, D: i64, invD: f32, eps: f32) {
+    let off: i64 = t * D;
+    var ss: f32 = 0.0;
+    for d in 0..D {
+        let v: f32 = x[off + d];
+        ss = ss + v * v;
+    }
+    let inv: f32 = 1.0 / sqrt(ss * invD + eps);
+    inv_rms[t] = inv;
+    for d in 0..D {
+        y[off + d] = x[off + d] * inv * g[d];
+    }
+}
+
 fn inf_rmsnorm_fwd(var x: Array<f32>, var g: Array<f32>, var y: Array<f32>, var inv_rms: Array<f32>, T: i64, D: i64) {
     let eps: f32 = 0.00001;
     let invD: f32 = 1.0 / (D * 1.0);
-    for t in 0..T {
-        let off: i64 = t * D;
-        var ss: f32 = 0.0;
-        for d in 0..D {
-            let v: f32 = x[off + d];
-            ss = ss + v * v;
+    if T >= 16 {
+        parallel for t in 0..T {
+            inf_rmsnorm_fwd_row(x, g, y, inv_rms, t, D, invD, eps);
         }
-        let inv: f32 = 1.0 / sqrt(ss * invD + eps);
-        inv_rms[t] = inv;
-        for d in 0..D {
-            y[off + d] = x[off + d] * inv * g[d];
+    } else {
+        for t in 0..T {
+            inf_rmsnorm_fwd_row(x, g, y, inv_rms, t, D, invD, eps);
         }
     }
 }
@@ -1481,7 +1545,7 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
 
         // Output projection + residual -> x_mid
         inf_mm_nn(buf.layers[l].mix_out, m.layers[l].wo, buf.layers[l].x_mid, T, D, D, 0);
-        for i in 0..(T * D) {
+        parallel for i in 0..(T * D) {
             buf.layers[l].x_mid[i] = buf.layers[l].x_in[i] + buf.layers[l].x_mid[i];
         }
 
@@ -1489,7 +1553,7 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
         inf_rmsnorm_fwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].xn2, buf.layers[l].inv_rms2, T, D);
         inf_mm_nn(buf.layers[l].xn2, m.layers[l].w1, buf.layers[l].h_gate, T, D, MLP, 0);
         inf_mm_nn(buf.layers[l].xn2, m.layers[l].w3, buf.layers[l].h_up, T, D, MLP, 0);
-        for i in 0..(T * MLP) {
+        parallel for i in 0..(T * MLP) {
             let g: f32 = buf.layers[l].h_gate[i];
             let sig: f32 = inf_sigmoid(g);
             buf.layers[l].h_act[i] = (g * sig) * buf.layers[l].h_up[i];
@@ -1497,12 +1561,12 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
 
         if l + 1 < m.cfg.L {
             inf_mm_nn(buf.layers[l].h_act, m.layers[l].w2, buf.layers[l + 1].x_in, T, MLP, D, 0);
-            for i in 0..(T * D) {
+            parallel for i in 0..(T * D) {
                 buf.layers[l + 1].x_in[i] = buf.layers[l].x_mid[i] + buf.layers[l + 1].x_in[i];
             }
         } else {
             inf_mm_nn(buf.layers[l].h_act, m.layers[l].w2, buf.x_final, T, MLP, D, 0);
-            for i in 0..(T * D) {
+            parallel for i in 0..(T * D) {
                 buf.x_final[i] = buf.layers[l].x_mid[i] + buf.x_final[i];
             }
         }
@@ -1511,19 +1575,12 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
     st.stream_pos = start_pos + T;
 
     // Final RMSNorm + tied LM head logits
+    // logits[t, v] = sum_d x_norm_f[t, d] * wte[v, d], computed by the
+    // parallel GEMM path: inf_mm_nt_add accumulates over d in ascending
+    // order exactly like the hand loop it replaces (bit-identical).
     inf_rmsnorm_fwd(buf.x_final, m.rms_final, buf.x_norm_f, buf.inv_rms_f, T, D);
-    for t in 0..T {
-        let x_off: i64 = t * D;
-        let l_off: i64 = t * V;
-        for v in 0..V {
-            let w_off: i64 = v * D;
-            var dot: f32 = 0.0;
-            for d in 0..D {
-                dot = dot + buf.x_norm_f[x_off + d] * m.wte[w_off + d];
-            }
-            buf.logits[l_off + v] = dot;
-        }
-    }
+    inf_fill_val(buf.logits, 0.0);
+    inf_mm_nt_add(buf.x_norm_f, m.wte, buf.logits, T, V, D);
 
     if has_targets == 0 {
         return 0.0;
@@ -1562,35 +1619,25 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
     let att_stride: i64 = W + T;
 
     // Output projection (tied wte): dxn = dlogits @ wte, dwte += dlogits^T @ x_norm_f
-    for i in 0..(T * D) {
-        buf.dxn[i] = 0.0;
-        buf.dx[i] = 0.0;
-    }
-    for t in 0..T {
-        let dl_off: i64 = t * V;
-        let dx_off: i64 = t * D;
-        for v in 0..V {
-            let dlv: f32 = buf.dlogits[dl_off + v];
-            let w_off: i64 = v * D;
-            for d in 0..D {
-                buf.dxn[dx_off + d] = buf.dxn[dx_off + d] + dlv * m.wte[w_off + d];
-                g.wte[w_off + d] = g.wte[w_off + d] + dlv * buf.x_norm_f[dx_off + d];
-            }
-        }
-    }
+    // Both products go through the parallel GEMM kernels. Per-element
+    // accumulation order is unchanged (over v for dxn, over t for dwte,
+    // both ascending), so results are bit-identical to the hand loops.
+    inf_fill_val(buf.dx, 0.0);
+    inf_mm_nn(buf.dlogits, m.wte, buf.dxn, T, V, D, 0);
+    inf_mm_tn_add(buf.dlogits, buf.x_norm_f, g.wte, T, V, D);
 
     inf_rmsnorm_bwd(buf.x_final, m.rms_final, buf.inv_rms_f, buf.dxn, buf.dx, g.rms_final, T, D);
 
     var l: i64 = m.cfg.L - 1;
     while l >= 0 {
         // --- FFN backward ---
-        for i in 0..(T * MLP) {
+        parallel for i in 0..(T * MLP) {
             buf.dh_act[i] = 0.0;
         }
         inf_mm_nt_add(buf.dx, m.layers[l].w2, buf.dh_act, T, MLP, D);
         inf_mm_tn_add(buf.layers[l].h_act, buf.dx, g.layers[l].w2, T, MLP, D);
 
-        for i in 0..(T * MLP) {
+        parallel for i in 0..(T * MLP) {
             let gv: f32 = buf.layers[l].h_gate[i];
             let sig: f32 = inf_sigmoid(gv);
             let silu: f32 = gv * sig;
@@ -1600,7 +1647,7 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
             buf.dh_gate[i] = da * buf.layers[l].h_up[i] * dsilu;
         }
 
-        for i in 0..(T * D) {
+        parallel for i in 0..(T * D) {
             buf.dxn[i] = 0.0;
         }
         inf_mm_nt_add(buf.dh_gate, m.layers[l].w1, buf.dxn, T, D, MLP);
@@ -1609,13 +1656,13 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
         inf_mm_tn_add(buf.layers[l].xn2, buf.dh_up, g.layers[l].w3, T, D, MLP);
 
         // Residual around FFN: dx_mid = dx + rmsnorm_bwd(dxn)
-        for i in 0..(T * D) {
+        parallel for i in 0..(T * D) {
             buf.dx_next[i] = buf.dx[i];
         }
         inf_rmsnorm_bwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].inv_rms2, buf.dxn, buf.dx_next, g.layers[l].rms_ffn, T, D);
 
         // --- Mixer backward ---
-        for i in 0..(T * D) {
+        parallel for i in 0..(T * D) {
             buf.dmix[i] = 0.0;
             buf.dq[i] = 0.0;
             buf.dk[i] = 0.0;
@@ -1787,7 +1834,7 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
         }
 
         // Backprop through Q, K, V (and decay/beta for Delta-Rule layers) into xn1
-        for i in 0..(T * D) {
+        parallel for i in 0..(T * D) {
             buf.dxn[i] = 0.0;
         }
         inf_mm_nt_add(buf.dq, m.layers[l].wq, buf.dxn, T, D, D);
@@ -1805,7 +1852,7 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
         }
 
         // Residual around mixer: dx = dx_next + rmsnorm_bwd(dxn)
-        for i in 0..(T * D) {
+        parallel for i in 0..(T * D) {
             buf.dx[i] = buf.dx_next[i];
         }
         inf_rmsnorm_bwd(buf.layers[l].x_in, m.layers[l].rms_mix, buf.layers[l].inv_rms1, buf.dxn, buf.dx, g.layers[l].rms_mix, T, D);
@@ -1924,13 +1971,24 @@ fn inf_adamw_arr(var w: Array<f32>, var g: Array<f32>, var m: Array<f32>, var v:
     let eps: f32 = 0.00000001;
     let decay: f32 = 1.0 - lr * wd;
     let n: i64 = len(w);
-    for i in 0..n {
-        let gv: f32 = g[i] * scale;
-        let mi: f32 = b1 * m[i] + (1.0 - b1) * gv;
-        let vi: f32 = b2 * v[i] + (1.0 - b2) * gv * gv;
-        m[i] = mi;
-        v[i] = vi;
-        w[i] = w[i] * decay - step_lr * mi / (sqrt(vi) * inv_sqrt_bc2 + eps);
+    if n >= 65536 {
+        parallel for i in 0..n {
+            let gv: f32 = g[i] * scale;
+            let mi: f32 = b1 * m[i] + (1.0 - b1) * gv;
+            let vi: f32 = b2 * v[i] + (1.0 - b2) * gv * gv;
+            m[i] = mi;
+            v[i] = vi;
+            w[i] = w[i] * decay - step_lr * mi / (sqrt(vi) * inv_sqrt_bc2 + eps);
+        }
+    } else {
+        for i in 0..n {
+            let gv: f32 = g[i] * scale;
+            let mi: f32 = b1 * m[i] + (1.0 - b1) * gv;
+            let vi: f32 = b2 * v[i] + (1.0 - b2) * gv * gv;
+            m[i] = mi;
+            v[i] = vi;
+            w[i] = w[i] * decay - step_lr * mi / (sqrt(vi) * inv_sqrt_bc2 + eps);
+        }
     }
 }
 
