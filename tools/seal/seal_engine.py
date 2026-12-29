@@ -4,20 +4,59 @@
 Recomputes everything and trusts nothing in the seal file
 (docs/v1/CORDON-SEAL.md §6). Emits a JSON verdict:
 
-  SERVE     (exit 0)  valid canonical seal — serve under its guardrails
-  RESTRICTED(exit 2)  valid experimental seal — restricted mode only
+  SERVE     (exit 0)  valid signed canonical seal — serve under guardrails
+  RESTRICTED(exit 2)  valid signed experimental seal — restricted mode only
   REFUSE    (exit 3)  no valid seal — the artefact does not serve
+
+Authority comes from the Ed25519 issuer signature, verified against the
+TRUSTED VERIFICATION KEY(S) PINNED BELOW — in this file, in the repo,
+never read from the seal itself. The issuer private key is never present
+in, readable by, or reachable from this process: signing happens in a
+separate operator context (seal_tool.py; docs/v1/CORDON-SEAL.md §7).
+An unsigned seal (format cordon-seal/1) is an integrity record only: it
+establishes no authority and this engine refuses it (SIGNATURE_MISSING).
 
 No valid seal means the artefact is UNKNOWN, and UNKNOWN never serves
 as PROVEN.
 """
 import argparse
+import base64
 import json
 import os
 import sys
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from seal_tool import SealError, compute_manifest, load_registry, registry_entry, seal_id_of
+from seal_tool import (
+    SealError,
+    canonical_json,
+    compute_manifest,
+    load_registry,
+    registry_entry,
+    seal_id_of,
+)
+
+# ---------------------------------------------------------------------
+# TRUSTED VERIFICATION KEYS — pinned in the engine.
+#
+# key_id := sha256 of the raw Ed25519 public key. Re-pinning (key
+# rotation) is a deliberate code change to this table plus redeployment
+# of the engine, per the rotation procedure in docs/v1/CORDON-SEAL.md
+# §7. A key listed in the registry's `revoked_key_ids` is refused even
+# while it remains pinned here (compromise response: revoke first,
+# re-pin at leisure).
+#
+# The corresponding private key lives ONLY in the operator context at
+# /root/.cordon-seal/issuer-ed25519.private.pem (root-only, 0600),
+# outside the repo and outside the serving tree. It is not referenced
+# by this file, the service unit, or the serving environment.
+# ---------------------------------------------------------------------
+TRUSTED_KEYS = {
+    "6853ebf898f00d55b5e211e174baa258593106752d784ce0fbd822fb09edfed3":
+        "quMFOzOejcabCmuYnt28haAu/UiujtIBuYG6ROo5eSo=",
+}
 
 # Restricted mode is engine-defined and uniform for every experimental
 # seal (spec §6). A seal's own guardrails travel with the verdict as well;
@@ -53,6 +92,61 @@ def verdict(v, reason, detail, seal_id=None, checkpoint=None, policy=None):
     return {"SERVE": 0, "RESTRICTED": 2, "REFUSE": 3}[v]
 
 
+def check_signature(seal, body, reg):
+    """Verify the envelope signature. Returns (ok, reason, detail, key_id).
+
+    Order matters: revocation is reported before validity, so a seal
+    under a revoked key reads as revoked even if its signature is fine.
+    """
+    sig = seal.get("signature")
+    checkpoint = body.get("artefact", {}).get("checkpoint")
+    if not isinstance(sig, dict) or not sig.get("value") or not sig.get("key_id"):
+        return (
+            False, "SIGNATURE_MISSING",
+            "seal carries no issuer signature — an unsigned seal is an "
+            "integrity record only and establishes no authority "
+            "(docs/v1/CORDON-SEAL.md §7)",
+            None,
+        )
+    if sig.get("algorithm") != "Ed25519":
+        return (
+            False, "SIGNATURE_INVALID",
+            f"signature algorithm '{sig.get('algorithm')}' is not Ed25519",
+            sig.get("key_id"),
+        )
+    key_id = sig["key_id"]
+    if key_id in reg.get("revoked_key_ids", []):
+        return (
+            False, "KEY_REVOKED",
+            f"issuer key {key_id} is recorded in the registry's "
+            "revoked_key_ids — every seal under this key is refused, "
+            "whatever its signature (docs/v1/CORDON-SEAL.md §7)",
+            key_id,
+        )
+    pinned = TRUSTED_KEYS.get(key_id)
+    if pinned is None:
+        return (
+            False, "SIGNATURE_UNTRUSTED_KEY",
+            f"issuer key {key_id} is not among the verification keys "
+            "pinned in the engine — a seal cannot bring its own trust",
+            key_id,
+        )
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pinned))
+        pub.verify(base64.b64decode(sig["value"]), canonical_json(body))
+    except InvalidSignature:
+        return (
+            False, "SIGNATURE_INVALID",
+            "Ed25519 signature does not verify over the canonical form "
+            "of the seal body under the pinned trusted key — the body "
+            "was rewritten after signing, or signed by another key",
+            key_id,
+        )
+    except Exception as e:
+        return (False, "SIGNATURE_INVALID", f"signature does not parse: {e}", key_id)
+    return (True, None, "signature verified under pinned key " + key_id, key_id)
+
+
 def check(args):
     if not os.path.exists(args.seal):
         return verdict(
@@ -74,6 +168,21 @@ def check(args):
             seal_id=claimed_id,
             checkpoint=body.get("artefact", {}).get("checkpoint"),
         )
+
+    try:
+        reg = load_registry(args.registry)
+    except Exception as e:
+        return verdict("REFUSE", "REGISTRY_UNREADABLE", f"registry does not load: {e}",
+                       seal_id=claimed_id)
+
+    ok, reason, detail, key_id = check_signature(seal, body, reg)
+    if not ok:
+        return verdict(
+            "REFUSE", reason, detail,
+            seal_id=claimed_id,
+            checkpoint=body.get("artefact", {}).get("checkpoint"),
+        )
+    sig_info = {"verified": True, "key_id": key_id, "algorithm": "Ed25519"}
 
     try:
         manifest, files, self_errors = compute_manifest(args.artefact, self_check=False)
@@ -107,7 +216,6 @@ def check(args):
             checkpoint=art.get("checkpoint"),
         )
 
-    reg = load_registry(args.registry)
     if claimed_id in reg.get("revoked_seal_ids", []):
         return verdict(
             "REFUSE", "SEAL_REVOKED",
@@ -139,10 +247,11 @@ def check(args):
             "guardrails": body.get("guardrails"),
             "bleed_policy": body.get("bleed_policy"),
             "terms": body.get("terms"),
+            "signature": sig_info,
         }
         return verdict(
             "SERVE", None,
-            "canonical seal verifies against the artefact and the registry; serve under the seal's guardrails",
+            "signed canonical seal verifies (signature, artefact hashes, registry); serve under the seal's guardrails",
             seal_id=claimed_id,
             checkpoint=art.get("checkpoint"),
             policy=policy,
@@ -151,9 +260,10 @@ def check(args):
         policy = dict(RESTRICTED_POLICY)
         policy["seal_guardrails"] = body.get("guardrails")
         policy["bleed_policy"] = body.get("bleed_policy")
+        policy["signature"] = sig_info
         return verdict(
             "RESTRICTED", None,
-            "experimental seal verifies; the artefact may load in restricted mode only and never serves as proven",
+            "signed experimental seal verifies; the artefact may load in restricted mode only and never serves as proven",
             seal_id=claimed_id,
             checkpoint=art.get("checkpoint"),
             policy=policy,

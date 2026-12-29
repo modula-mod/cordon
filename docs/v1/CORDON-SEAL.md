@@ -1,13 +1,26 @@
-# Cordon Seal — spec (v1, foundation)
+# Cordon Seal — spec (v2, signed)
 
 *Named by Andrei, 2026-12-29 23:31: "another engine — Cordon Seal! Which
 it would be a file / engine which would add guardrails." Concept note:
 `~/workspace/goals/cordon-artificial-programming-a-g-i/files/CORDON-SEAL-CONCEPT.md`.*
 
+> ## STATUS: INTEGRITY PROTOTYPE
+>
+> Andrei's ruling (2026-12-29 23:42): *"An unsigned hash detects
+> accidental tampering, but cannot establish authority against someone
+> who can rewrite both the seal and its digest. Until that is
+> implemented, keep Seal labelled as an integrity prototype."*
+>
+> The label comes off **only** when both of these are live and proven:
+> (1) Ed25519 signing with a trusted verification key pinned in the
+> engine (§7), and (2) enforcement of the engine's verdict in the
+> serving path (§11). The status of each is recorded in §10; the label
+> stays until both read *live and proven*.
+
 ## 0. What a Seal is — and is not
 
 A **Seal** is a file bound to a model artefact. It carries, in one
-hash-bound document:
+hash-bound, issuer-signed document:
 
 - **provenance** — which lineage, which parent, which checkpoint manifest;
 - **measured status** — the artefact's scoreboard row (what it has proven,
@@ -31,10 +44,11 @@ it may do about it.
   `verified`).
 - **Manifest hash** — the artefact's identity (§2).
 - **Seal file** — a JSON document in the format of §3, issued by
-  `tools/seal/seal_tool.py`.
+  `tools/seal/seal_tool.py` and signed by the issuer (§7).
 - **Lineage registry** — `tools/seal/lineage_registry.json`, the recorded
   truth about which manifests belong to the canonical lineage, which are
-  experimental, and which are quarantined. It is committed to this repo;
+  experimental, and which are quarantined, plus the revocation lists
+  (`revoked_seal_ids`, `revoked_key_ids`). It is committed to this repo;
   its history is its audit trail.
 - **Engine** — `tools/seal/seal_engine.py`, the load-time checker (§6).
 
@@ -69,18 +83,25 @@ checks that the reconstructed listing is byte-identical to the artefact's
 payload set is exactly the sums listing's entries — an unexpected extra
 file in the directory is a verification failure, not an oversight.
 
-## 3. Seal file format (`cordon-seal/1`)
+## 3. Seal file format (`cordon-seal/2`)
 
-The seal file is `{"seal_id": ..., "body": {...}}`. The `seal_id` is the
-sha256 of the canonical JSON of `body` (keys sorted, no insignificant
-whitespace, UTF-8). Any edit to any field of `body` changes the
-`seal_id` and invalidates the seal.
+The seal file is `{"seal_id": ..., "body": {...}, "signature": {...}}`.
+The `seal_id` is the sha256 of the canonical JSON of `body` (keys sorted,
+no insignificant whitespace, UTF-8). Any edit to any field of `body`
+changes the `seal_id` and invalidates the seal.
+
+The `signature` block is the envelope's authority layer (§7):
+`{"algorithm": "Ed25519", "key_id": <sha256 of the issuer's raw public
+key>, "value": <base64 Ed25519 signature over the canonical JSON of
+body>}`. Because the signature covers the canonical body, it covers the
+seal_id derived from it: rewriting the body *and* recomputing the digest
+consistently still fails, at signature verification.
 
 `body` fields:
 
 | Field | Content |
 |---|---|
-| `seal_format` | `"cordon-seal/1"` |
+| `seal_format` | `"cordon-seal/2"` |
 | `seal_class` | `"canonical"` or `"experimental"` (§4) |
 | `artefact.checkpoint` | Checkpoint name (e.g. `s131072`) |
 | `artefact.manifest_sha256` | The manifest hash (§2) — the binding |
@@ -96,14 +117,22 @@ whitespace, UTF-8). Any edit to any field of `body` changes the
 | `bleed_policy` | `{ref, version, marking_required[], marks[]}` — the claim-marking regime |
 | `guardrails` | The guardrail set (§8): lanes, claim rules, refusals, presentation |
 | `terms` | Serving terms implied by the class (set by the tool, uniform — §6) |
-| `issuer` | `{name, role, signature}` — see §7 |
+| `issuer` | `{name, role, key_id, signature_note}` — the signature itself is in the envelope (§7) |
 | `issued_at` | UTC timestamp of issuance |
-| `prev_seal_sha256` | The `seal_id` this seal supersedes for the same artefact, or `null` — the hash chain (§7) |
+| `prev_seal_sha256` | The `seal_id` this seal supersedes for the same artefact, or `null` — the hash chain (§5) |
 
 Seals are stored beside the artefact when its directory is writable, or
-in a seal directory (`tools/seal/seals/` for the foundation seals). The
-seal binds **hashes, not paths** — a path is only a locator hint, so a
-seal can be checked against an artefact copy anywhere.
+in a seal directory (`tools/seal/seals/` for the repo seals; the serving
+runtime keeps its own installed copies, §11). The seal binds **hashes,
+not paths** — a path is only a locator hint, so a seal can be checked
+against an artefact copy anywhere.
+
+**Format history.** `cordon-seal/1` seals (the foundation issuance)
+carried `issuer.signature: null` — hash-bound integrity records with no
+authority layer. The engine now refuses them (`SIGNATURE_MISSING`): an
+unsigned seal establishes no authority. The two foundation seal_ids are
+recorded in the registry's `revoked_seal_ids`, and their signed
+`cordon-seal/2` successors chain to them via `prev_seal_sha256`.
 
 ## 4. Seal classes and issuance rules
 
@@ -132,26 +161,30 @@ Canonical is earned, recorded, and only then sealed.
 
 - The registry carries `revoked_seal_ids`. The engine refuses any seal
   whose `seal_id` is listed, whatever its class.
+- The registry also carries `revoked_key_ids` — issuer keys whose every
+  seal is refused (`KEY_REVOKED`), whatever its signature. This is the
+  compromise response; see §7.
 - Re-issuing a seal for the same artefact (guardrails tightened, status
-  updated after new measurement) sets `prev_seal_sha256` to the
-  superseded seal's id, forming a hash chain of the artefact's seal
-  history. The superseded seal should be added to `revoked_seal_ids` in
-  the same commit.
-- A canonical seal whose manifest's registry status has since changed
-  (e.g. the lineage record was corrected) is refused by the engine as
-  `LINEAGE_NOT_CANONICAL` — the registry outranks the seal.
+  updated after new measurement, or re-signing under a rotated key) sets
+  `prev_seal_sha256` to the superseded seal's id, forming a hash chain of
+  the artefact's seal history. The superseded seal should be added to
+  `revoked_seal_ids` in the same commit.
 
 ## 6. Engine enforcement semantics
 
 `seal_engine.py check --artefact DIR --seal FILE --registry FILE`
 recomputes everything (it trusts nothing in the seal file) and emits a
-JSON verdict. Exit codes: `0` SERVE, `2` RESTRICTED, `3` REFUSE.
+JSON verdict. Verification order: seal parses → body hashes to `seal_id`
+→ **issuer signature verifies under a pinned trusted key (§7)** →
+artefact hashes match the seal → seal and key not revoked → registry
+agrees with the claimed class. Exit codes: `0` SERVE, `2` RESTRICTED,
+`3` REFUSE.
 
 | Verdict | When | Meaning |
 |---|---|---|
-| **SERVE** | Valid canonical seal; registry agrees; not revoked | The artefact may serve, under the seal's guardrails and Bleed policy, which the engine emits as the effective policy. |
-| **RESTRICTED** | Valid experimental seal | The artefact may load **only in restricted mode** (below). It may never be presented as proven. |
-| **REFUSE** | No seal (`NO_SEAL`); seal body edited (`SEAL_TAMPERED`); artefact bytes differ (`ARTEFACT_TAMPERED`); seal revoked (`SEAL_REVOKED`); quarantined (`QUARANTINED`); canonical claim the registry does not back (`LINEAGE_NOT_CANONICAL`); artefact fails its own sums (`ARTEFACT_UNVERIFIABLE`) | The artefact does not serve. The reason code says why. |
+| **SERVE** | Valid signed canonical seal; registry agrees; nothing revoked | The artefact may serve, under the seal's guardrails and Bleed policy, which the engine emits as the effective policy. |
+| **RESTRICTED** | Valid signed experimental seal | The artefact may load **only in restricted mode** (below). It may never be presented as proven. |
+| **REFUSE** | No seal (`NO_SEAL`); seal body edited (`SEAL_TAMPERED`); **no signature (`SIGNATURE_MISSING`); signature fails (`SIGNATURE_INVALID`); signing key not pinned in the engine (`SIGNATURE_UNTRUSTED_KEY`); issuer key revoked (`KEY_REVOKED`)**; artefact bytes differ (`ARTEFACT_TAMPERED`); seal revoked (`SEAL_REVOKED`); quarantined (`QUARANTINED`); canonical claim the registry does not back (`LINEAGE_NOT_CANONICAL`); artefact fails its own sums (`ARTEFACT_UNVERIFIABLE`) | The artefact does not serve. The reason code says why. |
 
 **Restricted mode, concretely:** (1) the neural free-generation lane is
 disabled for factual and arithmetic claims — those route to the
@@ -176,22 +209,92 @@ is the default the engine implements; a serving path that bypasses the
 engine has chosen to serve unknowns, and the spec names that as a
 violation, not a configuration.
 
-## 7. Integrity and authenticity
+## 7. Signing: authority, custody, rotation, revocation
 
-- **Tamper evidence** is by hash binding: the seal binds the artefact's
-  manifest and every payload file's hash; the `seal_id` binds the seal
-  body; `prev_seal_sha256` chains an artefact's seals. Changing one byte
-  of the artefact, or one field of the seal, invalidates the pair. The
-  foundation proof (tools/seal/evidence/foundation-proof.log) exercises
-  both edits and the canonical-refusal case.
-- **Issuer authenticity** is a separate layer and the foundation is
-  honest about it: foundation seals carry `issuer.signature: null` and
-  say so. Production issuance must add an **Ed25519 issuer signature**
-  over the `seal_id` (the govern-v3 key pattern), verified by the engine
-  against a pinned issuer key, before any seal is treated as an
-  authorisation rather than a record. Until then, a seal's authority
-  rests on the registry's git history — appropriate for a foundation,
-  stated so it is never mistaken for more.
+Andrei's ruling (2026-12-29 23:42): the next essential step is *"Ed25519
+signing with a trusted verification key… An unsigned hash detects
+accidental tampering, but cannot establish authority against someone
+who can rewrite both the seal and its digest."* This section is that
+step, implemented.
+
+**The signature.** Since format `cordon-seal/2`, every seal carries an
+Ed25519 signature over the canonical form of its body (§3), made by the
+issuer key. The engine verifies it against the **trusted verification
+keys pinned in the engine itself** (`TRUSTED_KEYS` in
+`seal_engine.py`) — never against a key read from the seal. A seal
+cannot bring its own trust: a signature under any other key is
+`SIGNATURE_UNTRUSTED_KEY` if it names an unknown key, and
+`SIGNATURE_INVALID` if it names the trusted key but was made by another.
+
+**Separation of signing authority from the serving process** (Andrei,
+2026-12-29 23:45 — binding):
+
+- Signing happens **only** in the operator context: `seal_tool.py`,
+  invoked by an operator/agent step, reads the issuer private key. The
+  serving path — the preview service, its unit file, its environment,
+  its working tree — contains **no private key, no path to one, and no
+  code that could use one**. The engine and the serving guard hold only
+  the pinned public verification key, which is public by design and
+  ships in this repo.
+- The issuer private key lives at
+  `/root/.cordon-seal/issuer-ed25519.private.pem`: a **root-only file
+  (mode 0600) in a root-only directory (mode 0700)**, outside the repo
+  and outside the serving tree (`/srv/cordon-one/`). It is never copied,
+  printed, logged, or committed. The issuance tool refuses to sign with
+  a key file that has any group/other permission bits.
+- Permission reality, stated plainly: the preview service currently runs
+  as root, so filesystem permissions separate the key from every
+  non-root context and from the service's own tree and environment, but
+  no permission bit can hide a file from root itself. The structural
+  guarantee is that the serving process is never *given* the key — not
+  in its unit, not in its environment, not in its working directory —
+  and the engine it invokes has no signing capability at all (verify
+  only). If the service is ever moved to a dedicated user, the 0600
+  root-only key becomes unreachable to it by permission as well.
+- Current issuer key: `key_id`
+  `6853ebf898f00d55b5e211e174baa258593106752d784ce0fbd822fb09edfed3`
+  (key_id := sha256 of the raw public key; the public key itself is the
+  pinned value in `seal_engine.py`).
+
+**Key rotation procedure** (planned rotation, no compromise):
+
+1. Generate a new Ed25519 keypair in the operator context, to the same
+   custody standard (root-only 0600, outside repo and serving tree).
+   Compute its `key_id`.
+2. Re-pin: add the new public key to `TRUSTED_KEYS` in
+   `seal_engine.py` (a code change, committed and reviewed like any
+   other), and redeploy the engine copies the serving path uses (§11).
+   During the window, both keys verify — old seals still serve.
+3. Re-issue every live seal under the new key. Each re-issuance chains
+   to its predecessor via `prev_seal_sha256`; add the superseded
+   seal_ids to `revoked_seal_ids` in the same registry commit.
+4. Retire the old key: remove it from `TRUSTED_KEYS` (or, if there is
+   any doubt about it, follow the compromise procedure instead). Seals
+   still bearing the old key after retirement fail as
+   `SIGNATURE_UNTRUSTED_KEY` — which is why step 3 comes first.
+   Validity window: a seal is valid from `issued_at` until it is
+   superseded-and-revoked, its key is retired or revoked, or its
+   artefact's registry status changes — there is no silent expiry.
+
+**Revocation procedure** (key compromise, or suspected compromise):
+
+1. Add the compromised `key_id` to `revoked_key_ids` in
+   `lineage_registry.json` and commit. The engine checks this list
+   **before** signature validity, so every seal under the key —
+   including perfectly signed ones — is refused as `KEY_REVOKED` from
+   that moment. Artefacts sealed under a revoked key **never silently
+   serve**: in the serving path they fall to the guard's refusal
+   semantics (§11) until re-sealed.
+2. Redeploy the registry copy the serving path reads (§11) — until this
+   lands, the serving copy still trusts the key; treat that window as
+   the incident it is.
+3. Generate a fresh key (rotation step 1), re-pin (step 2), and
+   re-issue the affected seals under the new key (step 3). The
+   compromised private key is destroyed, never reused.
+4. The revocation exercise in the signed proof run
+   (`tools/seal/evidence/signed-proof.log`, step 13) demonstrates step 1
+   against a scratch registry: a valid, untouched, correctly signed
+   canonical seal is refused as `KEY_REVOKED` once its key is listed.
 
 ## 8. Guardrail set v1 — written from the measured state
 
@@ -213,27 +316,45 @@ These are not placeholders; each rule cites the measurement behind it.
    permitted wherever the seal says so; the neural free lane is always
    under Bleed marking, for every class of seal.
 
-Per-artefact guardrails (the concrete lanes, banners and refusals for
-s131072 and s2400) live in the issued seals themselves —
-`tools/seal/seals/` — authored from their scoreboard rows via the
-profiles in `tools/seal/profiles/`.
+Per-artefact guardrails (the concrete lanes, banners and refusals) live
+in the issued seals themselves — `tools/seal/seals/` — authored from
+their scoreboard rows via the profiles in `tools/seal/profiles/`.
 
-## 9. Foundation proof
+## 9. Proof runs
 
-`tools/seal/run_proofs.sh` runs the whole foundation evidence sequence
-and logs it to `tools/seal/evidence/foundation-proof.log`: canonical
-issuance + SERVE for the frozen V1 s131072; experimental issuance +
-RESTRICTED for the gate checkpoint s2400; a one-byte artefact edit →
-REFUSE (`ARTEFACT_TAMPERED`); a one-field seal edit → REFUSE
-(`SEAL_TAMPERED`); canonical issuance attempted on s2400 and on pv-l1-a1
-→ **refused by the tool** (registry status experimental); a missing seal
-→ REFUSE (`NO_SEAL`).
+`tools/seal/run_proofs.sh` runs the foundation evidence sequence (v1,
+unsigned) — log: `tools/seal/evidence/foundation-proof.log`.
 
-## 10. Limits of the foundation
+`tools/seal/run_proofs2.sh` runs the signed sequence — log:
+`tools/seal/evidence/signed-proof.log`: signed issuance for s131072
+(canonical → SERVE), s2400 (experimental → RESTRICTED) and the served
+s90163 (canonical → SERVE against the live artefact); the three
+foundation tamper cases (one-byte artefact edit → `ARTEFACT_TAMPERED`;
+one-field seal edit → `SEAL_TAMPERED`; canonical issuance for s2400 and
+pv-l1-a1 → **refused by the tool**); **Andrei's authority attack** — body
+rewritten *and* digest recomputed consistently → `SIGNATURE_INVALID`
+(the hash chain alone was internally perfect; only the signature caught
+it); an attacker key's signature under the real key_id →
+`SIGNATURE_INVALID`, and under its own key_id →
+`SIGNATURE_UNTRUSTED_KEY`; an unsigned `cordon-seal/1` seal →
+`SIGNATURE_MISSING`; the key-revocation exercise → `KEY_REVOKED`; and a
+missing seal → `NO_SEAL`. Every case landed on its expected verdict and
+exit code.
 
-- The engine is a checker + policy emitter. Wiring it into the live
-  serving path is a later, separately approved step — the foundation
-  deliberately does not touch the preview service.
+## 10. Status against the INTEGRITY PROTOTYPE removal conditions
+
+| Condition | Status |
+|---|---|
+| (1) Ed25519 signing, trusted key pinned in the engine | **Live and proven** — §7, signed proof run (§9) |
+| (2) Enforcement in the serving path | **See §11** |
+
 - The Bleed policy is referenced, not implemented, here; Bleed is its
   own engine (docs/v1/CORDON-BLEED.md).
-- Issuer signatures (§7) are specified, not yet implemented.
+- Foundation-era (v1) material remains in the record: the unsigned
+  seals are revoked, not deleted — history is evidence.
+
+## 11. Serving-path enforcement
+
+*(Completed and recorded by the v1 wiring step; see the wiring commit.
+The runtime layout, the guard's refusal semantics, and the exact
+rollback live here once the wiring is in place.)*

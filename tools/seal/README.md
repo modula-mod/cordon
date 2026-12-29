@@ -3,21 +3,40 @@
 Spec: `docs/v1/CORDON-SEAL.md`. Concept:
 `~/workspace/goals/cordon-artificial-programming-a-g-i/files/CORDON-SEAL-CONCEPT.md`.
 
-- `seal_tool.py` — issuance. Computes the artefact's manifest itself
-  (recomputing every payload hash), consults `lineage_registry.json`,
-  and issues `canonical` or `experimental` seals. Canonical issuance for
+**Status: INTEGRITY PROTOTYPE** — the label comes off only when Ed25519
+signing (§7 of the spec) and serving-path enforcement (§11) are both
+live and proven. Their status is recorded in §10 of the spec.
+
+- `seal_tool.py` — issuance (operator context only). Computes the
+  artefact's manifest itself (recomputing every payload hash), consults
+  `lineage_registry.json`, and issues `canonical` or `experimental`
+  seals in format `cordon-seal/2`, each carrying an Ed25519 issuer
+  signature over the canonical form of its body. Canonical issuance for
   a non-canonical manifest is refused by the tool; there is no override.
-- `seal_engine.py` — load-time enforcement. Verdicts: SERVE (0),
-  RESTRICTED (2), REFUSE (3, with a reason code). No valid seal → the
-  artefact does not serve as proven.
+  The tool reads the issuer private key from a root-only path outside
+  the repo and the serving tree (default
+  `/root/.cordon-seal/issuer-ed25519.private.pem`, mode 0600) and
+  refuses a key file with looser permissions. The private key is never
+  copied into the repo, a seal, or the serving path.
+- `seal_engine.py` — load-time enforcement. Verifies the seal's hash
+  binding, then the Ed25519 signature against the verification keys
+  **pinned in the engine** (`TRUSTED_KEYS`), then the artefact hashes,
+  revocation lists and registry status. Verdicts: SERVE (0), RESTRICTED
+  (2), REFUSE (3, with a reason code — including `SIGNATURE_MISSING`,
+  `SIGNATURE_INVALID`, `SIGNATURE_UNTRUSTED_KEY`, `KEY_REVOKED`).
+  Unsigned `cordon-seal/1` seals are refused: they are integrity
+  records, not authority. The engine has no signing capability.
 - `lineage_registry.json` — the recorded lineage truth (canonical /
   experimental / quarantined, with the basis for each entry) plus the
-  revocation list.
+  revocation lists (`revoked_seal_ids`, `revoked_key_ids`).
 - `profiles/` — per-checkpoint measured status + guardrail content,
   authored from the measurement record and bound into seals at issuance.
-- `seals/` — the issued foundation seals (s131072 canonical,
-  s2400 experimental).
-- `run_proofs.sh` — the foundation proof run; logs to
-  `evidence/foundation-proof.log` (issuance, both serving verdicts, the
-  one-byte artefact edit, the one-field seal edit, both canonical
-  refusals, the missing-seal refusal).
+- `seals/` — the issued seals (signed `cordon-seal/2`: s131072
+  canonical, s2400 experimental, s90163 canonical).
+- `run_proofs.sh` — the foundation (v1) proof run; log at
+  `evidence/foundation-proof.log`.
+- `run_proofs2.sh` — the signed (v1) proof run: signed issuance and
+  verdicts, the three foundation tamper cases, the consistent
+  body+digest rewrite attack, untrusted-key forgeries, the unsigned-seal
+  refusal, and the key-revocation exercise; log at
+  `evidence/signed-proof.log`.

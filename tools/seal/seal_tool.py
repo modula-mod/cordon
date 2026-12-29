@@ -1,25 +1,41 @@
 #!/usr/bin/env python3
-"""Cordon Seal — issuance tool.
+"""Cordon Seal — issuance tool (cordon-seal/2, signed).
 
 Issues seal files bound to model artefacts (docs/v1/CORDON-SEAL.md).
 A seal attests provenance, measured status and guardrails, hash-bound to
-the artefact's manifest hash.
+the artefact's manifest hash, and — since format cordon-seal/2 — carries
+an Ed25519 issuer signature over the canonical form of its body.
 
 Issuance is mechanical, not discretionary: the tool computes the
 artefact's manifest itself (recomputing every payload hash) and consults
 the lineage registry. A canonical seal is issued ONLY for a manifest the
 registry records as canonical. There is no override flag.
+
+SIGNING AUTHORITY IS SEPARATE FROM THE SERVING PROCESS. This tool is an
+operator-side step: it reads the issuer private key from a root-only
+path outside the repo and outside the serving tree (default
+/root/.cordon-seal/issuer-ed25519.private.pem, mode 0600). The serving
+path never sees that key — the engine holds only the pinned public
+verification key (docs/v1/CORDON-SEAL.md §7).
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
+import stat
 import sys
 from datetime import datetime, timezone
 
-SEAL_FORMAT = "cordon-seal/1"
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives import serialization
+
+SEAL_FORMAT = "cordon-seal/2"
 REGISTRY_FORMAT = "cordon-seal-registry/1"
 NON_PAYLOAD = {"SHA256SUMS.txt", "verified"}
+DEFAULT_ISSUER_KEY = "/root/.cordon-seal/issuer-ed25519.private.pem"
+ISSUER_NAME = "Matei Milea"
+ISSUER_ROLE = "Cordon Seal issuer (agent, for Andrei)"
 
 TERMS = {
     "canonical": (
@@ -155,6 +171,42 @@ def seal_id_of(body):
     return sha256_bytes(canonical_json(body))
 
 
+def load_issuer_key(path):
+    """Load the issuer Ed25519 private key from a root-only path.
+
+    The key must be a file with no group/other permission bits. It is
+    loaded in this operator-side process only; it is never copied into
+    the repo, the seal, or the serving tree, and never printed.
+    """
+    if not os.path.isfile(path):
+        raise SealError(
+            f"issuer private key not found at {path} — signing happens in "
+            "the operator context only (docs/v1/CORDON-SEAL.md §7)"
+        )
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    if mode & 0o077:
+        raise SealError(
+            f"issuer private key at {path} has mode {oct(mode)} — it must "
+            "be root-only (0600); refusing to sign with an exposed key"
+        )
+    with open(path, "rb") as f:
+        pem = f.read()
+    try:
+        key = serialization.load_pem_private_key(pem, password=None)
+    except Exception as e:
+        raise SealError(f"issuer private key at {path} does not load: {e}")
+    if not isinstance(key, Ed25519PrivateKey):
+        raise SealError(f"issuer key at {path} is not an Ed25519 key")
+    return key
+
+
+def key_id_of(private_key):
+    raw = private_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
 def issue(args):
     manifest, files, _ = compute_manifest(args.artefact)
     reg = load_registry(args.registry)
@@ -174,6 +226,12 @@ def issue(args):
             "the canonical lineage advances only on demonstrated "
             "improvement and approval). No override exists."
         )
+
+    key_path = args.issuer_key or os.environ.get(
+        "CORDON_SEAL_ISSUER_KEY", DEFAULT_ISSUER_KEY
+    )
+    issuer_key = load_issuer_key(key_path)
+    key_id = key_id_of(issuer_key)
 
     with open(args.profile, encoding="utf-8") as f:
         profile = json.load(f)
@@ -206,19 +264,31 @@ def issue(args):
         "guardrails": profile["guardrails"],
         "terms": TERMS[args.seal_class],
         "issuer": {
-            "name": "Matei Milea",
-            "role": "Cordon Seal foundation issuance (agent, for Andrei)",
-            "signature": None,
+            "name": ISSUER_NAME,
+            "role": ISSUER_ROLE,
+            "key_id": key_id,
             "signature_note": (
-                "Foundation seal — unsigned. Production issuance requires "
-                "an Ed25519 issuer signature over the seal_id "
+                "Signed seal (cordon-seal/2): the Ed25519 issuer "
+                "signature over the canonical form of this body is "
+                "carried in the seal envelope's `signature` block and "
+                "verified by the engine against its pinned trusted key "
                 "(docs/v1/CORDON-SEAL.md §7)."
             ),
         },
         "issued_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "prev_seal_sha256": prev,
     }
-    seal = {"seal_id": seal_id_of(body), "body": body}
+    sid = seal_id_of(body)
+    signature = issuer_key.sign(canonical_json(body))
+    seal = {
+        "seal_id": sid,
+        "body": body,
+        "signature": {
+            "algorithm": "Ed25519",
+            "key_id": key_id,
+            "value": base64.b64encode(signature).decode(),
+        },
+    }
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(seal, f, indent=2, ensure_ascii=False)
@@ -226,7 +296,8 @@ def issue(args):
     print(f"ISSUED {args.seal_class} seal for {profile['checkpoint']}")
     print(f"  manifest: {manifest}")
     print(f"  registry status: {status}")
-    print(f"  seal_id:  {seal['seal_id']}")
+    print(f"  seal_id:  {sid}")
+    print(f"  signed:   Ed25519, key_id {key_id}")
     print(f"  written:  {args.out}")
     return 0
 
@@ -240,6 +311,10 @@ def main():
     p.add_argument("--profile", required=True)
     p.add_argument("--registry", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--issuer-key", default=None,
+                   help="path to the issuer Ed25519 private key (operator "
+                        "context only; default $CORDON_SEAL_ISSUER_KEY or "
+                        + DEFAULT_ISSUER_KEY + ")")
     args = ap.parse_args()
     try:
         if args.cmd == "issue":
