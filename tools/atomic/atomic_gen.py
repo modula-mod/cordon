@@ -712,6 +712,12 @@ def emit(items, out_path):
     print("wrote %d items -> %s" % (len(items), out_path))
 
 
+# Operand-space caps: a pool can never hold more unique operands than the
+# space contains (pv L1 = 90 two-digit numbers keyed by operand). Pool
+# sizes are capped to the space, never padded by repeating operands.
+POOL_CAPS = {("pv", 1): 180, ("pv", 2): 800, ("muld", 1): 620}
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -729,8 +735,10 @@ def main():
     args = ap.parse_args()
     if args.cmd in ("pool", "genset"):
         exclude = load_keys(args.exclude) if args.exclude else set()
+        cap = POOL_CAPS.get((args.op, args.level))
+        n = min(args.n, cap) if cap is not None else args.n
         names = GEN_NAMES if args.gen_names else TRAIN_NAMES
-        items = build(args.op, args.level, args.n, args.seed, names, exclude)
+        items = build(args.op, args.level, n, args.seed, names, exclude)
         emit(items, args.out)
     elif args.cmd == "verify":
         bad = 0
