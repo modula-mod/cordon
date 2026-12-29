@@ -109,7 +109,9 @@ never to guess. The client (`pandora_ask`) returns kind `"none"` with
 `pandora-unknown` turn (status `unknown`, UI label
 `knowledge · unknown`): the state is named, never disguised as a
 service failure. With documents attached, a document answer still
-takes precedence over a Pandora UNKNOWN.
+takes precedence over both Pandora no-evidence states (UNKNOWN and
+UNAVAILABLE): only Pandora evidence overrides the docs answer, so a
+docs question renders the docs outcome, never a Pandora state.
 
 A transport failure is a different state, **UNAVAILABLE** — it is no
 longer folded into the same result as an empty answer. Since
