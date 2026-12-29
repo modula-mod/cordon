@@ -1,0 +1,133 @@
+// one/release/serve_tool.cor — Cordon One release serving-artefact tool.
+//
+//   quantise CKPT_DIR OUT_DIR STEP
+//       FP32 checkpoint (CKPT_DIR/model.cinf) -> int8 serving artefact:
+//       OUT_DIR/weights.bcq (BCQW magic — int8 codes, one f32 scale per
+//       512-element block, CDS Huffman payload; the proven machinery of
+//       one/bc/bc_quant.cor from the born-compressed calibration,
+//       unchanged). The artefact is cold-reload verified in-process
+//       (file re-read, tensor equality required) before success prints.
+//   dequantise BCQ_DIR OUT_DIR
+//       weights.bcq -> OUT_DIR/model.cinf: the FP32 round-trip, i.e.
+//       exactly the weights the serving artefact represents at inference
+//       (serving dequantises into FP32 scratch). The paired compression-
+//       regression check runs the standard runners on this file, so the
+//       FP32 and int8 arms are compared like with like.
+//   servegen bcq BCQ_DIR | servegen f32 CKPT_DIR
+//       The fixed 7-prompt verbatim sampler (greedy, 128 tokens, neural
+//       and neural-think modes — the QA sampler's prompts and settings)
+//       against the artefact itself. This is the serving load path; the
+//       release pack measures its peak RSS as the serving-RAM figure
+//       and files its raw output as the release's samples.
+//
+// The two .cinf helpers below are the born-compressed calibration's own
+// (one/bc/bc_train.cor), copied verbatim so this tool builds without the
+// trainer's main(). Nothing here trains, serves the live preview, or
+// writes outside OUT_DIR.
+
+fn bc_read_cinf(path: string) -> InfModel {
+    var x: InfLoaded = inf_load_cinf(path);
+    m01_require(x.ok, "load " + path);
+    return x.mdl;
+}
+
+fn bc_save_part(var mdl: InfModel, path: string) {
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    var mem: InfEpisodicMem = ep_alloc(1);
+    m01_require(inf_save_cinf(mdl, st, 0, mem, 0, path), "save " + path);
+}
+
+fn serve_load_bcq(dir: string) -> InfModel {
+    var fw: BCFile = bc_read_bcq(dir + "/weights.bcq", "BCQW");
+    m01_require(fw.ok, "bcq load " + dir);
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = inf_init_random(fw.cfg, tok, 1);
+    var bm: BCModel = BCModel { cfg: fw.cfg, t: bc_scatter(fw.cfg, fw.ts) };
+    bc_dequantise_model(bm, mdl);
+    return mdl;
+}
+
+fn serve_quantise(ckpt: string, out: string, step: i64) {
+    var mdl: InfModel = bc_read_cinf(ckpt + "/model.cinf");
+    var bcm: BCModel = bc_quantise_model(mdl, step);
+    m01_require(system("mkdir -p " + out) == 0, "mkdir out");
+    var cw: Array<BCQT> = bc_collect(bcm.t);
+    m01_require(bc_write_bcq(out + "/weights.bcq", "BCQW", bcm.cfg, step, cw), "write weights");
+    // Cold reload: the file alone must reproduce the quantised tensors.
+    var fw: BCFile = bc_read_bcq(out + "/weights.bcq", "BCQW");
+    m01_require(fw.ok && fw.step == step, "cold reload");
+    m01_require(bc_tensors_equal(bc_scatter(bcm.cfg, fw.ts), bcm.t), "roundtrip equality");
+    let src: i64 = len(read_bytes(ckpt + "/model.cinf"));
+    let art: i64 = len(read_bytes(out + "/weights.bcq"));
+    print("QUANTISE ok step=" + str_i64(step)
+        + " params=" + str_i64(inf_param_count(mdl.cfg))
+        + " fp32_bytes=" + str_i64(src)
+        + " bcq_bytes=" + str_i64(art));
+}
+
+fn serve_dequantise(bcq_dir: string, out: string) {
+    var mdl: InfModel = serve_load_bcq(bcq_dir);
+    m01_require(system("mkdir -p " + out) == 0, "mkdir out");
+    bc_save_part(mdl, out + "/model.cinf");
+    print("DEQUANTISE ok params=" + str_i64(inf_param_count(mdl.cfg))
+        + " model_bytes=" + str_i64(len(read_bytes(out + "/model.cinf"))));
+}
+
+fn serve_gen(mode: string, dir: string) {
+    if mode == "bcq" {
+        var m1: InfModel = serve_load_bcq(dir);
+        serve_gen_model(m1);
+    } else {
+        var m2: InfModel = bc_read_cinf(dir + "/model.cinf");
+        serve_gen_model(m2);
+    }
+}
+
+fn serve_gen_model(var mdl: InfModel) {
+    var prompts: Array<string> = [
+        "Hello, how are you today?",
+        "What is the capital of France?",
+        "Write a one-sentence summary of why the sky is blue.",
+        "Continue this dialogue: Ana: I lost my keys. Ben:",
+        "A shop sells pencils for 3 coins each. How much do 7 pencils cost? Explain briefly.",
+        "In Cordon, how do you define a function that adds two numbers?",
+        "Tell me a short story about a robot learning to paint."
+    ];
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    for i in 0..len(prompts) {
+        for m in 0..2 {
+            var st: InfStreamState = inf_alloc_state(mdl.cfg);
+            var p: string = "User: " + prompts[i] + "\nAssistant: ";
+            var label: string = "neural";
+            if m == 1 { p = p + "<|think|>"; label = "neural-think"; }
+            var stop: Array<i64> = [0, 0, 0];
+            let raw: string = one_greedy_gen(mdl, st, sc, p, 128, "", false, stop);
+            print("=== PROMPT " + str_i64(i + 1) + " MODE " + label + " ===");
+            print("PROMPT: " + prompts[i]);
+            print("RAW-BEGIN");
+            print(raw);
+            print("RAW-END");
+        }
+    }
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 1, "mode required");
+    let mode: string = a[0];
+    let known: bool = mode == "quantise" || mode == "dequantise" || mode == "servegen";
+    m01_require(known, "unknown mode " + mode);
+    if mode == "quantise" {
+        m01_require(len(a) == 4, "quantise CKPT_DIR OUT_DIR STEP");
+        serve_quantise(a[1], a[2], to_i64(a[3]));
+    }
+    if mode == "dequantise" {
+        m01_require(len(a) == 3, "dequantise BCQ_DIR OUT_DIR");
+        serve_dequantise(a[1], a[2]);
+    }
+    if mode == "servegen" {
+        m01_require(len(a) == 3, "servegen bcq|f32 DIR");
+        m01_require(a[1] == "bcq" || a[1] == "f32", "servegen bcq|f32");
+        serve_gen(a[1], a[2]);
+    }
+}
