@@ -1,0 +1,643 @@
+// cordon_proxy.cor — Cordon One preview proxy (Language
+// Programme Phase C port of deploy/cordon_proxy.py).
+//
+// Listens on 127.0.0.1:18772, forwards to the app relay on
+// 127.0.0.1:18771.
+// - Rewrites Host to 127.0.0.1:18771 and Origin to
+//   http://127.0.0.1:18771 (the app only accepts those local
+//   values by design). In the Python these two rewrite values
+//   are hardcoded literals, independent of the address it
+//   connects to; the port preserves that exactly.
+// - POST /open: replaces the form 'key' field with the app's
+//   current launch key read fresh from the private access file,
+//   so the browser user only needs the outer nginx Basic Auth +
+//   a conversation name.
+// - Login page: replaces the visible key input with a hidden
+//   field (the real key is injected server-side on submit) and
+//   adjusts the hint sentence.
+// - GET /training-status.json: live training panel data. Reads
+//   the trainer log + checkpoint store READ-ONLY and the score
+//   ledger TSV. Sustained tok/s is computed from token deltas
+//   over a measured wall-clock window between proxy samples
+//   (>=20s apart); the log's own tok_s field is a cumulative
+//   lineage average and is NOT used. Result cached 5 seconds.
+// The launch key is never logged and never sent to the browser.
+//
+// Configuration is by environment for loopback fixture
+// harnesses (CORDON_PROXY_*); every default is the deployed
+// value, unchanged. Connections are handled sequentially (the
+// Python original used a thread per connection; the wire
+// behaviour is the same). The runtime's net_* sockets carry a
+// fixed 5-second timeout where the Python used 30s to connect
+// and 600s to read the app; on the loopback estate the app
+// answers or refuses immediately.
+
+struct CpConfig {
+    access_file: string;
+    train_log: string;
+    ckpt_dir: string;
+    ledger_tsv: string;
+    unit_file: string;
+    listen_port: i64;
+    upstream_host: string;
+    upstream_port: i64;
+    target_step: i64;
+}
+
+struct CpTrain {
+    step: i64;
+    tokens: i64;
+    loss: f64;
+    lr: f64;
+}
+
+struct CpLedger {
+    steps: Array<i64>;
+    neural: Array<i64>;
+    think: Array<i64>;
+    assisted: Array<i64>;
+    ref: Array<i64>;
+    sha: Array<string>;
+}
+
+struct CpState {
+    has_cache: bool;
+    cache_ms: i64;
+    cache: string;
+    s_times: Array<i64>;
+    s_tokens: Array<i64>;
+    s_steps: Array<i64>;
+}
+
+struct CpRequest {
+    status: i64;   // 0 = close silently, 1 = ok, 2 = 502
+    method: string;
+    path: string;
+    keys: Array<string>;
+    vals: Array<string>;
+    body: string;
+}
+
+fn cp_env(name: string, def: string) -> string {
+    let v: string = getenv(name);
+    if len(v) > 0 { return v; }
+    return def;
+}
+
+fn cp_env_i64(name: string, def: i64) -> i64 {
+    let v: string = getenv(name);
+    if len(v) > 0 { return to_i64(v); }
+    return def;
+}
+
+fn cp_config() -> CpConfig {
+    return CpConfig {
+        access_file: cp_env("CORDON_PROXY_ACCESS_FILE", "/srv/cordon-one/checkpoints/v1/private/access"),
+        train_log: cp_env("CORDON_PROXY_TRAIN_LOG", "/workspace/cordon-one-v1-evidence/training.log"),
+        ckpt_dir: cp_env("CORDON_PROXY_CKPT_DIR", "/workspace/cordon-one-v1/checkpoints/v1"),
+        ledger_tsv: cp_env("CORDON_PROXY_LEDGER_TSV", "/srv/cordon-one/docs/v1/evidence/scores-ledger.tsv"),
+        unit_file: cp_env("CORDON_PROXY_UNIT_FILE", "/etc/systemd/system/cordon-one.service"),
+        listen_port: cp_env_i64("CORDON_PROXY_LISTEN_PORT", 18772),
+        upstream_host: cp_env("CORDON_PROXY_UPSTREAM_HOST", "127.0.0.1"),
+        upstream_port: cp_env_i64("CORDON_PROXY_UPSTREAM_PORT", 18771),
+        target_step: cp_env_i64("CORDON_PROXY_TARGET_STEP", 131072)
+    };
+}
+
+// whitespace tokenizer (Python str.split() with no arguments)
+fn cp_ws_tokens(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        while i < len(s) && px_is_ascii_space(ord_at(s, i)) { i = i + 1; }
+        if i >= len(s) { break; }
+        var j: i64 = i;
+        while j < len(s) && !px_is_ascii_space(ord_at(s, j)) { j = j + 1; }
+        push(out, substring(s, i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+fn cp_f64_token_ok(s: string) -> bool {
+    if len(s) == 0 { return false; }
+    var digits: i64 = 0;
+    var dots: i64 = 0;
+    var exps: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c >= 48 && c <= 57 {
+            digits = digits + 1;
+        } else {
+            if c == 46 {
+                dots = dots + 1;
+                if dots > 1 { return false; }
+            } else {
+                if c == 101 || c == 69 {
+                    exps = exps + 1;
+                    if exps > 1 { return false; }
+                } else {
+                    if c == 43 || c == 45 {
+                        if i != 0 {
+                            let p: i64 = ord_at(s, i - 1);
+                            if p != 101 && p != 69 { return false; }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return digits > 0;
+}
+
+fn cp_map_get(p: PxPairs, key: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(p.keys) {
+        if p.keys[i] == key { out = p.vals[i]; }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cp_map_has(p: PxPairs, key: string) -> bool {
+    var i: i64 = 0;
+    while i < len(p.keys) {
+        if p.keys[i] == key { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// the last n TRAIN lines of the trainer log (the Python reads
+// the last 65536 bytes; a tail through the shell is the same
+// window without loading a training log of unbounded size)
+fn cp_train_lines(cfg: CpConfig, n: i64, var out: Array<CpTrain>) {
+    if !file_exists(cfg.train_log) { return; }
+    let tmp: string = "/tmp/.cordon_proxy_tail.txt";
+    let _rc: i64 = system("tail -c 65536 " + cfg.train_log + " > " + tmp + " 2>/dev/null");
+    if !file_exists(tmp) { return; }
+    let text: string = read_file(tmp);
+    let _rm: i64 = system("rm -f " + tmp);
+    var all: Array<CpTrain> = [];
+    let lines: Array<string> = px_split_str(text, "\n");
+    var li: i64 = 0;
+    while li < len(lines) {
+        let ln: string = lines[li];
+        if px_starts(ln, "TRAIN ") {
+            var p: PxPairs = PxPairs {keys: [], vals: []};
+            let toks: Array<string> = cp_ws_tokens(substring(ln, 6, len(ln) - 6));
+            var ti: i64 = 0;
+            while ti < len(toks) {
+                let eq: i64 = px_find_from(toks[ti], "=", 0);
+                if eq >= 0 {
+                    push(p.keys, substring(toks[ti], 0, eq));
+                    push(p.vals, substring(toks[ti], eq + 1, len(toks[ti]) - eq - 1));
+                }
+                ti = ti + 1;
+            }
+            if cp_map_has(p, "step") && cp_map_has(p, "tokens") && cp_map_has(p, "loss") && cp_map_has(p, "lr") {
+                let st: PxInt = px_parse_i64(cp_map_get(p, "step"), 4611686018427387903);
+                let tk: PxInt = px_parse_i64(cp_map_get(p, "tokens"), 4611686018427387903);
+                if st.ok && tk.ok && cp_f64_token_ok(cp_map_get(p, "loss")) && cp_f64_token_ok(cp_map_get(p, "lr")) {
+                    push(all, CpTrain {step: st.v, tokens: tk.v,
+                                       loss: to_f64(cp_map_get(p, "loss")), lr: to_f64(cp_map_get(p, "lr"))});
+                }
+            }
+        }
+        li = li + 1;
+    }
+    var start: i64 = 0;
+    if len(all) > n { start = len(all) - n; }
+    var i: i64 = start;
+    while i < len(all) {
+        push(out, all[i]);
+        i = i + 1;
+    }
+}
+
+fn cp_latest_verified(cfg: CpConfig, var has: Array<bool>) -> i64 {
+    has[0] = false;
+    if !file_exists(cfg.ckpt_dir) { return 0; }
+    let tmp: string = "/tmp/.cordon_proxy_ls.txt";
+    let _rc: i64 = system("ls -1 " + cfg.ckpt_dir + " > " + tmp + " 2>/dev/null");
+    if !file_exists(tmp) { return 0; }
+    let text: string = read_file(tmp);
+    let _rm: i64 = system("rm -f " + tmp);
+    var best: i64 = 0;
+    let names: Array<string> = px_split_str(text, "\n");
+    var i: i64 = 0;
+    while i < len(names) {
+        let name: string = px_trim(names[i]);
+        if len(name) > 1 && ord_at(name, 0) == 115 {
+            var digits: bool = true;
+            var j: i64 = 1;
+            while j < len(name) {
+                let c: i64 = ord_at(name, j);
+                if c < 48 || c > 57 { digits = false; }
+                j = j + 1;
+            }
+            if digits && file_exists(cfg.ckpt_dir + "/" + name + "/verified") {
+                let v: i64 = to_i64(substring(name, 1, len(name) - 1));
+                if !has[0] || v > best {
+                    best = v;
+                    has[0] = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn cp_served_step(cfg: CpConfig, var has: Array<bool>) -> i64 {
+    has[0] = false;
+    let text: string = px_read_safe(cfg.unit_file);
+    var at: i64 = 0;
+    while true {
+        let p: i64 = px_find_from(text, "cordon-one", at);
+        if p < 0 { return 0; }
+        var i: i64 = p + 10;
+        while i < len(text) && px_is_ascii_space(ord_at(text, i)) { i = i + 1; }
+        if i < len(text) && i > p + 10 {
+            let c: i64 = ord_at(text, i);
+            if c >= 48 && c <= 57 {
+                var j: i64 = i;
+                while j < len(text) && ord_at(text, j) >= 48 && ord_at(text, j) <= 57 { j = j + 1; }
+                has[0] = true;
+                return to_i64(substring(text, i, j - i));
+            }
+        }
+        at = p + 10;
+    }
+    return 0;
+}
+
+fn cp_ledger(cfg: CpConfig) -> CpLedger {
+    var led: CpLedger = CpLedger {steps: [], neural: [], think: [], assisted: [], ref: [], sha: []};
+    let text: string = px_read_safe(cfg.ledger_tsv);
+    if len(text) == 0 { return led; }
+    let lines: Array<string> = px_split_str(text, "\n");
+    var i: i64 = 0;
+    while i < len(lines) {
+        var ln: string = lines[i];
+        if len(ln) == 0 || px_starts(ln, "#") || px_starts(ln, "step" + chr(9)) {
+            i = i + 1;
+            continue;
+        }
+        let p: Array<string> = px_split_str(ln, chr(9));
+        if len(p) >= 6 {
+            let a: PxInt = px_parse_i64(p[0], 4611686018427387903);
+            let b: PxInt = px_parse_i64(p[1], 4611686018427387903);
+            let c: PxInt = px_parse_i64(p[2], 4611686018427387903);
+            let d: PxInt = px_parse_i64(p[3], 4611686018427387903);
+            let e: PxInt = px_parse_i64(p[4], 4611686018427387903);
+            if !(a.ok && b.ok && c.ok && d.ok && e.ok) {
+                // the Python wraps the whole loop in one try: a
+                // malformed row ends the ledger read, keeping the
+                // rows collected so far
+                return led;
+            }
+            push(led.steps, a.v);
+            push(led.neural, b.v);
+            push(led.think, c.v);
+            push(led.assisted, d.v);
+            push(led.ref, e.v);
+            push(led.sha, p[5]);
+        }
+        i = i + 1;
+    }
+    return led;
+}
+
+fn cp_row_json(led: CpLedger, i: i64) -> JVal {
+    var o: JVal = jobj();
+    o = json_set(o, "step", jint(led.steps[i]));
+    o = json_set(o, "neural", jint(led.neural[i]));
+    o = json_set(o, "neural_think", jint(led.think[i]));
+    o = json_set(o, "tool_assisted", jint(led.assisted[i]));
+    o = json_set(o, "model01_ref", jint(led.ref[i]));
+    o = json_set(o, "model_sha256", jstr(led.sha[i]));
+    return o;
+}
+
+fn cp_training_status(cfg: CpConfig, var st: CpState) -> string {
+    let now: i64 = now_epoch_ms();
+    if st.has_cache && now - st.cache_ms < 5000 {
+        return st.cache;
+    }
+    var lines: Array<CpTrain> = [];
+    cp_train_lines(cfg, 25, lines);
+    var has_cur: bool = len(lines) > 0;
+    var cur: CpTrain = CpTrain {step: 0, tokens: 0, loss: 0.0, lr: 0.0};
+    if has_cur { cur = lines[len(lines) - 1]; }
+    if has_cur {
+        if len(st.s_times) == 0 || now - st.s_times[len(st.s_times) - 1] >= 20000 {
+            push(st.s_times, now);
+            push(st.s_tokens, cur.tokens);
+            push(st.s_steps, cur.step);
+            while len(st.s_times) > 6 {
+                var nt: Array<i64> = [];
+                var nk: Array<i64> = [];
+                var ns: Array<i64> = [];
+                var i: i64 = 1;
+                while i < len(st.s_times) {
+                    push(nt, st.s_times[i]);
+                    push(nk, st.s_tokens[i]);
+                    push(ns, st.s_steps[i]);
+                    i = i + 1;
+                }
+                st.s_times = nt;
+                st.s_tokens = nk;
+                st.s_steps = ns;
+            }
+        }
+    }
+    var has_rate: bool = false;
+    var rate: f64 = 0.0;
+    var has_eta: bool = false;
+    var eta: f64 = 0.0;
+    if has_cur && len(st.s_times) >= 2 {
+        let t0: i64 = st.s_times[0];
+        let tok0: i64 = st.s_tokens[0];
+        let st0: i64 = st.s_steps[0];
+        let t1: i64 = st.s_times[len(st.s_times) - 1];
+        let tok1: i64 = st.s_tokens[len(st.s_tokens) - 1];
+        let st1: i64 = st.s_steps[len(st.s_steps) - 1];
+        if t1 > t0 && tok1 > tok0 {
+            rate = (tok1 - tok0) * 1000.0 / (t1 - t0);
+            has_rate = true;
+            if rate > 0.0 {
+                var tps: f64 = 0.0;
+                if st1 > st0 { tps = (tok1 - tok0) / (st1 - st0); }
+                if tps > 0.0 {
+                    eta = (cfg.target_step - cur.step) * tps / rate;
+                    has_eta = true;
+                }
+            }
+        }
+    }
+    let led: CpLedger = cp_ledger(cfg);
+    var vhas: Array<bool> = [false];
+    let verified: i64 = cp_latest_verified(cfg, vhas);
+    var shas: Array<bool> = [false];
+    let served: i64 = cp_served_step(cfg, shas);
+    var o: JVal = jobj();
+    o = json_set(o, "in_progress", jbool(true));
+    o = json_set(o, "target_step", jint(cfg.target_step));
+    if has_cur {
+        o = json_set(o, "step", jint(cur.step));
+        o = json_set(o, "tokens", jint(cur.tokens));
+        o = json_set(o, "loss", pj_float(cur.loss));
+    } else {
+        o = json_set(o, "step", jnull());
+        o = json_set(o, "tokens", jnull());
+        o = json_set(o, "loss", jnull());
+    }
+    if has_rate {
+        o = json_set(o, "sustained_tok_s", pj_float(rate));
+    } else {
+        o = json_set(o, "sustained_tok_s", jnull());
+    }
+    if has_eta {
+        o = json_set(o, "eta_seconds", pj_float(eta));
+    } else {
+        o = json_set(o, "eta_seconds", jnull());
+    }
+    var recent: JVal = jarr();
+    var rstart: i64 = 0;
+    if len(lines) > 20 { rstart = len(lines) - 20; }
+    var ri: i64 = rstart;
+    while ri < len(lines) {
+        var ro: JVal = jobj();
+        ro = json_set(ro, "step", jint(lines[ri].step));
+        ro = json_set(ro, "tokens", jint(lines[ri].tokens));
+        ro = json_set(ro, "loss", pj_float(lines[ri].loss));
+        ro = json_set(ro, "lr", pj_float(lines[ri].lr));
+        push(recent.items, ro);
+        ri = ri + 1;
+    }
+    o = json_set(o, "recent", recent);
+    if vhas[0] {
+        o = json_set(o, "latest_verified_checkpoint", jint(verified));
+    } else {
+        o = json_set(o, "latest_verified_checkpoint", jnull());
+    }
+    if shas[0] {
+        o = json_set(o, "served_step", jint(served));
+    } else {
+        o = json_set(o, "served_step", jnull());
+    }
+    if len(led.steps) > 0 {
+        o = json_set(o, "latest_scored", cp_row_json(led, len(led.steps) - 1));
+    } else {
+        o = json_set(o, "latest_scored", jnull());
+    }
+    var trend: JVal = jarr();
+    var tstart: i64 = 0;
+    if len(led.steps) > 5 { tstart = len(led.steps) - 5; }
+    var ti: i64 = tstart;
+    while ti < len(led.steps) {
+        push(trend.items, cp_row_json(led, ti));
+        ti = ti + 1;
+    }
+    o = json_set(o, "trend", trend);
+    var served_found: bool = false;
+    if shas[0] {
+        var si: i64 = 0;
+        while si < len(led.steps) {
+            if led.steps[si] == served {
+                o = json_set(o, "served_scores", cp_row_json(led, si));
+                served_found = true;
+                break;
+            }
+            si = si + 1;
+        }
+    }
+    if !served_found {
+        o = json_set(o, "served_scores", jnull());
+    }
+    o = json_set(o, "generated_at", jint(now / 1000));
+    let data: string = pj_dumps(o, -1, false, true);
+    st.has_cache = true;
+    st.cache_ms = now;
+    st.cache = data;
+    return data;
+}
+
+fn cp_parse_request(raw: string) -> CpRequest {
+    var r: CpRequest = CpRequest {status: 0, method: "", path: "", keys: [], vals: [], body: ""};
+    let he: i64 = px_find_from(raw, "\r\n\r\n", 0);
+    if he < 0 || he > 65536 { return r; }
+    let head: string = substring(raw, 0, he);
+    let lines: Array<string> = px_split_str(head, "\r\n");
+    if len(lines) < 1 { r.status = 2; return r; }
+    let p1: i64 = px_find_from(lines[0], " ", 0);
+    if p1 < 0 { r.status = 2; return r; }
+    let p2: i64 = px_find_from(lines[0], " ", p1 + 1);
+    if p2 < 0 { r.status = 2; return r; }
+    r.method = substring(lines[0], 0, p1);
+    r.path = substring(lines[0], p1 + 1, p2 - p1 - 1);
+    var clen: i64 = 0;
+    var i: i64 = 1;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        let colon: i64 = px_find_from(ln, ":", 0);
+        var k: string = ln;
+        var v: string = "";
+        if colon >= 0 {
+            k = substring(ln, 0, colon);
+            v = substring(ln, colon + 1, len(ln) - colon - 1);
+        }
+        k = px_trim(k);
+        v = px_trim(v);
+        push(r.keys, k);
+        push(r.vals, v);
+        if px_lower(k) == "content-length" {
+            if len(v) == 0 {
+                clen = 0;
+            } else {
+                let parsed: PxInt = px_parse_i64(v, 4611686018427387903);
+                if !parsed.ok { r.status = 2; return r; }
+                clen = parsed.v;
+            }
+        }
+        i = i + 1;
+    }
+    var body: string = substring(raw, he + 4, len(raw) - he - 4);
+    if len(body) > clen { body = substring(body, 0, clen); }
+    r.body = body;
+    r.status = 1;
+    return r;
+}
+
+fn cp_send_502(fd: i64) {
+    let _w: i64 = net_write(fd, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npreview proxy error\n");
+}
+
+fn cp_handle(fd: i64, cfg: CpConfig, var st: CpState) {
+    let raw: string = net_read(fd, 33554432);
+    let req: CpRequest = cp_parse_request(raw);
+    if req.status == 0 { return; }
+    if req.status == 2 {
+        cp_send_502(fd);
+        return;
+    }
+    var body: string = req.body;
+    if req.method == "GET" && req.path == "/training-status.json" {
+        let payload: string = cp_training_status(cfg, st);
+        let resp: string = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: "
+            + str_i64(len(payload)) + "\r\nConnection: close\r\n\r\n" + payload;
+        let _w: i64 = net_write(fd, resp);
+        return;
+    }
+    if req.method == "POST" && req.path == "/open" {
+        if !file_exists(cfg.access_file) { return; }
+        let key: string = px_trim(read_file(cfg.access_file));
+        let pairs: PxPairs = px_parse_form(body);
+        var kept: PxPairs = PxPairs {keys: [], vals: []};
+        var i: i64 = 0;
+        while i < len(pairs.keys) {
+            if pairs.keys[i] != "key" {
+                push(kept.keys, pairs.keys[i]);
+                push(kept.vals, pairs.vals[i]);
+            }
+            i = i + 1;
+        }
+        push(kept.keys, "key");
+        push(kept.vals, key);
+        body = px_urlencode(kept);
+    }
+    var out: string = req.method + " " + req.path + " HTTP/1.1\r\n";
+    var seen_len: bool = false;
+    var hi: i64 = 0;
+    while hi < len(req.keys) {
+        let k: string = req.keys[hi];
+        let v: string = req.vals[hi];
+        let lk: string = px_lower(k);
+        if lk == "host" {
+            out = out + "Host: 127.0.0.1:18771\r\n";
+        } else {
+            if lk == "origin" {
+                out = out + "Origin: http://127.0.0.1:18771\r\n";
+            } else {
+                if lk == "connection" || lk == "accept-encoding" {
+                    // dropped, as the Python drops them
+                } else {
+                    if lk == "content-length" {
+                        out = out + "Content-Length: " + str_i64(len(body)) + "\r\n";
+                        seen_len = true;
+                    } else {
+                        if lk == "authorization" && px_starts(px_lower(v), "basic ") {
+                            // outer Basic Auth is not forwarded
+                        } else {
+                            out = out + k + ": " + v + "\r\n";
+                        }
+                    }
+                }
+            }
+        }
+        hi = hi + 1;
+    }
+    if !seen_len && (req.method == "POST" || len(body) > 0) {
+        out = out + "Content-Length: " + str_i64(len(body)) + "\r\n";
+    }
+    out = out + "Connection: close\r\n\r\n" + body;
+    let up: i64 = net_connect(cfg.upstream_host, cfg.upstream_port);
+    if up < 0 {
+        cp_send_502(fd);
+        return;
+    }
+    let _w2: i64 = net_write(up, out);
+    var resp: string = net_read(up, 16777216 + 65536);
+    let _c: i64 = net_close(up);
+    let rhe: i64 = px_find_from(resp, "\r\n\r\n", 0);
+    if rhe >= 0 {
+        var rbody: string = substring(resp, rhe + 4, len(resp) - rhe - 4);
+        if px_contains(rbody, "name='key'") {
+            rbody = px_replace_all(rbody,
+                "<label>Local access key<input name='key' type='password' autocomplete='current-password' required></label>",
+                "<input name='key' type='hidden' value='proxy'>");
+            rbody = px_replace_all(rbody,
+                "Use the key shown at launch. Open an existing conversation by its name or enter a new name to start one.",
+                "Authenticated preview. Open an existing conversation by its name or enter a new name to start one.");
+            let rhead: string = substring(resp, 0, rhe);
+            let rlines: Array<string> = px_split_str(rhead, "\r\n");
+            var newhead: string = "";
+            var li: i64 = 0;
+            while li < len(rlines) {
+                if !px_starts(px_lower(rlines[li]), "content-length:") {
+                    if li > 0 { newhead = newhead + "\r\n"; }
+                    newhead = newhead + rlines[li];
+                }
+                li = li + 1;
+            }
+            resp = newhead + "\r\nContent-Length: " + str_i64(len(rbody)) + "\r\n\r\n" + rbody;
+        }
+    }
+    if len(resp) > 0 {
+        let _w3: i64 = net_write(fd, resp);
+    }
+}
+
+fn main() {
+    let cfg: CpConfig = cp_config();
+    var st: CpState = CpState {has_cache: false, cache_ms: 0, cache: "", s_times: [], s_tokens: [], s_steps: []};
+    let lfd: i64 = net_listen_local(cfg.listen_port);
+    if lfd < 0 {
+        eprint("cordon preview proxy: cannot listen on 127.0.0.1:" + str_i64(cfg.listen_port));
+        exit(1);
+    }
+    eprint("cordon preview proxy on 127.0.0.1:" + str_i64(cfg.listen_port));
+    while true {
+        let fd: i64 = net_accept(lfd);
+        if fd < 0 { break; }
+        cp_handle(fd, cfg, st);
+        let _c: i64 = net_close(fd);
+    }
+    let _cl: i64 = net_close(lfd);
+}
