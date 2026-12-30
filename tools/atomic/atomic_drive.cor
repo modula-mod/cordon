@@ -1,0 +1,1534 @@
+// atomic_drive.cor — Atomic Competence programme driver, ported
+// from tools/atomic/atomic_drive.py (Language Programme Phase B).
+// All curriculum logic, state handling, verdict strings and file
+// formats are the Python's. Enumerated bridging differences (the
+// Phase A pattern): the estate root is read from ATOMIC_ROOT
+// (default /root/cordon-diagnosis, the Python's hard-coded ROOT);
+// the generator is the built atomic_gen binary (ATOMIC_GEN_BIN,
+// default /root/cordon-ace/build/atomic_gen) where the Python
+// invokes tools/atomic/atomic_gen.py through sys.executable, and
+// ace_diff is the built binary (ATOMIC_ACE_DIFF_BIN, default
+// /root/cordon-ace/build/ace_diff) where the Python invokes
+// ace_diff.py — command echoes therefore name the binaries, not
+// the .py paths; ACE_BIN / ACE_CWD come from ATOMIC_ACE_BIN /
+// ATOMIC_ACE_CWD with the Python's values as defaults. Subprocess
+// execution goes through system() with single-quoted arguments and
+// /tmp capture files (stdout-then-stderr concatenation matches
+// subprocess' capture merge); wait_for_box uses the pgrep pattern
+// 'ace-model burs[t]' so the port's own shell wrapper cannot match
+// itself — real burst processes match identically. argparse-style
+// usage failures (missing command/stage) exit 1 with the port's
+// own message; SystemExit strings are reproduced exactly on
+// stderr with exit 1.
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor tools/pyjson.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/atomic/pv_words.cor tools/atomic/atomic_lib.cor \
+//     tools/atomic/atomic_drive.cor -o build/atomic_drive
+
+fn ad_root() -> string {
+    let r: string = getenv("ATOMIC_ROOT");
+    if r != "" {
+        return r;
+    }
+    return "/root/cordon-diagnosis";
+}
+
+fn ad_run() -> string { return ad_root() + "/runs/atomic"; }
+fn ad_pools() -> string { return ad_run() + "/pools"; }
+fn ad_sets() -> string { return ad_run() + "/sets"; }
+fn ad_mixes() -> string { return ad_run() + "/mixes"; }
+fn ad_ckpt() -> string { return ad_run() + "/ckpt"; }
+fn ad_logs() -> string { return ad_run() + "/logs"; }
+fn ad_results() -> string { return ad_run() + "/results"; }
+fn ad_supp() -> string { return ad_run() + "/supplements"; }
+fn ad_state_path() -> string { return ad_run() + "/state.json"; }
+fn ad_gate() -> string { return ad_root() + "/runs/v2gate"; }
+fn ad_cert() -> string { return ad_root() + "/tools/certification/forms"; }
+fn ad_lineage_root() -> string { return ad_gate() + "/checkpoints/s2400"; }
+fn ad_phrasing_set() -> string { return ad_sets() + "/phrasing-pv-l1.txt"; }
+
+fn ad_ace_bin() -> string {
+    let r: string = getenv("ATOMIC_ACE_BIN");
+    if r != "" {
+        return r;
+    }
+    return "/root/cordon-ace/build/ace-model";
+}
+
+fn ad_ace_cwd() -> string {
+    let r: string = getenv("ATOMIC_ACE_CWD");
+    if r != "" {
+        return r;
+    }
+    return "/workspace/cordon-one-v1";
+}
+
+fn ad_diff_bin() -> string {
+    let r: string = getenv("ATOMIC_ACE_DIFF_BIN");
+    if r != "" {
+        return r;
+    }
+    return "/root/cordon-ace/build/ace_diff";
+}
+
+fn ad_gen_bin() -> string {
+    let r: string = getenv("ATOMIC_GEN_BIN");
+    if r != "" {
+        return r;
+    }
+    return "/root/cordon-ace/build/atomic_gen";
+}
+
+fn ad_ops() -> Array<string> {
+    return ["pv", "cmp", "carry", "borrow", "muld", "chain"];
+}
+
+fn ad_op_max() -> Array<i64> {
+    return [3, 3, 3, 3, 3, 2];
+}
+
+fn ad_stage_order() -> Array<string> {
+    return ["pv-l1", "carry-l1", "carry-l2", "carry-l3",
+            "borrow-l1", "borrow-l2", "borrow-l3", "chain-l1", "chain-l2",
+            "pv-l2", "pv-l3", "cmp-l1", "cmp-l2", "cmp-l3",
+            "muld-l1", "muld-l2", "muld-l3"];
+}
+
+fn ad_is_core(op: string) -> bool {
+    return op == "pv" || op == "carry" || op == "borrow" || op == "muld";
+}
+
+// ------------------------------------------------------------------
+// small string helpers
+
+fn ad_replace_all(s: string, frm: string, to: string) -> string {
+    if frm == "" {
+        return s;
+    }
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let j: i64 = ag_index_of(s, frm, i);
+        if j < 0 {
+            out = out + substring(s, i, len(s) - i);
+            return out;
+        }
+        out = out + substring(s, i, j - i) + to;
+        i = j + len(frm);
+    }
+    return out;
+}
+
+// the naive replace-chain unescape used by atomic verify + probe
+fn ad_un(s: string) -> string {
+    var r: string = ad_replace_all(s, "\\n", "\n");
+    r = ad_replace_all(r, "\\t", "\t");
+    r = ad_replace_all(r, "\\\\", "\\");
+    return r;
+}
+
+// split keeping every segment (Python str.split with a literal sep)
+fn ad_split_keep(s: string, code: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == code {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + substring(s, i, 1);
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+fn ad_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && (ord_at(s, a) == 32 || ord_at(s, a) == 9 || ord_at(s, a) == 10 || ord_at(s, a) == 13) {
+        a = a + 1;
+    }
+    while b > a && (ord_at(s, b - 1) == 32 || ord_at(s, b - 1) == 9 || ord_at(s, b - 1) == 10 || ord_at(s, b - 1) == 13) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+fn ad_shq(s: string) -> string {
+    return "'" + ad_replace_all(s, "'", "'\\''") + "'";
+}
+
+fn ad_read_rows(path: string) -> Array<string> {
+    let content: string = read_file(path);
+    let lines: Array<string> = ad_split_keep(content, 10);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(lines) {
+        if lines[i] != "" {
+            push(out, lines[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ad_write_text(path: string, text: string) {
+    if !write_file(path, text) {
+        eprint("error: could not write " + path);
+        exit(1);
+    }
+}
+
+fn ad_append_text(path: string, text: string) {
+    var cur: string = "";
+    if file_exists(path) {
+        cur = read_file(path);
+    }
+    ad_write_text(path, cur + text);
+}
+
+fn ad_mkdir_p(path: string) {
+    system("mkdir -p " + ad_shq(path));
+}
+
+fn ad_basename(path: string) -> string {
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if substring(path, i, 1) == "/" {
+            return substring(path, i + 1, len(path) - i - 1);
+        }
+        i = i - 1;
+    }
+    return path;
+}
+
+fn ad_str_in(arr: Array<string>, s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(arr) {
+        if arr[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ad_bool_str(b: bool) -> string {
+    if b {
+        return "True";
+    }
+    return "False";
+}
+
+// Python %+.*f / %.*f via pyfmt (sign forced for the + variant)
+fn ad_f3(x: f64, force_sign: bool) -> string {
+    var s: string = py_fixed(x, 3);
+    if force_sign && !ag_starts_with(s, "-") {
+        s = "+" + s;
+    }
+    return s;
+}
+
+// ------------------------------------------------------------------
+// subprocess (the Python's sh())
+
+fn ad_str_arr_jval(cmd: Array<string>) -> JVal {
+    var items: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(cmd) {
+        push(items, pj_str(cmd[i]));
+        i = i + 1;
+    }
+    return pj_arr(items);
+}
+
+fn ad_sh(cmd: Array<string>, cwd: string, log: string, check: bool) -> string {
+    print("+ " + ag_join_str(cmd, " "));
+    var shell: string = "";
+    if cwd != "" {
+        shell = "cd " + ad_shq(cwd) + " && ";
+    }
+    var i: i64 = 0;
+    while i < len(cmd) {
+        if i > 0 {
+            shell = shell + " ";
+        }
+        shell = shell + ad_shq(cmd[i]);
+        i = i + 1;
+    }
+    shell = shell + " > /tmp/ad_sh_out.txt 2> /tmp/ad_sh_err.txt; echo $? > /tmp/ad_sh_rc.txt";
+    system(shell);
+    var rc: i64 = 0;
+    if file_exists("/tmp/ad_sh_rc.txt") {
+        rc = to_i64(ad_trim(read_file("/tmp/ad_sh_rc.txt")));
+    }
+    var out: string = "";
+    if file_exists("/tmp/ad_sh_out.txt") {
+        out = read_file("/tmp/ad_sh_out.txt");
+    }
+    if file_exists("/tmp/ad_sh_err.txt") {
+        out = out + read_file("/tmp/ad_sh_err.txt");
+    }
+    if log != "" {
+        ad_append_text(log, "+ " + ag_join_str(cmd, " ") + "\n" + out + "\n");
+    }
+    if check && rc != 0 {
+        var tail: string = out;
+        if len(tail) > 3000 {
+            tail = substring(tail, len(tail) - 3000, 3000);
+        }
+        print(tail);
+        eprint("command failed (" + str_i64(rc) + "): " + pj_repr(ad_str_arr_jval(cmd)));
+        exit(1);
+    }
+    return out;
+}
+
+fn ad_wait_for_box() {
+    while true {
+        system("pgrep -f 'ace-model burs[t]' > /tmp/ad_pgrep.txt 2>/dev/null; true");
+        var o: string = "";
+        if file_exists("/tmp/ad_pgrep.txt") {
+            o = read_file("/tmp/ad_pgrep.txt");
+        }
+        if ad_trim(o) == "" {
+            return;
+        }
+        print("waiting for a running burst to finish...");
+        system("sleep 60");
+    }
+}
+
+fn ad_sha256_file(path: string) -> string {
+    return sha256(read_file(path));
+}
+
+// ------------------------------------------------------------------
+// state
+
+fn ad_default_state() -> JVal {
+    var root_entry: JVal = pj_obj();
+    root_entry = pj_put(root_entry, "dir", pj_str(ad_lineage_root()));
+    root_entry = pj_put(root_entry, "stage", pj_str("root-v2gate-s2400"));
+    root_entry = pj_put(root_entry, "classification", pj_str("canonical"));
+    var lin: Array<JVal> = [];
+    push(lin, root_entry);
+    var st: JVal = pj_obj();
+    st = pj_put(st, "lineage", pj_arr(lin));
+    st = pj_put(st, "canonical", pj_str(ad_lineage_root()));
+    st = pj_put(st, "base_step", pj_int(2400));
+    st = pj_put(st, "stages", pj_obj());
+    st = pj_put(st, "mastered", pj_arr0());
+    st = pj_put(st, "failed", pj_arr0());
+    st = pj_put(st, "quarantine", pj_arr0());
+    st = pj_put(st, "experimental", pj_arr0());
+    st = pj_put(st, "pending_approval", jnull());
+    st = pj_put(st, "stopped", jnull());
+    return st;
+}
+
+fn ad_load_state() -> JVal {
+    if file_exists(ad_state_path()) {
+        let r: JResult = json_parse(read_file(ad_state_path()));
+        if !r.ok {
+            eprint("error: state.json is not valid JSON");
+            exit(1);
+        }
+        var st: JVal = r.v;
+        if !json_has(st, "experimental") {
+            st = pj_put(st, "experimental", pj_arr0());
+        }
+        if !json_has(st, "pending_approval") {
+            st = pj_put(st, "pending_approval", jnull());
+        }
+        if !json_has(st, "quarantine") {
+            st = pj_put(st, "quarantine", pj_arr0());
+        }
+        if !json_has(st, "mastered") {
+            st = pj_put(st, "mastered", pj_arr0());
+        }
+        if !json_has(st, "failed") {
+            st = pj_put(st, "failed", pj_arr0());
+        }
+        return st;
+    }
+    return ad_default_state();
+}
+
+fn ad_save_state(st: JVal) {
+    let tmp: string = ad_state_path() + ".tmp";
+    ad_write_text(tmp, pj_dumps(st, 1, true, true));
+    system("mv " + ad_shq(tmp) + " " + ad_shq(ad_state_path()));
+}
+
+fn ad_jstrs(v: JVal) -> Array<string> {
+    var out: Array<string> = [];
+    if v.kind == 5 {
+        var i: i64 = 0;
+        while i < len(v.items) {
+            push(out, v.items[i].raw);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn ad_jstr(v: JVal, key: string) -> string {
+    let x: JVal = json_get(v, key);
+    if x.kind == 4 {
+        return x.raw;
+    }
+    return "";
+}
+
+fn ad_jint(v: JVal, key: string) -> i64 {
+    let x: JVal = json_get(v, key);
+    if x.kind == 2 {
+        return x.i;
+    }
+    return 0;
+}
+
+fn ad_jfloat(v: JVal, key: string) -> f64 {
+    let x: JVal = json_get(v, key);
+    if x.kind == 3 {
+        return to_f64(x.raw);
+    }
+    if x.kind == 2 {
+        return x.i * 1.0;
+    }
+    return 0.0;
+}
+
+fn ad_stage_rec(st: JVal, key: string) -> JVal {
+    let stages: JVal = json_get(st, "stages");
+    if stages.kind == 6 && json_has(stages, key) {
+        return json_get(stages, key);
+    }
+    return pj_obj();
+}
+
+fn ad_set_stage(var st: JVal, key: string, rec: JVal) -> JVal {
+    var stages: JVal = json_get(st, "stages");
+    if stages.kind != 6 {
+        stages = pj_obj();
+    }
+    stages = pj_put(stages, key, rec);
+    return pj_put(st, "stages", stages);
+}
+
+fn ad_check_seals() {
+    let content: string = read_file(ad_run() + "/SEAL.txt");
+    let lines: Array<string> = ad_split_keep(content, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let line: string = ad_trim(lines[i]);
+        i = i + 1;
+        if line == "" {
+            continue;
+        }
+        // rsplit(" ", 1)
+        var sp: i64 = len(line) - 1;
+        while sp > 0 && substring(line, sp, 1) != " " {
+            sp = sp - 1;
+        }
+        let name: string = substring(line, 0, sp);
+        let h: string = substring(line, sp + 1, len(line) - sp - 1);
+        if ad_sha256_file(ad_run() + "/" + name) != h {
+            eprint("SEAL MISMATCH: " + name);
+            exit(1);
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// probe / sampling / mixes
+
+struct AdProbe {
+    n: i64,
+    hits: i64,
+    acc: f64,
+    per: JVal,
+    raws: JVal,
+}
+
+fn ad_probe(ckpt_dir: string, set_path: string, tag: string) -> AdProbe {
+    let out: string = ad_results() + "/" + tag + ".tsv";
+    let model_path: string = ckpt_dir + "/model.cinf";
+    var cmd: Array<string> = [];
+    push(cmd, ad_ace_bin());
+    push(cmd, "probe");
+    push(cmd, model_path);
+    push(cmd, set_path);
+    push(cmd, out);
+    ad_sh(cmd, ad_ace_cwd(), ad_logs() + "/probe.log", true);
+    let set_rows: Array<string> = ad_read_rows(set_path);
+    let res_rows: Array<string> = ad_read_rows(out);
+    if len(res_rows) != len(set_rows) {
+        eprint("probe row count");
+        exit(1);
+    }
+    var keys: Array<string> = [];
+    var oks: Array<i64> = [];
+    var tots: Array<i64> = [];
+    var hits: i64 = 0;
+    var raw_items: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(set_rows) {
+        let sf: Array<string> = ad_split_keep(set_rows[i], 9);
+        let rf: Array<string> = ad_split_keep(res_rows[i], 9);
+        var ok: bool = false;
+        if len(rf) > 3 && rf[3] == "1" {
+            ok = true;
+        }
+        let structure: string = ad_un(sf[2]);
+        var ki: i64 = -1;
+        var j: i64 = 0;
+        while j < len(keys) {
+            if keys[j] == structure {
+                ki = j;
+            }
+            j = j + 1;
+        }
+        if ki < 0 {
+            push(keys, structure);
+            push(oks, 0);
+            push(tots, 0);
+            ki = len(keys) - 1;
+        }
+        tots[ki] = tots[ki] + 1;
+        if ok {
+            hits = hits + 1;
+            oks[ki] = oks[ki] + 1;
+        }
+        var raw: string = "";
+        if len(rf) > 6 {
+            raw = rf[6];
+        }
+        var r: JVal = pj_obj();
+        r = pj_put(r, "structure", pj_str(structure));
+        r = pj_put(r, "ok", jbool(ok));
+        r = pj_put(r, "raw", pj_str(raw));
+        push(raw_items, r);
+        i = i + 1;
+    }
+    // sorted(per.items()): byte-order key sort, insertion style
+    var skeys: Array<string> = [];
+    var soks: Array<i64> = [];
+    var stots: Array<i64> = [];
+    var a: i64 = 0;
+    while a < len(keys) {
+        var pos: i64 = len(skeys);
+        var b: i64 = 0;
+        while b < len(skeys) {
+            if keys[a] < skeys[b] && pos == len(skeys) {
+                pos = b;
+            }
+            b = b + 1;
+        }
+        // insert at pos
+        var nk: Array<string> = [];
+        var no: Array<i64> = [];
+        var nt: Array<i64> = [];
+        var c: i64 = 0;
+        while c < len(skeys) {
+            if c == pos {
+                push(nk, keys[a]);
+                push(no, oks[a]);
+                push(nt, tots[a]);
+            }
+            push(nk, skeys[c]);
+            push(no, soks[c]);
+            push(nt, stots[c]);
+            c = c + 1;
+        }
+        if pos == len(skeys) {
+            push(nk, keys[a]);
+            push(no, oks[a]);
+            push(nt, tots[a]);
+        }
+        skeys = nk;
+        soks = no;
+        stots = nt;
+        a = a + 1;
+    }
+    var per: JVal = pj_obj();
+    var k: i64 = 0;
+    while k < len(skeys) {
+        per = pj_put(per, skeys[k], pj_str(str_i64(soks[k]) + "/" + str_i64(stots[k])));
+        k = k + 1;
+    }
+    var acc: f64 = 0.0;
+    if len(set_rows) > 0 {
+        acc = hits * 1.0 / (len(set_rows) * 1.0);
+    }
+    return AdProbe {n: len(set_rows), hits: hits, acc: acc, per: per, raws: pj_arr(raw_items)};
+}
+
+fn ad_shuffle_i64(var rng: PyRng, items0: Array<i64>) -> Array<i64> {
+    var items: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(items0) {
+        push(items, items0[i]);
+        i = i + 1;
+    }
+    i = len(items) - 1;
+    while i > 0 {
+        let j: i64 = pr_randbelow(rng, i + 1);
+        let tmp: i64 = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+        i = i - 1;
+    }
+    return items;
+}
+
+fn ad_sample_rows(rows: Array<string>, n: i64, seed: i64, offset: i64) -> Array<string> {
+    var idx: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(rows) {
+        push(idx, i);
+        i = i + 1;
+    }
+    var rng: PyRng = py_random_new(seed);
+    idx = ad_shuffle_i64(rng, idx);
+    var out: Array<string> = [];
+    var j: i64 = offset;
+    while j < offset + n && j < len(idx) {
+        push(out, rows[idx[j]]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn ad_code_pool_rows() -> Array<string> {
+    let rows: Array<string> = ad_read_rows(ad_gate() + "/curriculum.txt");
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(rows) {
+        let f: Array<string> = ad_split_keep(rows[i], 9);
+        if len(f) > 0 && f[0] == "code" {
+            push(out, rows[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+struct AdMix {
+    path: string,
+    n: i64,
+}
+
+fn ad_build_mix(st: JVal, op: string, level: i64, attempt: i64, stage_no: i64) -> AdMix {
+    var mix: Array<string> = [];
+    let pool: Array<string> = ad_read_rows(ad_pools() + "/pool-" + op + "-l" + str_i64(level) + ".txt");
+    var i: i64 = 0;
+    while i < len(pool) {
+        push(mix, pool[i]);
+        i = i + 1;
+    }
+    if attempt >= 2 {
+        let key: string = op + "-l" + str_i64(level);
+        let rec: JVal = ad_stage_rec(st, key);
+        let attempts: JVal = json_get(rec, "attempts");
+        var weak: Array<string> = [];
+        if attempts.kind == 5 {
+            var ai: i64 = 0;
+            while ai < len(attempts.items) {
+                let gps: JVal = json_get(attempts.items[ai], "gen_per_structure");
+                if gps.kind == 6 {
+                    var gi: i64 = 0;
+                    while gi < len(gps.keys) {
+                        let frac: string = gps.vals[gi].raw;
+                        let parts: Array<string> = ad_split_keep(frac, 47);
+                        if len(parts) == 2 {
+                            let got: AgInt = ag_py_int(parts[0]);
+                            let tot: AgInt = ag_py_int(parts[1]);
+                            if got.ok && tot.ok && got.val < tot.val && !ad_str_in(weak, gps.keys[gi]) {
+                                push(weak, gps.keys[gi]);
+                            }
+                        }
+                        gi = gi + 1;
+                    }
+                }
+                ai = ai + 1;
+            }
+        }
+        if len(weak) > 0 {
+            var wi: i64 = 0;
+            while wi < len(pool) {
+                let f: Array<string> = ad_split_keep(pool[wi], 9);
+                if len(f) > 2 && ad_str_in(weak, ad_replace_all(f[2], "\\n", "\n")) {
+                    push(mix, pool[wi]);
+                }
+                wi = wi + 1;
+            }
+        }
+        let supp: string = ad_supp() + "/supp-" + op + "-l" + str_i64(level) + ".txt";
+        if file_exists(supp) {
+            let srows: Array<string> = ad_read_rows(supp);
+            var si: i64 = 0;
+            while si < len(srows) {
+                push(mix, srows[si]);
+                si = si + 1;
+            }
+        }
+        if attempt >= 3 {
+            let forge: string = ad_supp() + "/supp-forge-" + op + "-l" + str_i64(level) + ".txt";
+            if file_exists(forge) {
+                let frows: Array<string> = ad_read_rows(forge);
+                var fi: i64 = 0;
+                while fi < len(frows) {
+                    push(mix, frows[fi]);
+                    fi = fi + 1;
+                }
+            }
+        }
+    }
+    if level > 1 {
+        let prev: Array<string> = ad_read_rows(ad_pools() + "/pool-" + op + "-l" + str_i64(level - 1) + ".txt");
+        let sampled: Array<string> = ad_sample_rows(prev, 120, 4000 + stage_no, 0);
+        var pi: i64 = 0;
+        while pi < len(sampled) {
+            push(mix, sampled[pi]);
+            pi = pi + 1;
+        }
+    }
+    var per: i64 = 140;
+    if attempt != 1 {
+        per = 80;
+    }
+    let ops: Array<string> = ad_ops();
+    let maxs: Array<i64> = ad_op_max();
+    var oi: i64 = 0;
+    while oi < len(ops) {
+        var li: i64 = 1;
+        while li <= maxs[oi] {
+            let key2: string = ops[oi] + "-l" + str_i64(li);
+            let stages: JVal = json_get(st, "stages");
+            if stages.kind == 6 && json_has(stages, key2) && !(ops[oi] == op && li == level) {
+                let rows: Array<string> = ad_read_rows(ad_pools() + "/pool-" + ops[oi] + "-l" + str_i64(li) + ".txt");
+                let smp: Array<string> = ad_sample_rows(rows, per, 5000 + stage_no * 10 + li, 0);
+                var qi: i64 = 0;
+                while qi < len(smp) {
+                    push(mix, smp[qi]);
+                    qi = qi + 1;
+                }
+            }
+            li = li + 1;
+        }
+        oi = oi + 1;
+    }
+    let code: Array<string> = ad_code_pool_rows();
+    var code_n: i64 = 150;
+    if attempt >= 3 {
+        code_n = 300;
+    }
+    let csmp: Array<string> = ad_sample_rows(code, code_n, 6000 + stage_no, 0);
+    var ci: i64 = 0;
+    while ci < len(csmp) {
+        push(mix, csmp[ci]);
+        ci = ci + 1;
+    }
+    var rng2: PyRng = py_random_new(7000 + stage_no);
+    mix = pv_shuffle_str(rng2, mix);
+    let path: string = ad_mixes() + "/mix-" + op + "-l" + str_i64(level) + "-a" + str_i64(attempt) + ".tsv";
+    ad_write_text(path, ag_join_str(mix, "\n") + "\n");
+    var atomic: Array<string> = [];
+    var ti: i64 = 0;
+    while ti < len(mix) {
+        let f: Array<string> = ad_split_keep(mix[ti], 9);
+        if len(f) > 0 && f[0] != "code" {
+            push(atomic, mix[ti]);
+        }
+        ti = ti + 1;
+    }
+    let apath: string = ad_mixes() + "/mix-" + op + "-l" + str_i64(level) + "-a" + str_i64(attempt) + "-atomic.tsv";
+    ad_write_text(apath, ag_join_str(atomic, "\n") + "\n");
+    return AdMix {path: path, n: len(mix)};
+}
+
+fn ad_diff_mix(mix_path: string, gen_path: string) {
+    let atomic_path: string = ad_replace_all(mix_path, ".tsv", "-atomic.tsv");
+    var cmd: Array<string> = [];
+    push(cmd, ad_diff_bin());
+    push(cmd, "--gate-dir");
+    push(cmd, ad_gate());
+    push(cmd, "--cert-dir");
+    push(cmd, ad_cert());
+    push(cmd, "--candidate");
+    push(cmd, atomic_path);
+    let out: string = ad_sh(cmd, "", "", false);
+    if ag_index_of(out, "collisions=0", 0) < 0 {
+        var tail: string = out;
+        if len(tail) > 2000 {
+            tail = substring(tail, len(tail) - 2000, 2000);
+        }
+        print(tail);
+        eprint("ace_diff failed on atomic mix content (see above)");
+        exit(1);
+    }
+    var cmd2: Array<string> = [];
+    push(cmd2, ad_diff_bin());
+    push(cmd2, "--gate-dir");
+    push(cmd2, ad_gate());
+    push(cmd2, "--cert-dir");
+    push(cmd2, ad_cert());
+    push(cmd2, "--candidate");
+    push(cmd2, atomic_path);
+    push(cmd2, "--also");
+    push(cmd2, gen_path);
+    let out2: string = ad_sh(cmd2, "", "", false);
+    if ag_index_of(out2, "collisions=0", 0) < 0 {
+        var tail2: string = out2;
+        if len(tail2) > 2000 {
+            tail2 = substring(tail2, len(tail2) - 2000, 2000);
+        }
+        print(tail2);
+        eprint("ace_diff overlap failed on atomic mix vs genset (see above)");
+        exit(1);
+    }
+    // provenance: every code row in the mix must be a verbatim
+    // curriculum row (hash-set membership)
+    let cur: Array<string> = ad_read_rows(ad_gate() + "/curriculum.txt");
+    var hashes: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(cur) {
+        push(hashes, sha256(cur[i]));
+        i = i + 1;
+    }
+    let mix_rows: Array<string> = ad_read_rows(mix_path);
+    var mi: i64 = 0;
+    while mi < len(mix_rows) {
+        let f: Array<string> = ad_split_keep(mix_rows[mi], 9);
+        if len(f) > 0 && f[0] == "code" {
+            let h: string = sha256(mix_rows[mi]);
+            var found: bool = false;
+            var hi: i64 = 0;
+            while hi < len(hashes) {
+                if hashes[hi] == h {
+                    found = true;
+                }
+                hi = hi + 1;
+            }
+            if !found {
+                eprint("code maintenance row not verbatim from the gate curriculum: provenance failure");
+                exit(1);
+            }
+        }
+        mi = mi + 1;
+    }
+}
+
+// ------------------------------------------------------------------
+// judge / stage runner / approve
+
+fn ad_split_stage_key(key: string) -> Array<string> {
+    let i: i64 = ag_index_of(key, "-l", 0);
+    if i < 0 {
+        return [key, ""];
+    }
+    return [substring(key, 0, i), substring(key, i + 2, len(key) - i - 2)];
+}
+
+fn ad_hits_str(p: AdProbe) -> string {
+    return str_i64(p.hits) + "/" + str_i64(p.n);
+}
+
+fn ad_judge(st: JVal, op: string, level: i64, ckpt_dir: string, tag: string) -> JVal {
+    let fit: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/fit-" + op + "-l" + str_i64(level) + ".txt", tag + "-fit");
+    let gen: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/gen-" + op + "-l" + str_i64(level) + ".txt", tag + "-gen");
+    let code_fit: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/code-fit.txt", tag + "-codefit");
+    let code_var: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/code-var.txt", tag + "-codevar");
+    var has_full: bool = false;
+    var code_full: AdProbe = AdProbe {n: 0, hits: 0, acc: 0.0, per: pj_obj(), raws: pj_arr0()};
+    let full31: string = ad_sets() + "/code-full31.txt";
+    if file_exists(full31) {
+        code_full = ad_probe(ckpt_dir, full31, tag + "-codefull");
+        has_full = true;
+    }
+    var has_phr: bool = false;
+    var phr: AdProbe = AdProbe {n: 0, hits: 0, acc: 0.0, per: pj_obj(), raws: pj_arr0()};
+    if op == "pv" && file_exists(ad_phrasing_set()) {
+        phr = ad_probe(ckpt_dir, ad_phrasing_set(), tag + "-phrasing");
+        has_phr = true;
+    }
+    var has_phr2: bool = false;
+    var phr2: AdProbe = AdProbe {n: 0, hits: 0, acc: 0.0, per: pj_obj(), raws: pj_arr0()};
+    let phr2_path: string = ad_sets() + "/phrasing2-pv-l1.txt";
+    if op == "pv" && file_exists(phr2_path) {
+        phr2 = ad_probe(ckpt_dir, phr2_path, tag + "-phrasing2");
+        has_phr2 = true;
+    }
+    var regression: JVal = pj_obj();
+    var regr_ok: bool = true;
+    let mastered: Array<string> = ad_jstrs(json_get(st, "mastered"));
+    var mi: i64 = 0;
+    while mi < len(mastered) {
+        let parts: Array<string> = ad_split_stage_key(mastered[mi]);
+        let o: string = parts[0];
+        let lstr: string = parts[1];
+        let lv: AgInt = ag_py_int(lstr);
+        if o == op && lv.ok && lv.val == level {
+            mi = mi + 1;
+            continue;
+        }
+        let r: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/gen-" + o + "-l" + lstr + ".txt", tag + "-regr-" + mastered[mi]);
+        regression = pj_put(regression, mastered[mi], pj_float(r.acc));
+        if r.acc < 0.80 {
+            regr_ok = false;
+        }
+        mi = mi + 1;
+    }
+    var passed: bool = fit.acc >= 0.95 && gen.acc >= 0.95;
+    if has_phr {
+        passed = passed && phr.acc >= 0.90;
+    }
+    if has_phr2 {
+        passed = passed && phr2.acc >= 0.90;
+    }
+    let code_ok: bool = code_fit.hits >= 13 && code_var.hits >= 6;
+    var v: JVal = pj_obj();
+    v = pj_put(v, "passed", jbool(passed));
+    v = pj_put(v, "code_ok", jbool(code_ok));
+    v = pj_put(v, "regr_ok", jbool(regr_ok));
+    v = pj_put(v, "fit", pj_float(fit.acc));
+    v = pj_put(v, "gen", pj_float(gen.acc));
+    v = pj_put(v, "fit_hits", pj_str(ad_hits_str(fit)));
+    v = pj_put(v, "gen_hits", pj_str(ad_hits_str(gen)));
+    v = pj_put(v, "code_fit", pj_str(ad_hits_str(code_fit)));
+    v = pj_put(v, "code_var", pj_str(ad_hits_str(code_var)));
+    if has_full {
+        v = pj_put(v, "code_full", pj_str(ad_hits_str(code_full)));
+    } else {
+        v = pj_put(v, "code_full", jnull());
+    }
+    if has_phr {
+        v = pj_put(v, "phrasing", pj_float(phr.acc));
+        v = pj_put(v, "phrasing_hits", pj_str(ad_hits_str(phr)));
+        v = pj_put(v, "phrasing_per_structure", phr.per);
+    } else {
+        v = pj_put(v, "phrasing", jnull());
+        v = pj_put(v, "phrasing_hits", jnull());
+        v = pj_put(v, "phrasing_per_structure", jnull());
+    }
+    if has_phr2 {
+        v = pj_put(v, "phrasing2", pj_float(phr2.acc));
+        v = pj_put(v, "phrasing2_hits", pj_str(ad_hits_str(phr2)));
+        v = pj_put(v, "phrasing2_per_structure", phr2.per);
+    } else {
+        v = pj_put(v, "phrasing2", jnull());
+        v = pj_put(v, "phrasing2_hits", jnull());
+        v = pj_put(v, "phrasing2_per_structure", jnull());
+    }
+    v = pj_put(v, "regression", regression);
+    v = pj_put(v, "fit_per_structure", fit.per);
+    v = pj_put(v, "gen_per_structure", gen.per);
+    return v;
+}
+
+fn ad_burst(src_dir: string, mix_path: string, out_dir: string, steps: i64, lr: f64, seed: i64, base_step: i64) {
+    ad_wait_for_box();
+    let log: string = ad_logs() + "/burst-" + ad_basename(out_dir) + ".log";
+    var cmd: Array<string> = [];
+    push(cmd, "nice");
+    push(cmd, "-n");
+    push(cmd, "5");
+    push(cmd, ad_ace_bin());
+    push(cmd, "burst");
+    push(cmd, src_dir);
+    push(cmd, mix_path);
+    push(cmd, out_dir);
+    push(cmd, str_i64(steps));
+    push(cmd, py_repr_f64(lr));
+    push(cmd, str_i64(seed));
+    push(cmd, str_i64(base_step));
+    ad_sh(cmd, ad_ace_cwd(), log, true);
+    // the Python reads cursor.txt back (validates the burst wrote one)
+    read_file(out_dir + "/cursor.txt");
+}
+
+// returns 1 = pending approval, 0 = failed/exhausted
+fn ad_run_stage(var st: JVal, op: string, level: i64, has_pre: bool, pfit: AdProbe, pgen: AdProbe) -> i64 {
+    let key: string = op + "-l" + str_i64(level);
+    let stages0: JVal = json_get(st, "stages");
+    var stage_no: i64 = 1;
+    if stages0.kind == 6 {
+        stage_no = len(stages0.keys) + 1;
+    }
+    var pre_fit: AdProbe = pfit;
+    var pre_gen: AdProbe = pgen;
+    if !has_pre {
+        let pre: Array<AdProbe> = ad_precheck(st, op, level);
+        pre_fit = pre[0];
+        pre_gen = pre[1];
+    }
+    let parent_gen: f64 = pre_gen.acc;
+    let parent_fit: f64 = pre_fit.acc;
+    let att_steps: Array<i64> = [800, 1000, 1200];
+    let att_lr: Array<f64> = [0.00015, 0.0001, 0.00008];
+    var done: i64 = 0;
+    let rec0: JVal = ad_stage_rec(st, key);
+    let atts0: JVal = json_get(rec0, "attempts");
+    if atts0.kind == 5 {
+        done = len(atts0.items);
+    }
+    var ai: i64 = done;
+    while ai < 3 {
+        let attempt: i64 = ai + 1;
+        let steps: i64 = att_steps[ai];
+        let lr: f64 = att_lr[ai];
+        let mix: AdMix = ad_build_mix(st, op, level, attempt, stage_no * 10 + attempt);
+        ad_diff_mix(mix.path, ad_sets() + "/gen-" + op + "-l" + str_i64(level) + ".txt");
+        let out_dir: string = ad_ckpt() + "/" + key + "-a" + str_i64(attempt);
+        let head: string = ad_jstr(st, "canonical");
+        ad_burst(head, mix.path, out_dir, steps, lr, 500000 + stage_no * 1000 + attempt, ad_jint(st, "base_step"));
+        var lin_items: Array<JVal> = json_get(st, "lineage").items;
+        var entry: JVal = pj_obj();
+        entry = pj_put(entry, "dir", pj_str(out_dir));
+        entry = pj_put(entry, "stage", pj_str(key));
+        entry = pj_put(entry, "attempt", pj_int(attempt));
+        entry = pj_put(entry, "parent", pj_str(head));
+        entry = pj_put(entry, "classification", pj_str("experimental"));
+        push(lin_items, entry);
+        st = pj_put(st, "lineage", pj_arr(lin_items));
+        var exp_items: Array<JVal> = json_get(st, "experimental").items;
+        push(exp_items, pj_str(out_dir));
+        st = pj_put(st, "experimental", pj_arr(exp_items));
+        ad_save_state(st);
+        let verdict: JVal = ad_judge(st, op, level, out_dir, key + "-a" + str_i64(attempt));
+        let vgen: f64 = ad_jfloat(verdict, "gen");
+        let improvement: f64 = vgen - parent_gen;
+        let vpassed: bool = json_get(verdict, "passed").b;
+        let eligible: bool = vpassed && improvement >= 0.10;
+        var rec: JVal = ad_stage_rec(st, key);
+        var atts: JVal = json_get(rec, "attempts");
+        var att_items: Array<JVal> = [];
+        if atts.kind == 5 {
+            att_items = atts.items;
+        }
+        var arec: JVal = pj_obj();
+        arec = pj_put(arec, "attempt", pj_int(attempt));
+        arec = pj_put(arec, "steps", pj_int(steps));
+        arec = pj_put(arec, "lr", pj_float(lr));
+        arec = pj_put(arec, "mix_n", pj_int(mix.n));
+        arec = pj_put(arec, "parent_fit", pj_float(parent_fit));
+        arec = pj_put(arec, "parent_gen", pj_float(parent_gen));
+        arec = pj_put(arec, "gen_improvement", pj_float(improvement));
+        arec = pj_put(arec, "advancement_eligible", jbool(eligible));
+        arec = pj_put(arec, "classification", pj_str("experimental"));
+        var vi: i64 = 0;
+        while vi < len(verdict.keys) {
+            arec = pj_put(arec, verdict.keys[vi], verdict.vals[vi]);
+            vi = vi + 1;
+        }
+        push(att_items, arec);
+        rec = pj_put(rec, "attempts", pj_arr(att_items));
+        st = ad_set_stage(st, key, rec);
+        ad_save_state(st);
+        print("STAGE " + key + " attempt " + str_i64(attempt) + ": fit=" + ad_jstr(verdict, "fit_hits")
+            + " gen=" + ad_jstr(verdict, "gen_hits")
+            + " (parent gen=" + ad_f3(parent_gen, false) + ", improvement=" + ad_f3(improvement, true) + ")"
+            + " code=" + ad_jstr(verdict, "code_fit") + "/" + ad_jstr(verdict, "code_var")
+            + " passed=" + ad_bool_str(vpassed) + " eligible=" + ad_bool_str(eligible));
+        if eligible {
+            var rec2: JVal = ad_stage_rec(st, key);
+            rec2 = pj_put(rec2, "status", pj_str("awaiting_approval"));
+            st = ad_set_stage(st, key, rec2);
+            var pend: JVal = pj_obj();
+            pend = pj_put(pend, "stage", pj_str(key));
+            pend = pj_put(pend, "dir", pj_str(out_dir));
+            pend = pj_put(pend, "attempt", pj_int(attempt));
+            pend = pj_put(pend, "steps", pj_int(steps));
+            pend = pj_put(pend, "fit", json_get(verdict, "fit"));
+            pend = pj_put(pend, "gen", json_get(verdict, "gen"));
+            pend = pj_put(pend, "phrasing", json_get(verdict, "phrasing"));
+            pend = pj_put(pend, "phrasing2", json_get(verdict, "phrasing2"));
+            pend = pj_put(pend, "parent_gen", pj_float(parent_gen));
+            pend = pj_put(pend, "gen_improvement", pj_float(improvement));
+            st = pj_put(st, "pending_approval", pend);
+            ad_save_state(st);
+            print("STAGE " + key + " candidate " + out_dir + " earned eligibility (fit=" + ad_f3(ad_jfloat(verdict, "fit"), false)
+                + " gen=" + ad_f3(vgen, false) + ", improvement " + ad_f3(improvement, true)
+                + ") and is EXPERIMENTAL, awaiting governed approval — canonical lineage NOT advanced.");
+            return 1;
+        }
+        let code_ok: bool = json_get(verdict, "code_ok").b;
+        let regr_ok: bool = json_get(verdict, "regr_ok").b;
+        if !(code_ok && regr_ok) {
+            var rec3: JVal = ad_stage_rec(st, key);
+            var atts3: JVal = json_get(rec3, "attempts");
+            var items3: Array<JVal> = atts3.items;
+            var last: JVal = items3[len(items3) - 1];
+            last = pj_put(last, "classification", pj_str("quarantined-regression"));
+            items3[len(items3) - 1] = last;
+            rec3 = pj_put(rec3, "attempts", pj_arr(items3));
+            st = ad_set_stage(st, key, rec3);
+            var q_items: Array<JVal> = json_get(st, "quarantine").items;
+            push(q_items, pj_str(out_dir));
+            st = pj_put(st, "quarantine", pj_arr(q_items));
+            ad_save_state(st);
+        }
+        ai = ai + 1;
+    }
+    var recf: JVal = ad_stage_rec(st, key);
+    recf = pj_put(recf, "status", pj_str("failed"));
+    st = ad_set_stage(st, key, recf);
+    var f_items: Array<JVal> = json_get(st, "failed").items;
+    push(f_items, pj_str(key));
+    st = pj_put(st, "failed", pj_arr(f_items));
+    ad_save_state(st);
+    return 0;
+}
+
+fn ad_precheck(st: JVal, op: string, level: i64) -> Array<AdProbe> {
+    let key: string = op + "-l" + str_i64(level);
+    let head: string = ad_jstr(st, "canonical");
+    let fit: AdProbe = ad_probe(head, ad_sets() + "/fit-" + op + "-l" + str_i64(level) + ".txt", "pre-" + key + "-fit");
+    let gen: AdProbe = ad_probe(head, ad_sets() + "/gen-" + op + "-l" + str_i64(level) + ".txt", "pre-" + key + "-gen");
+    return [fit, gen];
+}
+
+fn ad_cmd_approve(key: string, approved_by: string) {
+    var st: JVal = ad_load_state();
+    let pend: JVal = json_get(st, "pending_approval");
+    if pend.kind != 6 || ad_jstr(pend, "stage") != key {
+        eprint("no pending candidate for " + key);
+        exit(1);
+    }
+    if !(ad_jfloat(pend, "fit") >= 0.95 && ad_jfloat(pend, "gen") >= 0.95 && ad_jfloat(pend, "gen_improvement") >= 0.10) {
+        eprint("pending candidate does not meet the demonstrated-improvement rule; refusing promotion");
+        exit(1);
+    }
+    if ag_starts_with(key, "pv-") {
+        let phr: JVal = json_get(pend, "phrasing");
+        let phr2: JVal = json_get(pend, "phrasing2");
+        var bad: bool = false;
+        if phr.kind != 3 && phr.kind != 2 {
+            bad = true;
+        } else {
+            if ad_jfloat(pend, "phrasing") < 0.90 {
+                bad = true;
+            }
+        }
+        if phr2.kind != 3 && phr2.kind != 2 {
+            bad = true;
+        } else {
+            if ad_jfloat(pend, "phrasing2") < 0.90 {
+                bad = true;
+            }
+        }
+        if bad {
+            eprint("pending pv candidate has not held across the phrasing probes; refusing promotion");
+            exit(1);
+        }
+    }
+    let out_dir: string = ad_jstr(pend, "dir");
+    st = pj_put(st, "canonical", pj_str(out_dir));
+    st = pj_put(st, "base_step", pj_int(ad_jint(st, "base_step") + ad_jint(pend, "steps")));
+    var m_items: Array<JVal> = json_get(st, "mastered").items;
+    push(m_items, pj_str(key));
+    st = pj_put(st, "mastered", pj_arr(m_items));
+    var rec: JVal = ad_stage_rec(st, key);
+    rec = pj_put(rec, "status", pj_str("mastered"));
+    rec = pj_put(rec, "approved_by", pj_str(approved_by));
+    st = ad_set_stage(st, key, rec);
+    var exp: Array<string> = ad_jstrs(json_get(st, "experimental"));
+    var exp_out: Array<JVal> = [];
+    var removed: bool = false;
+    var i: i64 = 0;
+    while i < len(exp) {
+        if !removed && exp[i] == out_dir {
+            removed = true;
+        } else {
+            push(exp_out, pj_str(exp[i]));
+        }
+        i = i + 1;
+    }
+    st = pj_put(st, "experimental", pj_arr(exp_out));
+    var lin: Array<JVal> = json_get(st, "lineage").items;
+    var entry: JVal = pj_obj();
+    entry = pj_put(entry, "dir", pj_str(out_dir));
+    entry = pj_put(entry, "stage", pj_str(key));
+    entry = pj_put(entry, "event", pj_str("promoted-canonical"));
+    entry = pj_put(entry, "classification", pj_str("canonical"));
+    entry = pj_put(entry, "approved_by", pj_str(approved_by));
+    push(lin, entry);
+    st = pj_put(st, "lineage", pj_arr(lin));
+    st = pj_put(st, "pending_approval", jnull());
+    ad_save_state(st);
+    print("APPROVED " + key + " -> canonical " + out_dir + " (approved_by=" + approved_by + ")");
+}
+
+// ------------------------------------------------------------------
+// prep / baseline / retention / run-all / main
+
+fn ad_cmd_prep() {
+    let dirs: Array<string> = [ad_pools(), ad_sets(), ad_mixes(), ad_ckpt(), ad_logs(), ad_results()];
+    var di: i64 = 0;
+    while di < len(dirs) {
+        ad_mkdir_p(dirs[di]);
+        di = di + 1;
+    }
+    var idx: i64 = 0;
+    var seal_lines: Array<string> = [];
+    let ops: Array<string> = ad_ops();
+    let maxs: Array<i64> = ad_op_max();
+    var oi: i64 = 0;
+    while oi < len(ops) {
+        let op: string = ops[oi];
+        var level: i64 = 1;
+        while level <= maxs[oi] {
+            idx = idx + 1;
+            let pool_p: string = ad_pools() + "/pool-" + op + "-l" + str_i64(level) + ".txt";
+            var cmd: Array<string> = [];
+            push(cmd, ad_gen_bin());
+            push(cmd, "pool");
+            push(cmd, op);
+            push(cmd, str_i64(level));
+            push(cmd, "900");
+            push(cmd, str_i64(31000 + idx));
+            push(cmd, pool_p);
+            ad_sh(cmd, "", "", true);
+            let rows: Array<string> = ad_read_rows(pool_p);
+            let fit: Array<string> = ad_sample_rows(rows, 60, 91000 + idx, 0);
+            let fit_p: string = ad_sets() + "/fit-" + op + "-l" + str_i64(level) + ".txt";
+            ad_write_text(fit_p, ag_join_str(fit, "\n") + "\n");
+            let gen_p: string = ad_sets() + "/gen-" + op + "-l" + str_i64(level) + ".txt";
+            var cmd2: Array<string> = [];
+            push(cmd2, ad_gen_bin());
+            push(cmd2, "genset");
+            push(cmd2, op);
+            push(cmd2, str_i64(level));
+            push(cmd2, "60");
+            push(cmd2, str_i64(77000 + idx));
+            push(cmd2, gen_p);
+            push(cmd2, "--exclude");
+            push(cmd2, pool_p);
+            push(cmd2, "--gen-names");
+            ad_sh(cmd2, "", "", true);
+            let paths: Array<string> = [pool_p, fit_p, gen_p];
+            var pi: i64 = 0;
+            while pi < len(paths) {
+                var vcmd: Array<string> = [];
+                push(vcmd, ad_gen_bin());
+                push(vcmd, "verify");
+                push(vcmd, paths[pi]);
+                ad_sh(vcmd, "", "", true);
+                let rel: string = substring(paths[pi], len(ad_run()) + 1, len(paths[pi]) - len(ad_run()) - 1);
+                push(seal_lines, rel + " " + ad_sha256_file(paths[pi]));
+                pi = pi + 1;
+            }
+            level = level + 1;
+        }
+        oi = oi + 1;
+    }
+    let srcs: Array<string> = ["probe200.txt", "var200.txt"];
+    let dsts: Array<string> = ["code-fit.txt", "code-var.txt"];
+    var ci: i64 = 0;
+    while ci < 2 {
+        let rows: Array<string> = ad_read_rows(ad_gate() + "/" + srcs[ci]);
+        var code_rows: Array<string> = [];
+        var ri: i64 = 0;
+        while ri < len(rows) {
+            let f: Array<string> = ad_split_keep(rows[ri], 9);
+            if len(f) > 0 && f[0] == "code" {
+                push(code_rows, rows[ri]);
+            }
+            ri = ri + 1;
+        }
+        let p: string = ad_sets() + "/" + dsts[ci];
+        ad_write_text(p, ag_join_str(code_rows, "\n") + "\n");
+        push(seal_lines, "sets/" + dsts[ci] + " " + ad_sha256_file(p));
+        ci = ci + 1;
+    }
+    ad_write_text(ad_run() + "/SEAL.txt", ag_join_str(seal_lines, "\n") + "\n");
+    print("PREP DONE: " + str_i64(len(seal_lines)) + " files sealed");
+}
+
+fn ad_cmd_baseline() {
+    ad_check_seals();
+    var out: JVal = pj_obj();
+    let ops: Array<string> = ad_ops();
+    let maxs: Array<i64> = ad_op_max();
+    var oi: i64 = 0;
+    while oi < len(ops) {
+        let op: string = ops[oi];
+        var level: i64 = 1;
+        while level <= maxs[oi] {
+            let key: string = op + "-l" + str_i64(level);
+            let g: AdProbe = ad_probe(ad_lineage_root(), ad_sets() + "/gen-" + op + "-l" + str_i64(level) + ".txt", "base-" + key);
+            var e: JVal = pj_obj();
+            e = pj_put(e, "gen_acc", pj_float(g.acc));
+            e = pj_put(e, "gen_hits", pj_str(ad_hits_str(g)));
+            e = pj_put(e, "per_structure", g.per);
+            out = pj_put(out, key, e);
+            print("BASELINE " + key + " gen=" + ad_hits_str(g));
+            level = level + 1;
+        }
+        oi = oi + 1;
+    }
+    let cf: AdProbe = ad_probe(ad_lineage_root(), ad_sets() + "/code-fit.txt", "base-codefit");
+    let cv: AdProbe = ad_probe(ad_lineage_root(), ad_sets() + "/code-var.txt", "base-codevar");
+    var ce: JVal = pj_obj();
+    ce = pj_put(ce, "fit", pj_str(ad_hits_str(cf)));
+    ce = pj_put(ce, "var", pj_str(ad_hits_str(cv)));
+    out = pj_put(out, "code", ce);
+    ad_write_text(ad_results() + "/baseline.json", pj_dumps(out, 1, false, true));
+    print("BASELINE DONE code fit=" + ad_hits_str(cf) + " var=" + ad_hits_str(cv));
+}
+
+fn ad_retention_matrix(st: JVal, ckpt_dir: string, tag: string) -> JVal {
+    var m: JVal = pj_obj();
+    let mastered: Array<string> = ad_jstrs(json_get(st, "mastered"));
+    var i: i64 = 0;
+    while i < len(mastered) {
+        let parts: Array<string> = ad_split_stage_key(mastered[i]);
+        let g: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/gen-" + parts[0] + "-l" + parts[1] + ".txt", tag + "-ret-" + mastered[i]);
+        var e: JVal = pj_obj();
+        e = pj_put(e, "gen", pj_float(g.acc));
+        e = pj_put(e, "gen_hits", pj_str(ad_hits_str(g)));
+        if parts[0] == "pv" && file_exists(ad_phrasing_set()) {
+            let p: AdProbe = ad_probe(ckpt_dir, ad_phrasing_set(), tag + "-ret-" + mastered[i] + "-phr");
+            e = pj_put(e, "phrasing", pj_float(p.acc));
+            e = pj_put(e, "phrasing_hits", pj_str(ad_hits_str(p)));
+        }
+        m = pj_put(m, mastered[i], e);
+        i = i + 1;
+    }
+    let cf: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/code-fit.txt", tag + "-ret-codefit");
+    let cv: AdProbe = ad_probe(ckpt_dir, ad_sets() + "/code-var.txt", tag + "-ret-codevar");
+    var ce: JVal = pj_obj();
+    ce = pj_put(ce, "fit", pj_str(ad_hits_str(cf)));
+    ce = pj_put(ce, "var", pj_str(ad_hits_str(cv)));
+    ce = pj_put(ce, "fit_ok", jbool(cf.hits >= 13));
+    ce = pj_put(ce, "var_ok", jbool(cv.hits >= 6));
+    m = pj_put(m, "code", ce);
+    return m;
+}
+
+fn ad_retention_decays(matrix: JVal) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(matrix.keys) {
+        let key: string = matrix.keys[i];
+        let e: JVal = matrix.vals[i];
+        if key == "code" {
+            let fok: JVal = json_get(e, "fit_ok");
+            let vok: JVal = json_get(e, "var_ok");
+            if !(fok.b && vok.b) {
+                push(out, "code");
+            }
+            i = i + 1;
+            continue;
+        }
+        if ad_jfloat(e, "gen") < 0.95 {
+            push(out, key);
+        } else {
+            if json_has(e, "phrasing") && ad_jfloat(e, "phrasing") < 0.90 {
+                push(out, key);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ad_cmd_run_all() {
+    ad_check_seals();
+    var st: JVal = ad_load_state();
+    let order: Array<string> = ad_stage_order();
+    var si: i64 = 0;
+    while si < len(order) {
+        let key: string = order[si];
+        si = si + 1;
+        let stopped: JVal = json_get(st, "stopped");
+        if stopped.kind != 0 {
+            break;
+        }
+        let mastered: Array<string> = ad_jstrs(json_get(st, "mastered"));
+        let failed: Array<string> = ad_jstrs(json_get(st, "failed"));
+        if ad_str_in(mastered, key) || ad_str_in(failed, key) {
+            continue;
+        }
+        let parts: Array<string> = ad_split_stage_key(key);
+        let op: string = parts[0];
+        let lv: AgInt = ag_py_int(parts[1]);
+        let level: i64 = lv.val;
+        if op == "chain" {
+            let m2: Array<string> = ad_jstrs(json_get(st, "mastered"));
+            if !(ad_str_in(m2, "carry-l2") && ad_str_in(m2, "borrow-l2")) {
+                var rec: JVal = pj_obj();
+                rec = pj_put(rec, "status", pj_str("blocked-prereq"));
+                st = ad_set_stage(st, key, rec);
+                ad_save_state(st);
+                print("STAGE " + key + " blocked: prerequisites not mastered");
+                continue;
+            }
+        }
+        if len(ad_jstrs(json_get(st, "mastered"))) > 0 {
+            let matrix: JVal = ad_retention_matrix(st, ad_jstr(st, "canonical"), "sweep-" + key);
+            var rlog: JVal = json_get(st, "retention_log");
+            var ritems: Array<JVal> = [];
+            if rlog.kind == 5 {
+                ritems = rlog.items;
+            }
+            var rent: JVal = pj_obj();
+            rent = pj_put(rent, "before_stage", pj_str(key));
+            rent = pj_put(rent, "matrix", matrix);
+            push(ritems, rent);
+            st = pj_put(st, "retention_log", pj_arr(ritems));
+            ad_save_state(st);
+            var decays_all: Array<string> = ad_retention_decays(matrix);
+            var decays: Array<string> = [];
+            var dci: i64 = 0;
+            while dci < len(decays_all) {
+                if decays_all[dci] != "code" {
+                    push(decays, decays_all[dci]);
+                }
+                dci = dci + 1;
+            }
+            // the RETENTION line's dict: gen_hits where present, else
+            // the entry itself (the code entry), in matrix order
+            var rep: JVal = pj_obj();
+            var rki: i64 = 0;
+            while rki < len(matrix.keys) {
+                let e: JVal = matrix.vals[rki];
+                if json_has(e, "gen_hits") {
+                    rep = pj_put(rep, matrix.keys[rki], json_get(e, "gen_hits"));
+                } else {
+                    rep = pj_put(rep, matrix.keys[rki], e);
+                }
+                rki = rki + 1;
+            }
+            var dec_j: Array<JVal> = [];
+            var dji: i64 = 0;
+            while dji < len(decays) {
+                push(dec_j, pj_str(decays[dji]));
+                dji = dji + 1;
+            }
+            print("RETENTION before " + key + ": " + pj_repr(rep) + " decays=" + pj_repr(pj_arr(dec_j)));
+            if len(decays) > 0 {
+                let dk: string = decays[0];
+                let dparts: Array<string> = ad_split_stage_key(dk);
+                let dlv: AgInt = ag_py_int(dparts[1]);
+                print("REPLAY-BOOST required for " + dk + " before " + key + " advances");
+                let dummy: AdProbe = AdProbe {n: 0, hits: 0, acc: 0.0, per: pj_obj(), raws: pj_arr0()};
+                let ok: i64 = ad_run_stage(st, dparts[0], dlv.val, false, dummy, dummy);
+                st = ad_load_state();
+                if ok == 1 {
+                    print("RUN-ALL PAUSED: boost candidate for " + dk + " awaits governed approval");
+                    return;
+                }
+                let msg: string = "STOP: replay-boost for " + dk + " did not restore the retention bar";
+                st = pj_put(st, "stopped", pj_str(msg));
+                ad_save_state(st);
+                print(msg);
+                return;
+            }
+        }
+        let pre: Array<AdProbe> = ad_precheck(st, op, level);
+        let fit: AdProbe = pre[0];
+        let gen: AdProbe = pre[1];
+        var pre_ok: bool = fit.acc >= 0.95 && gen.acc >= 0.95;
+        if pre_ok && op == "pv" && file_exists(ad_phrasing_set()) {
+            let phr: AdProbe = ad_probe(ad_jstr(st, "canonical"), ad_phrasing_set(), "pre-" + key + "-phrasing");
+            pre_ok = phr.acc >= 0.90;
+        }
+        if pre_ok {
+            var att: JVal = pj_obj();
+            att = pj_put(att, "attempt", pj_int(0));
+            att = pj_put(att, "note", pj_str("passed on precheck (no training)"));
+            att = pj_put(att, "fit", pj_float(fit.acc));
+            att = pj_put(att, "gen", pj_float(gen.acc));
+            att = pj_put(att, "fit_hits", pj_str(ad_hits_str(fit)));
+            att = pj_put(att, "gen_hits", pj_str(ad_hits_str(gen)));
+            var att_arr: Array<JVal> = [];
+            push(att_arr, att);
+            var rec: JVal = pj_obj();
+            rec = pj_put(rec, "status", pj_str("mastered"));
+            rec = pj_put(rec, "attempts", pj_arr(att_arr));
+            st = ad_set_stage(st, key, rec);
+            var m_items: Array<JVal> = json_get(st, "mastered").items;
+            push(m_items, pj_str(key));
+            st = pj_put(st, "mastered", pj_arr(m_items));
+            ad_save_state(st);
+            print("STAGE " + key + " pre-mastered fit=" + ad_hits_str(fit) + " gen=" + ad_hits_str(gen));
+            continue;
+        }
+        let ok2: i64 = ad_run_stage(st, op, level, true, fit, gen);
+        st = ad_load_state();
+        if ok2 == 1 {
+            print("RUN-ALL PAUSED: " + key + " candidate awaits governed approval (see state.pending_approval). Canonical lineage unchanged: " + ad_jstr(st, "canonical"));
+            return;
+        }
+        if ok2 == 0 {
+            if ad_is_core(op) && level <= 2 {
+                let msg2: string = "STOP RULE: core operation " + key + " failed at level " + str_i64(level) + " after stress burst";
+                st = pj_put(st, "stopped", pj_str(msg2));
+                ad_save_state(st);
+                print(msg2);
+                return;
+            }
+            break;
+        }
+    }
+    let stopped2: JVal = json_get(st, "stopped");
+    var stopped_s: string = "None";
+    if stopped2.kind == 4 {
+        stopped_s = stopped2.raw;
+    }
+    print("RUN-ALL DONE stopped=" + stopped_s + " mastered=" + pj_repr(json_get(st, "mastered")) + " failed=" + pj_repr(json_get(st, "failed")));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        eprint("atomic_drive: missing command");
+        exit(1);
+    }
+    let cmd: string = a[0];
+    if cmd == "prep" {
+        ad_cmd_prep();
+        return;
+    }
+    if cmd == "baseline" {
+        ad_cmd_baseline();
+        return;
+    }
+    if cmd == "run-all" {
+        ad_cmd_run_all();
+        return;
+    }
+    if cmd == "approve" {
+        if len(a) < 2 {
+            eprint("atomic_drive: approve needs a stage key");
+            exit(1);
+        }
+        var by: string = "unspecified";
+        if len(a) > 2 {
+            var parts: Array<string> = [];
+            var i: i64 = 2;
+            while i < len(a) {
+                push(parts, a[i]);
+                i = i + 1;
+            }
+            by = ag_join_str(parts, " ");
+        }
+        ad_cmd_approve(a[1], by);
+        return;
+    }
+    if cmd == "status" {
+        print(pj_dumps(ad_load_state(), 1, false, true));
+        return;
+    }
+    eprint("prep | baseline | run-all | approve | status");
+    exit(1);
+}
