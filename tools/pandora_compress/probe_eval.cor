@@ -1,0 +1,539 @@
+// probe_eval.cor — probe evaluator for Pandora Compress
+// (Language Programme Phase D port of
+// tools/pandora_compress/probe_eval.py).
+//
+// Evaluates a probe file against any pandora-db base URL,
+// mirroring the query understanding of
+// tools/pandora_client.cor (pandora_words / pandora_terms /
+// pandora_def_target) as the Python original mirrors
+// pandora_ask:
+//
+//   probe_eval <base_url> <probes.txt> <latency_out.jsonl>
+//
+// The probe file holds one probe per line, three
+// tab-separated fields: question, expected answer text (or
+// the literal ABSTAIN), and expected source (or - for any).
+// For each probe the evaluator runs the ask() fallback
+// chain: definition intent tries /v1/atom on the definition
+// target, then /v1/search on the same target; general
+// questions search with all content terms, retry with the
+// first two terms, and with three or more terms retry with
+// the single longest term (first longest on ties, as
+// CPython max). A probe PASSES when the expected text
+// (whitespace- and case-normalised) appears in the
+// concatenated hit meaning/text and an expected source
+// matches a hit source; an ABSTAIN probe passes only when
+// the chain abstains (kind none). Per-request latencies are
+// written as JSON lines {"ep", "ms", "q", "state"} to the
+// latency file, and the run ends with the ANSWERABLE,
+// ABSTAIN and UNAVAILABLE summary lines.
+//
+// FOUR-STATES: a transport failure, an HTTP error status or
+// an unparseable response body is UNAVAILABLE — it aborts
+// the probe (and the whole ask chain) at once and is
+// counted separately, never scored as an empty UNKNOWN
+// result. A service answer with count 0 or no hits is an
+// empty result and simply advances the fallback chain.
+//
+// The HTTP request bytes reproduce byte-for-byte what
+// CPython urllib.request sends for the original (see the
+// burst port header; the fixtures prove it), and the output
+// JSON lines use CPython json.dumps default separators and
+// ensure_ascii escaping with round(ms, 3) float reprs
+// (tools/pyjson.cor, tools/pyfmt.cor).
+//
+// Bounded substitutions (recorded, not hidden):
+// - Latency VALUES are inherently run-dependent: the port
+//   measures with the runtime now_ms() millisecond clock
+//   where the original uses time.perf_counter(). The
+//   fixtures compare request bytes, latency line shapes
+//   and counts, probe verdict lines and summaries — never
+//   the ms numbers.
+// - The User-Agent header is the literal
+//   "Python-urllib/3.12", the default of the CPython 3.12
+//   urllib that produced the fixtures.
+// - Redirects are not followed (urllib follows 3xx with a
+//   Location); any non-2xx status is a failed request.
+//   Chunked transfer-encoded responses are not decoded;
+//   the stub and the real service answer with a
+//   Content-Length. The 30-second urlopen timeout has no
+//   net_* equivalent.
+// - Tokenisation is byte-oriented, as in pandora_client:
+//   bytes >= 128 are word characters, so UTF-8 tokens match
+//   the original exactly, but non-ASCII letters are not
+//   case-folded (CPython lower() folds them). The fixture
+//   probes use lower-case non-ASCII only.
+// - A response body that is valid JSON but not an object
+//   (or whose hits field is not a list) crashes the
+//   original (AttributeError / TypeError); the port treats
+//   it as UNAVAILABLE (non-object) or as an empty result
+//   (non-list hits). The service and the fixture stub
+//   answer with objects holding list hits.
+// - The latency file is written when the run completes
+//   where the original writes and flushes it per request;
+//   the final bytes of a completed run are identical.
+
+struct PeBase {
+    host: string;
+    port: i64;
+    netloc: string;
+    prefix: string;
+}
+
+struct PePost {
+    unavail: bool;
+    v: JVal;
+}
+
+struct PeResp {
+    state: i64;   // 0 UNAVAILABLE, 1 empty, 2 hit
+    hits: Array<JVal>;
+}
+
+struct PeAsk {
+    unavail: bool;
+    kind: string;
+    hits: Array<JVal>;
+}
+
+fn pe_find(s: string, sub: string, start: i64) -> i64 {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 || nb > ns || start < 0 { return 0 - 1; }
+    var i: i64 = start;
+    while i + nb <= ns {
+        var ok: bool = true;
+        var j: i64 = 0;
+        while j < nb {
+            if ord_at(s, i + j) != ord_at(sub, j) { ok = false; break; }
+            j = j + 1;
+        }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pe_contains(s: string, sub: string) -> bool { return pe_find(s, sub, 0) >= 0; }
+
+fn pe_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+fn pe_all_ws(s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(s) {
+        if !pe_is_ws(ord_at(s, i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pe_lower_c(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+// CPython str.lower() + split() + join(" "): whitespace-run
+// tokenisation of the lowered text (ASCII case folding; see
+// the header for the non-ASCII bound).
+fn pe_norm(s: string) -> string {
+    var toks: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(s) {
+        var c: i64 = 32;
+        if i < len(s) { c = ord_at(s, i); }
+        if pe_is_ws(c) {
+            if len(cur) > 0 { push(toks, cur); cur = ""; }
+        } else {
+            cur = cur + chr(pe_lower_c(c));
+        }
+        i = i + 1;
+    }
+    return join(toks, " ");
+}
+
+// The word tokeniser of the Python original (words()):
+// lower-case, then runs of [a-z0-9], bytes >= 128 and the
+// hyphen are word characters; each token is stripped of
+// leading and trailing hyphens and empty tokens dropped.
+// Byte-oriented: identical to pandora_words in
+// tools/pandora_client.cor.
+fn pe_words(text: string) -> Array<string> {
+    var words: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(text) {
+        var c: i64 = 32;
+        if i < len(text) { c = pe_lower_c(ord_at(text, i) & 255); }
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 || c == 45) {
+            if start < i {
+                var a: i64 = start;
+                var b: i64 = i;
+                while a < b && ord_at(text, a) == 45 { a = a + 1; }
+                while b > a && ord_at(text, b - 1) == 45 { b = b - 1; }
+                if a < b {
+                    var w: string = "";
+                    var k: i64 = a;
+                    while k < b {
+                        w = w + chr(pe_lower_c(ord_at(text, k) & 255));
+                        k = k + 1;
+                    }
+                    push(words, w);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return words;
+}
+
+// The IGNORE set of the Python original, verbatim: the
+// string below is the exact literal the original splits on
+// whitespace to build its set (including the lone "s").
+fn pe_ignore(w: string) -> bool {
+    let ignore: string = " who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents file attached upload uploaded using search research look up quote cite references explain much many any available information regarding would like your also then more s again define meaning means called ";
+    return pe_contains(ignore, " " + w + " ");
+}
+
+fn pe_terms(q: string) -> Array<string> {
+    var parts: Array<string> = pe_words(q);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(parts) {
+        if !pe_ignore(parts[i]) {
+            var dup: bool = false;
+            var j: i64 = 0;
+            while j < len(out) {
+                if out[j] == parts[i] { dup = true; }
+                j = j + 1;
+            }
+            if !dup { push(out, parts[i]); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pe_tail(w: Array<string>, a: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = a;
+    while i < len(w) { push(out, w[i]); i = i + 1; }
+    return out;
+}
+
+fn pe_head(w: Array<string>, b: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < b && i < len(w) { push(out, w[i]); i = i + 1; }
+    return out;
+}
+
+// Definition intent, mirroring def_target() in the Python
+// original (and pandora_def_target in pandora_client.cor):
+// "define X", "meaning of X", "what is/are X",
+// "what does X mean". Sets flag[0] and returns the target
+// (content words of the rest, stopwords filtered, deduped,
+// order kept) or leaves flag[0] false.
+fn pe_def_target(q: string, var flag: Array<bool>) -> string {
+    flag[0] = false;
+    var w: Array<string> = pe_words(q);
+    if len(w) == 0 { return ""; }
+    var rest: Array<string> = [];
+    var matched: bool = true;
+    if w[0] == "define" && len(w) >= 2 { rest = pe_tail(w, 1); }
+    else { if w[0] == "meaning" && len(w) >= 3 && w[1] == "of" { rest = pe_tail(w, 2); }
+    else { if w[0] == "what" && len(w) >= 3 && (w[1] == "is" || w[1] == "are") { rest = pe_tail(w, 2); }
+    else { if w[0] == "what" && len(w) >= 4 && w[1] == "does" && w[len(w) - 1] == "mean" {
+        rest = pe_tail(pe_head(w, len(w) - 1), 2);
+    } else { matched = false; } } } }
+    if !matched { return ""; }
+    var t: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(rest) {
+        if !pe_ignore(rest[i]) {
+            var dup: bool = false;
+            var j: i64 = 0;
+            while j < len(t) {
+                if t[j] == rest[i] { dup = true; }
+                j = j + 1;
+            }
+            if !dup { push(t, rest[i]); }
+        }
+        i = i + 1;
+    }
+    if len(t) == 0 { return ""; }
+    flag[0] = true;
+    return join(t, " ");
+}
+
+// CPython max(terms, key=len): the FIRST longest term.
+fn pe_longest(ts: Array<string>) -> string {
+    var best: string = "";
+    var i: i64 = 0;
+    while i < len(ts) {
+        if len(ts[i]) > len(best) { best = ts[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn pe_parse_base(base: string) -> PeBase {
+    var rest: string = base;
+    if len(rest) >= 7 && substring(rest, 0, 7) == "http://" {
+        rest = substring(rest, 7, len(rest) - 7);
+    }
+    var slash: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i < len(rest) {
+        if ord_at(rest, i) == 47 { slash = i; break; }
+        i = i + 1;
+    }
+    var netloc: string = rest;
+    var prefix: string = "";
+    if slash >= 0 {
+        netloc = substring(rest, 0, slash);
+        prefix = substring(rest, slash, len(rest) - slash);
+    }
+    var host: string = netloc;
+    var port: i64 = 80;
+    var j: i64 = 0;
+    while j < len(netloc) {
+        if ord_at(netloc, j) == 58 {
+            host = substring(netloc, 0, j);
+            port = to_i64(substring(netloc, j + 1, len(netloc) - j - 1));
+            break;
+        }
+        j = j + 1;
+    }
+    return PeBase {host: host, port: port, netloc: netloc, prefix: prefix};
+}
+
+// post() of the Python original: one urllib-shaped POST,
+// one latency line appended to lat (the original writes and
+// flushes it per request), and either the parsed JSON value
+// or the UNAVAILABLE sentinel. Transport failure and HTTP
+// error statuses mark the latency line UNAVAILABLE; a
+// transport success with an unparseable body marks it OK
+// and is still UNAVAILABLE to the caller, as in the
+// original.
+fn pe_post(b: PeBase, path: string, payload: string, ep: string, q: string, var lat: Array<string>) -> PePost {
+    let t0: i64 = now_ms();
+    var status: i64 = 0;
+    var body: string = "";
+    let fd: i64 = net_connect(b.host, b.port);
+    if fd >= 0 {
+        let req: string = "POST " + b.prefix + path + " HTTP/1.1\r\n"
+            + "Accept-Encoding: identity\r\n"
+            + "Content-Length: " + str_i64(len(payload)) + "\r\n"
+            + "Host: " + b.netloc + "\r\n"
+            + "User-Agent: Python-urllib/3.12\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Connection: close\r\n\r\n" + payload;
+        if net_write(fd, req) == len(req) {
+            let raw: string = net_read(fd, 524288);
+            if len(raw) >= 12 {
+                status = to_i64(substring(raw, 9, 3));
+                let at: i64 = pe_find(raw, "\r\n\r\n", 0);
+                if at >= 0 { body = substring(raw, at + 4, len(raw) - at - 4); }
+            }
+        }
+        let _c: i64 = net_close(fd);
+    }
+    let failed: bool = status < 200 || status >= 300;
+    let ms: f64 = (now_ms() - t0) * 1.0;
+    var state: string = "OK";
+    if failed { state = "UNAVAILABLE"; }
+    push(lat, "{\"ep\": " + pj_escape_ascii(ep)
+        + ", \"ms\": " + py_repr_f64(py_round_f64(ms, 3))
+        + ", \"q\": " + pj_escape_ascii(q)
+        + ", \"state\": " + pj_escape_ascii(state) + "}");
+    if failed { return PePost {unavail: true, v: jnull()}; }
+    let r: JResult = json_parse(body);
+    if !r.ok { return PePost {unavail: true, v: jnull()}; }
+    return PePost {unavail: false, v: r.v};
+}
+
+// The count test of the original: r.get("count", 0) == 0.
+// A missing key defaults to 0; False == 0 in CPython; a
+// null count is NOT == 0 there and falls through to the
+// hits test, as here.
+fn pe_count_zero(v: JVal) -> bool {
+    if !json_has(v, "count") { return true; }
+    let c: JVal = json_get(v, "count");
+    if c.kind == 2 { return c.i == 0; }
+    if c.kind == 3 { return to_f64(c.raw) == 0.0; }
+    if c.kind == 1 { return !c.b; }
+    return false;
+}
+
+// atom() and search() of the original, folded into one:
+// UNAVAILABLE aborts (state 0); a falsy result, a zero
+// count or a missing/empty hits list is an empty result
+// (state 1); otherwise the hits are returned (state 2).
+fn pe_call(b: PeBase, path: string, payload: string, ep: string, q: string, var lat: Array<string>) -> PeResp {
+    let p: PePost = pe_post(b, path, payload, ep, q, lat);
+    if p.unavail { return PeResp {state: 0, hits: []}; }
+    let v: JVal = p.v;
+    if v.kind == 0 { return PeResp {state: 1, hits: []}; }
+    if v.kind == 5 && len(v.items) == 0 { return PeResp {state: 1, hits: []}; }
+    if v.kind == 6 {
+        if pe_count_zero(v) { return PeResp {state: 1, hits: []}; }
+        let h: JVal = json_get(v, "hits");
+        if h.kind != 5 || len(h.items) == 0 { return PeResp {state: 1, hits: []}; }
+        return PeResp {state: 2, hits: h.items};
+    }
+    if v.kind == 1 && !v.b { return PeResp {state: 1, hits: []}; }
+    if v.kind == 4 && len(v.raw) == 0 { return PeResp {state: 1, hits: []}; }
+    if v.kind == 2 && v.i == 0 { return PeResp {state: 1, hits: []}; }
+    if v.kind == 3 && to_f64(v.raw) == 0.0 { return PeResp {state: 1, hits: []}; }
+    // valid JSON, truthy, not an object: the original
+    // crashes on r.get here; the port reports UNAVAILABLE
+    // (recorded in the header).
+    return PeResp {state: 0, hits: []};
+}
+
+fn pe_atom(b: PeBase, term: string, var lat: Array<string>) -> PeResp {
+    return pe_call(b, "/v1/atom", "{\"term\": " + pj_escape_ascii(term) + "}", "atom", term, lat);
+}
+
+fn pe_search(b: PeBase, query: string, var lat: Array<string>) -> PeResp {
+    return pe_call(b, "/v1/search", "{\"query\": " + pj_escape_ascii(query) + ", \"limit\": 5}", "search", query, lat);
+}
+
+// ask() of the Python original: the fallback chain, with
+// UNAVAILABLE aborting the whole chain at once.
+fn pe_ask(b: PeBase, q: string, var lat: Array<string>) -> PeAsk {
+    var flag: Array<bool> = [false];
+    let tgt: string = pe_def_target(q, flag);
+    if flag[0] {
+        var r: PeResp = pe_atom(b, tgt, lat);
+        if r.state == 0 { return PeAsk {unavail: true, kind: "", hits: []}; }
+        if r.state == 2 { return PeAsk {unavail: false, kind: "atom", hits: r.hits}; }
+        var r2: PeResp = pe_search(b, tgt, lat);
+        if r2.state == 0 { return PeAsk {unavail: true, kind: "", hits: []}; }
+        if r2.state == 2 { return PeAsk {unavail: false, kind: "search", hits: r2.hits}; }
+        return PeAsk {unavail: false, kind: "none", hits: []};
+    }
+    var ts: Array<string> = pe_terms(q);
+    if len(ts) == 0 { return PeAsk {unavail: false, kind: "none", hits: []}; }
+    let q1: string = join(ts, " ");
+    var a: PeResp = pe_search(b, q1, lat);
+    if a.state == 0 { return PeAsk {unavail: true, kind: "", hits: []}; }
+    if a.state == 2 { return PeAsk {unavail: false, kind: "search", hits: a.hits}; }
+    var reduced: string = "";
+    if len(ts) >= 2 { reduced = ts[0] + " " + ts[1]; } else { reduced = pe_longest(ts); }
+    if reduced != q1 {
+        var c: PeResp = pe_search(b, reduced, lat);
+        if c.state == 0 { return PeAsk {unavail: true, kind: "", hits: []}; }
+        if c.state == 2 { return PeAsk {unavail: false, kind: "search", hits: c.hits}; }
+    }
+    if len(ts) >= 3 {
+        let longest: string = pe_longest(ts);
+        if longest != q1 && longest != reduced {
+            var d: PeResp = pe_search(b, longest, lat);
+            if d.state == 0 { return PeAsk {unavail: true, kind: "", hits: []}; }
+            if d.state == 2 { return PeAsk {unavail: false, kind: "search", hits: d.hits}; }
+        }
+    }
+    return PeAsk {unavail: false, kind: "none", hits: []};
+}
+
+fn pe_split_tab(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == 9 {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pe_hit_str(h: JVal, key: string) -> string {
+    let v: JVal = json_get(h, key);
+    if v.kind == 4 { return v.raw; }
+    return "";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let base: PeBase = pe_parse_base(a[0]);
+    var lat: Array<string> = [];
+    // the probe lines: file lines (newline stripped) whose
+    // strip() is non-empty, as in the original
+    var lines: Array<string> = [];
+    let content: string = read_file(a[1]);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(content) {
+        if i == len(content) || ord_at(content, i) == 10 {
+            let line: string = substring(content, start, i - start);
+            if !pe_all_ws(line) { push(lines, line); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var ans_t: i64 = 0;
+    var ans_ok: i64 = 0;
+    var abs_t: i64 = 0;
+    var abs_ok: i64 = 0;
+    var unavail: i64 = 0;
+    var idx: i64 = 0;
+    while idx < len(lines) {
+        let f: Array<string> = pe_split_tab(lines[idx]);
+        if len(f) != 3 {
+            print("PROBE " + str_i64(idx + 1) + " FAIL malformed");
+            idx = idx + 1;
+            continue;
+        }
+        let q: string = f[0];
+        let exp: string = f[1];
+        let src: string = f[2];
+        let r: PeAsk = pe_ask(base, q, lat);
+        if r.unavail {
+            unavail = unavail + 1;
+            print("PROBE " + str_i64(idx + 1) + " UNAVAILABLE :: " + q);
+            if exp == "ABSTAIN" { abs_t = abs_t + 1; } else { ans_t = ans_t + 1; }
+            idx = idx + 1;
+            continue;
+        }
+        var ok: bool = false;
+        if exp == "ABSTAIN" {
+            abs_t = abs_t + 1;
+            ok = r.kind == "none";
+            if ok { abs_ok = abs_ok + 1; }
+        } else {
+            ans_t = ans_t + 1;
+            var txt: string = "";
+            var src_ok: bool = src == "-";
+            var hi: i64 = 0;
+            while hi < len(r.hits) {
+                txt = txt + pe_hit_str(r.hits[hi], "meaning") + "\n" + pe_hit_str(r.hits[hi], "text") + "\n";
+                if pe_hit_str(r.hits[hi], "source") == src { src_ok = true; }
+                hi = hi + 1;
+            }
+            ok = r.kind != "none" && pe_contains(pe_norm(txt), pe_norm(exp)) && src_ok;
+            if ok { ans_ok = ans_ok + 1; }
+        }
+        var verdict: string = "FAIL";
+        if ok { verdict = "PASS"; }
+        print("PROBE " + str_i64(idx + 1) + " " + verdict + " kind=" + r.kind + " :: " + q);
+        idx = idx + 1;
+    }
+    print("ANSWERABLE " + str_i64(ans_ok) + "/" + str_i64(ans_t));
+    print("ABSTAIN " + str_i64(abs_ok) + "/" + str_i64(abs_t));
+    print("UNAVAILABLE " + str_i64(unavail) + " (counted separately; never scored as UNKNOWN/empty)");
+    var latout: string = "";
+    var li: i64 = 0;
+    while li < len(lat) {
+        latout = latout + lat[li] + "\n";
+        li = li + 1;
+    }
+    let _w: bool = write_file(a[2], latout);
+}
