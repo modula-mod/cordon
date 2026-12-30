@@ -1,0 +1,158 @@
+// pack_lib.cor — the PCAPX pack directory layer for the
+// Language Programme Phase D ports of the Pandora Compress
+// toolchain (tools/pandora_compress/pack.py's load_dir and
+// read_block, shared by pack.cor, pack_report.cor and
+// build_pidx.cor exactly as the Python tools share pack.py).
+//
+// Format (PANDORA-CAPX/1): 8-byte magic "PCAPX001", 8-byte
+// big-endian directory length, the directory as compact JSON,
+// then each file's zlib-level-9 blocks in order. Directory
+// shape and key order are pack.py's:
+//   {"format":"PANDORA-CAPX/1","block_target":N,
+//    "files":[{"name":..,"size":..,"sha256":..,
+//      "blocks":[{"raw_off":..,"rlen":..,"clen":..,"sha":..,
+//                 "pack_off":..}]}]}
+//
+// Stated differences from the Python, none of which change any
+// output byte:
+//   * read_block takes the whole pack file's bytes (the port
+//     reads the file once) where Python seeks per block; the
+//     returned bytes are the same.
+//   * Python's assert failures (bad magic, block hash
+//     mismatch) crash with a traceback and exit 1; the port
+//     reports through the ok flag and its callers print a
+//     message and exit 1. Exit codes match; stderr text of a
+//     failure does not (recorded here, per programme rules).
+
+struct PackBlock {
+    raw_off: i64;
+    rlen: i64;
+    clen: i64;
+    sha: string;
+    pack_off: i64;
+}
+
+struct PackFile {
+    name: string;
+    size: i64;
+    sha256: string;
+    blocks: Array<PackBlock>;
+}
+
+struct PackDir {
+    block_target: i64;
+    files: Array<PackFile>;
+}
+
+fn pack_dir_empty() -> PackDir {
+    let files: Array<PackFile> = [];
+    return PackDir { block_target: 0, files: files };
+}
+
+// Parse a pack file's bytes into its directory. ok[0] is set
+// false on any structural failure (short file, bad magic,
+// unparseable directory).
+fn pack_parse_dir(data: string, var ok: Array<bool>) -> PackDir {
+    ok[0] = true;
+    if len(data) < 16 {
+        ok[0] = false;
+        return pack_dir_empty();
+    }
+    if substring(data, 0, 8) != "PCAPX001" {
+        ok[0] = false;
+        return pack_dir_empty();
+    }
+    var dl: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        dl = dl * 256 + ord_at(data, 8 + i);
+        i = i + 1;
+    }
+    if 16 + dl > len(data) {
+        ok[0] = false;
+        return pack_dir_empty();
+    }
+    let res: JResult = json_parse(substring(data, 16, dl));
+    if !res.ok {
+        ok[0] = false;
+        return pack_dir_empty();
+    }
+    let root: JVal = res.v;
+    var dir: PackDir = pack_dir_empty();
+    dir.block_target = json_get(root, "block_target").i;
+    let jfiles: JVal = json_get(root, "files");
+    var fi: i64 = 0;
+    while fi < len(jfiles.items) {
+        let jf: JVal = jfiles.items[fi];
+        var pf: PackFile = PackFile { name: json_get(jf, "name").raw, size: json_get(jf, "size").i, sha256: json_get(jf, "sha256").raw, blocks: [] };
+        let jblocks: JVal = json_get(jf, "blocks");
+        var bi: i64 = 0;
+        while bi < len(jblocks.items) {
+            let jb: JVal = jblocks.items[bi];
+            push(pf.blocks, PackBlock {
+                raw_off: json_get(jb, "raw_off").i,
+                rlen: json_get(jb, "rlen").i,
+                clen: json_get(jb, "clen").i,
+                sha: json_get(jb, "sha").raw,
+                pack_off: json_get(jb, "pack_off").i
+            });
+            bi = bi + 1;
+        }
+        push(dir.files, pf);
+        fi = fi + 1;
+    }
+    return dir;
+}
+
+// Decompress and verify one block out of the whole pack bytes.
+// ok[0] is set false on decompress failure or hash/length
+// mismatch (Python: zlib error / assert, exit 1 at the caller).
+fn pack_read_block(data: string, b: PackBlock, var ok: Array<bool>) -> string {
+    ok[0] = true;
+    if b.pack_off + b.clen > len(data) {
+        ok[0] = false;
+        return "";
+    }
+    let comp: string = substring(data, b.pack_off, b.clen);
+    let raw: string = zlib_decompress(comp);
+    if len(raw) != b.rlen || sha256(raw) != b.sha {
+        ok[0] = false;
+        return "";
+    }
+    return raw;
+}
+
+// The directory as a JVal tree in pack.py's exact key order,
+// for pj_dumps compact serialisation.
+fn pack_dir_jval(dir: PackDir) -> JVal {
+    var root: JVal = pj_obj();
+    root = pj_put(root, "format", pj_str("PANDORA-CAPX/1"));
+    root = pj_put(root, "block_target", pj_int(dir.block_target));
+    var jfiles: Array<JVal> = [];
+    var fi: i64 = 0;
+    while fi < len(dir.files) {
+        let pf: PackFile = dir.files[fi];
+        var jf: JVal = pj_obj();
+        jf = pj_put(jf, "name", pj_str(pf.name));
+        jf = pj_put(jf, "size", pj_int(pf.size));
+        jf = pj_put(jf, "sha256", pj_str(pf.sha256));
+        var jblocks: Array<JVal> = [];
+        var bi: i64 = 0;
+        while bi < len(pf.blocks) {
+            let b: PackBlock = pf.blocks[bi];
+            var jb: JVal = pj_obj();
+            jb = pj_put(jb, "raw_off", pj_int(b.raw_off));
+            jb = pj_put(jb, "rlen", pj_int(b.rlen));
+            jb = pj_put(jb, "clen", pj_int(b.clen));
+            jb = pj_put(jb, "sha", pj_str(b.sha));
+            jb = pj_put(jb, "pack_off", pj_int(b.pack_off));
+            push(jblocks, jb);
+            bi = bi + 1;
+        }
+        jf = pj_put(jf, "blocks", pj_arr(jblocks));
+        push(jfiles, jf);
+        fi = fi + 1;
+    }
+    root = pj_put(root, "files", pj_arr(jfiles));
+    return root;
+}

@@ -1,0 +1,275 @@
+// pack.cor — Pandora Compress lossless CAP-style packer
+// (Language Programme Phase D port of
+// tools/pandora_compress/pack.py; the directory layer lives in
+// pack_lib.cor, shared with pack_report.cor and
+// build_pidx.cor).
+//
+// Packs whole files into line-aligned blocks (~256 KiB raw
+// each), each block zlib-compressed independently at level 9,
+// with a directory recording per-block and per-file sha256.
+// Refuses any input whose sha256 starts with a forbidden
+// (frozen eval) prefix, exactly as the Python does.
+//
+// Usage:
+//   pack pack <out.pack> <file:name> [<file:name> ...]
+//   pack verify <pack>
+//   pack unpack <pack> <outdir>
+//
+// Bounded substitutions (recorded per programme rules; none
+// changes stdout or exit codes on any input the fixtures
+// exercise):
+//   * Python assertion/traceback failures (bad magic, block
+//     hash mismatch, missing input file) exit 1 with a
+//     traceback on stderr; the port exits 1 with a one-line
+//     message on stderr. Stdout up to the failure is identical.
+//   * PCAPX_BLOCK parsing: Python int() accepts surrounding
+//     whitespace and a sign; the port's to_i64 covers the
+//     plain decimal form the variable is ever set to.
+
+fn pk_rfind_lf(data: string, lo: i64, hi: i64) -> i64 {
+    var i: i64 = hi - 1;
+    while i >= lo {
+        if ord_at(data, i) == 10 { return i; }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn pk_find_lf(data: string, lo: i64) -> i64 {
+    var i: i64 = lo;
+    while i < len(data) {
+        if ord_at(data, i) == 10 { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pk_block_target() -> i64 {
+    let env: string = getenv("PCAPX_BLOCK");
+    if len(env) > 0 { return to_i64(env); }
+    return 262144;
+}
+
+fn pk_fail(msg: string) -> i64 {
+    eprint("pack: " + msg);
+    return 1;
+}
+
+// Assemble a PackDir from the flat per-block arrays (the
+// fixpoint rebuilds it as offsets settle).
+fn pk_build_dir(block_target: i64, names: Array<string>, sizes: Array<i64>,
+                hashes: Array<string>, counts: Array<i64>,
+                raw_offs: Array<i64>, rlens: Array<i64>, clens: Array<i64>,
+                shas: Array<string>, offs: Array<i64>) -> PackDir {
+    var dir: PackDir = pack_dir_empty();
+    dir.block_target = block_target;
+    var idx: i64 = 0;
+    var fi: i64 = 0;
+    while fi < len(names) {
+        var pf: PackFile = PackFile { name: names[fi], size: sizes[fi], sha256: hashes[fi], blocks: [] };
+        var bj: i64 = 0;
+        while bj < counts[fi] {
+            push(pf.blocks, PackBlock { raw_off: raw_offs[idx], rlen: rlens[idx], clen: clens[idx], sha: shas[idx], pack_off: offs[idx] });
+            idx = idx + 1;
+            bj = bj + 1;
+        }
+        push(dir.files, pf);
+        fi = fi + 1;
+    }
+    return dir;
+}
+
+// The packer. Returns a process exit code.
+fn pk_pack(out_path: string, paths: Array<string>, names: Array<string>) -> i64 {
+    let block: i64 = pk_block_target();
+    var fsizes: Array<i64> = [];
+    var fhashes: Array<string> = [];
+    var fcounts: Array<i64> = [];
+    var raw_offs: Array<i64> = [];
+    var rlens: Array<i64> = [];
+    var clens: Array<i64> = [];
+    var shas: Array<string> = [];
+    var comps: Array<string> = [];
+    var fi: i64 = 0;
+    while fi < len(paths) {
+        let path: string = paths[fi];
+        let name: string = names[fi];
+        if !file_exists(path) {
+            return pk_fail("cannot read " + path);
+        }
+        let data: string = read_file(path);
+        let h: string = sha256(data);
+        if substring(h, 0, 8) == "1fbc3321" || substring(h, 0, 8) == "410064df" {
+            print("REFUSED frozen-eval input: " + name + " " + h);
+            exit(3);
+        }
+        let n: i64 = len(data);
+        var nblocks: i64 = 0;
+        var pos: i64 = 0;
+        while pos < n {
+            var end: i64 = pos + block;
+            if end > n { end = n; }
+            if end < n {
+                let nl: i64 = pk_rfind_lf(data, pos, end);
+                if nl > pos {
+                    end = nl + 1;
+                } else {
+                    let nl2: i64 = pk_find_lf(data, pos);
+                    if nl2 < 0 { end = n; } else { end = nl2 + 1; }
+                }
+            }
+            let raw: string = substring(data, pos, end - pos);
+            let comp: string = zlib_compress(raw, 9);
+            push(raw_offs, pos);
+            push(rlens, len(raw));
+            push(clens, len(comp));
+            push(shas, sha256(raw));
+            push(comps, comp);
+            nblocks = nblocks + 1;
+            pos = end;
+        }
+        print("packed " + name + ": " + str_i64(n) + " B in " + str_i64(nblocks) + " blocks");
+        push(fsizes, n);
+        push(fhashes, h);
+        push(fcounts, nblocks);
+        fi = fi + 1;
+    }
+    // assign pack offsets; iterate to fixpoint (offsets depend
+    // on the directory's own serialised length)
+    var offs: Array<i64> = [];
+    var t: i64 = 0;
+    while t < len(clens) {
+        push(offs, 0);
+        t = t + 1;
+    }
+    var dir_bytes: string = "";
+    var iter: i64 = 0;
+    while iter < 10 {
+        let dir0: PackDir = pk_build_dir(block, names, fsizes, fhashes, fcounts, raw_offs, rlens, clens, shas, offs);
+        dir_bytes = pj_dumps(pack_dir_jval(dir0), 0, false, true);
+        var cur: i64 = 16 + len(dir_bytes);
+        var changed: bool = false;
+        var k: i64 = 0;
+        while k < len(clens) {
+            if offs[k] != cur { changed = true; }
+            offs[k] = cur;
+            cur = cur + clens[k];
+            k = k + 1;
+        }
+        if !changed { iter = 10; }
+        iter = iter + 1;
+    }
+    let dirf: PackDir = pk_build_dir(block, names, fsizes, fhashes, fcounts, raw_offs, rlens, clens, shas, offs);
+    dir_bytes = pj_dumps(pack_dir_jval(dirf), 0, false, true);
+    var out: string = "PCAPX001";
+    var dl: i64 = len(dir_bytes);
+    var sh: i64 = 56;
+    while sh >= 0 {
+        out = out + chr((dl >> sh) & 255);
+        sh = sh - 8;
+    }
+    out = out + dir_bytes;
+    var ci: i64 = 0;
+    while ci < len(comps) {
+        out = out + comps[ci];
+        ci = ci + 1;
+    }
+    let wok: bool = write_file(out_path, out);
+    if !wok {
+        return pk_fail("cannot write " + out_path);
+    }
+    var total_raw: i64 = 0;
+    var fk: i64 = 0;
+    while fk < len(fsizes) {
+        total_raw = total_raw + fsizes[fk];
+        fk = fk + 1;
+    }
+    let total_pack: i64 = len(out);
+    let ratio: f64 = to_f64(str_i64(total_pack)) / to_f64(str_i64(total_raw));
+    let compr: f64 = to_f64(str_i64(total_raw)) / to_f64(str_i64(total_pack));
+    print("PACK DONE raw=" + str_i64(total_raw) + " pack=" + str_i64(total_pack)
+        + " ratio=" + py_fixed(ratio, 4) + " compression=" + py_fixed(compr, 2) + "x -> " + out_path);
+    return 0;
+}
+
+// verify (and optionally unpack). Returns a process exit code.
+fn pk_verify(pack_path: string, outdir: string) -> i64 {
+    if !file_exists(pack_path) {
+        return pk_fail("cannot read " + pack_path);
+    }
+    let data: string = read_file(pack_path);
+    var okf: Array<bool> = [true];
+    let dir: PackDir = pack_parse_dir(data, okf);
+    if !okf[0] {
+        return pk_fail("bad magic or directory in " + pack_path);
+    }
+    var all_ok: bool = true;
+    var fi: i64 = 0;
+    while fi < len(dir.files) {
+        let fe: PackFile = dir.files[fi];
+        var buf: string = "";
+        var bi: i64 = 0;
+        var bok: bool = true;
+        while bi < len(fe.blocks) {
+            var okb: Array<bool> = [true];
+            let raw: string = pack_read_block(data, fe.blocks[bi], okb);
+            if !okb[0] { bok = false; }
+            buf = buf + raw;
+            bi = bi + 1;
+        }
+        if !bok {
+            return pk_fail("block hash mismatch in " + pack_path);
+        }
+        let h: string = sha256(buf);
+        let good: bool = h == fe.sha256 && len(buf) == fe.size;
+        if !good { all_ok = false; }
+        var tag: string = "BAD";
+        if good { tag = "OK "; }
+        print(tag + " " + fe.name + ": " + str_i64(len(buf)) + " B sha256=" + h);
+        if outdir != "" {
+            let mkrc: i64 = system("mkdir -p " + outdir);
+            let wok: bool = write_file(outdir + "/" + fe.name, buf);
+            if !wok {
+                return pk_fail("cannot write " + outdir + "/" + fe.name);
+            }
+        }
+        fi = fi + 1;
+    }
+    if all_ok {
+        print("ROUNDTRIP PASS");
+        return 0;
+    }
+    print("ROUNDTRIP FAIL");
+    return 1;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 { exit(0); }
+    let cmd: string = a[0];
+    if cmd == "pack" {
+        var paths: Array<string> = [];
+        var names: Array<string> = [];
+        var i: i64 = 2;
+        while i < len(a) {
+            let spec: string = a[i];
+            var cut: i64 = 0 - 1;
+            var j: i64 = 0;
+            while j < len(spec) {
+                if substring(spec, j, 1) == ":" { cut = j; }
+                j = j + 1;
+            }
+            push(paths, substring(spec, 0, cut));
+            push(names, substring(spec, cut + 1, len(spec) - cut - 1));
+            i = i + 1;
+        }
+        exit(pk_pack(a[1], paths, names));
+    }
+    if cmd == "verify" {
+        exit(pk_verify(a[1], ""));
+    }
+    if cmd == "unpack" {
+        exit(pk_verify(a[1], a[2]));
+    }
+    exit(0);
+}
