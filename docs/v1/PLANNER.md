@@ -71,8 +71,8 @@ Clauses are then processed in order:
    - a question clause (ends `?`) **starts a step**, except a
      question containing `blank` that immediately follows an
      equation step with no question yet — it **joins** that step;
-   - a clause starting `A number has`, `Round `, `Spell `, or
-     `Write ` **starts a step**;
+   - a clause starting `A number has`, `Round `, `Spell `,
+     `Write `, or `Compute ` **starts a step**;
    - any other clause is **context** and attaches to the next
      step.
 4. Steps are the resulting groups, in order. The step count is
@@ -91,7 +91,8 @@ Within a step after the first, anaphoric references are replaced
 by the value of the **latest PROVEN register** (section 2.3),
 using these phrase rules, applied longest-first:
 
-`{R}` (literal) · `the missing number` · `that digit` ·
+`{R}` (literal) · `the number you get` (value inlined after
+"the number") · `the missing number` · `that digit` ·
 `that value` · `of the result` · `in the result` · `the result` ·
 `than the number` · `Spell the number` (value appended) ·
 `the total` (in the rewritten equation form only, via rule 2).
@@ -177,6 +178,13 @@ Two honesty constraints, registered in advance:
   on the raw composed prompts, scored by the estate's standard
   behavioural probe (`probea2a`). Reported in its own column,
   never merged with hybrid scores.
+
+Amendment, recorded before any build commit (2026-12-30): the
+step-start prefixes in 2.1 also include `Compute ` (the ADD
+family's surface), and the substitution rules in 2.2 also
+include `the number you get`. Both were settled while aligning
+the three-step templates of section 5 with the pool's recorded
+surfaces; no bar, set, or boundary changed.
 
 ## 3. Interfaces
 
