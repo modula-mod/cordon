@@ -163,8 +163,59 @@ visible act; it does not make it impossible.
 **Enforcement tests** — run in the enforcement clone on a scratch
 branch (2026-12-30; scratch commits discarded, outputs are the
 record):
+1. **New `.py` added, hook active** — `tools/enforcement/scratch_new.py`
+   staged and committed (checker rebuild forced, to measure the cold
+   path). The commit was refused in 7 s end to end:
 
-TEST-EVIDENCE-PLACEHOLDER
+   ```
+   NEW FOREIGN FILE: tools/enforcement/scratch_new.py [PYTHON FILE (C-001) per tools/compliance.cor, ADR-004]
+     The Phase 0 standing rule (docs/v1/LANGUAGE-PROGRAMME.md, Phase 0) prohibits new foreign
+     implementations in-tree. Port it to Cordon, keep the prototype outside the tree, or record
+     a governed exception BEFORE the fact. Modifying or deleting an inventoried foreign file
+     (tools/enforcement/foreign-baseline.txt) is the migration's work and passes this check.
+   FOREIGN-GATE: FAIL - commit rejected: 1 new foreign file(s)
+   T1 commit exit: 1 (elapsed: 7s)
+   ```
+
+2. **The same commit forced through with `--no-verify`, then the
+   suite-level check** — the bypass commit landed (exit 0), and the
+   checker in tree mode (exactly what `tests/run_tests.sh` now runs
+   before the compliance gate) caught it:
+
+   ```
+   T2 bypass commit exit: 0
+   NEW FOREIGN FILE: tools/enforcement/scratch_new.py [PYTHON FILE (C-001) per tools/compliance.cor, ADR-004]
+   FOREIGN-GATE: FAIL - 1 new foreign file(s) beyond the enforcement baseline
+   T2 suite-level tree check exit: 1
+   ```
+
+   The bypass commit was then dropped from the scratch branch and
+   the file verified absent.
+
+3. **Modifying an inventoried `.py`** (`tools/oasis_state.py`,
+   in the baseline) — hook verdict `FOREIGN-GATE: PASS - staged
+   change adds no new foreign files`; commit exit 0.
+4. **Deleting an inventoried `.py`** (`git rm tools/oasis_state.py`)
+   — same PASS; commit exit 0.
+5. **Rename into a foreign extension** (`git mv examples/hello.cor
+   examples/hello.py`) — refused like an addition:
+
+   ```
+   NEW FOREIGN FILE: examples/hello.py [PYTHON FILE (C-001) per tools/compliance.cor, ADR-004]
+   FOREIGN-GATE: FAIL - commit rejected: 1 new foreign file(s)
+   T5 commit exit: 1
+   ```
+
+The implementation commit itself was the hook's first live fire:
+it printed the governed-act warning (the commit creates the
+baseline) and `FOREIGN-GATE: PASS`. The full suite on the final
+state records the integration: `ok 71 - Phase 0 enforcement: no
+new foreign files beyond the enforcement baseline`, after which
+the suite stops at the compliance gate exactly as before this
+step — the standing FAIL at 29 violations is the migration's
+remaining work, not a regression (71 pre-gate checks pass, one
+more than before: this one).
+
 
 ### Phase A — the gates port (35 → 27)
 
