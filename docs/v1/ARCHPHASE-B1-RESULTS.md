@@ -150,14 +150,172 @@ decision position is the arm's subject.
   reproduces the verified WS1 re-dump of s2400 byte-for-byte
   (103,650,807 bytes), as does this build's stock `actdump`.
 
-## Headline: the WS1 neuron probe
+## Headline: the WS1 neuron probe — the guard FAILED in the registered window
 
-TBD after scoring.
+Checkpoint: manifest
+d936166c968d6adaacff604de1942cc66227a1c2a55706dc6a18b4a6f8e70a11,
+cold_loss 0.12750301459520014. Place rows after 800 steps: class 0
+norm 0.11715, class 1 norm 0.14818, classes 2/3/4 exactly 0 (no
+gradient — see the pool scan). Analysis:
+results/analysis-base-b1.txt (base + B1), results/analysis-r0-c1.txt
+(R0 + C1); dumps results/dump-b1.tsv, results/dump-r0.tsv,
+results/dump-c1.tsv, /root/mind-runs/dump-s2400.tsv. All figures are
+xin leave-one-out centroid accuracies, n = 270.
+
+Numlast tens marginal, L1–L5:
+
+| | L1 | L2 | L3 | L4 | L5 |
+|---|---|---|---|---|---|
+| base s2400 | 0.248 | 0.237 | 0.274 | 0.270 | 0.252 |
+| R0 | 0.178 | 0.156 | 0.178 | 0.163 | 0.167 |
+| C1 | 0.337 | 0.556 | **0.693** | 0.833 | 0.948 |
+| B1 | 0.133 | 0.378 | 0.470 | 0.663 | 0.859 |
+
+Numlast value, L1–L5: base 0.348 / 0.030 / 0.000 / 0.015 / 0.007;
+R0 0.948 / 0.763 / 0.774 / 0.674 / 0.685; C1 0.996 / 0.996 / 0.996 /
+1.000 / 1.000; B1 0.993 / 0.933 / 0.967 / 0.981 / 0.993. Numlast ones
+is 1.000 at L1–L5 for R0, C1 and B1 alike.
+
+**Guard reading.** The registered criterion — numlast tens ≥ 0.60 at
+≥ 1 of L1–L3 with value ≥ 0.85 at the same layer — is **NOT met**:
+B1 peaks at 0.470 (L3) inside the window. The factorised code is
+displaced, not destroyed: value stays ≥ 0.93 at every layer, tens
+reaches 0.663 at L4 and 0.859 at L5, and the hact readout climbs to
+0.974 at xfin. But the displacement is exactly what the guard was
+written to catch: adding the place vector to the tied digit
+embeddings perturbed the input geometry C1's code was built on, and
+the network re-derived the factorisation one layer deeper at lower
+fidelity. B1's tens marginal is below C1's at **every** layer L1–L4.
+
+Promptlast (the decision position) tens marginal, L1–L5:
+
+| | L1 | L2 | L3 | L4 | L5 |
+|---|---|---|---|---|---|
+| base s2400 | 0.144 | 0.389 | 0.263 | 0.315 | 0.281 |
+| R0 | 0.115 | 0.770 | 0.763 | 0.663 | 0.667 |
+| C1 | 0.174 | 0.748 | 0.744 | 0.696 | 0.678 |
+| B1 | 0.193 | 0.656 | 0.641 | 0.570 | 0.556 |
+
+Promptlast ones, L1–L5: base 0.100 / 0.115 / 0.104 / 0.104 / 0.052;
+R0 0.156 / 0.307 / 0.337 / 0.485 / 0.485; C1 0.304 / 0.326 / 0.352 /
+0.422 / 0.422; B1 0.244 / 0.311 / 0.326 / 0.496 / 0.470. Promptlast
+value is ≈ 0.000 at every layer for all four checkpoints — the
+decision position never carries the joint value, in any arm so far.
+
+The decision position did not gain from the input-side place
+feature; it lost. Promptlast tens fell ~0.09–0.13 against C1 at
+L2–L5. Whatever the phrasing gains below are made of, they are not
+made of a better-bound asked digit at promptlast.
 
 ## Full behaviour matrix (sealed sets, exact-match)
 
-TBD after scoring.
+| set | R0 | C1 | B1 |
+|---|---|---|---|
+| fit | 60/60 | 59/60 | 56/60 |
+| gen | 57/60 | 57/60 | 54/60 |
+| phr1 | 7/60 | 7/60 | 10/60 |
+| phr2 | 5/60 | 3/60 | **8/60** |
+| carry | 0/60 | 0/60 | 0/60 |
+| codefit | 0/15 | 0/15 | 0/15 |
+| codevar | 0/16 | 0/16 | 0/16 |
+
+Per-family movement, B1 vs C1. phr2: first_digit 0→2/10, round
+0→2/10, trade 2→3/10, left_over 1→1/10, ten_more 0→0, spell 0→0.
+phr1: worth 6→8/12, howmany 1→2/12, compose / expand / words 0→0.
+The phrasing gains sit in the digit-locating families — the same
+families the representation investigation's markers (R1) moved.
+The regression is concentrated in one family: parts_missing
+(fit 9→7/10, gen 5→2/6) — the family whose answer is the *other*
+part of the number. Raw outputs: results/b1-*.tsv.
+
+## Unedited samples
+
+Phrasing-2 successes (families C1 scored 0–2 in):
+
+- "Round 42 to the nearest ten." → `40` ✓
+- "If you trade 59 ones for groups of ten, how many tens do you
+  get?" → `5` ✓
+- "If you trade 68 ones for groups of ten, how many tens do you
+  get?" → `6` ✓
+- "What is the value of the last digit of 71?" →
+  `<|think|>The ones digit of 71 is 1, and its value is 1.<|answer|>1` ✓
+
+Phrasing failures, unchanged in kind:
+
+- "What is the value of the first digit of 24?" →
+  `<|think|>Add the parts: 20 is 1, and its value is 10.<|answer|>10`
+  (expected 20)
+- "What number is ten less than 28?" → `<|think|>Add the parts:
+  single part. The number is 20.<|answer|>20` (expected 18;
+  ten_more stays 0/10)
+- "Spell the number 26 in words." → `<|think|>Add the parts: single
+  part. The number is 5.<|answer|>5` (expected twenty-six; spell
+  stays 0/10)
+
+The fit/gen regression, in the model's own words:
+
+- "28 = ___ + 8. What number belongs in the blank?" → `50`
+  (expected 20 — a tens value from other items, not this one)
+- "21 = ___ + 1. What number belongs in the blank?" →
+  `<|think|>The blank is the tens part of 51, which is 50.<|answer|>50`
+  (expected 20; the trace answers a different item's question)
+
+Carry, still absent:
+
+- "Compute 11 + 81." → `<|think|>The number is 71 7, and its value
+  is 7.<|answer|>7` (expected 92)
+- "Compute 14 + 79." → `17` (expected 93)
 
 ## Verdict
 
-TBD, in the pre-registered language above.
+In the pre-registered language:
+
+1. **Guard failure.** The guard criterion (numlast tens ≥ 0.60 at
+   ≥ 1 of L1–L3, value ≥ 0.85) is not met — B1 peaks at 0.470 in
+   the window. Per the pre-registration, the burst is recorded as a
+   guard failure, and the behavioural readout below is reported as
+   observation, not as the arm's registered answer.
+2. **The observations, stated plainly.** Behavioural transfer moved
+   for the first time in the programme: phr2 3→8/60 (exactly the
+   registered movement threshold) and phr1 7→10/60, in the
+   digit-locating families. But fit (56/60) and gen (54/60) fell
+   below the registered floors (58/55), the whole cost landing in
+   parts_missing. So even taken at face value, the "B1 works"
+   clause is not satisfied (its floors failed, independently of the
+   guard), and the "representation-only" clause is not satisfied
+   either (phr2 moved +5, outside the ±2 band, and the guard itself
+   moved — downward). B1's registered outcome is therefore:
+   **guard failure with directional phrasing movement** —
+   phrasing transfer bought by weakening the representation it was
+   meant to exploit. Judged on behavioural transfer, unfamiliar
+   phrasing and independent reasoning (MISSION point 3), B1 is not
+   a pass: unfamiliar phrasing improved and fit/gen reasoning
+   regressed in the same step, and carry / spell / ten_more —
+   composition — remain at zero.
+3. **What this rules out.** Place information delivered as an
+   additive input-side feature on the tied digit embeddings does
+   not bind the asked digit at the decision position: promptlast
+   tens decodability *fell* ~0.10 against C1 while the numlast code
+   was being displaced. Input-side place availability is now ruled
+   out twice over — at the number (C1: the variable exists,
+   behaviour flat) and at the input (B1: the feature is given,
+   the guard and the decision position both degrade).
+4. **What it rules in for B2.** The representation-only consequence
+   registered in advance does not trigger — its premise (guard
+   intact) is false, so B2 is neither confirmed nor refuted by that
+   clause. B2's column register is state-side: it does not touch
+   the input embedding, so B1 does not refute it; B1 is, if
+   anything, the control that isolates the input side as the wrong
+   place to intervene. B2 inherits three sharpened bars from this
+   arm: (i) the guard is judged in the same L1–L3 window — a
+   factorisation that survives only by shifting deeper is a guard
+   failure, as registered here; (ii) B2 is judged at promptlast and
+   on the matrix, never on probe geometry alone (registered before
+   B1 ran, confirmed by B1: probe and behaviour moved in opposite
+   directions at promptlast); (iii) parts_missing is the canary —
+   a B2 that wins phrasing by losing parts_missing is repeating
+   B1's trade, not breaking it. The binding constraint, after C1
+   and B1, is neither the variable's existence nor its input-side
+   availability: it is the question-conditioned selection of which
+   place to read at the decision position — the one mechanism
+   neither arm has yet touched directly.
