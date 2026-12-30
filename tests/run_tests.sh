@@ -487,6 +487,16 @@ ok "runtime networking: Unix sockets (0600), peer identity and wall-clock epoch 
 grep -q "ZLIB_RUNTIME_PROOFS PASS" /tmp/cordon-zlib-runtime.log || { echo "FAIL - zlib runtime proofs incomplete"; cat /tmp/cordon-zlib-runtime.log; exit 1; }
 ok "runtime compression: zlib compress/decompress byte-identical to CPython zlib (recorded vectors)"
 
+# Eclipse port runtime features: dictionary zlib (memLevel 9,
+# preset dictionary) and lzma. The builtins call the same libz /
+# liblzma entry points CPython wraps; byte-identity is proven
+# against recorded CPython vectors, and the fixpoint above proves
+# the compiler change self-hosts.
+"$CORDON" build tests/eclipse_runtime_proofs.cor -o /tmp/cordon-eclipse-runtime-proofs > /dev/null || { echo "FAIL - eclipse runtime proofs build"; exit 1; }
+/tmp/cordon-eclipse-runtime-proofs > /tmp/cordon-eclipse-runtime.log 2>&1 || { echo "FAIL - eclipse runtime proofs"; cat /tmp/cordon-eclipse-runtime.log; exit 1; }
+grep -q "ECLIPSE_RUNTIME_PROOFS PASS" /tmp/cordon-eclipse-runtime.log || { echo "FAIL - eclipse runtime proofs incomplete"; cat /tmp/cordon-eclipse-runtime.log; exit 1; }
+ok "runtime compression: dictionary zlib + lzma byte-identical to CPython (recorded vectors)"
+
 # Phase 0 enforcement (LANGUAGE-PROGRAMME.md): no NEW foreign files
 # beyond the enforcement baseline — the suite-level fence behind the
 # commit-time hook (tools/enforcement/hooks/pre-commit). Fires in
