@@ -1,0 +1,270 @@
+// tools/planner/planner_lib.cor — Planner (Engine 2): pure logic
+// library. Composition-set loading (two- and three-step chains),
+// the decomposition grammar, reference substitution, the named
+// register file, and chain execution for generation-time
+// verification. No model state, no floats.
+//
+// Companion design: docs/v1/PLANNER.md. Substrate library:
+// tools/controller/ctrl_lib.cor (executor, router, Bleed
+// claim-check, item helpers) — this file builds on it and is
+// compiled with it. Everything here is exact integer/string work.
+
+// ---------- composition items ----------
+
+// A composition item: a chain of 2 or 3 labelled operations; each
+// step's arguments may carry the -999 sentinel in a slot, meaning
+// "the previous step's executed result" (the register value).
+struct PComp {
+    tmpl: string;
+    prompt: string;
+    expected: string;
+    nsteps: i64;
+    ops: Array<i64>;
+    a1s: Array<i64>;
+    a2s: Array<i64>;
+    fu2: string;   // follow-up template for step 2 ({R} placeholder)
+    fu3: string;   // follow-up template for step 3 ("" on 2-step sets)
+    covered: i64;  // 1 iff every op in the chain is pool-trainable
+}
+
+fn plan_load_comp(path: string) -> Array<PComp> {
+    var out: Array<PComp> = [];
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    for li in 0..len(lines) {
+        if len(lines[li]) == 0 { continue; }
+        var f: Array<string> = ctrl_split_byte(lines[li], 9);
+        if len(f) != 7 && len(f) != 8 { continue; }
+        var segs: Array<string> = ctrl_split_byte(f[4], 59);
+        var ops: Array<i64> = [];
+        var a1s: Array<i64> = [];
+        var a2s: Array<i64> = [];
+        for si in 0..len(segs) {
+            var sp: Array<string> = ctrl_split_byte(segs[si], 44);
+            if len(sp) != 3 { continue; }
+            push(ops, ctrl_parse_i64(sp[0]));
+            push(a1s, ctrl_parse_i64(sp[1]));
+            push(a2s, ctrl_parse_i64(sp[2]));
+        }
+        if len(ops) == 0 { continue; }
+        var fu3: string = "";
+        var cov: i64 = 0;
+        if len(f) == 8 { fu3 = f[6]; cov = ctrl_parse_i64(f[7]); }
+        else { cov = ctrl_parse_i64(f[6]); }
+        push(out, PComp { tmpl: f[1], prompt: f[2], expected: f[3],
+            nsteps: len(ops), ops: ops, a1s: a1s, a2s: a2s,
+            fu2: f[5], fu3: fu3, covered: cov });
+    }
+    return out;
+}
+
+// Execute a labelled chain with sentinel substitution; returns
+// the final rendered text, or "" if any step fails to execute.
+// Used at generation time (a chain that fails here is a
+// generation defect) and for oracle scoring.
+fn plan_chain_expected(ops: Array<i64>, a1s: Array<i64>, a2s: Array<i64>) -> string {
+    var rval: i64 = 0;
+    var text: string = "";
+    for k in 0..len(ops) {
+        var x1: i64 = a1s[k];
+        var x2: i64 = a2s[k];
+        if x1 == -999 { x1 = rval; }
+        if x2 == -999 { x2 = rval; }
+        let r: CExec = ctrl_exec(ops[k], x1, x2, "");
+        if !r.ok { return ""; }
+        rval = r.value;
+        text = r.text;
+    }
+    return text;
+}
+
+// The labelled arguments of step k with the sentinel replaced by
+// the reference chain's register value before step k (refval).
+fn plan_label_args(c: PComp, k: i64, refval: i64) -> Array<i64> {
+    var x1: i64 = c.a1s[k];
+    var x2: i64 = c.a2s[k];
+    if x1 == -999 { x1 = refval; }
+    if x2 == -999 { x2 = refval; }
+    var out: Array<i64> = [];
+    push(out, x1);
+    push(out, x2);
+    return out;
+}
+
+// ---------- registers ----------
+
+// A committed register. Registers are created ONLY by the
+// planner's commit path, which requires the producing step's
+// claim to Bleed-check PROVEN (docs/v1/PLANNER.md section 2.3);
+// the mark field is carried so the premise audit can re-verify
+// every consumption after the fact.
+struct PReg {
+    name: string;
+    value: i64;
+    text: string;
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+    mark: string;
+    bundle: string;
+}
+
+// ---------- decomposition grammar (design section 2.1) ----------
+
+fn plan_trim_left(s: string) -> string {
+    var i: i64 = 0;
+    while i < len(s) && ord_at(s, i) == 32 { i = i + 1; }
+    return substring(s, i, len(s) - i);
+}
+
+// Split at sentence terminators (. ? !), terminator kept.
+fn plan_split_clauses(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        if b == 46 || b == 63 || b == 33 {
+            push(out, substring(s, start, i - start + 1));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < len(s) { push(out, substring(s, start, len(s) - start)); }
+    return out;
+}
+
+fn plan_ends_q(cl: string) -> bool {
+    return len(cl) > 0 && ord_at(cl, len(cl) - 1) == 63;
+}
+
+fn plan_starts(cl: string, prefix: string) -> bool {
+    if len(cl) < len(prefix) { return false; }
+    return substring(cl, 0, len(prefix)) == prefix;
+}
+
+// Pure register declarations ask nothing and are not steps.
+fn plan_is_drop(cl: string) -> bool {
+    return plan_starts(cl, "Take that") && ctrl_contains(cl, "as a total");
+}
+
+// "The total is a blank plus K." (and its Result / That digit
+// forms) rewrites to the canonical equation form "{R} = ___ + K."
+fn plan_rewrite_blank(cl: string) -> string {
+    let marker: string = "is a blank plus";
+    if !ctrl_contains(cl, marker) { return cl; }
+    let at: i64 = ctrl_find(cl, marker);
+    let rest: string = substring(cl, at + len(marker), len(cl) - at - len(marker));
+    return "{R} = ___ +" + rest;
+}
+
+fn plan_is_step_start(cl: string) -> bool {
+    if ctrl_contains(cl, "___") { return true; }
+    if plan_ends_q(cl) { return true; }
+    if plan_starts(cl, "A number has") { return true; }
+    if plan_starts(cl, "Round ") { return true; }
+    if plan_starts(cl, "Spell ") { return true; }
+    if plan_starts(cl, "Write ") { return true; }
+    if plan_starts(cl, "Compute ") { return true; }
+    return false;
+}
+
+// Decompose a composed prompt into step texts (raw; register
+// references not yet substituted). Rules: docs/v1/PLANNER.md 2.1.
+fn plan_decompose(prompt: string) -> Array<string> {
+    let clauses: Array<string> = plan_split_clauses(prompt);
+    var steps: Array<string> = [];
+    var cur: string = "";
+    var cur_open: bool = false;
+    var cur_has_q: bool = false;
+    var pending: string = "";
+    for ci in 0..len(clauses) {
+        var cl: string = plan_trim_left(clauses[ci]);
+        if len(cl) == 0 { continue; }
+        if plan_is_drop(cl) { continue; }
+        cl = plan_rewrite_blank(cl);
+        if plan_is_step_start(cl) {
+            var joins: bool = false;
+            if plan_ends_q(cl) && ctrl_contains(cl, "blank") && cur_open
+                && !cur_has_q && ctrl_contains(cur, "___") { joins = true; }
+            if joins {
+                cur = cur + " " + cl;
+                cur_has_q = true;
+            } else {
+                if cur_open { push(steps, cur); }
+                if len(pending) > 0 { cur = pending + " " + cl; pending = ""; }
+                else { cur = cl; }
+                cur_open = true;
+                cur_has_q = plan_ends_q(cl);
+            }
+        } else {
+            if cur_open { cur = cur + " " + cl; }
+            else {
+                if len(pending) > 0 { pending = pending + " " + cl; }
+                else { pending = cl; }
+            }
+        }
+    }
+    if cur_open { push(steps, cur); }
+    if len(pending) > 0 {
+        if len(steps) > 0 {
+            steps[len(steps) - 1] = steps[len(steps) - 1] + " " + pending;
+        } else {
+            push(steps, pending);
+        }
+    }
+    return steps;
+}
+
+// ---------- reference substitution (design section 2.2) ----------
+
+fn plan_replace_all(s: string, find: string, repl: string) -> string {
+    var out: string = s;
+    var guard: i64 = 0;
+    while ctrl_find(out, find) >= 0 && guard < 8 {
+        let at: i64 = ctrl_find(out, find);
+        out = substring(out, 0, at) + repl
+            + substring(out, at + len(find), len(out) - at - len(find));
+        guard = guard + 1;
+    }
+    return out;
+}
+
+// Substitute the latest PROVEN register's value for every
+// anaphoric reference in a step text. Longest/most specific
+// phrases first. The caller guarantees the register is PROVEN;
+// that gate is the premise rule's enforcement point.
+fn plan_substitute(text: string, rval: i64) -> string {
+    let v: string = str_i64(rval);
+    var t: string = text;
+    t = plan_replace_all(t, "{R}", v);
+    t = plan_replace_all(t, "the number you get", "the number " + v);
+    t = plan_replace_all(t, "Spell the number", "Spell the number " + v);
+    t = plan_replace_all(t, "the missing number", v);
+    t = plan_replace_all(t, "that digit", v);
+    t = plan_replace_all(t, "that value", v);
+    t = plan_replace_all(t, "of the result", "of " + v);
+    t = plan_replace_all(t, "in the result", "in " + v);
+    t = plan_replace_all(t, "the result", v);
+    t = plan_replace_all(t, "than the number", "than " + v);
+    return t;
+}
+
+// ---------- generation helpers ----------
+
+// The Stage 1 LCG, renamed (same recurrence, seed differs).
+fn plan_lcg(state: i64) -> i64 {
+    var s: i64 = state - (state / 2147483648) * 2147483648;
+    s = s * 1103515245 + 12345;
+    return s - (s / 2147483648) * 2147483648;
+}
+
+fn plan_chain_text(ops: Array<i64>, a1s: Array<i64>, a2s: Array<i64>) -> string {
+    var s: string = "";
+    for k in 0..len(ops) {
+        if k > 0 { s = s + ";"; }
+        s = s + str_i64(ops[k]) + "," + str_i64(a1s[k]) + "," + str_i64(a2s[k]);
+    }
+    return s;
+}

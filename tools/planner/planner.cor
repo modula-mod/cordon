@@ -1,0 +1,977 @@
+// tools/planner/planner.cor — Planner (Engine 2) driver.
+//
+// Subcommands:
+//   decomp    COMP.tsv
+//       Print the decomposition of every item's prompt (step
+//       count vs labelled chain length, step texts). No model.
+//   gencomp3  OUT.tsv
+//       Generate the three-step composition evaluation set
+//       (60 items, templates T1-T10, LCG seed 501002; design
+//       section 5). Every chain is verified by execution at
+//       generation time. Evaluation-only; seal the file's
+//       sha256 before any evaluation uses it.
+//   planrun   MODEL.cinf COMP.tsv HEADS MODE OUT.tsv
+//       MODE in {planner, greedy, fixed, router, oracle}.
+//       planner: decomposition + bounded backtracking search
+//       over the Stage 1 selector. greedy: decomposition only
+//       (argmax, tau-respecting). fixed: Stage 1's mechanism
+//       (cycle 1 on the whole prompt, later cycles on the set's
+//       follow-up templates). router / oracle: the comparators.
+//       HEADS is the Stage 1 selector snapshot (a2a state).
+//   probeitems COMP.tsv OUT.tsv
+//       Convert a composition set to behavioural-probe item
+//       format (for the neural-only reference: the frozen
+//       checkpoint's free generation on the same prompts).
+//
+// Design: docs/v1/PLANNER.md. The selector machinery below
+// (model loading, teacher-forced forwards, heads IO, the binder
+// branches, predict-live) is copied verbatim from
+// tools/controller/controller.cor at 55285ea, the estate's
+// per-tool copying pattern; the planner's own machinery is
+// marked as such. Executor / router / Bleed: ctrl_lib.cor.
+
+fn ctrl_f64i(x: i64) -> f64 { return to_f64(str_i64(x)); }
+
+fn ctrl_require(ok: bool, what: string) {
+    if !ok { eprint("planner: " + what + "\n"); exit(2); }
+}
+
+// ---------- copied from controller.cor (55285ea) ----------
+
+fn ctrl_read_model(path: string) -> InfModel {
+    var x: InfLoaded = inf_load_cinf(path);
+    let c: InfConfig = x.mdl.cfg;
+    ctrl_require(x.ok && c.L == 6 && c.D == 512 && c.V == 768 && (c.H == 4 || c.H == 8) && c.W == 128 && c.MLP == 1408
+        && cds_tok_merges_sha(x.mdl.tok) == "0fda5a1b079480553fbb6bb5ed57ccd1e6a2685d260ce6f6932fd20333ef9abc", "incompatible CINF");
+    return x.mdl;
+}
+
+fn ctrl_span_ranges(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        if b >= 48 && b <= 57 {
+            let st: i64 = i;
+            while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 { i = i + 1; }
+            push(out, st);
+            push(out, i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+struct CFeat3 {
+    ok: bool;
+    promptlast: Array<f64>;
+    span0: Array<f64>;
+    span1: Array<f64>;
+    nspans: i64;
+    span0val: i64;
+    span1val: i64;
+}
+
+fn ctrl_forward_feats(var mdl: InfModel, var tok: InfTok, prompt: string, completion: string) -> CFeat3 {
+    var r: CFeat3 = CFeat3 { ok: false, promptlast: [], span0: [], span1: [],
+        nspans: 0, span0val: 0 - 1, span1val: 0 - 1 };
+    var pk: OneTokPack = one_tokenize_ex_eos(tok, prompt, completion, 255);
+    if !pk.valid { return r; }
+    let L: i64 = mdl.cfg.L;
+    let D: i64 = mdl.cfg.D;
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    inf_reset_state(st);
+    let n: i64 = len(pk.ids) - 1;
+    inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, st, buf);
+    var p_ids: Array<i64> = inf_tok_encode(tok, prompt);
+    let promptlast: i64 = len(p_ids) - 1;
+    if promptlast < 0 || promptlast >= n { return r; }
+    let ranges: Array<i64> = ctrl_span_ranges(prompt);
+    var spanlast: Array<i64> = [];
+    var spanvals: Array<i64> = [];
+    var spans: Array<i64> = ctrl_text_spans(prompt);
+    for k in 0..len(spans) {
+        let cs: i64 = ranges[2 * k];
+        let ce: i64 = ranges[2 * k + 1];
+        var thru: Array<i64> = inf_tok_encode(tok, substring(prompt, 0, ce));
+        var pre: Array<i64> = inf_tok_encode(tok, substring(prompt, 0, cs));
+        if len(thru) <= len(pre) || len(thru) - 1 >= n { return r; }
+        push(spanlast, len(thru) - 1);
+        push(spanvals, spans[k]);
+    }
+    r.nspans = len(spans);
+    if len(spans) > 0 { r.span0val = spans[0]; }
+    if len(spans) > 1 { r.span1val = spans[1]; }
+    r.promptlast = ctrl_pos_feats(buf, promptlast, L, D);
+    if len(spans) > 0 { r.span0 = ctrl_pos_feats(buf, spanlast[0], L, D); }
+    if len(spans) > 1 { r.span1 = ctrl_pos_feats(buf, spanlast[1], L, D); }
+    r.ok = true;
+    return r;
+}
+
+fn ctrl_pos_feats(buf: InfBuf, pos: i64, L: i64, D: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    for l in 0..L {
+        for j in 0..D { push(out, buf.layers[l].x_in[pos * D + j]); }
+    }
+    for j in 0..D { push(out, buf.x_final[pos * D + j]); }
+    return out;
+}
+
+struct CHead {
+    nc: i64;
+    w: Array<f64>;
+    b: Array<f64>;
+    mean: Array<f64>;
+    std: Array<f64>;
+}
+
+fn ctrl_head_probs(h: CHead, xrow: Array<f64>) -> Array<f64> {
+    let F: i64 = 3584;
+    var out: Array<f64> = [];
+    var mx: f64 = 0.0 - 1.0e30;
+    for c in 0..h.nc {
+        var z: f64 = h.b[c];
+        for j in 0..F { z = z + h.w[c * F + j] * ((xrow[j] - h.mean[j]) / h.std[j]); }
+        push(out, z);
+        if z > mx { mx = z; }
+    }
+    var sum: f64 = 0.0;
+    for c in 0..h.nc {
+        let e: f64 = exp(out[c] - mx);
+        out[c] = e;
+        sum = sum + e;
+    }
+    for c in 0..h.nc { out[c] = out[c] / sum; }
+    return out;
+}
+
+fn ctrl_argmax(v: Array<f64>) -> i64 {
+    var bi: i64 = 0;
+    for i in 1..len(v) { if v[i] > v[bi] { bi = i; } }
+    return bi;
+}
+
+struct CHeads {
+    tau: f64;
+    op: CHead;
+    pl: CHead;
+    n0t: CHead;
+    n0o: CHead;
+    n1t: CHead;
+    n1o: CHead;
+}
+
+fn ctrl_parse_csv_f64(s: string) -> Array<f64> {
+    var parts: Array<string> = ctrl_split_byte(s, 44);
+    var out: Array<f64> = [];
+    for i in 0..len(parts) { push(out, to_f64(parts[i])); }
+    return out;
+}
+
+fn ctrl_load_heads(path: string) -> CHeads {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    ctrl_require(len(lines) > 2 && lines[0] == "CTRLHEADS1", "heads magic");
+    var tau: f64 = 0.5;
+    var heads: Array<CHead> = [];
+    var cur: i64 = 1;
+    if ctrl_contains(lines[1], "TAU ") { tau = to_f64(substring(lines[1], 4, len(lines[1]) - 4)); cur = 2; }
+    while cur < len(lines) {
+        if !ctrl_contains(lines[cur], "HEAD ") { cur = cur + 1; continue; }
+        cur = cur + 1;
+        var h: CHead = CHead { nc: 0, w: [], b: [], mean: [], std: [] };
+        h.nc = ctrl_parse_i64(substring(lines[cur], 3, len(lines[cur]) - 3));
+        cur = cur + 1;
+        h.mean = ctrl_parse_csv_f64(substring(lines[cur], 5, len(lines[cur]) - 5));
+        cur = cur + 1;
+        h.std = ctrl_parse_csv_f64(substring(lines[cur], 4, len(lines[cur]) - 4));
+        cur = cur + 1;
+        for c in 0..h.nc {
+            var row: Array<f64> = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+            for j in 0..len(row) { push(h.w, row[j]); }
+            cur = cur + 1;
+        }
+        h.b = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+        cur = cur + 1;
+        push(heads, h);
+    }
+    ctrl_require(len(heads) == 6, "heads count");
+    return CHeads { tau: tau, op: heads[0], pl: heads[1], n0t: heads[2],
+        n0o: heads[3], n1t: heads[4], n1o: heads[5] };
+}
+
+fn ctrl_class_op(c: i64) -> i64 {
+    if c == 0 { return 0; }
+    if c == 1 { return 1; }
+    if c == 2 { return 3; }
+    return 5;
+}
+
+fn ctrl_num_decode(heads: CHeads, slot: i64, feat: Array<f64>) -> i64 {
+    var ht: CHead = heads.n0t;
+    var ho: CHead = heads.n0o;
+    if slot == 1 { ht = heads.n1t; ho = heads.n1o; }
+    let t: i64 = ctrl_argmax(ctrl_head_probs(ht, feat));
+    let o: i64 = ctrl_argmax(ctrl_head_probs(ho, feat));
+    return t * 10 + o;
+}
+
+struct CPred {
+    abstain: bool;
+    bindfail: bool;
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+    prob: f64;
+}
+
+fn ctrl_predict_live(heads: CHeads, f: CFeat3, prompt: string) -> CPred {
+    var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if !f.ok { return p; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    let c: i64 = ctrl_argmax(probs);
+    p.prob = probs[c];
+    if probs[c] < heads.tau { return p; }
+    p.abstain = false;
+    p.op = ctrl_class_op(c);
+    if p.op == 0 || p.op == 1 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        return p;
+    }
+    if p.op == 3 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 {
+            p.a2 = 0;
+            return p;
+        }
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 5 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    return p;
+}
+
+fn ctrl_replace_r(s: string, r: i64) -> string {
+    let at: i64 = ctrl_find(s, "{R}");
+    if at < 0 { return s; }
+    return substring(s, 0, at) + str_i64(r) + substring(s, at + 3, len(s) - at - 3);
+}
+
+// ---------- planner machinery (Engine 2) ----------
+
+struct PCand {
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+    prob: f64;
+    bindfail: bool;
+}
+
+// The Stage 1 binder branches, parameterised by class: identical
+// binding rules to ctrl_predict_live, with the operation given
+// rather than argmaxed. Operations the OP head cannot emit
+// (outside the four trained classes) do not bind.
+fn plan_bind(var heads: CHeads, f: CFeat3, sub: string, op: i64) -> PCand {
+    var c: PCand = PCand { op: op, a1: 0, a2: 0, phrase: "", prob: 0.0, bindfail: true };
+    if op == 0 || op == 1 {
+        if f.nspans < 1 { return c; }
+        c.a1 = ctrl_num_decode(heads, 0, f.span0);
+        c.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        c.bindfail = false;
+        return c;
+    }
+    if op == 3 {
+        if f.nspans < 1 { return c; }
+        c.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 { c.a2 = 0; } else { c.a2 = ctrl_num_decode(heads, 1, f.span1); }
+        c.bindfail = false;
+        return c;
+    }
+    if op == 5 {
+        if f.nspans < 2 { return c; }
+        c.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(sub, "groups of ten") { known = known * 10; }
+        c.a2 = known;
+        c.bindfail = false;
+        return c;
+    }
+    return c;
+}
+
+// All four trained classes in descending OP-probability order,
+// each bound. One forward serves every candidate at a step.
+fn plan_candidates(var heads: CHeads, f: CFeat3, sub: string) -> Array<PCand> {
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    var order: Array<i64> = [0, 1, 2, 3];
+    for i in 1..4 {
+        var j: i64 = i;
+        while j > 0 && probs[order[j]] > probs[order[j - 1]] {
+            let t: i64 = order[j - 1];
+            order[j - 1] = order[j];
+            order[j] = t;
+            j = j - 1;
+        }
+    }
+    var out: Array<PCand> = [];
+    for k in 0..4 {
+        let op: i64 = ctrl_class_op(order[k]);
+        var c: PCand = plan_bind(heads, f, sub, op);
+        c.prob = probs[order[k]];
+        push(out, c);
+    }
+    return out;
+}
+
+struct PSearch {
+    nsteps: i64;
+    step_texts: Array<string>;
+    regs: Array<PReg>;
+    chosen_op: Array<i64>;
+    chosen_a1: Array<i64>;
+    chosen_a2: Array<i64>;
+    chosen_ci: Array<i64>;
+    chosen_prompt: Array<string>;
+    forwards: i64;
+    budget: i64;
+    max_depth: i64;
+    saw_bindfail: Array<i64>;
+    saw_execfail: Array<i64>;
+    saw_abstain: Array<i64>;
+    bound_ok: Array<i64>;
+    exec_ok: Array<i64>;
+    violations: i64;
+    backtracked: i64;
+    step0_argmax_prob: f64;
+}
+
+fn plan_pop_reg(regs: Array<PReg>) -> Array<PReg> {
+    var out: Array<PReg> = [];
+    for i in 0..(len(regs) - 1) { push(out, regs[i]); }
+    return out;
+}
+
+// Depth-first search over step candidates (design section 2.4).
+// A candidate is accepted iff it binds, executes, and its claim
+// Bleed-checks PROVEN; only then is its register committed, and
+// only committed (PROVEN) registers are ever substituted into a
+// later step's prompt — the premise rule, enforced here.
+fn plan_solve(var mdl: InfModel, var tok: InfTok, var heads: CHeads,
+              var st: PSearch, depth: i64) -> bool {
+    if depth == st.nsteps { return true; }
+    if depth > st.max_depth { st.max_depth = depth; }
+    var raw: string = st.step_texts[depth];
+    var sub: string = raw;
+    if depth > 0 {
+        let reg: PReg = st.regs[depth - 1];
+        if reg.mark != "PROVEN" {
+            // Premise-rule guard: a non-PROVEN value must never
+            // be consumed. Structurally unreachable (registers
+            // are committed only on PROVEN); counted if reached.
+            st.violations = st.violations + 1;
+            return false;
+        }
+        sub = plan_substitute(raw, reg.value);
+    }
+    if st.forwards >= st.budget { return false; }
+    let prompt: string = "User: " + sub + "\nAssistant: ";
+    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "");
+    st.forwards = st.forwards + 1;
+    if !f.ok { st.saw_abstain[depth] = 1; return false; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    let am: i64 = ctrl_argmax(probs);
+    if probs[am] < heads.tau { st.saw_abstain[depth] = 1; }
+    if depth == 0 { st.step0_argmax_prob = probs[am]; }
+    let cands: Array<PCand> = plan_candidates(heads, f, sub);
+    for ci in 0..len(cands) {
+        let cand: PCand = cands[ci];
+        if cand.bindfail { st.saw_bindfail[depth] = 1; continue; }
+        st.bound_ok[depth] = st.bound_ok[depth] + 1;
+        let r: CExec = ctrl_exec(cand.op, cand.a1, cand.a2, cand.phrase);
+        if !r.ok { st.saw_execfail[depth] = 1; continue; }
+        st.exec_ok[depth] = st.exec_ok[depth] + 1;
+        let mark: string = ctrl_bleed_check(cand.op, cand.a1, cand.a2, cand.phrase, r.text);
+        if mark != "PROVEN" { st.saw_execfail[depth] = 1; continue; }
+        push(st.regs, PReg { name: "S" + str_i64(depth + 1), value: r.value, text: r.text,
+            op: cand.op, a1: cand.a1, a2: cand.a2, phrase: cand.phrase, mark: mark,
+            bundle: ctrl_bundle(cand.op, cand.a1, cand.a2, cand.phrase, r.text) });
+        st.chosen_op[depth] = cand.op;
+        st.chosen_a1[depth] = cand.a1;
+        st.chosen_a2[depth] = cand.a2;
+        st.chosen_ci[depth] = ci;
+        st.chosen_prompt[depth] = sub;
+        if plan_solve(mdl, tok, heads, st, depth + 1) { return true; }
+        st.regs = plan_pop_reg(st.regs);
+        st.backtracked = 1;
+        if st.forwards >= st.budget { return false; }
+    }
+    return false;
+}
+
+// ---------- per-item results and scoring ----------
+
+struct PItemResult {
+    final_ok: i64;
+    completed: i64;
+    steps_pred: i64;
+    forwards: i64;
+    recovered: i64;
+    fail_class: string;
+    detail: string;
+    sel_ok: Array<i64>;
+    bind_ok: Array<i64>;
+    violations: i64;
+}
+
+// Argument equality with Stage 1's ctrl_args_eq semantics.
+fn plan_args_eq(op: i64, a1: i64, a2: i64, phrase: string, l1: i64, l2: i64, lphrase: string) -> bool {
+    if op == 7 { return phrase == lphrase; }
+    if op == 6 || op == 8 { return a1 == l1; }
+    return a1 == l1 && a2 == l2;
+}
+
+// The reference chain's register values: refvals[k] is the value
+// entering step k under the labelled chain (refvals[0] unused).
+fn plan_ref_chain(c: PComp) -> Array<i64> {
+    var out: Array<i64> = [];
+    push(out, 0);
+    var rval: i64 = 0;
+    for k in 0..c.nsteps {
+        let args: Array<i64> = plan_label_args(c, k, rval);
+        let r: CExec = ctrl_exec(c.ops[k], args[0], args[1], "");
+        if r.ok { rval = r.value; }
+        push(out, rval);
+    }
+    return out;
+}
+
+fn plan_score_step(c: PComp, refvals: Array<i64>, k: i64,
+                   op: i64, a1: i64, a2: i64, phrase: string) -> Array<i64> {
+    let lab: Array<i64> = plan_label_args(c, k, refvals[k]);
+    var sel: i64 = 0;
+    var bnd: i64 = 0;
+    if op == c.ops[k] {
+        sel = 1;
+        if plan_args_eq(op, a1, a2, phrase, lab[0], lab[1], "") { bnd = 1; }
+    }
+    var out: Array<i64> = [];
+    push(out, sel);
+    push(out, bnd);
+    return out;
+}
+
+fn plan_detail_step(op: i64, a1: i64, a2: i64, mark: string, sel: i64, bnd: i64) -> string {
+    return str_i64(op) + "," + str_i64(a1) + "," + str_i64(a2) + "," + mark
+        + "," + str_i64(sel) + "," + str_i64(bnd);
+}
+
+// Classification for an incomplete planner run (design section 6).
+fn plan_classify_incomplete(st: PSearch, steps_pred: i64, steps_lab: i64, first_raw: string) -> string {
+    if steps_pred != steps_lab { return "plan-shape"; }
+    if ctrl_contains(first_raw, "{R}") { return "plan-shape"; }
+    let d: i64 = st.max_depth;
+    if st.saw_bindfail[d] == 1 && st.bound_ok[d] == 0 { return "binding"; }
+    if st.bound_ok[d] > 0 && st.exec_ok[d] == 0 && st.saw_execfail[d] == 1 { return "execution"; }
+    return "selection";
+}
+
+// Classification for a completed-but-wrong plan, by the first
+// step whose chosen (op, args) differs from the labelled chain.
+fn plan_classify_wrong(c: PComp, refvals: Array<i64>,
+                       ops: Array<i64>, a1s: Array<i64>, a2s: Array<i64>) -> string {
+    for k in 0..c.nsteps {
+        if ops[k] != c.ops[k] { return "selection"; }
+        let lab: Array<i64> = plan_label_args(c, k, refvals[k]);
+        if !plan_args_eq(ops[k], a1s[k], a2s[k], "", lab[0], lab[1], "") { return "binding"; }
+    }
+    return "execution";
+}
+
+// ---------- runners ----------
+
+fn plan_empty_result(nsteps: i64) -> PItemResult {
+    var sel: Array<i64> = [];
+    var bnd: Array<i64> = [];
+    for k in 0..nsteps { push(sel, 0); push(bnd, 0); }
+    return PItemResult { final_ok: 0, completed: 0, steps_pred: 0, forwards: 0,
+        recovered: 0, fail_class: "-", detail: "", sel_ok: sel, bind_ok: bnd,
+        violations: 0 };
+}
+
+fn plan_run_planner(var mdl: InfModel, var tok: InfTok, var heads: CHeads,
+                    c: PComp, search: bool) -> PItemResult {
+    let steps: Array<string> = plan_decompose(c.prompt);
+    let refvals: Array<i64> = plan_ref_chain(c);
+    var res: PItemResult = plan_empty_result(c.nsteps);
+    res.steps_pred = len(steps);
+    var detail: string = "";
+    if search {
+        var st: PSearch = PSearch { nsteps: len(steps), step_texts: steps, regs: [],
+            chosen_op: [], chosen_a1: [], chosen_a2: [], chosen_ci: [],
+            chosen_prompt: [], forwards: 0, budget: 24, max_depth: 0,
+            saw_bindfail: [], saw_execfail: [], saw_abstain: [],
+            bound_ok: [], exec_ok: [], violations: 0, backtracked: 0,
+            step0_argmax_prob: 0.0 };
+        for k in 0..len(steps) {
+            push(st.chosen_op, 12); push(st.chosen_a1, 0); push(st.chosen_a2, 0);
+            push(st.chosen_ci, -1); push(st.chosen_prompt, "");
+            push(st.saw_bindfail, 0); push(st.saw_execfail, 0); push(st.saw_abstain, 0);
+            push(st.bound_ok, 0); push(st.exec_ok, 0);
+        }
+        let ok: bool = plan_solve(mdl, tok, heads, st, 0);
+        res.forwards = st.forwards;
+        res.violations = st.violations;
+        if ok {
+            res.completed = 1;
+            // Premise audit: every committed register re-verified.
+            for k in 0..len(st.regs) {
+                let rg: PReg = st.regs[k];
+                if rg.mark != "PROVEN" { res.violations = res.violations + 1; }
+                let m2: string = ctrl_bleed_check(rg.op, rg.a1, rg.a2, rg.phrase, rg.text);
+                if m2 != "PROVEN" { res.violations = res.violations + 1; }
+            }
+            if len(st.regs) > 0 && st.regs[len(st.regs) - 1].text == c.expected { res.final_ok = 1; }
+            var rec: i64 = st.backtracked;
+            for k in 0..len(steps) { if st.chosen_ci[k] > 0 { rec = 1; } }
+            if st.step0_argmax_prob < heads.tau { rec = 1; }
+            res.recovered = rec;
+            for k in 0..len(steps) {
+                var mark: string = "-";
+                if k < len(st.regs) { mark = st.regs[k].mark; }
+                var sel: i64 = 0;
+                var bnd: i64 = 0;
+                if k < c.nsteps {
+                    let sc: Array<i64> = plan_score_step(c, refvals, k,
+                        st.chosen_op[k], st.chosen_a1[k], st.chosen_a2[k], "");
+                    sel = sc[0]; bnd = sc[1];
+                    res.sel_ok[k] = sel; res.bind_ok[k] = bnd;
+                }
+                if k > 0 { detail = detail + ";"; }
+                detail = detail + plan_detail_step(st.chosen_op[k], st.chosen_a1[k],
+                    st.chosen_a2[k], mark, sel, bnd);
+            }
+            res.detail = detail;
+            if res.final_ok == 0 {
+                res.fail_class = plan_classify_wrong(c, refvals, st.chosen_op, st.chosen_a1, st.chosen_a2);
+            }
+            return res;
+        }
+        // Incomplete: detail from the last attempted path.
+        for k in 0..len(steps) {
+            if k > 0 { detail = detail + ";"; }
+            detail = detail + plan_detail_step(st.chosen_op[k], st.chosen_a1[k],
+                st.chosen_a2[k], "-", 0, 0);
+        }
+        res.detail = detail;
+        var first_raw: string = "";
+        if len(steps) > 0 { first_raw = steps[0]; }
+        res.fail_class = plan_classify_incomplete(st, len(steps), c.nsteps, first_raw);
+        return res;
+    }
+    // Greedy: decomposition, argmax + tau, no backtracking.
+    var regs: Array<PReg> = [];
+    var g_ops: Array<i64> = [];
+    var g_a1: Array<i64> = [];
+    var g_a2: Array<i64> = [];
+    var stop_reason: string = "";
+    var completed: bool = true;
+    for k in 0..len(steps) {
+        var sub: string = steps[k];
+        if k > 0 {
+            let reg: PReg = regs[k - 1];
+            if reg.mark != "PROVEN" { res.violations = res.violations + 1; stop_reason = "execution"; completed = false; break; }
+            sub = plan_substitute(steps[k], reg.value);
+        }
+        if res.forwards >= 24 { stop_reason = "selection"; completed = false; break; }
+        let f: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + sub + "\nAssistant: ", "");
+        res.forwards = res.forwards + 1;
+        if !f.ok { stop_reason = "selection"; completed = false; break; }
+        let pr: CPred = ctrl_predict_live(heads, f, sub);
+        if pr.abstain { stop_reason = "selection"; completed = false; break; }
+        if pr.bindfail { stop_reason = "binding"; completed = false; break; }
+        let r: CExec = ctrl_exec(pr.op, pr.a1, pr.a2, pr.phrase);
+        if !r.ok { stop_reason = "execution"; completed = false; break; }
+        let mark: string = ctrl_bleed_check(pr.op, pr.a1, pr.a2, pr.phrase, r.text);
+        if mark != "PROVEN" { stop_reason = "execution"; completed = false; break; }
+        push(regs, PReg { name: "S" + str_i64(k + 1), value: r.value, text: r.text,
+            op: pr.op, a1: pr.a1, a2: pr.a2, phrase: pr.phrase, mark: mark,
+            bundle: ctrl_bundle(pr.op, pr.a1, pr.a2, pr.phrase, r.text) });
+        push(g_ops, pr.op); push(g_a1, pr.a1); push(g_a2, pr.a2);
+        var sel: i64 = 0;
+        var bnd: i64 = 0;
+        if k < c.nsteps {
+            let sc: Array<i64> = plan_score_step(c, refvals, k, pr.op, pr.a1, pr.a2, pr.phrase);
+            sel = sc[0]; bnd = sc[1];
+            res.sel_ok[k] = sel; res.bind_ok[k] = bnd;
+        }
+        if k > 0 { detail = detail + ";"; }
+        detail = detail + plan_detail_step(pr.op, pr.a1, pr.a2, mark, sel, bnd);
+    }
+    res.detail = detail;
+    if completed && len(regs) == len(steps) {
+        res.completed = 1;
+        if len(regs) > 0 && regs[len(regs) - 1].text == c.expected { res.final_ok = 1; }
+        if res.final_ok == 0 {
+            // Pad chosen arrays to chain length for classification.
+            while len(g_ops) < c.nsteps { push(g_ops, 12); push(g_a1, 0); push(g_a2, 0); }
+            res.fail_class = plan_classify_wrong(c, refvals, g_ops, g_a1, g_a2);
+        }
+    } else {
+        if len(steps) != c.nsteps { res.fail_class = "plan-shape"; }
+        else { res.fail_class = stop_reason; }
+    }
+    return res;
+}
+
+// Stage 1's mechanism, generalised to N cycles (fixed / router /
+// oracle): cycle 1 on the whole prompt, later cycles on the
+// set's follow-up templates with the executed value substituted.
+fn plan_run_chain(var mdl: InfModel, var tok: InfTok, var heads: CHeads,
+                  c: PComp, mode: string) -> PItemResult {
+    let refvals: Array<i64> = plan_ref_chain(c);
+    var res: PItemResult = plan_empty_result(c.nsteps);
+    res.steps_pred = c.nsteps;
+    var rval: i64 = 0;
+    var finaltext: string = "";
+    var completed: bool = true;
+    var stop_reason: string = "";
+    var ch_ops: Array<i64> = [];
+    var ch_a1: Array<i64> = [];
+    var ch_a2: Array<i64> = [];
+    var detail: string = "";
+    for k in 0..c.nsteps {
+        var text: string = c.prompt;
+        if k == 1 { text = ctrl_replace_r(c.fu2, rval); }
+        if k == 2 { text = ctrl_replace_r(c.fu3, rval); }
+        var op: i64 = 12;
+        var a1: i64 = 0;
+        var a2: i64 = 0;
+        var phrase: string = "";
+        if mode == "oracle" {
+            let la: Array<i64> = plan_label_args(c, k, rval);
+            op = c.ops[k]; a1 = la[0]; a2 = la[1];
+        }
+        if mode == "router" {
+            let rl: CLabel = ctrl_route("User: " + text + "\nAssistant: ");
+            if rl.op == 12 { stop_reason = "selection"; completed = false; break; }
+            op = rl.op; a1 = rl.a1; a2 = rl.a2; phrase = rl.phrase;
+        }
+        if mode == "fixed" {
+            let f: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + text + "\nAssistant: ", "");
+            res.forwards = res.forwards + 1;
+            if !f.ok { stop_reason = "selection"; completed = false; break; }
+            let pr: CPred = ctrl_predict_live(heads, f, text);
+            if pr.abstain { stop_reason = "selection"; completed = false; break; }
+            if pr.bindfail { stop_reason = "binding"; completed = false; break; }
+            op = pr.op; a1 = pr.a1; a2 = pr.a2; phrase = pr.phrase;
+        }
+        let r: CExec = ctrl_exec(op, a1, a2, phrase);
+        if !r.ok { stop_reason = "execution"; completed = false; break; }
+        let mark: string = ctrl_bleed_check(op, a1, a2, phrase, r.text);
+        let sc: Array<i64> = plan_score_step(c, refvals, k, op, a1, a2, phrase);
+        res.sel_ok[k] = sc[0]; res.bind_ok[k] = sc[1];
+        if k > 0 { detail = detail + ";"; }
+        detail = detail + plan_detail_step(op, a1, a2, mark, sc[0], sc[1]);
+        push(ch_ops, op); push(ch_a1, a1); push(ch_a2, a2);
+        rval = r.value;
+        finaltext = r.text;
+    }
+    res.detail = detail;
+    if completed {
+        res.completed = 1;
+        if finaltext == c.expected { res.final_ok = 1; }
+        else { res.fail_class = plan_classify_wrong(c, refvals, ch_ops, ch_a1, ch_a2); }
+    } else {
+        res.fail_class = stop_reason;
+    }
+    return res;
+}
+
+// ---------- planrun driver ----------
+
+fn plan_run(model_path: string, comp_path: string, heads_path: string,
+            mode: string, out_path: string) {
+    var comps: Array<PComp> = plan_load_comp(comp_path);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    let n: i64 = len(comps);
+    var out: string = "";
+    var final: i64 = 0;
+    var cov_final: i64 = 0;
+    var unc_final: i64 = 0;
+    var n_cov: i64 = 0;
+    var planlen_ok: i64 = 0;
+    var violations: i64 = 0;
+    var recovered: i64 = 0;
+    var forwards_total: i64 = 0;
+    var step_sel: Array<i64> = [0, 0, 0];
+    var step_bind: Array<i64> = [0, 0, 0];
+    var fc_names: Array<string> = [];
+    var fc_counts: Array<i64> = [];
+    var fam_names: Array<string> = [];
+    var fam_n: Array<i64> = [];
+    var fam_final: Array<i64> = [];
+    for i in 0..n {
+        let c: PComp = comps[i];
+        if c.covered == 1 { n_cov = n_cov + 1; }
+        var res: PItemResult = plan_empty_result(c.nsteps);
+        if mode == "planner" { res = plan_run_planner(mdl, tok, heads, c, true); }
+        if mode == "greedy" { res = plan_run_planner(mdl, tok, heads, c, false); }
+        if mode != "planner" && mode != "greedy" { res = plan_run_chain(mdl, tok, heads, c, mode); }
+        final = final + res.final_ok;
+        if c.covered == 1 { cov_final = cov_final + res.final_ok; }
+        else { unc_final = unc_final + res.final_ok; }
+        if res.steps_pred == c.nsteps { planlen_ok = planlen_ok + 1; }
+        violations = violations + res.violations;
+        recovered = recovered + res.recovered;
+        forwards_total = forwards_total + res.forwards;
+        for k in 0..c.nsteps {
+            step_sel[k] = step_sel[k] + res.sel_ok[k];
+            step_bind[k] = step_bind[k] + res.bind_ok[k];
+        }
+        if res.final_ok == 0 {
+            var fi: i64 = -1;
+            for k in 0..len(fc_names) { if fc_names[k] == res.fail_class { fi = k; } }
+            if fi < 0 { push(fc_names, res.fail_class); push(fc_counts, 0); fi = len(fc_names) - 1; }
+            fc_counts[fi] = fc_counts[fi] + 1;
+        }
+        var gi: i64 = -1;
+        for k in 0..len(fam_names) { if fam_names[k] == c.tmpl { gi = k; } }
+        if gi < 0 { push(fam_names, c.tmpl); push(fam_n, 0); push(fam_final, 0); gi = len(fam_names) - 1; }
+        fam_n[gi] = fam_n[gi] + 1;
+        fam_final[gi] = fam_final[gi] + res.final_ok;
+        out = out + str_i64(i) + "\t" + c.tmpl + "\t" + mode + "\t" + str_i64(res.final_ok)
+            + "\t" + str_i64(res.steps_pred) + "\t" + str_i64(c.nsteps)
+            + "\t" + str_i64(res.forwards) + "\t" + str_i64(res.recovered)
+            + "\t" + res.fail_class + "\t" + res.detail + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write planrun rows");
+    print("PLANRUN mode=" + mode + " n=" + str_i64(n)
+        + " final=" + str_i64(final) + "/" + str_i64(n)
+        + " covered=" + str_i64(cov_final) + "/" + str_i64(n_cov)
+        + " uncovered=" + str_i64(unc_final) + "/" + str_i64(n - n_cov)
+        + " planlen=" + str_i64(planlen_ok) + "/" + str_i64(n)
+        + " violations=" + str_i64(violations)
+        + " recovered=" + str_i64(recovered)
+        + " forwards=" + str_i64(forwards_total) + "\n");
+    var maxsteps: i64 = 0;
+    for i in 0..n { if comps[i].nsteps > maxsteps { maxsteps = comps[i].nsteps; } }
+    for k in 0..maxsteps {
+        print("STEP mode=" + mode + " step=" + str_i64(k + 1)
+            + " sel=" + str_i64(step_sel[k]) + "/" + str_i64(n)
+            + " bind=" + str_i64(step_bind[k]) + "/" + str_i64(n) + "\n");
+    }
+    for k in 0..len(fam_names) {
+        print("FAMILY mode=" + mode + " family=" + fam_names[k]
+            + " n=" + str_i64(fam_n[k]) + " final=" + str_i64(fam_final[k]) + "\n");
+    }
+    for k in 0..len(fc_names) {
+        print("FAILCLASS mode=" + mode + " class=" + fc_names[k]
+            + " n=" + str_i64(fc_counts[k]) + "\n");
+    }
+}
+
+// ---------- three-step set generation (design section 5) ----------
+
+fn plan_gencomp3(path: string) {
+    var st: i64 = 501002;
+    var items: Array<PComp> = [];
+    for k in 0..6 {
+        // T1 ASSEMBLE -> PLACE_VALUE tens -> ASSEMBLE (covered)
+        st = plan_lcg(st); let a1: i64 = 11 + (st - (st / 89) * 89);
+        st = plan_lcg(st); let b1: i64 = 11 + (st - (st / 89) * 89);
+        st = plan_lcg(st); let c1: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T1", covered: 1, nsteps: 3, expected: "",
+            prompt: "What number is " + str_i64(a1) + " + " + str_i64(b1) + "? In the number you get, what is the value of the tens digit? What number is that value + " + str_i64(c1) + "?",
+            ops: [3, 1, 3], a1s: [a1, -999, -999], a2s: [b1, 1, c1],
+            fu2: "In the number {R}, what is the value of the tens digit?",
+            fu3: "What number is {R} + " + str_i64(c1) + "?" });
+        // T2 DIGIT_AT tens -> ASSEMBLE -> DIGIT_AT ones (covered)
+        st = plan_lcg(st); let n2: i64 = 12 + (st - (st / 88) * 88);
+        st = plan_lcg(st); let c2: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T2", covered: 1, nsteps: 3, expected: "",
+            prompt: "In the number " + str_i64(n2) + ", which digit is in the tens place? What number is that digit + " + str_i64(c2) + "? In the number you get, which digit is in the ones place?",
+            ops: [0, 3, 0], a1s: [n2, -999, -999], a2s: [1, c2, 0],
+            fu2: "What number is {R} + " + str_i64(c2) + "?",
+            fu3: "In the number {R}, which digit is in the ones place?" });
+        // T3 MISSING_PART -> DIGIT_AT ones -> ASSEMBLE (covered)
+        st = plan_lcg(st); let n3: i64 = 21 + (st - (st / 79) * 79);
+        st = plan_lcg(st); var k3: i64 = (st - (st / 9) * 9) * 10;
+        if k3 >= n3 { k3 = 10; }
+        st = plan_lcg(st); let c3: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T3", covered: 1, nsteps: 3, expected: "",
+            prompt: str_i64(n3) + " = ___ + " + str_i64(k3) + ". What number belongs in the blank? How many ones are in the missing number? What number is that digit + " + str_i64(c3) + "?",
+            ops: [5, 0, 3], a1s: [n3, -999, -999], a2s: [k3, 0, c3],
+            fu2: "How many ones are there in {R}?",
+            fu3: "What number is {R} + " + str_i64(c3) + "?" });
+        // T4 PLACE_VALUE ones -> ASSEMBLE -> DIGIT_AT tens (covered)
+        st = plan_lcg(st); let n4: i64 = 12 + (st - (st / 88) * 88);
+        st = plan_lcg(st); let c4: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T4", covered: 1, nsteps: 3, expected: "",
+            prompt: "In the number " + str_i64(n4) + ", what is the value of the ones digit? What number is that value + " + str_i64(c4) + "? In the number you get, which digit is in the tens place?",
+            ops: [1, 3, 0], a1s: [n4, -999, -999], a2s: [0, c4, 1],
+            fu2: "What number is {R} + " + str_i64(c4) + "?",
+            fu3: "In the number {R}, which digit is in the tens place?" });
+        // T5 ASSEMBLE -> DIGIT_AT tens -> MISSING_PART (covered);
+        // the known part may not exceed the tens digit it is
+        // taken from, so draws repeat until the digit is >= 1.
+        var a5: i64 = 0;
+        var b5: i64 = 0;
+        var d5: i64 = 0;
+        var tries5: i64 = 0;
+        while d5 < 1 && tries5 < 40 {
+            st = plan_lcg(st); a5 = 11 + (st - (st / 89) * 89);
+            st = plan_lcg(st); b5 = 11 + (st - (st / 89) * 89);
+            let s5: i64 = a5 + b5;
+            d5 = (s5 / 10) - ((s5 / 100) * 10);
+            tries5 = tries5 + 1;
+        }
+        ctrl_require(d5 >= 1, "T5 draw");
+        st = plan_lcg(st); let k5: i64 = st - (st / (d5 + 1)) * (d5 + 1);
+        push(items, PComp { tmpl: "T5", covered: 1, nsteps: 3, expected: "",
+            prompt: "What number is " + str_i64(a5) + " + " + str_i64(b5) + "? How many tens are in the result? The total is a blank plus " + str_i64(k5) + ". What number belongs in the blank?",
+            ops: [3, 0, 5], a1s: [a5, -999, -999], a2s: [b5, 1, k5],
+            fu2: "How many tens are there in {R}?",
+            fu3: "{R} = ___ + " + str_i64(k5) + ". What number belongs in the blank?" });
+        // T6 ASSEMBLE -> ROUND_TEN -> DIGIT_AT tens (uncovered)
+        st = plan_lcg(st); let a6: i64 = 11 + (st - (st / 89) * 89);
+        st = plan_lcg(st); let b6: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T6", covered: 0, nsteps: 3, expected: "",
+            prompt: "What number is " + str_i64(a6) + " + " + str_i64(b6) + "? Round the result to the nearest ten. In the number you get, which digit is in the tens place?",
+            ops: [3, 10, 0], a1s: [a6, -999, -999], a2s: [b6, 0, 1],
+            fu2: "Round {R} to the nearest ten.",
+            fu3: "In the number {R}, which digit is in the tens place?" });
+        // T7 COMPOSE -> ADD_TEN more -> PLACE_VALUE ones (uncovered)
+        st = plan_lcg(st); let t7: i64 = 2 + (st - (st / 8) * 8);
+        st = plan_lcg(st); let o7: i64 = st - (st / 10) * 10;
+        push(items, PComp { tmpl: "T7", covered: 0, nsteps: 3, expected: "",
+            prompt: "A number has " + str_i64(t7) + " tens and " + str_i64(o7) + " ones. What number is ten more than the number? In the number you get, what is the value of the ones digit?",
+            ops: [4, 9, 1], a1s: [t7, -999, -999], a2s: [o7, 1, 0],
+            fu2: "What number is ten more than {R}?",
+            fu3: "In the number {R}, what is the value of the ones digit?" });
+        // T8 DIGIT_AT tens -> ADD -> DIGIT_AT ones (uncovered)
+        st = plan_lcg(st); let n8: i64 = 12 + (st - (st / 88) * 88);
+        st = plan_lcg(st); let c8: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T8", covered: 0, nsteps: 3, expected: "",
+            prompt: "In the number " + str_i64(n8) + ", which digit is in the tens place? Compute that digit + " + str_i64(c8) + ". In the number you get, which digit is in the ones place?",
+            ops: [0, 11, 0], a1s: [n8, -999, -999], a2s: [1, c8, 0],
+            fu2: "Compute {R} + " + str_i64(c8) + ".",
+            fu3: "In the number {R}, which digit is in the ones place?" });
+        // T9 MISSING_PART -> PLACE_VALUE tens -> ASSEMBLE (covered)
+        st = plan_lcg(st); let n9: i64 = 21 + (st - (st / 79) * 79);
+        st = plan_lcg(st); var k9: i64 = (st - (st / 9) * 9) * 10;
+        if k9 >= n9 { k9 = 10; }
+        st = plan_lcg(st); let c9: i64 = 11 + (st - (st / 89) * 89);
+        push(items, PComp { tmpl: "T9", covered: 1, nsteps: 3, expected: "",
+            prompt: str_i64(n9) + " = ___ + " + str_i64(k9) + ". What number belongs in the blank? In the number you get, what is the value of the tens digit? What number is that value + " + str_i64(c9) + "?",
+            ops: [5, 1, 3], a1s: [n9, -999, -999], a2s: [k9, 1, c9],
+            fu2: "In the number {R}, what is the value of the tens digit?",
+            fu3: "What number is {R} + " + str_i64(c9) + "?" });
+        // T10 DIGIT_AT ones -> MISSING_PART -> PLACE_VALUE ones
+        // (covered); the ones digit must be >= 1 for the
+        // MISSING_PART step to have room.
+        var n10: i64 = 0;
+        var d10: i64 = 0;
+        var tries10: i64 = 0;
+        while d10 < 1 && tries10 < 40 {
+            st = plan_lcg(st); n10 = 12 + (st - (st / 88) * 88);
+            d10 = n10 - (n10 / 10) * 10;
+            tries10 = tries10 + 1;
+        }
+        ctrl_require(d10 >= 1, "T10 draw");
+        st = plan_lcg(st); let k10: i64 = st - (st / (d10 + 1)) * (d10 + 1);
+        push(items, PComp { tmpl: "T10", covered: 1, nsteps: 3, expected: "",
+            prompt: "In the number " + str_i64(n10) + ", which digit is in the ones place? The total is a blank plus " + str_i64(k10) + ". What number belongs in the blank? In the number you get, what is the value of the ones digit?",
+            ops: [0, 5, 1], a1s: [n10, -999, -999], a2s: [0, k10, 0],
+            fu2: "{R} = ___ + " + str_i64(k10) + ". What number belongs in the blank?",
+            fu3: "In the number {R}, what is the value of the ones digit?" });
+    }
+    var out: string = "";
+    for i in 0..len(items) {
+        var cc: PComp = items[i];
+        cc.expected = plan_chain_expected(cc.ops, cc.a1s, cc.a2s);
+        ctrl_require(len(cc.expected) > 0, "comp3 generation exec failure at " + str_i64(i));
+        items[i] = cc;
+        out = out + str_i64(i) + "\t" + cc.tmpl + "\t" + cc.prompt + "\t" + cc.expected
+            + "\t" + plan_chain_text(cc.ops, cc.a1s, cc.a2s)
+            + "\t" + cc.fu2 + "\t" + cc.fu3 + "\t" + str_i64(cc.covered) + "\n";
+    }
+    ctrl_require(write_file(path, out), "write comp3 set");
+    print("GENCOMP3 items=" + str_i64(len(items)) + " digest=" + str_i64(ctrl_fnv(out)) + "\n");
+}
+
+// ---------- probe items (neural-only reference) ----------
+
+fn plan_probeitems(comp_path: string, out_path: string) {
+    var comps: Array<PComp> = plan_load_comp(comp_path);
+    var out: string = "";
+    for i in 0..len(comps) {
+        let c: PComp = comps[i];
+        out = out + "pv\tcomposition\t" + c.tmpl + "\tUser: " + c.prompt
+            + "\\nAssistant: \t<|answer|>" + c.expected + "\t" + c.expected
+            + "\tcomp:0;src=planner;ver=1\n";
+    }
+    ctrl_require(write_file(out_path, out), "write probe items");
+    print("PROBEITEMS items=" + str_i64(len(comps)) + "\n");
+}
+
+// ---------- decomp (grammar verification, no model) ----------
+
+fn plan_decomp(comp_path: string) {
+    var comps: Array<PComp> = plan_load_comp(comp_path);
+    var len_ok: i64 = 0;
+    for i in 0..len(comps) {
+        let steps: Array<string> = plan_decompose(comps[i].prompt);
+        if len(steps) == comps[i].nsteps { len_ok = len_ok + 1; }
+        print("DECOMP idx=" + str_i64(i) + " tmpl=" + comps[i].tmpl
+            + " lab=" + str_i64(comps[i].nsteps) + " pred=" + str_i64(len(steps)) + "\n");
+        for k in 0..len(steps) {
+            print("  STEP " + str_i64(k + 1) + ": " + steps[k] + "\n");
+        }
+    }
+    print("DECOMP planlen=" + str_i64(len_ok) + "/" + str_i64(len(comps)) + "\n");
+}
+
+// ---------- main ----------
+
+fn main() {
+    let a: Array<string> = args();
+    ctrl_require(len(a) >= 1, "usage: planner <decomp|gencomp3|planrun|probeitems> ...");
+    if a[0] == "decomp" {
+        ctrl_require(len(a) == 2, "decomp COMP");
+        plan_decomp(a[1]);
+        return;
+    }
+    if a[0] == "gencomp3" {
+        ctrl_require(len(a) == 2, "gencomp3 OUT");
+        plan_gencomp3(a[1]);
+        return;
+    }
+    if a[0] == "planrun" {
+        ctrl_require(len(a) == 6, "planrun MODEL COMP HEADS MODE OUT");
+        plan_run(a[1], a[2], a[3], a[4], a[5]);
+        return;
+    }
+    if a[0] == "probeitems" {
+        ctrl_require(len(a) == 3, "probeitems COMP OUT");
+        plan_probeitems(a[1], a[2]);
+        return;
+    }
+    ctrl_require(false, "unknown subcommand " + a[0]);
+}
