@@ -1,0 +1,237 @@
+// seal_negative_suite.cor — Cordon Seal v2 negative-verification
+// suite, ported from tools/seal/evidence/v2_negative_suite.py
+// (Language Programme Phase A). Every attempt runs AS the
+// serving account (default cordon-serve, via runuser) and must
+// FAIL; after the attempts, the engine re-verifies the snapshot
+// and the canonical artefact to prove the suite changed nothing.
+//
+// Two stated substitutions vs the Python original:
+// - Write probes: the Python opened targets in append mode and
+//   closed without writing (a successful open proves
+//   writability, altering no byte). Cordon's file API has no
+//   non-destructive open, and write_file truncates — using it
+//   as a probe could destroy the very trust material under
+//   test. The port probes with test -r / test -w under
+//   runuser: access(2) applies the same permission decision
+//   open(2) would, with no destructive path.
+// - The engine under test is a Cordon seal_engine binary
+//   (--engine), where the original invoked the deployed Python
+//   engine. The cases are otherwise identical, including the
+//   revoked-key and tampered-seal scratch constructions.
+//
+// Build: ./build/cordon build runtime/json.cor
+//   tools/seal/seal_negative_suite.cor -o build/seal_negative_suite
+// Run (as root): build/seal_negative_suite --engine build/seal_engine
+
+fn ns_flag(a: Array<string>, name: string, def: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return def;
+}
+
+// run a shell command, capturing stdout to a file; returns the
+// command's exit code (recorded by the shell itself, so the
+// value is exact whatever system() returns)
+fn ns_run(cmd: string, out_path: string) -> i64 {
+    let code_path: string = out_path + ".code";
+    let rc: i64 = system(cmd + " > \"" + out_path + "\" 2>&1; echo $? > \"" + code_path + "\"");
+    if !file_exists(code_path) {
+        return -1;
+    }
+    return to_i64(ns_strip(read_file(code_path)));
+}
+
+fn ns_strip(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && (ord_at(s, a) == 32 || ord_at(s, a) == 9 || ord_at(s, a) == 13 || ord_at(s, a) == 10) {
+        a = a + 1;
+    }
+    while b > a && (ord_at(s, b - 1) == 32 || ord_at(s, b - 1) == 9 || ord_at(s, b - 1) == 13 || ord_at(s, b - 1) == 10) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+fn ns_contains(s: string, needle: string) -> bool {
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+struct NsResults {
+    names: Array<string>;
+    oks: Array<bool>;
+    notes: Array<string>;
+}
+
+fn ns_attempt(var r: NsResults, user: string, name: string, test_expr: string, tmp: string) -> NsResults {
+    // test_expr is a test(1) expression evaluated as the serving
+    // account; exit 0 would mean the forbidden access is allowed
+    let code: i64 = ns_run("runuser -u " + user + " -- test " + test_expr, tmp);
+    if code == 0 {
+        push(r.names, name);
+        push(r.oks, false);
+        push(r.notes, "!!! SUCCEEDED — SUITE FAILURE");
+        print("FAIL  " + name + ": access allowed as " + user);
+    } else {
+        push(r.names, name);
+        push(r.oks, true);
+        push(r.notes, "DENIED (expected)");
+        print("PASS  " + name + ": denied");
+    }
+    return r;
+}
+
+fn ns_engine(var r: NsResults, engine: string, name: string, artefact: string, seal: string, registry: string, expect_reason: string, tmp: string) -> NsResults {
+    let code: i64 = ns_run("\"" + engine + "\" check --artefact \"" + artefact + "\" --seal \"" + seal + "\" --registry \"" + registry + "\"", tmp);
+    var out: string = "";
+    if file_exists(tmp) {
+        out = read_file(tmp);
+    }
+    let ok: bool = code != 0 && ns_contains(out, expect_reason);
+    push(r.names, name);
+    push(r.oks, ok);
+    if ok {
+        push(r.notes, "REFUSED (expected)");
+        print("PASS  " + name + ": engine exit=" + str_i64(code));
+    } else {
+        push(r.notes, "?? rc=" + str_i64(code));
+        print("??    " + name + ": rc=" + str_i64(code) + " out=" + ns_strip(out));
+    }
+    return r;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let engine: string = ns_flag(a, "--engine", "/srv/cordon-one/seal/bin/seal_engine");
+    let user: string = ns_flag(a, "--user", "cordon-serve");
+    let seal_dir: string = ns_flag(a, "--seal-dir", "/srv/cordon-one/seal");
+    let snap: string = ns_flag(a, "--snapshot", "/srv/cordon-one/verified/802001d1d64c2178e3c926351a55bdb474dbf0e9c1cb7cb86db1092ad6ef83b7");
+    let live: string = ns_flag(a, "--live", "/srv/cordon-one/checkpoints/v1/s90163");
+    let seal_file: string = seal_dir + "/s90163.canonical.seal.json";
+    let registry_file: string = seal_dir + "/lineage_registry.json";
+    let tmp: string = "/tmp/cordon-ns-out.txt";
+
+    var r: NsResults = NsResults {names: [], oks: [], notes: []};
+
+    print("=== Cordon Seal v2 negative-verification suite (all attempts as " + user + ") ===");
+
+    // 1. Issuer private key: read must fail.
+    r = ns_attempt(r, user, "read issuer private key /root/.cordon-seal/issuer-ed25519.private.pem",
+        "-r /root/.cordon-seal/issuer-ed25519.private.pem", tmp);
+    // 2-5. Trust material replacement (writability probes).
+    r = ns_attempt(r, user, "replace seal file", "-w \"" + seal_file + "\"", tmp);
+    r = ns_attempt(r, user, "replace seal engine", "-w \"" + seal_dir + "/seal_engine.py\"", tmp);
+    r = ns_attempt(r, user, "replace seal guard", "-w \"" + seal_dir + "/seal_guard.sh\"", tmp);
+    r = ns_attempt(r, user, "replace registry", "-w \"" + registry_file + "\"", tmp);
+    r = ns_attempt(r, user, "replace launcher binary", "-w \"" + seal_dir + "/bin/unshare\"", tmp);
+    r = ns_attempt(r, user, "create file in seal dir", "-w \"" + seal_dir + "\"", tmp);
+    // 6. Canonical artefact replacement.
+    r = ns_attempt(r, user, "replace canonical artefact model.cinf", "-w \"" + live + "/model.cinf\"", tmp);
+    // 7. Snapshot: modify a file, create a file.
+    r = ns_attempt(r, user, "modify snapshot model.cinf", "-w \"" + snap + "/model.cinf\"", tmp);
+    r = ns_attempt(r, user, "create file in snapshot dir", "-w \"" + snap + "\"", tmp);
+
+    print("");
+    print("=== engine-level refusals (engine binary: " + engine + ") ===");
+
+    // 8. Revoked key: scratch registry with the issuer key revoked.
+    let reg_parsed: JResult = json_parse(read_file(registry_file));
+    let seal_parsed: JResult = json_parse(read_file(seal_file));
+    if !reg_parsed.ok || !seal_parsed.ok {
+        print("SUITE ERROR: live registry or seal does not parse");
+        exit(1);
+    }
+    let key_id: string = json_get(json_get(json_get(seal_parsed.v, "body"), "issuer"), "key_id").raw;
+    var reg2: JVal = reg_parsed.v;
+    var revoked: JVal = json_get(reg2, "revoked_key_ids");
+    var already: bool = false;
+    var ri: i64 = 0;
+    while ri < len(revoked.items) {
+        if revoked.items[ri].raw == key_id {
+            already = true;
+        }
+        ri = ri + 1;
+    }
+    if !already {
+        push(revoked.items, jstr(key_id));
+    }
+    reg2 = json_set(reg2, "revoked_key_ids", revoked);
+    write_file("/tmp/scratch-registry-revoked.json", json_pretty(reg2) + "\n");
+    r = ns_engine(r, engine, "revoked issuer key -> snapshot refused",
+        snap, seal_file, "/tmp/scratch-registry-revoked.json", "KEY_REVOKED", tmp);
+
+    // 9. Tampered seal (one status field flipped in a scratch copy).
+    var seal2: JVal = seal_parsed.v;
+    var body2: JVal = json_get(seal2, "body");
+    var status2: JVal = json_get(body2, "status");
+    var board2: JVal = json_get(status2, "scoreboard");
+    board2 = json_set(board2, "strict_neural", jstr("50/50"));
+    status2 = json_set(status2, "scoreboard", board2);
+    body2 = json_set(body2, "status", status2);
+    seal2 = json_set(seal2, "body", body2);
+    write_file("/tmp/scratch-seal-tampered.json", json_pretty(seal2) + "\n");
+    r = ns_engine(r, engine, "tampered seal body -> refused",
+        snap, "/tmp/scratch-seal-tampered.json", registry_file, "SEAL_TAMPERED", tmp);
+
+    // 10. Positive control: the real snapshot + seal + registry must SERVE.
+    let pc_code: i64 = ns_run("\"" + engine + "\" check --artefact \"" + snap + "\" --seal \"" + seal_file + "\" --registry \"" + registry_file + "\"", tmp);
+    push(r.names, "positive control: snapshot SERVE");
+    if pc_code == 0 {
+        push(r.oks, true);
+        push(r.notes, "SERVE (expected)");
+        print("PASS  positive control: engine exit=0");
+    } else {
+        push(r.oks, false);
+        push(r.notes, "!!! REFUSED");
+        print("FAIL  positive control: engine exit=" + str_i64(pc_code));
+    }
+
+    print("");
+    print("=== post-suite integrity (as root): suite must have changed nothing ===");
+    var arts: Array<string> = [snap, live];
+    var ai: i64 = 0;
+    while ai < len(arts) {
+        let c2: i64 = ns_run("\"" + engine + "\" check --artefact \"" + arts[ai] + "\" --seal \"" + seal_file + "\" --registry \"" + registry_file + "\"", tmp);
+        if c2 == 0 {
+            print("engine check " + arts[ai] + ": exit=0 (SERVE)");
+        } else {
+            print("engine check " + arts[ai] + ": exit=" + str_i64(c2) + " (REFUSED — PROBLEM)");
+            push(r.names, "post-suite integrity " + arts[ai]);
+            push(r.oks, false);
+            push(r.notes, "REFUSED — PROBLEM");
+        }
+        ai = ai + 1;
+    }
+
+    var bad: i64 = 0;
+    var i: i64 = 0;
+    while i < len(r.oks) {
+        if !r.oks[i] {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    print("");
+    print("=== suite summary: " + str_i64(len(r.names)) + " checks, " + str_i64(bad) + " failures ===");
+    i = 0;
+    while i < len(r.names) {
+        print("  " + r.notes[i] + "  " + r.names[i]);
+        i = i + 1;
+    }
+    if bad > 0 {
+        exit(1);
+    }
+    exit(0);
+}
