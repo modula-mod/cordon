@@ -1,0 +1,1817 @@
+// eclipse.cor — port of tools/eclipse/eclipse.py (Pandora Eclipse,
+// RESEARCH artefact; Language Programme final port, compliance 1 -> 0).
+//
+// Eclipse measures two revivals and never conflates them: LOSSLESS
+// (zlib-9 + shared 32 KiB dictionary, sha256-proven byte identity)
+// and GENERATIVE (order-2 greedy Markov generator + protected-token
+// residue seed, fidelity scored). This port reproduces the founding
+// protocol (docs/v1/PANDORA-ECLIPSE.md) end to end: parse_chunks,
+// paragraphs_of, qualifies, Markov training on 2M tokens, seed
+// building (tiers G1/G2), bridge revival, fidelity scoring (incl.
+// difflib SequenceMatcher ratio), and scales 1-3 with results.json
+// output identical in shape to the Python original.
+//
+// BOUNDED SUBSTITUTIONS (stated, never silent):
+//  1. generator serialised_bytes: the Python original reports
+//     len(pickle.dumps(table, protocol=4)), a size that depends on
+//     CPython object identity and memoisation order, not on the
+//     generator. The port reports the size of its own canonical
+//     serialisation (ECLIPSE-NATIVE SERIALISATION v1: entries
+//     sorted by (prev2, prev1); each entry is
+//     prev2 \x01 prev1 \x01 best \x01 count \x01 total \n, raw
+//     UTF-8). seed_plus_amortised_generator_ratio consumes this
+//     value consistently inside the port. Every other founding
+//     number is reproduced exactly.
+//  2. Timing fields (eclipse_ms, revive_ms, eclipse_s, revive_s)
+//     are runtime measurements (now_ms, steady clock); values
+//     differ from run to run in BOTH implementations and are
+//     masked in the differential (see eclipse_fixtures.md).
+//  3. Unicode classification (isalpha / isupper / isdigit /
+//     whitespace / lower) covers ASCII, Latin-1, Latin Extended-A,
+//     Greek, Cyrillic, Armenian, Hebrew, Arabic and the common Nd
+//     digit ranges — the ranges the Pandora corpus exercises. The
+//     founding corpus is valid UTF-8 with no CR/NUL/SOH/NBSP
+//     (verified), so text-mode newline translation and
+//     errors="replace" are identities on it; the differential on
+//     the real corpus arbitrates the classification coverage.
+//
+// Runtime features this port stands on: zlib_compress_dict /
+// zlib_decompress_dict (preset dictionary, memLevel 9) and
+// lzma_compress, proven byte-identical to CPython in
+// tests/eclipse_runtime_proofs.cor.
+
+// ------------------------------------------------------------------ hash map
+
+struct HMap {
+    keys: Array<string>;
+    vals: Array<i64>;
+    used: Array<bool>;
+    mask: i64;
+    count: i64;
+}
+
+fn hm_new(cap: i64) -> HMap {
+    var ks: Array<string> = [];
+    var vs: Array<i64> = [];
+    var us: Array<bool> = [];
+    var i: i64 = 0;
+    while i < cap {
+        push(ks, "");
+        push(vs, 0);
+        push(us, false);
+        i = i + 1;
+    }
+    return HMap {keys: ks, vals: vs, used: us, mask: cap - 1, count: 0};
+}
+
+fn hm_hash(s: string) -> i64 {
+    var h: i64 = 0;
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    while i < n {
+        h = (h * 31 + ord_at(s, i)) & 2147483647;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn hm_slot(var m: HMap, key: string) -> i64 {
+    var i: i64 = hm_hash(key) & m.mask;
+    while m.used[i] {
+        if m.keys[i] == key { return i; }
+        i = (i + 1) & m.mask;
+    }
+    return i;
+}
+
+fn hm_get(var m: HMap, key: string) -> i64 {
+    let i: i64 = hm_slot(m, key);
+    if m.used[i] { return m.vals[i]; }
+    return -1;
+}
+
+fn hm_grow(var m: HMap) {
+    let ncap: i64 = (m.mask + 1) * 2;
+    var nm: HMap = hm_new(ncap);
+    var i: i64 = 0;
+    while i <= m.mask {
+        if m.used[i] {
+            let s: i64 = hm_slot(nm, m.keys[i]);
+            nm.keys[s] = m.keys[i];
+            nm.vals[s] = m.vals[i];
+            nm.used[s] = true;
+            nm.count = nm.count + 1;
+        }
+        i = i + 1;
+    }
+    m.keys = nm.keys;
+    m.vals = nm.vals;
+    m.used = nm.used;
+    m.mask = nm.mask;
+    m.count = nm.count;
+}
+
+fn hm_put(var m: HMap, key: string, val: i64) {
+    if (m.count + 1) * 10 > (m.mask + 1) * 7 { hm_grow(m); }
+    let i: i64 = hm_slot(m, key);
+    if !m.used[i] {
+        m.used[i] = true;
+        m.keys[i] = key;
+        m.count = m.count + 1;
+    }
+    m.vals[i] = val;
+}
+
+fn hm_add(var m: HMap, key: string, delta: i64) {
+    let cur: i64 = hm_get(m, key);
+    if cur < 0 {
+        hm_put(m, key, delta);
+    } else {
+        let i: i64 = hm_slot(m, key);
+        m.vals[i] = cur + delta;
+    }
+}
+
+// ------------------------------------------------------------------ utf8
+
+fn u8_len(s: string, i: i64) -> i64 {
+    let b0: i64 = ord_at(s, i);
+    if b0 < 128 { return 1; }
+    if b0 < 224 { return 2; }
+    if b0 < 240 { return 3; }
+    return 4;
+}
+
+fn u8_cp(s: string, i: i64) -> i64 {
+    let b0: i64 = ord_at(s, i);
+    if b0 < 128 { return b0; }
+    if b0 < 224 {
+        return ((b0 & 31) << 6) | (ord_at(s, i + 1) & 63);
+    }
+    if b0 < 240 {
+        return ((b0 & 15) << 12) | ((ord_at(s, i + 1) & 63) << 6) | (ord_at(s, i + 2) & 63);
+    }
+    return ((b0 & 7) << 18) | ((ord_at(s, i + 1) & 63) << 12) | ((ord_at(s, i + 2) & 63) << 6) | (ord_at(s, i + 3) & 63);
+}
+
+fn u8_enc(cp: i64) -> string {
+    if cp < 128 { return chr(cp); }
+    if cp < 2048 {
+        return chr(192 | (cp >> 6)) + chr(128 | (cp & 63));
+    }
+    if cp < 65536 {
+        return chr(224 | (cp >> 12)) + chr(128 | ((cp >> 6) & 63)) + chr(128 | (cp & 63));
+    }
+    return chr(240 | (cp >> 18)) + chr(128 | ((cp >> 12) & 63)) + chr(128 | ((cp >> 6) & 63)) + chr(128 | (cp & 63));
+}
+
+// ------------------------------------------------------------------ unicode classes
+
+fn cp_is_space(cp: i64) -> bool {
+    if cp >= 9 && cp <= 13 { return true; }
+    if cp >= 28 && cp <= 31 { return true; }
+    if cp == 32 || cp == 133 || cp == 160 || cp == 5760 { return true; }
+    if cp >= 8192 && cp <= 8202 { return true; }
+    if cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 { return true; }
+    return false;
+}
+
+fn cp_is_alpha(cp: i64) -> bool {
+    if cp >= 65 && cp <= 90 { return true; }
+    if cp >= 97 && cp <= 122 { return true; }
+    if cp == 170 || cp == 181 || cp == 186 { return true; }
+    if cp >= 192 && cp <= 214 { return true; }
+    if cp >= 216 && cp <= 246 { return true; }
+    if cp >= 248 && cp <= 383 { return true; }
+    if cp >= 880 && cp <= 883 { return true; }
+    if cp >= 886 && cp <= 887 { return true; }
+    if cp >= 891 && cp <= 893 { return true; }
+    if cp == 895 { return true; }
+    if cp >= 900 && cp <= 902 { return true; }
+    if cp == 904 { return true; }
+    if cp == 906 { return true; }
+    if cp >= 908 && cp <= 929 { return true; }
+    if cp >= 931 && cp <= 1013 { return true; }
+    if cp >= 1015 && cp <= 1153 { return true; }
+    if cp >= 1162 && cp <= 1327 { return true; }
+    if cp >= 1329 && cp <= 1366 { return true; }
+    if cp >= 1488 && cp <= 1514 { return true; }
+    if cp >= 1563 && cp <= 1600 { return true; }
+    if cp >= 6425 && cp <= 6599 { return true; }
+    if cp >= 6800 && cp <= 6839 { return true; }
+    if cp >= 19968 && cp <= 40959 { return true; }
+    return false;
+}
+
+fn cp_is_upper(cp: i64) -> bool {
+    if cp >= 65 && cp <= 90 { return true; }
+    if cp >= 192 && cp <= 214 { return true; }
+    if cp >= 216 && cp <= 222 { return true; }
+    if cp >= 256 && cp <= 382 && cp % 2 == 0 { return true; }
+    if cp == 902 { return true; }
+    if cp == 902 { return true; }
+    if cp >= 904 && cp <= 929 { return true; }
+    if cp >= 931 && cp <= 939 { return true; }
+    if cp >= 1024 && cp <= 1039 { return true; }
+    if cp >= 1040 && cp <= 1071 { return true; }
+    if cp >= 1329 && cp <= 1354 { return true; }
+    return false;
+}
+
+fn cp_is_digit(cp: i64) -> bool {
+    // Python str.isdigit: Nd plus digit-valued chars (superscripts).
+    if cp >= 48 && cp <= 57 { return true; }
+    if cp == 178 || cp == 179 || cp == 185 { return true; }
+    if cp >= 1632 && cp <= 1641 { return true; }
+    if cp >= 1776 && cp <= 1785 { return true; }
+    if cp >= 2406 && cp <= 2415 { return true; }
+    if cp >= 2534 && cp <= 2543 { return true; }
+    if cp >= 2662 && cp <= 2671 { return true; }
+    if cp >= 2790 && cp <= 2799 { return true; }
+    if cp >= 2918 && cp <= 2927 { return true; }
+    if cp >= 3046 && cp <= 3055 { return true; }
+    if cp >= 3174 && cp <= 3183 { return true; }
+    if cp >= 3302 && cp <= 3311 { return true; }
+    if cp >= 3430 && cp <= 3439 { return true; }
+    if cp >= 3664 && cp <= 3673 { return true; }
+    if cp >= 3792 && cp <= 3801 { return true; }
+    if cp >= 3872 && cp <= 3881 { return true; }
+    if cp >= 4160 && cp <= 4169 { return true; }
+    if cp >= 4240 && cp <= 4249 { return true; }
+    if cp >= 6112 && cp <= 6121 { return true; }
+    if cp >= 6160 && cp <= 6169 { return true; }
+    if cp >= 6272 && cp <= 6281 { return true; }
+    if cp >= 6450 && cp <= 6459 { return true; }
+    if cp >= 6608 && cp <= 6617 { return true; }
+    if cp >= 6784 && cp <= 6793 { return true; }
+    if cp >= 6800 && cp <= 6809 { return true; }
+    if cp >= 6992 && cp <= 7001 { return true; }
+    if cp >= 7088 && cp <= 7097 { return true; }
+    if cp >= 7232 && cp <= 7241 { return true; }
+    if cp >= 7248 && cp <= 7257 { return true; }
+    if cp >= 42528 && cp <= 42537 { return true; }
+    if cp >= 43216 && cp <= 43225 { return true; }
+    if cp >= 43264 && cp <= 43273 { return true; }
+    if cp >= 43472 && cp <= 43481 { return true; }
+    if cp >= 43504 && cp <= 43513 { return true; }
+    if cp >= 43600 && cp <= 43609 { return true; }
+    if cp >= 44032 && cp <= 44041 { return true; }
+    if cp >= 65296 && cp <= 65305 { return true; }
+    return false;
+}
+
+fn cp_is_nd(cp: i64) -> bool {
+    // Regex \d on str: Nd category only.
+    if cp >= 48 && cp <= 57 { return true; }
+    if cp >= 1632 && cp <= 1641 { return true; }
+    if cp >= 1776 && cp <= 1785 { return true; }
+    if cp >= 1984 && cp <= 1993 { return true; }
+    if cp >= 2406 && cp <= 2415 { return true; }
+    if cp >= 2534 && cp <= 2543 { return true; }
+    if cp >= 2662 && cp <= 2671 { return true; }
+    if cp >= 2790 && cp <= 2799 { return true; }
+    if cp >= 2918 && cp <= 2927 { return true; }
+    if cp >= 3046 && cp <= 3055 { return true; }
+    if cp >= 3174 && cp <= 3183 { return true; }
+    if cp >= 3302 && cp <= 3311 { return true; }
+    if cp >= 3430 && cp <= 3439 { return true; }
+    if cp >= 3664 && cp <= 3673 { return true; }
+    if cp >= 3792 && cp <= 3801 { return true; }
+    if cp >= 3872 && cp <= 3881 { return true; }
+    if cp >= 4160 && cp <= 4169 { return true; }
+    if cp >= 4240 && cp <= 4249 { return true; }
+    if cp >= 6112 && cp <= 6121 { return true; }
+    if cp >= 6160 && cp <= 6169 { return true; }
+    if cp >= 6272 && cp <= 6281 { return true; }
+    if cp >= 6450 && cp <= 6459 { return true; }
+    if cp >= 6608 && cp <= 6617 { return true; }
+    if cp >= 6784 && cp <= 6793 { return true; }
+    if cp >= 6800 && cp <= 6809 { return true; }
+    if cp >= 6992 && cp <= 7001 { return true; }
+    if cp >= 7088 && cp <= 7097 { return true; }
+    if cp >= 7232 && cp <= 7241 { return true; }
+    if cp >= 7248 && cp <= 7257 { return true; }
+    if cp >= 42528 && cp <= 42537 { return true; }
+    if cp >= 43216 && cp <= 43225 { return true; }
+    if cp >= 43264 && cp <= 43273 { return true; }
+    if cp >= 43472 && cp <= 43481 { return true; }
+    if cp >= 43504 && cp <= 43513 { return true; }
+    if cp >= 43600 && cp <= 43609 { return true; }
+    if cp >= 44032 && cp <= 44041 { return true; }
+    if cp >= 65296 && cp <= 65305 { return true; }
+    return false;
+}
+
+fn cp_lower(cp: i64) -> i64 {
+    if cp >= 65 && cp <= 90 { return cp + 32; }
+    if cp >= 192 && cp <= 222 && cp != 215 { return cp + 32; }
+    if cp >= 256 && cp <= 383 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 913 && cp <= 929 && cp != 930 { return cp + 32; }
+    if cp >= 931 && cp <= 939 { return cp + 32; }
+    if cp == 902 { return 940; }
+    if cp == 904 { return 941; }
+    if cp == 905 { return 942; }
+    if cp == 906 { return 943; }
+    if cp == 908 { return 972; }
+    if cp == 910 { return 973; }
+    if cp == 911 { return 974; }
+    if cp >= 1024 && cp <= 1039 { return cp + 80; }
+    if cp >= 1040 && cp <= 1071 { return cp + 32; }
+    if cp >= 1329 && cp <= 1354 { return cp + 48; }
+    return cp;
+}
+
+fn lower_str(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    while i < n {
+        let cp: i64 = u8_cp(s, i);
+        let lp: i64 = cp_lower(cp);
+        if lp == cp {
+            out = out + substring(s, i, u8_len(s, i));
+        } else {
+            out = out + u8_enc(lp);
+        }
+        i = i + u8_len(s, i);
+    }
+    return out;
+}
+
+fn str_is_alpha(s: string) -> bool {
+    if len(s) == 0 { return false; }
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    while i < n {
+        if !cp_is_alpha(u8_cp(s, i)) { return false; }
+        i = i + u8_len(s, i);
+    }
+    return true;
+}
+
+fn str_any_digit(s: string) -> bool {
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    while i < n {
+        if cp_is_digit(u8_cp(s, i)) { return true; }
+        i = i + u8_len(s, i);
+    }
+    return false;
+}
+
+fn str_ends_nt(s: string) -> bool {
+    let n: i64 = len(s);
+    if n < 3 { return false; }
+    return substring(s, n - 3, 3) == "n't";
+}
+
+// ------------------------------------------------------------------ word lists
+
+fn fw_is(w: string) -> bool {
+    // FUNCTION_WORDS from the Python original, as a delimited string.
+    let fw: string = " a about above after again against all am an and any are as at be because been before being below between both but by could did do does doing down during each few for from further had has have having he her here hers herself him himself his how i if in into is it its itself just like me more most my of off on once only or other our ours ourselves out over own s same she should so some such t than that the their theirs them themselves then there these they this those through to too under until up very was we were what when where which while who whom why will with would you your yours yourself yourselves also one two first upon among within without toward towards through across behind beyond plus except but per via ";
+    return index_of(fw, " " + w + " ") >= 0;
+}
+
+fn neg_is(w: string) -> bool {
+    let ng: string = " not no never nor none nothing neither cannot cant can't wont won't ";
+    return index_of(ng, " " + w + " ") >= 0;
+}
+
+fn index_of(hay: string, needle: string) -> i64 {
+    let hn: i64 = len(hay);
+    let nn: i64 = len(needle);
+    if nn == 0 { return 0; }
+    var i: i64 = 0;
+    while i + nn <= hn {
+        if substring(hay, i, nn) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------------ text basics
+
+fn split_lines(text: string) -> Array<string> {
+    // Python file iteration + rstrip("\n") per line, on a file with
+    // no CR (verified for the founding corpus): segments of the
+    // raw bytes split on \n, with no phantom final line.
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    let n: i64 = len(text);
+    while i < n {
+        if ord_at(text, i) == 10 {
+            push(out, substring(text, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < n {
+        push(out, substring(text, start, n - start));
+    }
+    return out;
+}
+
+fn split_char(s: string, ch: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    while i < n {
+        if ord_at(s, i) == ch {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    push(out, substring(s, start, n - start));
+    return out;
+}
+
+fn strip_ws(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && cp_is_space(u8_cp(s, a)) {
+        a = a + u8_len(s, a);
+    }
+    while b > a {
+        // find start of last code point before b
+        var j: i64 = a;
+        var last: i64 = a;
+        while j < b {
+            last = j;
+            j = j + u8_len(s, j);
+        }
+        if cp_is_space(u8_cp(s, last)) {
+            b = last;
+        } else {
+            break;
+        }
+    }
+    return substring(s, a, b - a);
+}
+
+fn split_words(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    while i < n {
+        while i < n && cp_is_space(u8_cp(s, i)) {
+            i = i + u8_len(s, i);
+        }
+        if i >= n { break; }
+        let start: i64 = i;
+        while i < n && !cp_is_space(u8_cp(s, i)) {
+            i = i + u8_len(s, i);
+        }
+        push(out, substring(s, start, i - start));
+    }
+    return out;
+}
+
+fn count_words(s: string) -> i64 {
+    var cnt: i64 = 0;
+    var i: i64 = 0;
+    let n: i64 = len(s);
+    var in_word: bool = false;
+    while i < n {
+        if cp_is_space(u8_cp(s, i)) {
+            in_word = false;
+        } else {
+            if !in_word { cnt = cnt + 1; }
+            in_word = true;
+        }
+        i = i + u8_len(s, i);
+    }
+    return cnt;
+}
+
+// ------------------------------------------------------------------ tokeniser
+
+fn is_ascii_alpha_cp(cp: i64) -> bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122);
+}
+
+fn tokenize(text: string) -> Array<string> {
+    // TOKEN_RE = [A-Za-z]+(?:'[A-Za-z]+)?|\d+(?:[.,]\d+)*|[^\sA-Za-z0-9]
+    var toks: Array<string> = [];
+    var i: i64 = 0;
+    let n: i64 = len(text);
+    while i < n {
+        let cp: i64 = u8_cp(text, i);
+        if is_ascii_alpha_cp(cp) {
+            var j: i64 = i;
+            while j < n && is_ascii_alpha_cp(u8_cp(text, j)) {
+                j = j + 1;
+            }
+            if j < n && ord_at(text, j) == 39 && j + 1 < n && is_ascii_alpha_cp(u8_cp(text, j + 1)) {
+                j = j + 1;
+                while j < n && is_ascii_alpha_cp(u8_cp(text, j)) {
+                    j = j + 1;
+                }
+            }
+            push(toks, substring(text, i, j - i));
+            i = j;
+        } else {
+          if cp_is_nd(cp) {
+            var j: i64 = i;
+            while j < n && cp_is_nd(u8_cp(text, j)) {
+                j = j + u8_len(text, j);
+            }
+            var more: bool = true;
+            while more {
+                more = false;
+                if j < n && (ord_at(text, j) == 46 || ord_at(text, j) == 44)
+                    && j + 1 < n && cp_is_nd(u8_cp(text, j + 1)) {
+                    j = j + 1;
+                    while j < n && cp_is_nd(u8_cp(text, j)) {
+                        j = j + u8_len(text, j);
+                    }
+                    more = true;
+                }
+            }
+            push(toks, substring(text, i, j - i));
+            i = j;
+          } else {
+            if cp_is_space(cp) {
+                i = i + u8_len(text, i);
+            } else {
+                let L: i64 = u8_len(text, i);
+                push(toks, substring(text, i, L));
+                i = i + L;
+            }
+          }
+        }
+    }
+    return toks;
+}
+
+fn no_space_before(tok: string) -> bool {
+    if len(tok) != 1 { return false; }
+    let c: i64 = ord_at(tok, 0);
+    return c == 46 || c == 44 || c == 33 || c == 63 || c == 59 || c == 58
+        || c == 37 || c == 39 || c == 41 || c == 93 || c == 34;
+}
+
+fn no_space_after(tok: string) -> bool {
+    if len(tok) != 1 { return false; }
+    let c: i64 = ord_at(tok, 0);
+    return c == 40 || c == 91 || c == 34 || c == 39;
+}
+
+fn detokenize(tokens: Array<string>) -> string {
+    var parts: Array<string> = [];
+    var prev: string = "";
+    var have: bool = false;
+    var i: i64 = 0;
+    while i < len(tokens) {
+        let tok: string = tokens[i];
+        if !have {
+            push(parts, tok);
+            have = true;
+        } else {
+          if no_space_before(tok) {
+            parts[len(parts) - 1] = parts[len(parts) - 1] + tok;
+          } else {
+            if no_space_after(prev) {
+                parts[len(parts) - 1] = parts[len(parts) - 1] + tok;
+            } else {
+                push(parts, tok);
+            }
+          }
+        }
+        prev = tok;
+        i = i + 1;
+    }
+    return join(parts, " ");
+}
+
+// ------------------------------------------------------------------ chunks / paragraphs
+
+struct Chunks {
+    idx: Array<i64>;
+    pg: Array<string>;
+    text: Array<string>;
+}
+
+fn parse_chunks(raw: string) -> Chunks {
+    var c: Chunks = Chunks {idx: [], pg: [], text: []};
+    let lines: Array<string> = split_lines(raw);
+    var have: bool = false;
+    var cur_pg: string = "";
+    var cur_lines: Array<string> = [];
+    var li: i64 = 0;
+    while li < len(lines) {
+        let line: string = lines[li];
+        if len(line) >= 6 && substring(line, 0, 6) == "CHUNK|" {
+            if have {
+                push(c.idx, len(c.idx));
+                push(c.pg, cur_pg);
+                push(c.text, join(cur_lines, "\n"));
+            }
+            let parts: Array<string> = split_char(line, 124);
+            if len(parts) > 2 {
+                cur_pg = parts[2];
+            } else {
+                cur_pg = "?";
+            }
+            cur_lines = [];
+            have = true;
+        } else {
+            if have {
+                push(cur_lines, line);
+            }
+        }
+        li = li + 1;
+    }
+    if have {
+        push(c.idx, len(c.idx));
+        push(c.pg, cur_pg);
+        push(c.text, join(cur_lines, "\n"));
+    }
+    return c;
+}
+
+fn split_sentences(flowing: string) -> Array<string> {
+    // re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", flowing)
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    let n: i64 = len(flowing);
+    while i < n {
+        let cp: i64 = u8_cp(flowing, i);
+        if cp == 46 || cp == 33 || cp == 63 {
+            var j: i64 = i + 1;
+            var nws: i64 = 0;
+            while j < n && cp_is_space(u8_cp(flowing, j)) {
+                j = j + u8_len(flowing, j);
+                nws = nws + 1;
+            }
+            if nws > 0 && j < n {
+                let nc: i64 = u8_cp(flowing, j);
+                if (nc >= 65 && nc <= 90) || (nc >= 48 && nc <= 57) || nc == 34 || nc == 39 {
+                    push(out, substring(flowing, start, i + 1 - start));
+                    start = j;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i = i + u8_len(flowing, i);
+    }
+    push(out, substring(flowing, start, n - start));
+    return out;
+}
+
+fn paragraphs_of(text: string) -> Array<string> {
+    let lines: Array<string> = split_lines(text);
+    var flow: Array<string> = [];
+    var li: i64 = 0;
+    while li < len(lines) {
+        let t: string = strip_ws(lines[li]);
+        if len(t) > 0 { push(flow, t); }
+        li = li + 1;
+    }
+    if len(flow) == 0 {
+        var empty: Array<string> = [];
+        return empty;
+    }
+    let flowing: string = join(flow, " ");
+    let sents: Array<string> = split_sentences(flowing);
+    var paras: Array<string> = [];
+    var cur: Array<string> = [];
+    var cur_words: i64 = 0;
+    var si: i64 = 0;
+    while si < len(sents) {
+        push(cur, sents[si]);
+        cur_words = cur_words + count_words(sents[si]);
+        if cur_words >= 40 {
+            push(paras, join(cur, " "));
+            cur = [];
+            cur_words = 0;
+        }
+        si = si + 1;
+    }
+    if len(cur) > 0 && cur_words >= 40 {
+        push(paras, join(cur, " "));
+    }
+    return paras;
+}
+
+fn qualifies(p: string) -> bool {
+    let nw: i64 = count_words(p);
+    if nw < 40 || nw > 200 { return false; }
+    var ends: i64 = 0;
+    var i: i64 = 0;
+    let n: i64 = len(p);
+    while i < n {
+        let b: i64 = ord_at(p, i);
+        if b == 46 || b == 33 || b == 63 { ends = ends + 1; }
+        i = i + 1;
+    }
+    if ends < 2 { return false; }
+    var letters: i64 = 0;
+    var cps: i64 = 0;
+    i = 0;
+    while i < n {
+        if cp_is_alpha(u8_cp(p, i)) { letters = letters + 1; }
+        cps = cps + 1;
+        i = i + u8_len(p, i);
+    }
+    var denom: i64 = cps;
+    if denom < 1 { denom = 1; }
+    return letters * 1.0 >= 0.6 * (denom * 1.0);
+}
+
+// ------------------------------------------------------------------ generator
+
+struct Gen {
+    ctx_key: Array<string>;   // prev2 + \x01 + prev1
+    best: Array<string>;
+    best_n: Array<i64>;
+    total: Array<i64>;
+    index: HMap;              // ctx_key -> row
+    vocab: HMap;              // token -> 1 (count >= 3 in training)
+    n_contexts: i64;
+}
+
+fn bos() -> string {
+    return chr(0) + "BOS";
+}
+
+fn gen_train(var tokens: Array<string>) -> Gen {
+    var vc: HMap = hm_new(65536);
+    var ti: i64 = 0;
+    while ti < len(tokens) {
+        hm_add(vc, tokens[ti], 1);
+        ti = ti + 1;
+    }
+    var vocab: HMap = hm_new(65536);
+    var vi: i64 = 0;
+    while vi <= vc.mask {
+        if vc.used[vi] && vc.vals[vi] >= 3 {
+            hm_put(vocab, vc.keys[vi], 1);
+        }
+        vi = vi + 1;
+    }
+    var pairs: HMap = hm_new(2097152);
+    let sep: string = chr(1);
+    return gen_train_pairs(tokens, vocab, pairs, sep);
+}
+
+fn seq_at(var tokens: Array<string>, k: i64) -> string {
+    if k < 2 { return bos(); }
+    return tokens[k - 2];
+}
+
+fn gen_train_pairs(var tokens: Array<string>, var vocab: HMap, var pairs: HMap, sep: string) -> Gen {
+    let ntok: i64 = len(tokens);
+    var i: i64 = 2;
+    while i < ntok + 2 {
+        let key: string = seq_at(tokens, i - 2) + sep + seq_at(tokens, i - 1) + sep + seq_at(tokens, i);
+        hm_add(pairs, key, 1);
+        i = i + 1;
+    }
+    var g: Gen = Gen {ctx_key: [], best: [], best_n: [], total: [], index: hm_new(1048576), vocab: vocab, n_contexts: 0};
+    var pi: i64 = 0;
+    while pi <= pairs.mask {
+        if pairs.used[pi] {
+            let key: string = pairs.keys[pi];
+            let cnt: i64 = pairs.vals[pi];
+            // split key at the two separators
+            let s1: i64 = index_of(key, sep);
+            let rest: string = substring(key, s1 + 1, len(key) - s1 - 1);
+            let s2: i64 = index_of(rest, sep);
+            let ck: string = substring(key, 0, s1 + 1 + s2);
+            let tok: string = substring(rest, s2 + 1, len(rest) - s2 - 1);
+            var row: i64 = hm_get(g.index, ck);
+            if row < 0 {
+                row = len(g.ctx_key);
+                push(g.ctx_key, ck);
+                push(g.best, tok);
+                push(g.best_n, cnt);
+                push(g.total, 0);
+                hm_put(g.index, ck, row);
+            }
+            g.total[row] = g.total[row] + cnt;
+            if cnt > g.best_n[row] || (cnt == g.best_n[row] && tok < g.best[row]) {
+                g.best[row] = tok;
+                g.best_n[row] = cnt;
+            }
+        }
+        pi = pi + 1;
+    }
+    g.n_contexts = len(g.ctx_key);
+    return g;
+}
+
+fn gen_row(var g: Gen, a: string, b: string) -> i64 {
+    return hm_get(g.index, a + chr(1) + b);
+}
+
+fn gen_argmax(var g: Gen, a: string, b: string) -> i64 {
+    // returns row index or -1 (Python: table.get -> None)
+    return gen_row(g, a, b);
+}
+
+fn gen_prob(var g: Gen, row: i64, tok: string) -> f64 {
+    if row < 0 { return 0.0; }
+    if g.best[row] == tok {
+        return (g.best_n[row] * 1.0) / (g.total[row] * 1.0);
+    }
+    return 0.0;
+}
+
+fn gen_serialised_size(var g: Gen) -> i64 {
+    // ECLIPSE-NATIVE SERIALISATION v1 (see header, substitution 1).
+    var order: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(g.ctx_key) {
+        push(order, i);
+        i = i + 1;
+    }
+    // insertion sort by ctx_key (a \x01 b) — contexts ~500k: use merge sort below
+    order = msort_rows(g.ctx_key, order);
+    var size: i64 = 0;
+    var j: i64 = 0;
+    while j < len(order) {
+        let r: i64 = order[j];
+        let ck: string = g.ctx_key[r];
+        let s1: i64 = index_of(ck, chr(1));
+        size = size + s1 + 1 + (len(ck) - s1 - 1) + 1 + len(g.best[r]) + 1
+            + len(str_i64(g.best_n[r])) + 1 + len(str_i64(g.total[r])) + 1;
+        j = j + 1;
+    }
+    return size;
+}
+
+fn msort_rows(keys: Array<string>, idx: Array<i64>) -> Array<i64> {
+    if len(idx) <= 1 { return idx; }
+    let mid: i64 = len(idx) / 2;
+    var left: Array<i64> = [];
+    var right: Array<i64> = [];
+    var i: i64 = 0;
+    while i < mid { push(left, idx[i]); i = i + 1; }
+    while i < len(idx) { push(right, idx[i]); i = i + 1; }
+    left = msort_rows(keys, left);
+    right = msort_rows(keys, right);
+    var out: Array<i64> = [];
+    var a: i64 = 0;
+    var b: i64 = 0;
+    while a < len(left) && b < len(right) {
+        if keys[left[a]] <= keys[right[b]] {
+            push(out, left[a]);
+            a = a + 1;
+        } else {
+            push(out, right[b]);
+            b = b + 1;
+        }
+    }
+    while a < len(left) { push(out, left[a]); a = a + 1; }
+    while b < len(right) { push(out, right[b]); b = b + 1; }
+    return out;
+}
+
+// ------------------------------------------------------------------ seeds
+
+fn is_protected(var tokens: Array<string>, i: i64, var g: Gen) -> bool {
+    let tok: string = tokens[i];
+    let low: string = lower_str(tok);
+    if str_any_digit(tok) { return true; }
+    if neg_is(low) || str_ends_nt(low) { return true; }
+    if cp_is_upper(u8_cp(tok, 0)) {
+        var prev: string = ".";
+        if i > 0 { prev = tokens[i - 1]; }
+        if !(prev == "." || prev == "!" || prev == "?") { return true; }
+    }
+    if str_is_alpha(tok) && hm_get(g.vocab, low) < 0 && !fw_is(low) {
+        return true;
+    }
+    return false;
+}
+
+struct Seed {
+    residue: Array<string>;
+    dropped: Array<string>;
+}
+
+fn build_seed(var tokens: Array<string>, var g: Gen, tier: string) -> Seed {
+    var ridx: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(tokens) {
+        let tok: string = tokens[i];
+        if is_protected(tokens, i, g) {
+            push(ridx, i);
+        } else {
+            let low: string = lower_str(tok);
+            if fw_is(low) && str_is_alpha(tok) {
+                // function word: the generator's job
+            } else {
+                push(ridx, i);
+            }
+        }
+        i = i + 1;
+    }
+    var dropped: Array<string> = [];
+    if tier == "G2" {
+        var keep: Array<i64> = [];
+        var k: i64 = 0;
+        while k < len(ridx) {
+            let ix: i64 = ridx[k];
+            if is_protected(tokens, ix, g) {
+                push(keep, ix);
+            } else {
+                var a: string = bos();
+                var b: string = bos();
+                if ix >= 2 { a = tokens[ix - 2]; }
+                if ix >= 1 { b = tokens[ix - 1]; }
+                let row: i64 = gen_row(g, a, b);
+                if row >= 0 && g.best[row] == tokens[ix] && gen_prob(g, row, tokens[ix]) >= 0.5 {
+                    push(dropped, tokens[ix]);
+                } else {
+                    push(keep, ix);
+                }
+            }
+            k = k + 1;
+        }
+        ridx = keep;
+    }
+    var res: Array<string> = [];
+    var j: i64 = 0;
+    while j < len(ridx) {
+        push(res, tokens[ridx[j]]);
+        j = j + 1;
+    }
+    return Seed {residue: res, dropped: dropped};
+}
+
+fn revive_generative(residue: Array<string>, var g: Gen) -> Array<string> {
+    var out: Array<string> = [];
+    var c2: string = bos();
+    var c1: string = bos();
+    var ri: i64 = 0;
+    while ri < len(residue) {
+        let r: string = residue[ri];
+        var fills: i64 = 0;
+        var stop: bool = false;
+        while fills < 6 && !stop {
+            let row: i64 = gen_row(g, c2, c1);
+            if row < 0 {
+                stop = true;
+            } else {
+                let nxt: string = g.best[row];
+                if nxt == r {
+                    stop = true;
+                } else {
+                    push(out, nxt);
+                    c2 = c1;
+                    c1 = nxt;
+                    fills = fills + 1;
+                }
+            }
+        }
+        push(out, r);
+        c2 = c1;
+        c1 = r;
+        ri = ri + 1;
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ scoring
+
+fn multiset_recall(needles: Array<string>, haystack: Array<string>) -> f64 {
+    if len(needles) == 0 { return 1.0; }
+    var h: HMap = hm_new(1024);
+    var i: i64 = 0;
+    while i < len(haystack) {
+        hm_add(h, haystack[i], 1);
+        i = i + 1;
+    }
+    var hit: i64 = 0;
+    i = 0;
+    while i < len(needles) {
+        let c: i64 = hm_get(h, needles[i]);
+        if c > 0 {
+            hit = hit + 1;
+            hm_put(h, needles[i], c - 1);
+        }
+        i = i + 1;
+    }
+    return (hit * 1.0) / (len(needles) * 1.0);
+}
+
+fn counter_of(items: Array<string>) -> HMap {
+    var m: HMap = hm_new(1024);
+    var i: i64 = 0;
+    while i < len(items) {
+        hm_add(m, items[i], 1);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn sm_find_longest(a: Array<string>, b: Array<string>, var b2j: HMap, lists: Array<Array<i64>>, var junk: HMap,
+                     alo: i64, ahi: i64, blo: i64, bhi: i64, blen: i64) -> Array<i64> {
+    var besti: i64 = alo;
+    var bestj: i64 = blo;
+    var bestsize: i64 = 0;
+    var j2len: Array<i64> = [];
+    var z: i64 = 0;
+    while z < blen { push(j2len, 0); z = z + 1; }
+    var i: i64 = alo;
+    while i < ahi {
+        var newj2len: Array<i64> = [];
+        z = 0;
+        while z < blen { push(newj2len, 0); z = z + 1; }
+        if hm_get(junk, a[i]) < 0 {
+            let lid: i64 = hm_get(b2j, a[i]);
+            if lid >= 0 {
+                let js: Array<i64> = lists[lid];
+                var t: i64 = 0;
+                while t < len(js) {
+                    let j: i64 = js[t];
+                    if j < blo {
+                        t = t + 1;
+                        continue;
+                    }
+                    if j >= bhi { break; }
+                    var k: i64 = 1;
+                    if j > blo { k = j2len[j - 1] + 1; }
+                    newj2len[j] = k;
+                    if k > bestsize {
+                        besti = i - k + 1;
+                        bestj = j - k + 1;
+                        bestsize = k;
+                    }
+                    t = t + 1;
+                }
+            }
+        }
+        j2len = newj2len;
+        i = i + 1;
+    }
+    // Extend the best match through equal elements on both ends.
+    // CPython's isbjunk checks bjunk (the isjunk-function set), which is
+    // empty here because eclipse passes isjunk=None; the popular set is
+    // NOT bjunk, so the first extension pair is unconditional and the
+    // junk-extension pair can never fire.
+    while besti > alo && bestj > blo && a[besti - 1] == b[bestj - 1] {
+        besti = besti - 1;
+        bestj = bestj - 1;
+        bestsize = bestsize + 1;
+    }
+    while besti + bestsize < ahi && bestj + bestsize < bhi
+        && a[besti + bestsize] == b[bestj + bestsize] {
+        bestsize = bestsize + 1;
+    }
+    return [besti, bestj, bestsize];
+}
+
+fn sm_ratio(a: Array<string>, b: Array<string>) -> f64 {
+    // difflib.SequenceMatcher(None, a, b).ratio(), autojunk on.
+    let la: i64 = len(a);
+    let lb: i64 = len(b);
+    if la + lb == 0 { return 1.0; }
+    var b2j: HMap = hm_new(1024);
+    var lists: Array<Array<i64>> = [];
+    var j: i64 = 0;
+    while j < lb {
+        var lid: i64 = hm_get(b2j, b[j]);
+        if lid < 0 {
+            lid = len(lists);
+            hm_put(b2j, b[j], lid);
+            var empty_list: Array<i64> = [];
+            push(lists, empty_list);
+        }
+        push(lists[lid], j);
+        j = j + 1;
+    }
+    var junk: HMap = hm_new(64);
+    if lb >= 200 {
+        let ntest: i64 = lb / 100 + 1;
+        var t: i64 = 0;
+        while t <= b2j.mask {
+            if b2j.used[t] && len(lists[b2j.vals[t]]) > ntest {
+                hm_put(junk, b2j.keys[t], 1);
+            }
+            t = t + 1;
+        }
+    }
+    // matching blocks via an explicit stack of (alo, ahi, blo, bhi)
+    var blocks: Array<Array<i64>> = [];
+    var stack: Array<Array<i64>> = [];
+    push(stack, [0, la, 0, lb]);
+    while len(stack) > 0 {
+        let q: Array<i64> = stack[len(stack) - 1];
+        stack = stack_pop(stack);
+        let m: Array<i64> = sm_find_longest(a, b, b2j, lists, junk, q[0], q[1], q[2], q[3], lb);
+        let bi: i64 = m[0];
+        let bj: i64 = m[1];
+        let bk: i64 = m[2];
+        if bk > 0 {
+            push(blocks, [bi, bj, bk]);
+            if q[0] < bi && q[2] < bj {
+                push(stack, [q[0], bi, q[2], bj]);
+            }
+            if bi + bk < q[1] && bj + bk < q[3] {
+                push(stack, [bi + bk, q[1], bj + bk, q[3]]);
+            }
+        }
+    }
+    // sort blocks by (i, j) — insertion sort (few blocks)
+    var s: i64 = 1;
+    while s < len(blocks) {
+        let v: Array<i64> = blocks[s];
+        var t2: i64 = s - 1;
+        while t2 >= 0 && (blocks[t2][0] > v[0] || (blocks[t2][0] == v[0] && blocks[t2][1] > v[1])) {
+            blocks[t2 + 1] = blocks[t2];
+            t2 = t2 - 1;
+        }
+        blocks[t2 + 1] = v;
+        s = s + 1;
+    }
+    var matches: i64 = 0;
+    var pi: i64 = 0;
+    var pj: i64 = 0;
+    var pk: i64 = 0;
+    var bi2: i64 = 0;
+    while bi2 < len(blocks) {
+        let bl: Array<i64> = blocks[bi2];
+        if pi + pk == bl[0] && pj + pk == bl[1] {
+            pk = pk + bl[2];
+        } else {
+            matches = matches + pk;
+            pi = bl[0];
+            pj = bl[1];
+            pk = bl[2];
+        }
+        bi2 = bi2 + 1;
+    }
+    matches = matches + pk;
+    return (2.0 * (matches * 1.0)) / ((la + lb) * 1.0);
+}
+
+fn stack_pop(a: Array<Array<i64>>) -> Array<Array<i64>> {
+    var out: Array<Array<i64>> = [];
+    var i: i64 = 0;
+    while i < len(a) - 1 {
+        push(out, a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ fidelity
+
+struct Fid {
+    exact: bool;
+    content: f64;
+    func: f64;
+    dropped: f64;
+    has_dropped: bool;
+    f1: f64;
+    seq: f64;
+    lenr: f64;
+    revived_text: string;
+}
+
+fn score_generative(orig_text: string, orig_tokens: Array<string>,
+                    revived_tokens: Array<string>, dropped_tokens: Array<string>) -> Fid {
+    let revived_text: string = detokenize(revived_tokens);
+    var content_orig: Array<string> = [];
+    var func_orig: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(orig_tokens) {
+        let t: string = orig_tokens[i];
+        if str_is_alpha(t) {
+            if fw_is(lower_str(t)) {
+                push(func_orig, t);
+            } else {
+                push(content_orig, t);
+            }
+        }
+        i = i + 1;
+    }
+    var co: HMap = counter_of(orig_tokens);
+    var cr: HMap = counter_of(revived_tokens);
+    var inter: i64 = 0;
+    var sum_co: i64 = 0;
+    var sum_cr: i64 = 0;
+    i = 0;
+    while i <= co.mask {
+        if co.used[i] {
+            sum_co = sum_co + co.vals[i];
+            let other: i64 = hm_get(cr, co.keys[i]);
+            if other > 0 {
+                if co.vals[i] < other {
+                    inter = inter + co.vals[i];
+                } else {
+                    inter = inter + other;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i <= cr.mask {
+        if cr.used[i] { sum_cr = sum_cr + cr.vals[i]; }
+        i = i + 1;
+    }
+    var d1: i64 = sum_cr;
+    if d1 < 1 { d1 = 1; }
+    var d2: i64 = sum_co;
+    if d2 < 1 { d2 = 1; }
+    let prec: f64 = (inter * 1.0) / (d1 * 1.0);
+    let rec: f64 = (inter * 1.0) / (d2 * 1.0);
+    var fden: f64 = prec + rec;
+    if fden < 0.000000001 { fden = 0.000000001; }
+    let f1: f64 = 2.0 * prec * rec / fden;
+    var f: Fid = Fid {
+        exact: revived_text == orig_text,
+        content: py_round_f64(multiset_recall(content_orig, revived_tokens), 4),
+        func: py_round_f64(multiset_recall(func_orig, revived_tokens), 4),
+        dropped: 0.0,
+        has_dropped: len(dropped_tokens) > 0,
+        f1: py_round_f64(f1, 4),
+        seq: py_round_f64(sm_ratio(orig_tokens, revived_tokens), 4),
+        lenr: py_round_f64((len(revived_tokens) * 1.0) / (imax1(len(orig_tokens)) * 1.0), 4),
+        revived_text: revived_text
+    };
+    if f.has_dropped {
+        f.dropped = py_round_f64(multiset_recall(dropped_tokens, revived_tokens), 4);
+    }
+    return f;
+}
+
+fn imax1(x: i64) -> i64 {
+    if x < 1 { return 1; }
+    return x;
+}
+
+// ------------------------------------------------------------------ rows
+
+struct LRow {
+    orig: i64;
+    ecl: i64;
+    ratio: f64;
+    exact: bool;
+    sha_o: string;
+    sha_r: string;
+    ems: f64;
+    rms: f64;
+    ref_z: f64;
+    ref_l: f64;
+}
+
+struct GRow {
+    tier: string;
+    orig: i64;
+    seed: i64;
+    seed_ratio: f64;
+    packed: i64;
+    packed_ratio: f64;
+    plus_ratio: f64;
+    residue_n: i64;
+    orig_tok: i64;
+    dropped_n: i64;
+    ems: f64;
+    rms: f64;
+    fid: Fid;
+}
+
+fn lossless_measure(data: string, zdict: string) -> LRow {
+    let t0: i64 = now_ms();
+    let payload: string = zlib_compress_dict(data, 9, zdict);
+    let t1: i64 = now_ms();
+    let revived: string = zlib_decompress_dict(payload, zdict);
+    let t2: i64 = now_ms();
+    var r: LRow = LRow {
+        orig: len(data),
+        ecl: len(payload),
+        ratio: py_round_f64((len(payload) * 1.0) / (len(data) * 1.0), 4),
+        exact: revived == data,
+        sha_o: sha256(data),
+        sha_r: sha256(revived),
+        ems: py_round_f64((t1 - t0) * 1.0, 3),
+        rms: py_round_f64((t2 - t1) * 1.0, 3),
+        ref_z: 0.0,
+        ref_l: 0.0
+    };
+    return r;
+}
+
+fn generative_measure(text: string, var g: Gen, tier: string, share: f64, zdict: string) -> GRow {
+    let tokens: Array<string> = tokenize(text);
+    let t0: i64 = now_ms();
+    let sd: Seed = build_seed(tokens, g, tier);
+    let seed_str: string = join(sd.residue, " ");
+    let seed_packed: string = zlib_compress_dict(seed_str, 9, zdict);
+    let t1: i64 = now_ms();
+    let revived: Array<string> = revive_generative(sd.residue, g);
+    let t2: i64 = now_ms();
+    let fid: Fid = score_generative(text, tokens, revived, sd.dropped);
+    let ob: i64 = len(text);
+    var r: GRow = GRow {
+        tier: tier,
+        orig: ob,
+        seed: len(seed_str),
+        seed_ratio: py_round_f64((len(seed_str) * 1.0) / (ob * 1.0), 4),
+        packed: len(seed_packed),
+        packed_ratio: py_round_f64((len(seed_packed) * 1.0) / (ob * 1.0), 4),
+        plus_ratio: py_round_f64(((len(seed_str) * 1.0) + share) / (ob * 1.0), 4),
+        residue_n: len(sd.residue),
+        orig_tok: len(tokens),
+        dropped_n: len(sd.dropped),
+        ems: py_round_f64((t1 - t0) * 1.0, 3),
+        rms: py_round_f64((t2 - t1) * 1.0, 3),
+        fid: fid
+    };
+    return r;
+}
+
+// ------------------------------------------------------------------ agg / sort
+
+fn fsort(vals: Array<f64>) -> Array<f64> {
+    var a: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(vals) { push(a, vals[i]); i = i + 1; }
+    i = 1;
+    while i < len(a) {
+        let v: f64 = a[i];
+        var j: i64 = i - 1;
+        while j >= 0 && a[j] > v {
+            a[j + 1] = a[j];
+            j = j - 1;
+        }
+        a[j + 1] = v;
+        i = i + 1;
+    }
+    return a;
+}
+
+fn jf(x: f64) -> JVal {
+    return jrawnum(py_repr_f64(x));
+}
+
+fn agg_json(vals: Array<f64>) -> JVal {
+    let s: Array<f64> = fsort(vals);
+    let n: i64 = len(vals);
+    var sum: f64 = 0.0;
+    var i: i64 = 0;
+    while i < n { sum = sum + vals[i]; i = i + 1; }
+    var o: JVal = jobj();
+    o = json_set(o, "mean", jf(py_round_f64(sum / (n * 1.0), 4)));
+    o = json_set(o, "median", jf(s[n / 2]));
+    o = json_set(o, "min", jf(s[0]));
+    o = json_set(o, "max", jf(s[n - 1]));
+    return o;
+}
+
+// ------------------------------------------------------------------ json builders
+
+fn lrow_json(r: LRow) -> JVal {
+    var o: JVal = jobj();
+    o = json_set(o, "orig_bytes", jint(r.orig));
+    o = json_set(o, "eclipsed_bytes", jint(r.ecl));
+    o = json_set(o, "ratio", jf(r.ratio));
+    o = json_set(o, "byte_exact", jbool(r.exact));
+    o = json_set(o, "sha256_orig", jstr(r.sha_o));
+    o = json_set(o, "sha256_revived", jstr(r.sha_r));
+    o = json_set(o, "eclipse_ms", jf(r.ems));
+    o = json_set(o, "revive_ms", jf(r.rms));
+    o = json_set(o, "ref_zlib_nodict_ratio", jf(r.ref_z));
+    o = json_set(o, "ref_lzma_ratio", jf(r.ref_l));
+    return o;
+}
+
+fn fid_json(f: Fid) -> JVal {
+    var o: JVal = jobj();
+    o = json_set(o, "byte_exact", jbool(f.exact));
+    o = json_set(o, "content_recall", jf(f.content));
+    o = json_set(o, "function_recovery", jf(f.func));
+    if f.has_dropped {
+        o = json_set(o, "dropped_recall", jf(f.dropped));
+    } else {
+        o = json_set(o, "dropped_recall", jnull());
+    }
+    o = json_set(o, "token_f1", jf(f.f1));
+    o = json_set(o, "token_seq_ratio", jf(f.seq));
+    o = json_set(o, "length_ratio", jf(f.lenr));
+    o = json_set(o, "revived_text", jstr(f.revived_text));
+    return o;
+}
+
+fn grow_json(r: GRow) -> JVal {
+    var o: JVal = jobj();
+    o = json_set(o, "tier", jstr(r.tier));
+    o = json_set(o, "orig_bytes", jint(r.orig));
+    o = json_set(o, "seed_bytes", jint(r.seed));
+    o = json_set(o, "seed_ratio_vs_orig", jf(r.seed_ratio));
+    o = json_set(o, "seed_packed_bytes", jint(r.packed));
+    o = json_set(o, "seed_packed_ratio_vs_orig", jf(r.packed_ratio));
+    o = json_set(o, "seed_plus_amortised_generator_ratio", jf(r.plus_ratio));
+    o = json_set(o, "residue_tokens", jint(r.residue_n));
+    o = json_set(o, "orig_tokens", jint(r.orig_tok));
+    o = json_set(o, "dropped_tokens", jint(r.dropped_n));
+    o = json_set(o, "eclipse_ms", jf(r.ems));
+    o = json_set(o, "revive_ms", jf(r.rms));
+    o = json_set(o, "fidelity", fid_json(r.fid));
+    return o;
+}
+
+fn summarise_lossless(rows: Array<LRow>) -> JVal {
+    var ratios: Array<f64> = [];
+    var rms: Array<f64> = [];
+    var rz: Array<f64> = [];
+    var rl: Array<f64> = [];
+    var all_exact: bool = true;
+    var i: i64 = 0;
+    while i < len(rows) {
+        push(ratios, rows[i].ratio);
+        push(rms, rows[i].rms);
+        push(rz, rows[i].ref_z);
+        push(rl, rows[i].ref_l);
+        if !rows[i].exact { all_exact = false; }
+        i = i + 1;
+    }
+    var o: JVal = jobj();
+    o = json_set(o, "n", jint(len(rows)));
+    o = json_set(o, "ratio_mean", agg_json(ratios));
+    o = json_set(o, "byte_exact_all", jbool(all_exact));
+    o = json_set(o, "revive_ms", agg_json(rms));
+    o = json_set(o, "ref_zlib_nodict_ratio_mean", agg_json(rz));
+    o = json_set(o, "ref_lzma_ratio_mean", agg_json(rl));
+    return o;
+}
+
+fn summarise_gen(rows: Array<GRow>) -> JVal {
+    var ratios: Array<f64> = [];
+    var plus: Array<f64> = [];
+    var packed: Array<f64> = [];
+    var rms: Array<f64> = [];
+    var fc: Array<f64> = [];
+    var ff: Array<f64> = [];
+    var f1: Array<f64> = [];
+    var fs: Array<f64> = [];
+    var fl: Array<f64> = [];
+    var dr: Array<f64> = [];
+    var any_exact: bool = false;
+    var i: i64 = 0;
+    while i < len(rows) {
+        push(ratios, rows[i].seed_ratio);
+        push(plus, rows[i].plus_ratio);
+        push(packed, rows[i].packed_ratio);
+        push(rms, rows[i].rms);
+        push(fc, rows[i].fid.content);
+        push(ff, rows[i].fid.func);
+        push(f1, rows[i].fid.f1);
+        push(fs, rows[i].fid.seq);
+        push(fl, rows[i].fid.lenr);
+        if rows[i].fid.has_dropped { push(dr, rows[i].fid.dropped); }
+        if rows[i].fid.exact { any_exact = true; }
+        i = i + 1;
+    }
+    var o: JVal = jobj();
+    o = json_set(o, "n", jint(len(rows)));
+    o = json_set(o, "ratio_mean", agg_json(ratios));
+    o = json_set(o, "seed_plus_amortised_generator_ratio_mean", agg_json(plus));
+    o = json_set(o, "seed_packed_ratio", agg_json(packed));
+    o = json_set(o, "revive_ms", agg_json(rms));
+    o = json_set(o, "content_recall", agg_json(fc));
+    o = json_set(o, "function_recovery", agg_json(ff));
+    o = json_set(o, "token_f1", agg_json(f1));
+    o = json_set(o, "token_seq_ratio", agg_json(fs));
+    o = json_set(o, "length_ratio", agg_json(fl));
+    if len(dr) > 0 {
+        var dsum: f64 = 0.0;
+        var di: i64 = 0;
+        while di < len(dr) { dsum = dsum + dr[di]; di = di + 1; }
+        var dro: JVal = jobj();
+        dro = json_set(dro, "mean", jf(py_round_f64(dsum / (len(dr) * 1.0), 4)));
+        dro = json_set(dro, "n_with_drops", jint(len(dr)));
+        o = json_set(o, "dropped_recall", dro);
+    } else {
+        o = json_set(o, "dropped_recall", jnull());
+    }
+    o = json_set(o, "byte_exact_any", jbool(any_exact));
+    return o;
+}
+
+// Python json.dumps with default separators (", ", ": "), for the
+// stdout print lines (results.json itself uses pj_dumps indent=1).
+fn dumps_py(v: JVal) -> string {
+    if v.kind == 0 { return "null"; }
+    if v.kind == 1 {
+        if v.b { return "true"; }
+        return "false";
+    }
+    if v.kind == 2 { return str_i64(v.i); }
+    if v.kind == 3 { return v.raw; }
+    if v.kind == 4 { return pj_escape_ascii(v.raw); }
+    if v.kind == 5 {
+        var parts: Array<string> = [];
+        var i: i64 = 0;
+        while i < len(v.items) {
+            push(parts, dumps_py(v.items[i]));
+            i = i + 1;
+        }
+        return "[" + join(parts, ", ") + "]";
+    }
+    var parts2: Array<string> = [];
+    var j: i64 = 0;
+    while j < len(v.keys) {
+        push(parts2, pj_escape_ascii(v.keys[j]) + ": " + dumps_py(v.vals[j]));
+        j = j + 1;
+    }
+    return "{" + join(parts2, ", ") + "}";
+}
+
+// ------------------------------------------------------------------ experiment
+
+struct Scales {
+    l: Array<LRow>;
+    g1: Array<GRow>;
+    g2: Array<GRow>;
+}
+
+fn run_scales(texts: Array<string>, var g: Gen, share: f64, zdict: string) -> Scales {
+    var sc: Scales = Scales {l: [], g1: [], g2: []};
+    var i: i64 = 0;
+    while i < len(texts) {
+        let data: string = texts[i];
+        var lm: LRow = lossless_measure(data, zdict);
+        lm.ref_z = py_round_f64((len(zlib_compress(data, 9)) * 1.0) / (len(data) * 1.0), 4);
+        lm.ref_l = py_round_f64((len(lzma_compress(data, 9)) * 1.0) / (len(data) * 1.0), 4);
+        push(sc.l, lm);
+        push(sc.g1, generative_measure(data, g, "G1", share, zdict));
+        push(sc.g2, generative_measure(data, g, "G2", share, zdict));
+        i = i + 1;
+    }
+    return sc;
+}
+
+fn arg_after(a: Array<string>, flag: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == flag { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let chunks_path: string = arg_after(a, "--chunks");
+    let out_dir: string = arg_after(a, "--out");
+    let raw: string = read_file(chunks_path);
+    let chunks: Chunks = parse_chunks(raw);
+
+    var sample_idx: Array<i64> = [];
+    var sample_pg: Array<string> = [];
+    var sample_text: Array<string> = [];
+    var train_text: Array<string> = [];
+    var ci: i64 = 0;
+    while ci < len(chunks.idx) {
+        if chunks.idx[ci] < 5000 {
+            push(sample_idx, chunks.idx[ci]);
+            push(sample_pg, chunks.pg[ci]);
+            push(sample_text, chunks.text[ci]);
+        } else {
+            push(train_text, chunks.text[ci]);
+        }
+        ci = ci + 1;
+    }
+
+    // shared dictionary from the first 400 training chunks
+    var first400: Array<string> = [];
+    var fi: i64 = 0;
+    while fi < len(train_text) && fi < 400 {
+        push(first400, train_text[fi]);
+        fi = fi + 1;
+    }
+    let train_raw: string = join(first400, "\n");
+    var zdict: string = train_raw;
+    if len(zdict) > 32768 { zdict = substring(train_raw, 0, 32768); }
+
+    // training tokens: up to 2,000,000 from the training region
+    var train_tokens: Array<string> = [];
+    var tci: i64 = 0;
+    while tci < len(train_text) && len(train_tokens) < 2000000 {
+        let toks: Array<string> = tokenize(train_text[tci]);
+        var tj: i64 = 0;
+        while tj < len(toks) {
+            push(train_tokens, toks[tj]);
+            tj = tj + 1;
+        }
+        tci = tci + 1;
+    }
+    if len(train_tokens) > 2000000 {
+        var trunc: Array<string> = [];
+        var tti: i64 = 0;
+        while tti < 2000000 {
+            push(trunc, train_tokens[tti]);
+            tti = tti + 1;
+        }
+        train_tokens = trunc;
+    }
+    var g: Gen = gen_train(train_tokens);
+    let gen_size: i64 = gen_serialised_size(g);
+
+    // paragraph pool (sample region only)
+    var pool_idx: Array<i64> = [];
+    var pool_pg: Array<string> = [];
+    var pool_text: Array<string> = [];
+    var si: i64 = 0;
+    while si < len(sample_text) {
+        let paras: Array<string> = paragraphs_of(sample_text[si]);
+        var pi: i64 = 0;
+        while pi < len(paras) {
+            if qualifies(paras[pi]) {
+                push(pool_idx, sample_idx[si]);
+                push(pool_pg, sample_pg[si]);
+                push(pool_text, paras[pi]);
+            }
+            pi = pi + 1;
+        }
+        si = si + 1;
+    }
+    var corpus_text: Array<string> = [];
+    var corpus_pg_seen: HMap = hm_new(256);
+    var corpus_pgs: Array<string> = [];
+    var step: i64 = 0;
+    while step < len(pool_text) && len(corpus_text) < 100 {
+        push(corpus_text, pool_text[step]);
+        if hm_get(corpus_pg_seen, pool_pg[step]) < 0 {
+            hm_put(corpus_pg_seen, pool_pg[step], 1);
+            push(corpus_pgs, pool_pg[step]);
+        }
+        step = step + 37;
+    }
+    corpus_pgs = sort_strings(corpus_pgs);
+
+    // ---- results assembly (insertion order matches the original)
+    var results: JVal = jobj();
+    results = json_set(results, "label", jstr("PANDORA ECLIPSE -- RESEARCH artefact. Not serving. Lossless != generative."));
+    results = json_set(results, "chunks_path", jstr(chunks_path));
+    results = json_set(results, "shared_dictionary_bytes", jint(len(zdict)));
+    results = json_set(results, "shared_dictionary_sha256", jstr(sha256(zdict)));
+    var genj: JVal = jobj();
+    genj = json_set(genj, "kind", jstr("order-2 word Markov, greedy argmax form (deterministic)"));
+    genj = json_set(genj, "training_tokens", jint(len(train_tokens)));
+    genj = json_set(genj, "contexts", jint(g.n_contexts));
+    genj = json_set(genj, "vocab_size", jint(count_vocab(g)));
+    genj = json_set(genj, "serialised_bytes", jint(gen_size));
+    genj = json_set(genj, "training_region", jstr("chunks with index >= 5000 (disjoint from all samples)"));
+    results = json_set(results, "generator", genj);
+    var poolj: JVal = jobj();
+    poolj = json_set(poolj, "qualifying_paragraphs", jint(len(pool_text)));
+    poolj = json_set(poolj, "corpus_paragraphs", jint(len(corpus_text)));
+    var pgarr: JVal = jarr();
+    var pgi: i64 = 0;
+    while pgi < len(corpus_pgs) {
+        pgarr = jarr_push(pgarr, jstr(corpus_pgs[pgi]));
+        pgi = pgi + 1;
+    }
+    poolj = json_set(poolj, "corpus_pg_ids", pgarr);
+    poolj = json_set(poolj, "sample_region", jstr("chunks with index < 5000"));
+    poolj = json_set(poolj, "paragraph_reconstruction", jstr("chunks.txt stores hard-wrapped lines separated by blank lines; paragraphs rebuilt at sentence boundaries, 40-200 words (see paragraphs_of)"));
+    results = json_set(results, "pool", poolj);
+
+    // scale 1
+    var founding_texts: Array<string> = [];
+    push(founding_texts, pool_text[0]);
+    let sc1: Scales = run_scales(founding_texts, g, gen_size * 1.0, zdict);
+    var s1: JVal = jobj();
+    var parj: JVal = jobj();
+    parj = json_set(parj, "chunk", jint(pool_idx[0]));
+    parj = json_set(parj, "pg", jstr(pool_pg[0]));
+    parj = json_set(parj, "sha256", jstr(sha256(pool_text[0])));
+    parj = json_set(parj, "bytes", jint(len(pool_text[0])));
+    parj = json_set(parj, "text", jstr(pool_text[0]));
+    s1 = json_set(s1, "paragraph", parj);
+    s1 = json_set(s1, "lossless", lrow_json(sc1.l[0]));
+    s1 = json_set(s1, "generative_G1", grow_json(sc1.g1[0]));
+    s1 = json_set(s1, "generative_G2", grow_json(sc1.g2[0]));
+    results = json_set(results, "scale1_founding", s1);
+
+    // scale 2
+    let share2: f64 = (gen_size * 1.0) / (len(corpus_text) * 1.0);
+    let sc2: Scales = run_scales(corpus_text, g, share2, zdict);
+    var s2: JVal = jobj();
+    s2 = json_set(s2, "lossless", summarise_lossless(sc2.l));
+    s2 = json_set(s2, "generative_G1", summarise_gen(sc2.g1));
+    s2 = json_set(s2, "generative_G2", summarise_gen(sc2.g2));
+    var rowsarr: JVal = jarr();
+    var ri: i64 = 0;
+    while ri < len(sc2.l) {
+        rowsarr = jarr_push(rowsarr, lrow_json(sc2.l[ri]));
+        ri = ri + 1;
+    }
+    s2 = json_set(s2, "rows_lossless", rowsarr);
+    results = json_set(results, "scale2_corpus", s2);
+
+    // scale 3: the library, lossless only
+    let block: i64 = 262144;
+    let t0: i64 = now_ms();
+    var packed_parts: Array<string> = [];
+    var man_off: Array<i64> = [];
+    var man_sha: Array<string> = [];
+    var man_len: Array<i64> = [];
+    var off: i64 = 0;
+    while off < len(raw) {
+        var piece: string = "";
+        if off + block <= len(raw) {
+            piece = substring(raw, off, block);
+        } else {
+            piece = substring(raw, off, len(raw) - off);
+        }
+        let payload: string = zlib_compress_dict(piece, 9, zdict);
+        push(man_off, off);
+        push(man_sha, sha256(piece));
+        push(man_len, len(payload));
+        push(packed_parts, payload);
+        off = off + block;
+    }
+    let packed: string = join(packed_parts, "");
+    let t1: i64 = now_ms();
+    var revived_parts: Array<string> = [];
+    var pos: i64 = 0;
+    var okall: bool = true;
+    var mi: i64 = 0;
+    while mi < len(man_off) {
+        let piece: string = substring(packed, pos, man_len[mi]);
+        pos = pos + man_len[mi];
+        let back: string = zlib_decompress_dict(piece, zdict);
+        if sha256(back) != man_sha[mi] { okall = false; }
+        push(revived_parts, back);
+        mi = mi + 1;
+    }
+    let revived: string = join(revived_parts, "");
+    let t2: i64 = now_ms();
+    var s3: JVal = jobj();
+    s3 = json_set(s3, "file", jstr("chunks.txt (the full serving chunk corpus)"));
+    s3 = json_set(s3, "orig_bytes", jint(len(raw)));
+    s3 = json_set(s3, "eclipsed_bytes", jint(len(packed)));
+    s3 = json_set(s3, "ratio", jf(py_round_f64((len(packed) * 1.0) / (len(raw) * 1.0), 4)));
+    s3 = json_set(s3, "blocks", jint(len(man_off)));
+    s3 = json_set(s3, "all_block_hashes_match", jbool(okall));
+    s3 = json_set(s3, "whole_file_byte_exact", jbool(revived == raw));
+    s3 = json_set(s3, "sha256_orig", jstr(sha256(raw)));
+    s3 = json_set(s3, "sha256_revived", jstr(sha256(revived)));
+    s3 = json_set(s3, "eclipse_s", jf(py_round_f64(((t1 - t0) * 1.0) / 1000.0, 2)));
+    s3 = json_set(s3, "revive_s", jf(py_round_f64(((t2 - t1) * 1.0) / 1000.0, 2)));
+    s3 = json_set(s3, "pcapx_reference", jstr("PCAPX measured chunks.txt at 0.3773 (docs/PANDORA-COMPRESS.md)"));
+    s3 = json_set(s3, "generative_at_this_scale", jstr("NOT RUN -- gated next stage, not claimed"));
+    results = json_set(results, "scale3_library_lossless", s3);
+
+    let _w: bool = write_file(out_dir + "/results.json", pj_dumps(results, 1, false, true));
+
+    // stdout, mirroring the original's prints
+    var head: JVal = jobj();
+    head = json_set(head, "pool", poolj);
+    head = json_set(head, "generator", genj);
+    head = json_set(head, "scale3_library_lossless", s3);
+    print(pj_dumps(head, 1, false, true));
+    print("scale1 lossless: " + dumps_py(lrow_json(sc1.l[0])));
+    print("scale1 G1 fidelity: " + dumps_py(fid_json(sc1.g1[0].fid)));
+    print("scale1 G2 fidelity: " + dumps_py(fid_json(sc1.g2[0].fid)));
+    print("scale2 lossless: " + dumps_py(summarise_lossless(sc2.l)));
+    print("scale2 G1: " + dumps_py(summarise_gen(sc2.g1)));
+    print("scale2 G2: " + dumps_py(summarise_gen(sc2.g2)));
+}
+
+fn count_vocab(var g: Gen) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i <= g.vocab.mask {
+        if g.vocab.used[i] { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn sort_strings(a0: Array<string>) -> Array<string> {
+    var a: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(a0) { push(a, a0[i]); i = i + 1; }
+    i = 1;
+    while i < len(a) {
+        let v: string = a[i];
+        var j: i64 = i - 1;
+        while j >= 0 && a[j] > v {
+            a[j + 1] = a[j];
+            j = j - 1;
+        }
+        a[j + 1] = v;
+        i = i + 1;
+    }
+    return a;
+}
+
+fn jarr_push(a: JVal, v: JVal) -> JVal {
+    var out: JVal = a;
+    push(out.items, v);
+    return out;
+}
