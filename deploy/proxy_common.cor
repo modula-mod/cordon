@@ -1,0 +1,383 @@
+// proxy_common.cor — shared byte-string, HTTP and form helpers for
+// the Language Programme Phase C serving-surface ports.
+//
+// The Python originals treat requests and responses as byte strings.
+// Cordon strings are byte strings too; the helpers here are written
+// byte-first (find/replace/split never decode UTF-8 except where a
+// function is explicitly documented as UTF-8-aware).
+
+struct PxInt {
+    ok: bool;
+    v: i64;
+}
+
+struct PxPairs {
+    keys: Array<string>;
+    vals: Array<string>;
+}
+
+fn px_find_from(s: string, needle: string, start: i64) -> i64 {
+    if len(needle) == 0 { return start; }
+    var i: i64 = start;
+    if i < 0 { i = 0; }
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn px_contains(s: string, needle: string) -> bool {
+    return px_find_from(s, needle, 0) >= 0;
+}
+
+fn px_starts(s: string, prefix: string) -> bool {
+    if len(prefix) > len(s) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn px_ends(s: string, suffix: string) -> bool {
+    if len(suffix) > len(s) { return false; }
+    return substring(s, len(s) - len(suffix), len(suffix)) == suffix;
+}
+
+fn px_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn px_is_ascii_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+fn px_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && px_is_ascii_space(ord_at(s, a)) { a = a + 1; }
+    while b > a && px_is_ascii_space(ord_at(s, b - 1)) { b = b - 1; }
+    return substring(s, a, b - a);
+}
+
+fn px_split_str(s: string, sep: string) -> Array<string> {
+    var out: Array<string> = [];
+    if len(sep) == 0 {
+        push(out, s);
+        return out;
+    }
+    var start: i64 = 0;
+    while true {
+        let at: i64 = px_find_from(s, sep, start);
+        if at < 0 {
+            push(out, substring(s, start, len(s) - start));
+            return out;
+        }
+        push(out, substring(s, start, at - start));
+        start = at + len(sep);
+    }
+    return out;
+}
+
+fn px_replace_all(s: string, needle: string, repl: string) -> string {
+    if len(needle) == 0 { return s; }
+    var out: string = "";
+    var start: i64 = 0;
+    while true {
+        let at: i64 = px_find_from(s, needle, start);
+        if at < 0 {
+            return out + substring(s, start, len(s) - start);
+        }
+        out = out + substring(s, start, at - start) + repl;
+        start = at + len(needle);
+    }
+    return s;
+}
+
+// Strict integer parse for protocol fields: optional sign, then
+// ASCII digits only, no trailing junk. Returns ok=false on any
+// deviation or on overflow beyond the caller's magnitude cap.
+fn px_parse_i64(s0: string, cap: i64) -> PxInt {
+    let s: string = px_trim(s0);
+    if len(s) == 0 { return PxInt {ok: false, v: 0}; }
+    var i: i64 = 0;
+    var neg: bool = false;
+    if s[0] == 43 || s[0] == 45 {
+        neg = s[0] == 45;
+        i = 1;
+    }
+    if i >= len(s) { return PxInt {ok: false, v: 0}; }
+    var v: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c < 48 || c > 57 { return PxInt {ok: false, v: 0}; }
+        v = v * 10 + (c - 48);
+        if v > cap { return PxInt {ok: false, v: 0}; }
+        i = i + 1;
+    }
+    if neg { v = 0 - v; }
+    return PxInt {ok: true, v: v};
+}
+
+fn px_read_safe(path: string) -> string {
+    if !file_exists(path) { return ""; }
+    return read_file(path);
+}
+
+fn px_read_safe_flag(path: string, var flag: Array<bool>) -> string {
+    if !file_exists(path) {
+        flag[0] = false;
+        return "";
+    }
+    flag[0] = true;
+    return read_file(path);
+}
+
+fn px_append_file(path: string, data: string) -> bool {
+    var old: string = "";
+    if file_exists(path) { old = read_file(path); }
+    return write_file(path, old + data);
+}
+
+// --- UTF-8 helpers -------------------------------------------------
+// px_utf8_seq_len returns the sequence length starting at byte i,
+// or 0 when the lead byte cannot start a valid sequence.
+fn px_utf8_seq_len(s: string, i: i64) -> i64 {
+    let c: i64 = ord_at(s, i);
+    if c < 128 { return 1; }
+    if c >= 194 && c <= 223 {
+        if i + 1 < len(s) {
+            let c1: i64 = ord_at(s, i + 1);
+            if c1 >= 128 && c1 <= 191 { return 2; }
+        }
+        return 0;
+    }
+    if c >= 224 && c <= 239 {
+        if i + 2 < len(s) {
+            let c1: i64 = ord_at(s, i + 1);
+            let c2: i64 = ord_at(s, i + 2);
+            if c1 >= 128 && c1 <= 191 && c2 >= 128 && c2 <= 191 {
+                if c == 224 && c1 < 160 { return 0; }
+                if c == 237 && c1 > 159 { return 0; }
+                return 3;
+            }
+        }
+        return 0;
+    }
+    if c >= 240 && c <= 244 {
+        if i + 3 < len(s) {
+            let c1: i64 = ord_at(s, i + 1);
+            let c2: i64 = ord_at(s, i + 2);
+            let c3: i64 = ord_at(s, i + 3);
+            if c1 >= 128 && c1 <= 191 && c2 >= 128 && c2 <= 191 && c3 >= 128 && c3 <= 191 {
+                if c == 240 && c1 < 144 { return 0; }
+                if c == 244 && c1 > 143 { return 0; }
+                return 4;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// Replace every invalid UTF-8 byte with U+FFFD, mirroring a decode
+// with errors="replace" closely enough for form bodies: each byte
+// that cannot begin or continue a valid sequence becomes one
+// replacement character, as CPython's decoder does.
+fn px_utf8_sanitize(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let n: i64 = px_utf8_seq_len(s, i);
+        if n == 0 {
+            out = out + chr(239) + chr(191) + chr(189);
+            i = i + 1;
+        } else {
+            out = out + substring(s, i, n);
+            i = i + n;
+        }
+    }
+    return out;
+}
+
+fn px_utf8_len(s: string) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        var step: i64 = px_utf8_seq_len(s, i);
+        if step == 0 { step = 1; }
+        i = i + step;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Longest prefix of s holding at most `chars` code points.
+fn px_utf8_prefix(s: string, chars: i64) -> string {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) && n < chars {
+        var step: i64 = px_utf8_seq_len(s, i);
+        if step == 0 { step = 1; }
+        i = i + step;
+        n = n + 1;
+    }
+    return substring(s, 0, i);
+}
+
+// Trim the whitespace Python's str.strip() removes for the inputs
+// this estate carries: ASCII whitespace plus the common Unicode
+// space separators, matched as UTF-8 byte sequences.
+fn px_strip_seq_len(s: string, i: i64, from_end: bool) -> i64 {
+    if !from_end {
+        let c: i64 = ord_at(s, i);
+        if px_is_ascii_space(c) { return 1; }
+        if i + 1 < len(s) && c == 194 && ord_at(s, i + 1) == 160 { return 2; }
+        if i + 2 < len(s) && c == 226 && ord_at(s, i + 1) == 128 {
+            let c2: i64 = ord_at(s, i + 2);
+            if (c2 >= 128 && c2 <= 138) || c2 == 175 { return 3; }
+        }
+        if i + 2 < len(s) && c == 227 && ord_at(s, i + 1) == 129 && ord_at(s, i + 2) == 159 { return 3; }
+        if i + 2 < len(s) && c == 227 && ord_at(s, i + 1) == 128 && ord_at(s, i + 2) == 128 { return 3; }
+        if i + 2 < len(s) && c == 239 && ord_at(s, i + 1) == 187 && ord_at(s, i + 2) == 191 { return 3; }
+        return 0;
+    }
+    // from the end: check the byte before position i
+    if i >= 1 && px_is_ascii_space(ord_at(s, i - 1)) { return 1; }
+    if i >= 2 && ord_at(s, i - 2) == 194 && ord_at(s, i - 1) == 160 { return 2; }
+    if i >= 3 {
+        let a: i64 = ord_at(s, i - 3);
+        let b: i64 = ord_at(s, i - 2);
+        let c: i64 = ord_at(s, i - 1);
+        if a == 226 && b == 128 && ((c >= 128 && c <= 138) || c == 175) { return 3; }
+        if a == 227 && b == 129 && c == 159 { return 3; }
+        if a == 227 && b == 128 && c == 128 { return 3; }
+        if a == 239 && b == 187 && c == 191 { return 3; }
+    }
+    return 0;
+}
+
+fn px_unicode_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b {
+        let n: i64 = px_strip_seq_len(s, a, false);
+        if n == 0 { break; }
+        a = a + n;
+    }
+    while b > a {
+        let n2: i64 = px_strip_seq_len(s, b, true);
+        if n2 == 0 { break; }
+        b = b - n2;
+    }
+    return substring(s, a, b - a);
+}
+
+// --- application/x-www-form-urlencoded ------------------------------
+fn px_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// unquote_plus over bytes, then UTF-8 sanitised (the Python original
+// decodes the whole body with errors="replace" before parse_qsl and
+// unquote decodes percent bytes as UTF-8 with replace semantics).
+fn px_unquote_plus(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 43 {
+            out = out + " ";
+            i = i + 1;
+        } else {
+            if c == 37 && i + 2 < len(s) {
+                let h1: i64 = px_hex_val(ord_at(s, i + 1));
+                let h2: i64 = px_hex_val(ord_at(s, i + 2));
+                if h1 >= 0 && h2 >= 0 {
+                    out = out + chr(h1 * 16 + h2);
+                    i = i + 3;
+                } else {
+                    out = out + chr(c);
+                    i = i + 1;
+                }
+            } else {
+                out = out + chr(c);
+                i = i + 1;
+            }
+        }
+    }
+    return px_utf8_sanitize(out);
+}
+
+// parse_qsl with keep_blank_values=True: '&' separated, ';' is NOT a
+// separator in the Python version the original runs on, pairs split
+// on the first '=', a pair without '=' gets value "".
+fn px_parse_form(body0: string) -> PxPairs {
+    let body: string = px_utf8_sanitize(body0);
+    var out: PxPairs = PxPairs {keys: [], vals: []};
+    if len(body) == 0 { return out; }
+    let parts: Array<string> = px_split_str(body, "&");
+    var i: i64 = 0;
+    while i < len(parts) {
+        let p: string = parts[i];
+        let eq: i64 = px_find_from(p, "=", 0);
+        var k: string = p;
+        var v: string = "";
+        if eq >= 0 {
+            k = substring(p, 0, eq);
+            v = substring(p, eq + 1, len(p) - eq - 1);
+        }
+        push(out.keys, px_unquote_plus(k));
+        push(out.vals, px_unquote_plus(v));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn px_is_quote_safe(c: i64) -> bool {
+    if c >= 48 && c <= 57 { return true; }
+    if c >= 65 && c <= 90 { return true; }
+    if c >= 97 && c <= 122 { return true; }
+    return c == 95 || c == 46 || c == 45 || c == 126;
+}
+
+// quote_plus: space -> '+', the unreserved set passes, every other
+// byte of the UTF-8 encoding becomes %XX with uppercase hex.
+fn px_quote_plus(s: string) -> string {
+    let hexd: string = "0123456789ABCDEF";
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 32 {
+            out = out + "+";
+        } else {
+            if px_is_quote_safe(c) {
+                out = out + chr(c);
+            } else {
+                out = out + "%" + substring(hexd, c >> 4, 1) + substring(hexd, c & 15, 1);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn px_urlencode(pairs: PxPairs) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(pairs.keys) {
+        if i > 0 { out = out + "&"; }
+        out = out + px_quote_plus(pairs.keys[i]) + "=" + px_quote_plus(pairs.vals[i]);
+        i = i + 1;
+    }
+    return out;
+}

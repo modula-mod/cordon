@@ -1,0 +1,122 @@
+// unix_relay_common.cor — the shared engine for the two
+// namespace-boundary relays (deploy/pandora_relay.cor and
+// deploy/webgate_relay.cor), Language Programme Phase C.
+//
+// The Python originals are the same shape twice: listen on a
+// private Unix socket (0600), forward a three-endpoint allowlist
+// verbatim over loopback TCP, refuse everything else with a logged
+// policy DENIED (403), and answer 502 when the upstream service is
+// unreachable or answers empty — an UNAVAILABLE state, never an
+// UNKNOWN (Four-States Doctrine). Requests are forwarded as the
+// exact bytes received (head + body up to Content-Length).
+
+struct RxParsed {
+    ok: bool;
+    method: string;
+    path: string;
+    raw: string;
+}
+
+fn rx_max_head() -> i64 { return 65536; }
+fn rx_max_body() -> i64 { return 1048576; }
+fn rx_max_resp() -> i64 { return 16777216; }
+
+fn rx_parse(raw: string) -> RxParsed {
+    var bad: RxParsed = RxParsed {ok: false, method: "", path: "", raw: ""};
+    let he: i64 = px_find_from(raw, "\r\n\r\n", 0);
+    if he < 0 || he > rx_max_head() { return bad; }
+    let head: string = substring(raw, 0, he);
+    let lines: Array<string> = px_split_str(head, "\r\n");
+    if len(lines) < 1 { return bad; }
+    let parts: Array<string> = px_split_str(lines[0], " ");
+    if len(parts) != 3 { return bad; }
+    var clen: i64 = 0;
+    var i: i64 = 1;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        let colon: i64 = px_find_from(ln, ":", 0);
+        var k: string = ln;
+        var v: string = "";
+        if colon >= 0 {
+            k = substring(ln, 0, colon);
+            v = substring(ln, colon + 1, len(ln) - colon - 1);
+        }
+        if px_lower(px_trim(k)) == "content-length" {
+            let parsed: PxInt = px_parse_i64(v, rx_max_body());
+            if !parsed.ok || parsed.v < 0 { return bad; }
+            clen = parsed.v;
+        }
+        i = i + 1;
+    }
+    var body: string = substring(raw, he + 4, len(raw) - he - 4);
+    if len(body) > clen { body = substring(body, 0, clen); }
+    return RxParsed {ok: true, method: parts[0], path: parts[1], raw: head + "\r\n\r\n" + body};
+}
+
+fn rx_reply_error(fd: i64, code: string, text: string) {
+    let payload: string = "{\"error\":\"" + text + "\"}";
+    let resp: string = "HTTP/1.1 " + code + "\r\nContent-Type: application/json\r\nContent-Length: "
+        + str_i64(len(payload)) + "\r\nConnection: close\r\n\r\n" + payload;
+    let _w: i64 = net_write(fd, resp);
+}
+
+fn rx_allowed(kind: i64, method: string, path: string) -> bool {
+    if kind == 0 {
+        return (method == "POST" && (path == "/v1/atom" || path == "/v1/search"))
+            || (method == "GET" && path == "/health");
+    }
+    return (method == "POST" && (path == "/v1/fetch" || path == "/v1/query"))
+        || (method == "GET" && path == "/health");
+}
+
+fn rx_handle(fd: i64, label: string, kind: i64, upstream_port: i64) {
+    let raw0: string = net_read(fd, rx_max_head() + rx_max_body() + 65536);
+    let req: RxParsed = rx_parse(raw0);
+    if !req.ok { return; }
+    var thing: string = "Pandora query endpoint";
+    var denied_text: string = "pandora relay: endpoint not allowed";
+    var unavail_text: string = "pandora relay: service unavailable";
+    var empty_text: string = "pandora relay: empty upstream response";
+    if kind == 1 {
+        thing = "web gateway endpoint";
+        denied_text = "webgate relay: endpoint not allowed";
+        unavail_text = "webgate relay: service unavailable";
+        empty_text = "webgate relay: empty upstream response";
+    }
+    if !rx_allowed(kind, req.method, req.path) {
+        eprint(label + ": DENIED " + req.method + " " + req.path + " (not a " + thing + ")");
+        rx_reply_error(fd, "403 Forbidden", denied_text);
+        return;
+    }
+    let up: i64 = net_connect("127.0.0.1", upstream_port);
+    if up < 0 {
+        eprint(label + ": UNAVAILABLE upstream connect failed for " + req.method + " " + req.path);
+        rx_reply_error(fd, "502 Bad Gateway", unavail_text);
+        return;
+    }
+    let _w: i64 = net_write(up, req.raw);
+    let resp: string = net_read(up, rx_max_resp() + 65536);
+    let _c: i64 = net_close(up);
+    if len(resp) > 0 {
+        let _w2: i64 = net_write(fd, resp);
+    } else {
+        eprint(label + ": UNAVAILABLE empty upstream response for " + req.method + " " + req.path);
+        rx_reply_error(fd, "502 Bad Gateway", empty_text);
+    }
+}
+
+fn rx_run(label: string, kind: i64, sock_path: string, upstream_port: i64, allowlist: string) {
+    let lfd: i64 = net_listen_unix(sock_path);
+    if lfd < 0 {
+        eprint(label + ": cannot listen on " + sock_path);
+        exit(1);
+    }
+    eprint(label + ": listening on " + sock_path + " -> 127.0.0.1:" + str_i64(upstream_port) + " (allowlist: " + allowlist + ")");
+    while true {
+        let fd: i64 = net_accept(lfd);
+        if fd < 0 { break; }
+        rx_handle(fd, label, kind, upstream_port);
+        let _c: i64 = net_close(fd);
+    }
+    let _cl: i64 = net_close(lfd);
+}
