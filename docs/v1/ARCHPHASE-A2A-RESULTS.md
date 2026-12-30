@@ -200,8 +200,180 @@ system is NOT built by this arm; §7 records the handover precisely.
 
 ## 7. Results
 
-PENDING — filled by the results commit after the burst: trajectory
-check, unedited samples (successes and failures), the full matrix
-beside C1/B1/B2, WS1 probes at numlast and promptlast, the S-readout
-analysis, the verdict in the language of §6, and the selector
-handover if the arm fails.
+Filled by the results commit, after the burst. Checkpoint
+`/root/cordon-diagnosis/runs/archphase/ckpt/a2a` (EXPERIMENTAL;
+lineage unmoved), manifest
+`d2b3b1a976901c9438a47ddfc747d41d693ec111a051c5fb54b899c18ca33c26`,
+cold_loss 0.0005147958824853775, final window loss
+0.002898835549339877, aux tensacc/onesacc 1.0/1.0 at step 800.
+
+**Trajectory check (the audit's remaining step): PASS.** After a
+25-step smoke burst from `ckpt/a2a-base`, every gate tensor at every
+delta layer had moved — w_decay sumsq 1.32–1.55×10⁻³ per layer,
+w_beta 1.01–1.28×10⁻³, b_decay 2.0–5.5×10⁻⁶, b_beta 0.9–3.0×10⁻⁶;
+total gate sumsq 7.78×10⁻³ > 0 (control wq L1 0.0965). The full
+burst's step-25 line reproduced the smoke run's exactly
+(loss 1.7303284338350378). One run-script defect, fixed in flight:
+the fit/gen set files are `fit-r0.tsv` / `gen-r0.tsv` (not
+`pvfit`/`pvgen`); those two probes were re-run on the frozen
+checkpoint and are included below.
+
+### 7.1 Unedited samples
+
+Successes:
+
+- fit, parts_missing — "14 = 10 + ___. What number belongs in the
+  blank?" → `<|think|>The blank is the ones part of 14, which is
+  4.<|answer|>4` ✓
+- fit, assemble — "What number is 60 + 3?" → `<|think|>Add the
+  parts: 60 + 3 = 63.. The number is 63.<|answer|>63` ✓
+- phr1, worth — "In the number 91, how much is the 1 worth?" →
+  `<|think|>Reading 91 by places, the ones digit is 1.<|answer|>1` ✓
+- phr1, howmany — "How many ones are there in 86?" →
+  `<|think|>Reading 76 by places, the ones digit is 6.<|answer|>6` ✓
+  (the answer is right; the trace names the wrong number — quoted
+  as generated)
+
+Failures:
+
+- phr1, words — "Write sixty-two in digits." → `<|think|>Reading
+  74 by places, the tens digit is 7.<|answer|>7` (expected 62;
+  the same failure B2 recorded on this item)
+- phr1, howmany — "How many tens are there in 45?" →
+  `<|think|>Add the parts: single part. The number is
+  40.<|answer|>40` (expected 4)
+- phr1, compose — "A number has 6 tens and 8 ones. What is the
+  number?" → `8` (expected 68)
+- phr2, ten_more — "What number is ten more than 36?" →
+  `<|think|>Add the parts: single part. The number is
+  40.<|answer|>40` (expected 46)
+- phr2, spell — "Spell the number 12 in words?" → `<|think|>Reading
+  12 by places, the tens digit is 1.<|answer|>12` (expected twelve)
+- gen, digit_at — "In the number 38, which digit is in the tens
+  place?" → `8` (expected 3)
+- gen, parts_missing — "34 = 30 + ___. What number belongs in the
+  blank?" → `3` (expected 4; the run's one gen parts_missing miss)
+
+### 7.2 Behavioural matrix (sealed sets, greedy)
+
+| arm | fit | gen | phr1 | phr2 | carry | code fit/var |
+|---|---|---|---|---|---|---|
+| C1 | 59/60 | 57/60 | 7/60 | 3/60 | 0/60 | 0/15, 0/16 |
+| B1 (as measured; mechanism inconclusive) | 56/60 | 54/60 | 10/60 | 8/60 | 0/60 | 0/15, 0/16 |
+| B2 | 60/60 | 59/60 | 5/60 | 7/60 | 0/60 | 0/15, 0/16 |
+| **A2a** | **60/60** | **56/60** | **10/60** | **8/60** | **0/60** | **0/15, 0/16** |
+
+Families (A2a): fit perfect in every family (parts_missing 10/10);
+gen — assemble 21/21, digit_at 15/17, digit_value 15/16,
+parts_missing 5/6; phr1 — worth 6/12, howmany 4/12, compose 0/12,
+expand 0/12, words 0/12; phr2 — left_over 3/10, first_digit 2/10,
+trade 2/10, round 1/10, spell 0/10, ten_more 0/10.
+
+### 7.3 Representation probes (WS1 pipeline, LOO nearest-centroid)
+
+**Guard surface (numlast, xin).** Tens L1 0.311 / L2 **0.959** /
+L3 **0.963** / L4 0.985 / L5 0.993, value 1.000 and ones 1.000 in
+window. **Guard (i): PASS** — the strongest in-window factorisation
+of the phase (C1 L3 0.693; B1 L3 0.470, guard failure; B2 L3
+0.907). Tens-selective units (F > 10, numlast): L2 297, L3 298,
+L4 343, L5 394 of 512.
+
+**Decision position (promptlast, xin).** Tens L1 0.333 / L2
+**0.741** / L3 **0.733** / L4 0.704 / L5 0.700 — the highest
+promptlast tens of the phase (B2 0.637/0.633; s2400 baseline
+0.389/0.263). Value ≈ 0.000–0.037 at every layer, as in all arms.
+By format, the pooled figure is an average of two regimes:
+digit_value tens L2 0.900 / L3 0.911 and parts_missing 0.967/0.967,
+against **digit_at tens L2 0.378 / L3 0.367** (ones 0.800/0.822) —
+when the question asks which digit sits in a place, the readout
+defaults to the ones digit; when it asks a place's value or a
+missing part, the tens readout is near-perfect. The split is the
+phase's recurring signature, in its sharpest form.
+
+**S readout (the phase doc's A2 surface; same estimator).** At
+tenspos, S is a pure tens write in both geometries (tens 1.000,
+ones 0.000 — mechanical). At numlast, A2a's wider per-head state
+holds the operand pair far more decodably than the parent's:
+tens **1.000** at L2 and L4 (s2400: 0.874 / 0.515), value
+**0.722 / 0.837** (s2400: 0.007 / 0.059), ones 0.670 / 0.793
+(s2400: 0.533 / 0.619). The registered A2 chain — tens rises in S
+first, the residual follows (≥ 0.35), behaviour follows the
+residual — fired on both representation links (S tens 1.000;
+residual tens 0.959/0.963 at numlast, 0.741/0.733 at promptlast)
+and did not carry behaviour with it.
+
+### 7.4 Verdict (pre-registered language, §6)
+
+- **Guard (i): PASS.** Numlast tens 0.959/0.963 at L2/L3 with
+  value 1.000 in the same window.
+- **Canary (iii): INTACT.** Fit 60 ≥ 58 with parts_missing 10/10;
+  gen 56 ≥ 55 with parts_missing 5/6 — one gen item below B2's
+  perfect 6/6, no family collapse of the B1 kind.
+- **Headline: NOT A WIN.** Phrasing is the joint-best of the phase
+  (10/8, tying B1-as-measured and above both conclusive arms,
+  C1 7/3 and B2 5/7) and fit is perfect — but phrasing remains at
+  10/60 and 8/60, inside the band every arm of this phase landed
+  in; gen (56) is below B2's 59; carry and code are still exactly
+  zero. The win bar was material transfer, and it did not occur.
+- **Kill criterion: does not fire.** S-readout tens is 1.000, not
+  the chance band, and residual tens reaches 0.993. A2 is not
+  killed; it is not a transfer lever either.
+- **Judgement surface (ii)** was applied throughout: the arm was
+  judged at promptlast and on the full matrix, and its excellent
+  probe geometry was not allowed to substitute for behaviour.
+
+**What A2a rules in and out.** Ruled out: head geometry — per-head
+state capacity and head count at fixed D — as the binding
+constraint. A2a produced the phase's most decodable state (S value
+0.72–0.84 at numlast, against the parent's ~0.01–0.06), its
+strongest in-window factorisation, and its highest promptlast tens
+marginal, and transfer stayed in the band. Ruled in, now tested
+from four sides (objective C1, input B1 — inconclusive, state B2,
+geometry A2a): the binding constraint is question-conditioned
+selection of which place to read at the decision position. The
+by-format split states it exactly: the tens variable is present
+and decodable at the decision position; whether the model's own
+readout uses it depends on the question's surface format, not its
+meaning. With A2a the Model Architecture Phase is complete: no arm
+moved transfer materially, so under the phase's own rule no arm
+earns a V2 shape change, and the V2 shape defaults to the frozen
+config. This arm is neural-only; no hybrid score is reported for
+it, and none may be read into it.
+
+### 7.5 Handover — the selector programme (not built here)
+
+Per Andrei's directive of 2026-12-30 20:41, the standing next step
+after this arm is an **explicit learned operation selector coupled
+to symbolic state and AKI**:
+
+- the network's task becomes selecting the operation (and its
+  operands) — place-value readout, carrying, borrowing, comparison,
+  chaining — while the selected operation executes symbolically
+  through AKI against explicit state;
+- **selection accuracy is measured independently from execution
+  accuracy**: a run reports how often the right operation was
+  chosen, separately from whether the executed answer was right;
+- the complete system is then tested as a hybrid, with
+  **neural-only and hybrid scores always reported separately** —
+  a calculator's correctness must never be mistaken for the
+  model's intelligence;
+- the evidence this phase hands it: the operand pair is already
+  held in a highly decodable form in the model's state (S readout,
+  §7.3), the failure is concentrated in question-conditioned
+  selection (§7.3 by-format split), and the frozen 180-item pool
+  plus the sealed probe sets are the natural first selection
+  benchmark — selection labels are derivable from the items'
+  structures without new dataset work.
+
+That system is not built by this arm; this section is its precise
+handover record.
+
+### 7.6 Artefacts
+
+- Checkpoint: `/root/cordon-diagnosis/runs/archphase/ckpt/a2a`
+  (EXPERIMENTAL), reshaped base `ckpt/a2a-base`, smoke `ckpt/a2a-smoke`.
+- Run log: `logs/burst-a2a.log`; probe TSVs `results/a2a-*.tsv`;
+  activation analysis `results/analysis-a2a.txt` (WS1) and
+  `results/analysis-a2a-s.txt` (S readout); recovery record
+  `RECOVERY-A2A.md`. Check tool `a2acheck` uncommitted under
+  `/root/archphase-a2a/check/` (B2 pattern).
