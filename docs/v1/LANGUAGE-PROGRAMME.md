@@ -73,6 +73,99 @@ because removal is the cheapest green there is.
   `compliance-list.txt` (the gate is adjusted — by governed
   decision, §5 — to write it under `build/`).
 
+#### Phase 0 enforcement — the rule made mechanical (2026-12-30)
+
+Andrei's directive (2026-12-30 10:40 GMT): "enforce the prohibition
+on new foreign-language files at commit time now. Otherwise the
+migration is chasing a moving target." The standing rule above
+existed on paper and was still violated after it was declared
+(see "Post-rule arrivals" below). It is now a check, not an
+intention:
+
+- **The checker** — `tools/enforcement/foreign_gate.cor`, written
+  in Cordon (a Python enforcer for the no-Python rule would be a
+  poor joke, and the record would say so). It classifies paths
+  with the compliance gate's OWN class table (`tools/compliance.cor`,
+  ADR-004), copied exactly: `.py` (C-001), foreign model artifacts
+  `.gguf/.onnx/.pt/.pth/.safetensors` (C-004), foreign source
+  `.cpp/.cc/.c/.h/.hpp/.rs/.js/.ts/.go/.java/.kt/.swift` (C-001),
+  with the gate's single exception for the bootstrap seed. It
+  invents no second definition; any governed change to the gate's
+  table must update this file in the same commit. Verified at
+  build time: the checker's tree inventory is line-for-line
+  identical to the gate's VIOLATION list (29 paths, sets
+  identical).
+- **Commit time** — a tracked pre-commit hook,
+  `tools/enforcement/hooks/pre-commit`, activated once per clone
+  with `git config core.hooksPath tools/enforcement/hooks`. The
+  hook is a genuinely thin shell shim (git plumbing plus one
+  invocation; all logic is the Cordon checker). Shell is the
+  ADR-004 blocker-3 class and a git hook cannot be a Cordon
+  program — git executes the hook file directly — so the shim is
+  shell by necessity. It adds no file the gate counts as a
+  violation (the gate classifies by suffix; the hook's name
+  carries none), and the gate's count is unchanged by this step:
+  29 violations and 30 blocker lines before and after, measured.
+  Commit-time cost: the hook rebuilds the checker only when its
+  source is newer than the built binary (a Cordon tool build of
+  this shape measured at ~7 s); a current binary costs ~0 s.
+- **The backstop** — the same checker runs in the project suite
+  (`tests/run_tests.sh`, immediately before the compliance gate)
+  in tree mode against the enforcement baseline
+  (`tools/enforcement/foreign-baseline.txt`, the gate-verified
+  inventory at `a97c912def246251ed5d6c98a437202c8ca21879`). Which
+  layer binds where, honestly: the hook is advisory for a
+  determined committer (`--no-verify` bypasses it, and a clone
+  that never activated it has no hook at all); the suite check is
+  the estate's real fence, because the main-merge procedure runs
+  the suite from a clean checkout. A commit that slipped a new
+  foreign file past the hook fails the suite.
+- **What passes, what fails** — modifying or deleting an
+  inventoried (baseline) foreign file passes: that is the
+  migration's worklist. Adding any file in a violation class that
+  is not in the baseline fails, at the hook and at the suite. A
+  rename into a foreign extension is an addition and fails. The
+  baseline is frozen: entries never need removing (a deleted file
+  simply stops matching), and extending it is a governed act. The
+  checker warns loudly, in the hook, when a commit modifies the
+  baseline itself.
+
+**Post-rule arrivals, recorded with the gate's eyes open.** The
+fence went up over a tree that already contained foreign files
+added after the standing rule was declared. They are NOT
+whitelisted silently: they sit in the baseline because they
+exist (modifications-class, per Andrei's instruction), they
+remain in the gate's violation count, and their fates are the
+programme's phases, unchanged:
+
+- `deploy/webgate_relay.py` — added in `41c2350` (Internet-access
+  track) after the purity census; Phase C family.
+- `tools/eclipse/eclipse.py` — added in `975012e` (Eclipse
+  research build); research track.
+- For completeness: `tools/seal/evidence/v2_negative_suite.py`,
+  the audit's 40th violation, landed after the no-waiver decision
+  and before this programme document; Phase A has already ported
+  and removed it.
+
+**Known limits, stated.** (1) The gate's `.pyc` / `__pycache__`
+blind spot (audit finding 1) is inherited exactly: the checker
+reuses the gate's definition and does not extend it; teaching
+the gate new classes is governed decision §5.2, still queued. No
+`.pyc` files are currently tracked. (2) Shell remains the gate's
+blocker-3 class — inventoried, not enforced — pending the ADR-004
+clarification (§5.3); sanctioned shell (e.g. `tools/code/*.sh`)
+continues to land as blockers, not violations. (3) A committer
+can edit the baseline and add their file in a single commit; the
+hook warns, the suite compares against the baseline in the tree,
+and only review catches it. Enforcement makes drift a deliberate,
+visible act; it does not make it impossible.
+
+**Enforcement tests** — run in the enforcement clone on a scratch
+branch (2026-12-30; scratch commits discarded, outputs are the
+record):
+
+TEST-EVIDENCE-PLACEHOLDER
+
 ### Phase A — the gates port (35 → 27)
 
 `tools/seal/seal_engine.py`, `tools/seal/seal_tool.py`,

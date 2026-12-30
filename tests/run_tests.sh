@@ -456,6 +456,17 @@ ok "crypto library: Ed25519 sign/verify (RFC 8032 + differential fixtures)"
 grep -q "JSON: ALL CHECKS PASS" /tmp/cordon-json.log || { echo "FAIL - json proofs incomplete"; cat /tmp/cordon-json.log; exit 1; }
 ok "data library: JSON parse/canonical/pretty + Base64 (real Seal artefacts verified end to end)"
 
+# Phase 0 enforcement (LANGUAGE-PROGRAMME.md): no NEW foreign files
+# beyond the enforcement baseline — the suite-level fence behind the
+# commit-time hook (tools/enforcement/hooks/pre-commit). Fires in
+# any clone, hooks or no hooks.
+"$CORDON" build runtime/tensor.cor runtime/lm.cor tools/enforcement/foreign_gate.cor -o /tmp/cordon-foreign-gate > /dev/null || { echo "FAIL - foreign-gate build"; exit 1; }
+FGROOT=$(pwd)
+(cd "$FGROOT" && /tmp/cordon-foreign-gate tree > /tmp/cordon-foreign-gate.log 2>&1) || { echo "FAIL - new foreign file (Phase 0 enforcement)"; cat /tmp/cordon-foreign-gate.log; exit 1; }
+grep -q "FOREIGN-GATE: PASS" /tmp/cordon-foreign-gate.log || { echo "FAIL - foreign-gate verdict missing"; cat /tmp/cordon-foreign-gate.log; exit 1; }
+rm -f build/foreign-gate-list.txt
+ok "Phase 0 enforcement: no new foreign files beyond the enforcement baseline"
+
 # v1.8: the Cordon-Only compliance gate (ADR-004, mission C-02)
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/compliance.cor -o /tmp/cordon-compliance > /dev/null || { echo "FAIL - compliance build"; exit 1; }
 (cd "$OLDPWD" 2>/dev/null; true)

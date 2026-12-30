@@ -1,0 +1,241 @@
+// foreign_gate.cor — Phase 0 enforcement: no NEW foreign files.
+//
+// The Language Programme's Phase 0 standing rule (docs/v1/
+// LANGUAGE-PROGRAMME.md) prohibits any new foreign implementation
+// entering the tree. The rule existed on paper and was violated
+// twice after it was declared; Andrei's directive of 2026-12-30
+// 10:40 GMT — "enforce the prohibition on new foreign-language
+// files at commit time now" — makes it mechanical. This checker is
+// the single implementation of that enforcement, used two ways:
+//
+//   foreign_gate tree
+//       Scan the working tree (run from the repository root) and
+//       fail if any file in a compliance-gate violation class is
+//       not in the enforcement baseline. Wired into the project
+//       suite (tests/run_tests.sh) — the estate's real fence,
+//       because it fires in any clone, hooks or no hooks.
+//
+//   foreign_gate staged <listfile>
+//       Read candidate paths (one per line, as produced by
+//       `git diff --cached --name-only --diff-filter=AR -M`) and
+//       fail if any is a NEW foreign file. Invoked by the tracked
+//       pre-commit hook (tools/enforcement/hooks/pre-commit).
+//
+//   foreign_gate list
+//       Print every violation-class path in the tree, one per
+//       line. Used to generate and audit the baseline.
+//
+// The foreign classes are the compliance gate's OWN definition
+// (tools/compliance.cor, ADR-004), copied exactly — this file
+// invents no second definition, and it must be updated in the same
+// commit as any governed change to the gate's class table:
+//   .py                                  PYTHON FILE (C-001)
+//   .gguf .onnx .pt .pth .safetensors    FOREIGN MODEL ARTIFACT (C-004)
+//   .cpp .cc .c .h .hpp .rs .js .ts
+//   .go .java .kt .swift                 FOREIGN SOURCE (C-001)
+// with the gate's single exception: bootstrap/seed.cpp is an
+// inventoried ADR-004 blocker, not a violation. Shell (.sh) is the
+// gate's blocker-3 class — inventoried, reported, not a violation —
+// and is therefore not enforced here (ADR-004 clarification is a
+// governed decision, LANGUAGE-PROGRAMME.md section 5).
+//
+// The baseline (tools/enforcement/foreign-baseline.txt) is the
+// gate-verified inventory at the enforcement commit: every file in
+// it already exists, so modifying or deleting it is the migration's
+// work and passes; anything in a violation class that is NOT in it
+// is new and is rejected. The baseline is frozen — removed files
+// simply stop matching; extending it is a governed act.
+
+fn ends_with(s: string, suffix: string) -> bool {
+    if len(suffix) > len(s) {
+        return false;
+    }
+    return substring(s, len(s) - len(suffix), len(suffix)) == suffix;
+}
+
+fn starts_with(s: string, prefix: string) -> bool {
+    if len(prefix) > len(s) {
+        return false;
+    }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn normalize(p: string) -> string {
+    if starts_with(p, "./") {
+        return substring(p, 2, len(p) - 2);
+    }
+    return p;
+}
+
+// The gate's class table (tools/compliance.cor), verbatim in
+// substance. Returns "" for a path the gate does not count as a
+// violation, else the gate's own label for the class.
+fn foreign_label(p: string) -> string {
+    if ends_with(p, ".py") {
+        return "PYTHON FILE (C-001)";
+    }
+    if ends_with(p, ".gguf") || ends_with(p, ".onnx") || ends_with(p, ".pt") || ends_with(p, ".pth") || ends_with(p, ".safetensors") {
+        return "FOREIGN MODEL ARTIFACT (C-004)";
+    }
+    var foreign_src: bool = ends_with(p, ".cpp") || ends_with(p, ".cc") || ends_with(p, ".c") || ends_with(p, ".h") || ends_with(p, ".hpp") || ends_with(p, ".rs") || ends_with(p, ".js") || ends_with(p, ".ts") || ends_with(p, ".go") || ends_with(p, ".java") || ends_with(p, ".kt") || ends_with(p, ".swift");
+    if foreign_src {
+        if p == "bootstrap/seed.cpp" {
+            return "";
+        }
+        return "FOREIGN SOURCE (C-001)";
+    }
+    return "";
+}
+
+fn in_list(list: Array<string>, s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(list) {
+        if list[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Read a one-path-per-line file; skip blank lines and, for the
+// baseline, '#' comment lines.
+fn read_paths(path: string, skip_comments: bool) -> Array<string> {
+    var out: Array<string> = [];
+    let body: string = read_file(path);
+    let lines: Array<string> = str_split(body, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let line: string = lines[i];
+        if len(line) > 0 {
+            if !(skip_comments && starts_with(line, "#")) {
+                push(out, normalize(line));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Inventory the tree exactly as the compliance gate does: the same
+// find, the same exclusions (.git, ./build/), the same length rule.
+fn tree_files() -> Array<string> {
+    let mk_rc: i64 = system("mkdir -p build");
+    let rc: i64 = system("find . -type f -not -path \"./.git/*\" | sort > build/foreign-gate-list.txt");
+    let raw: Array<string> = read_paths("build/foreign-gate-list.txt", false);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(raw) {
+        let f: string = raw[i];
+        if len(f) > 2 {
+            var excluded: bool = false;
+            // the gate excludes any path containing "./build/" as
+            // it appears in find output (the top-level build dir)
+            if starts_with(f, "build/") {
+                excluded = true;
+            }
+            if !excluded {
+                push(out, f);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn report_new(path: string, label: string) {
+    print("NEW FOREIGN FILE: " + path + " [" + label + " per tools/compliance.cor, ADR-004]");
+    print("  The Phase 0 standing rule (docs/v1/LANGUAGE-PROGRAMME.md, Phase 0) prohibits new foreign");
+    print("  implementations in-tree. Port it to Cordon, keep the prototype outside the tree, or record");
+    print("  a governed exception BEFORE the fact. Modifying or deleting an inventoried foreign file");
+    print("  (tools/enforcement/foreign-baseline.txt) is the migration's work and passes this check.");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        eprint("usage: foreign_gate tree | staged <listfile> | list");
+        exit(2);
+    }
+    let mode: string = a[0];
+
+    if mode == "list" {
+        let files: Array<string> = tree_files();
+        var i: i64 = 0;
+        while i < len(files) {
+            let label: string = foreign_label(files[i]);
+            if label != "" {
+                print(files[i]);
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    let baseline: Array<string> = read_paths("tools/enforcement/foreign-baseline.txt", true);
+
+    if mode == "tree" {
+        let files: Array<string> = tree_files();
+        var present: Array<string> = [];
+        var new_count: i64 = 0;
+        var i: i64 = 0;
+        while i < len(files) {
+            let label: string = foreign_label(files[i]);
+            if label != "" {
+                push(present, files[i]);
+                if !in_list(baseline, files[i]) {
+                    report_new(files[i], label);
+                    new_count = new_count + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if new_count > 0 {
+            print("FOREIGN-GATE: FAIL - " + str_i64(new_count) + " new foreign file(s) beyond the enforcement baseline");
+            exit(1);
+        }
+        var removed: i64 = 0;
+        var b: i64 = 0;
+        while b < len(baseline) {
+            if !in_list(present, baseline[b]) {
+                removed = removed + 1;
+            }
+            b = b + 1;
+        }
+        print("FOREIGN-GATE: PASS - no new foreign files beyond the enforcement baseline (" + str_i64(len(present)) + " inventoried foreign file(s) present, " + str_i64(removed) + " removed since the baseline)");
+        return;
+    }
+
+    if mode == "staged" {
+        if len(a) < 2 {
+            eprint("usage: foreign_gate staged <listfile>");
+            exit(2);
+        }
+        let candidates: Array<string> = read_paths(a[1], false);
+        var new_count: i64 = 0;
+        var i: i64 = 0;
+        while i < len(candidates) {
+            let p: string = candidates[i];
+            if p == "tools/enforcement/foreign-baseline.txt" {
+                print("FOREIGN-GATE WARNING: this commit modifies the enforcement baseline itself.");
+                print("  Re-baselining is a governed act: it must be named in the commit message and recorded");
+                print("  in docs/v1/LANGUAGE-PROGRAMME.md. The check continues against the staged baseline.");
+            }
+            let label: string = foreign_label(p);
+            if label != "" && !in_list(baseline, p) {
+                report_new(p, label);
+                new_count = new_count + 1;
+            }
+            i = i + 1;
+        }
+        if new_count > 0 {
+            print("FOREIGN-GATE: FAIL - commit rejected: " + str_i64(new_count) + " new foreign file(s)");
+            exit(1);
+        }
+        print("FOREIGN-GATE: PASS - staged change adds no new foreign files");
+        return;
+    }
+
+    eprint("unknown mode: " + mode + " (expected tree | staged | list)");
+    exit(2);
+}
