@@ -354,9 +354,50 @@ itself the first exhibit for the representation investigation (a model
 that has the operation but cannot recognise it under new wording is a
 representation finding, not a data-volume finding).
 
+**Attempt 3 (a3, the Forge) — FULL MATRIX verdict (2026-12-30 ~04:35):**
+
+| Axis | Bar | a2 | a3 | Holds? |
+|---|---|---|---|---|
+| Fit | ≥ 95% | 60/60 | **60/60** | ✓ |
+| Unseen operands (gen) | ≥ 95% | 58/60 | 56/60 (93.3%) | ✗ (marginal) |
+| Phrasing, probe 1 | ≥ 90% | 10/60 | 38/60 (63.3%) | ✗ |
+| Phrasing, probe 2 | ≥ 90% | 11/60 | 23/60 (38.3%) | ✗ |
+| Code (fit / unseen / full) | gate level | 13/15, 8/16, 21/31 | **15/15**, 7/16, **22/31** | ✓ best yet |
+
+The Forge taught real breadth — probe-1 families tied to trained
+procedures transferred hard (compose 0→11/12, how-many 2→12/12) and
+code fit fully recovered under doubled replay (15/15, best combined
+code score of the three attempts). But the pattern across probe 2 is
+the finding: **transfer follows procedural similarity to a trained
+family, not the abstract operation.** Trade-for-tens (a rewording of
+the trained groups procedure) went 10/10; left-over 7/10; first-digit
+5/10 — while sub-procedures never trained (ten-more 0/10, spell 0/10,
+round 1/10) stayed at zero even though every one of them is place
+value and nothing else. The model generalises WITHIN a procedure
+family; it does not yet hold place value as a concept that new
+procedures can be built from.
+
+**STOP RULE — FIRED (2026-12-30).** pv-L1, a core operation at L1, has
+failed to complete the full matrix after its stress burst and the
+Forge attempt, inside the programme's budget. Per Andrei's decision
+(21:54) and §1.6, **dataset changes stop here.** No pv candidate is
+mastered; a1/a2/a3 remain EXPERIMENTAL; the canonical lineage never
+advanced (still s2400). The deliverable becomes §5.
+
 ## 4. Budget accounting
 
-_To be filled at completion._
+The pv-L1 campaign, complete: 3 bursts from the canonical head
+(800 + 1,000 + 1,200 = 3,000 steps at 16 sequences/step; mixes of 330,
+~600 and 1,860 rows — each burst inside the V2 gate run's class of
+2,400 steps / 3.63M tokens, and no scale run of any kind was made),
+plus the sealed baseline (1,020 gen probes + code) and full judging
+after every attempt (fit + gen + two phrasing probes + three code
+probes per candidate). All checkpoints hash-verified and preserved
+under `runs/atomic/ckpt/` (a1, a2, a3 — all EXPERIMENTAL). Wall-clock
+was dominated by shared-box contention (load 12–15 throughout); step
+and mix counts above are the auditable budget numbers.
+
+## 4.5 Publish horizon (Andrei, 2026-12-29 23:19)
 
 ## 4.5 Publish horizon (Andrei, 2026-12-29 23:19)
 
@@ -373,11 +414,53 @@ release built on the current line could honestly claim (mastered
 operations, with their scores) versus what waiting for carrying and
 borrowing would add.
 
-## 5. Verdict and path
+## 5. Verdict and path — the representation investigation
 
-_Either the success path toward a re-run of the full V2 gate, or — if the
-stop rule triggers — the representation/architecture investigation:
-BPE-768 digit tokenisation vs place value; digit-per-token vs merged
-tokens; explicit place-value encodings; positional representation; config
-capacity for digit-state tracking — as measured experiments, not another
-curriculum._
+**Verdict.** The operations curriculum, mastery-gated and ACE-driven,
+taught place value over operands to the perfection bar (58/60 unseen at
+a2) and could not make it survive rewording across three attempts of
+rising phrasing diversity (6 → 10 → 38/60 on probe 1; 11 → 23/60 on
+genuinely unfamiliar probe-2 families, with never-trained
+sub-procedures at zero). The binding constraint is therefore not the
+dataset. Per the stop rule, the programme's deliverable is now the
+investigation Andrei ordered — number representation and architecture,
+designed as measured experiments:
+
+- **R1 — Tokenisation audit (BPE-768).** Extract the merges from the
+  training pipeline and measure: how many merges are multi-digit
+  strings; how "47", " 47", "47." tokenise inside probe questions vs
+  training templates; whether the same number fragments differently
+  across surface forms. Hypothesis under test: merged/variable digit
+  tokenisation makes "the tens digit" a different object in every
+  wording, which is exactly the failure signature observed.
+- **R2 — Digit-per-token control.** Retrain the pv-L1 campaign shape
+  (same budget class, from the same base) with a digit-per-token
+  encoding of numbers and compare the full matrix, axis by axis,
+  against a1–a3. The phrasing axes are the primary readout; operand
+  gen is the control.
+- **R3 — Explicit place-value encoding.** Numbers presented with an
+  aligned place scaffold (e.g. fixed-width digit slots) in training
+  and probing; measure whether wording transfer follows once place is
+  a position in the representation rather than a fact about a token.
+- **R4 — Positional representation.** Probe how position information
+  is carried for digit strings (the architecture's positional scheme
+  vs digit order), using the Mind track's neuron-level method: its
+  first probes of the place-value burst already report a pair code,
+  not a place variable, and no place neurons (branch record, Mind
+  WS1) — R4 replicates and extends that measurement on a2/a3.
+- **R5 — Capacity for digit-state tracking.** Vary depth/width at the
+  margin (config-level, same data) and measure the phrasing axes:
+  whether cross-wording binding is a capacity limit or a
+  representation limit is decided by whether R5 moves what R2/R3
+  do not.
+
+Each experiment reports against the same sealed sets and the same
+full-matrix bars; nothing here is a curriculum change, and no result
+reopens dataset work without a new decision. **Candidate assessment
+(publish horizon):** there is no publishable atomic candidate — the
+honest publish line remains the previously measured artefacts, and
+the atomic programme's publishable output at this point is this
+evidence: a complete, sealed, three-attempt record of what the current
+representation can and cannot learn, which is the Fraction Plan's
+kind of asset. The ladder resumes only on the investigation's
+findings.
