@@ -1,0 +1,706 @@
+// pandora_derived_probe.cor — before/after probe measurement for
+// the Pandora derived layer (Language Programme Phase D port of
+// tools/pandora_derived_probe.py). TEST HARNESS ONLY: the live
+// service is not modified. Baseline replicates pandora_ask over
+// HTTP: definition intent -> atom, else search passes 1-3.
+// With-derived: the admitted artefacts in the derived store are
+// searched as an auxiliary index (distinct query-term matches,
+// >=2 required, the same spirit as the service abstention rule);
+// a matching artefact retrieves its SOURCE chunk text, which is
+// what is checked for the expected substring — derived text
+// itself is never treated as the source.
+//
+// Usage: pandora_derived_probe <probes.txt> <artefacts.jsonl>
+//
+// Bounded substitutions (recorded in
+// tools/pandora_derived_probe_fixtures.md, never silent):
+//  - The live paths the Python hardcodes — the API base
+//    http://127.0.0.1:18773 and the data files
+//    /srv/pandora-db/data/chunks.txt and
+//    /srv/pandora-db/data/index.txt — are taken from the
+//    environment (CORDON_DERIVED_PROBE_API_HOST,
+//    CORDON_DERIVED_PROBE_API_PORT, CORDON_DERIVED_PROBE_CHUNKS,
+//    CORDON_DERIVED_PROBE_INDEX) with the ORIGINAL values as
+//    defaults, so fixtures run entirely on scratch data
+//    (Phase C relay precedent).
+//  - The HTTP request carries the same method, path and body
+//    bytes as the Python (json.dumps default separators, via
+//    pj_escape_ascii); the header set is the raw net_* request
+//    (Host, Content-Type, Content-Length, Connection: close),
+//    not urllib's (User-Agent / Accept-Encoding differ). The
+//    differential harness compares recorded request BODIES.
+//  - Case folding is ASCII (Python str.lower also folds a few
+//    exotic Unicode code points into [a-z]; the patterns here
+//    match ASCII classes only, so the difference is confined to
+//    inputs whose lowering crosses the ASCII boundary, e.g. the
+//    Kelvin sign). Whitespace is the ASCII set Python's split()
+//    and strip() use for ASCII text. String slices and lengths
+//    are byte-based (Python counts code points; the probe and
+//    corpus texts are ASCII in the fixtures).
+//  - A non-object JSON body from the API: the Python raises
+//    (AttributeError on .get) and exits nonzero; the port treats
+//    it as {} (no evidence). A malformed body is {} in both.
+//  - Python regexes are hand-coded: the tokeniser
+//    [a-z][a-z\-']+, the CHUNK| header match, and the five
+//    fullmatch definition patterns. \d is [0-9] (Python \d also
+//    matches Unicode decimal digits; fixture data is ASCII).
+
+struct DpCfg {
+    host: string;
+    port: i64;
+    chunks_path: string;
+    index_path: string;
+}
+
+struct DpAsk {
+    kind: string;
+    texts: Array<string>;
+    srcs: Array<string>;
+}
+
+struct DpApi {
+    ok: bool;
+    v: JVal;
+}
+
+struct DpChunks {
+    srcs: Array<string>;
+    ords: Array<i64>;
+    texts: Array<string>;
+}
+
+struct DpDf {
+    terms: Array<string>;
+    counts: Array<i64>;
+}
+
+fn dp_env(name: string, def: string) -> string {
+    let v: string = getenv(name);
+    if len(v) > 0 { return v; }
+    return def;
+}
+
+fn dp_cfg() -> DpCfg {
+    var port: i64 = 18773;
+    let pe: string = getenv("CORDON_DERIVED_PROBE_API_PORT");
+    if len(pe) > 0 { port = to_i64(pe); }
+    return DpCfg {
+        host: dp_env("CORDON_DERIVED_PROBE_API_HOST", "127.0.0.1"),
+        port: port,
+        chunks_path: dp_env("CORDON_DERIVED_PROBE_CHUNKS", "/srv/pandora-db/data/chunks.txt"),
+        index_path: dp_env("CORDON_DERIVED_PROBE_INDEX", "/srv/pandora-db/data/index.txt")
+    };
+}
+
+fn dp_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+fn dp_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dp_contains(s: string, sub: string) -> bool {
+    if len(sub) == 0 { return true; }
+    var i: i64 = 0;
+    while i + len(sub) <= len(s) {
+        if substring(s, i, len(sub)) == sub { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Python str.split() with no arguments: runs of whitespace are
+// one separator, no empty pieces.
+fn dp_split_ws(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        while i < len(s) && dp_is_ws(ord_at(s, i)) { i = i + 1; }
+        if i >= len(s) { break; }
+        var j: i64 = i;
+        while j < len(s) && !dp_is_ws(ord_at(s, j)) { j = j + 1; }
+        push(out, substring(s, i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+fn dp_norm_ws(s: string) -> string {
+    return join(dp_split_ws(s), " ");
+}
+
+fn dp_strip(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && dp_is_ws(ord_at(s, a)) { a = a + 1; }
+    while b > a && dp_is_ws(ord_at(s, b - 1)) { b = b - 1; }
+    return substring(s, a, b - a);
+}
+
+// rstrip("?."): drop trailing chars in the set {?, .} repeatedly.
+fn dp_rstrip_qd(s: string) -> string {
+    var b: i64 = len(s);
+    while b > 0 && (ord_at(s, b - 1) == 63 || ord_at(s, b - 1) == 46) { b = b - 1; }
+    return substring(s, 0, b);
+}
+
+fn dp_stop(w: string) -> bool {
+    let stop: string = " who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents file attached upload uploaded using search research look up quote cite references explain much many any available information regarding would like your also then more s again define meaning means called ";
+    return dp_contains(stop, " " + w + " ");
+}
+
+// re.findall(r"[a-z][a-z\-']+", q.lower()): a letter followed by
+// one or more letters / hyphens / apostrophes, greedy, leftmost.
+fn dp_terms(q: string) -> Array<string> {
+    let s: string = dp_lower(q);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c >= 97 && c <= 122 {
+            var j: i64 = i + 1;
+            while j < len(s) {
+                let d: i64 = ord_at(s, j);
+                if (d >= 97 && d <= 122) || d == 45 || d == 39 { j = j + 1; } else { break; }
+            }
+            if j - i >= 2 {
+                let w: string = substring(s, i, j - i);
+                if !dp_stop(w) { push(out, w); }
+            }
+            if j > i { i = j; } else { i = i + 1; }
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// .+ in a fullmatch: at least one char, no newline.
+fn dp_dotplus_ok(g: string) -> bool {
+    if len(g) == 0 { return false; }
+    var i: i64 = 0;
+    while i < len(g) {
+        if ord_at(g, i) == 10 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn dp_def_filter(group: string) -> string {
+    let words: Array<string> = dp_split_ws(group);
+    var keep: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(words) {
+        if !dp_stop(words[i]) { push(keep, words[i]); }
+        i = i + 1;
+    }
+    return join(keep, " ");
+}
+
+// The five fullmatch definition patterns, in the Python's
+// order. Returns "" for no match (the Python returns None; ""
+// is falsy in every use the original makes of the result).
+fn dp_def_target(q: string) -> string {
+    let ql: string = dp_rstrip_qd(dp_lower(dp_strip(q)));
+    // what is an? (.+)
+    let p1: string = "what is a";
+    if len(ql) > len(p1) && substring(ql, 0, len(p1)) == p1 {
+        let rest: string = substring(ql, len(p1), len(ql) - len(p1));
+        if len(rest) >= 2 && substring(rest, 0, 2) == "n " {
+            let g: string = substring(rest, 2, len(rest) - 2);
+            if dp_dotplus_ok(g) { return dp_def_filter(g); }
+        }
+        if len(rest) >= 1 && substring(rest, 0, 1) == " " {
+            let g2: string = substring(rest, 1, len(rest) - 1);
+            if dp_dotplus_ok(g2) { return dp_def_filter(g2); }
+        }
+    }
+    // what are (.+)
+    let p2: string = "what are ";
+    if len(ql) > len(p2) && substring(ql, 0, len(p2)) == p2 {
+        let g: string = substring(ql, len(p2), len(ql) - len(p2));
+        if dp_dotplus_ok(g) { return dp_def_filter(g); }
+    }
+    // define (.+)
+    let p3: string = "define ";
+    if len(ql) > len(p3) && substring(ql, 0, len(p3)) == p3 {
+        let g: string = substring(ql, len(p3), len(ql) - len(p3));
+        if dp_dotplus_ok(g) { return dp_def_filter(g); }
+    }
+    // meaning of (.+)
+    let p4: string = "meaning of ";
+    if len(ql) > len(p4) && substring(ql, 0, len(p4)) == p4 {
+        let g: string = substring(ql, len(p4), len(ql) - len(p4));
+        if dp_dotplus_ok(g) { return dp_def_filter(g); }
+    }
+    // what does (.+) mean
+    let p5: string = "what does ";
+    let s5: string = " mean";
+    if len(ql) > len(p5) + len(s5) && substring(ql, 0, len(p5)) == p5
+        && substring(ql, len(ql) - len(s5), len(s5)) == s5 {
+        let g: string = substring(ql, len(p5), len(ql) - len(p5) - len(s5));
+        if dp_dotplus_ok(g) { return dp_def_filter(g); }
+    }
+    return "";
+}
+
+// ---------- HTTP API (net_* patterns after pandora_client.cor) ----------
+
+fn dp_api(cfg: DpCfg, ep: string, payload: string) -> DpApi {
+    let none: DpApi = DpApi {ok: false, v: jobj()};
+    let fd: i64 = net_connect(cfg.host, cfg.port);
+    if fd < 0 { return none; }
+    let req: string = "POST /v1/" + ep + " HTTP/1.1\r\nHost: " + cfg.host + ":" + str_i64(cfg.port)
+        + "\r\nContent-Type: application/json\r\nContent-Length: " + str_i64(len(payload))
+        + "\r\nConnection: close\r\n\r\n" + payload;
+    if net_write(fd, req) != len(req) { let _c: i64 = net_close(fd); return none; }
+    let raw: string = net_read(fd, 8388608);
+    let _c2: i64 = net_close(fd);
+    if len(raw) < 12 || substring(raw, 9, 3) != "200" { return none; }
+    var at: i64 = -1;
+    var i: i64 = 0;
+    while i + 4 <= len(raw) {
+        if substring(raw, i, 4) == "\r\n\r\n" { at = i; break; }
+        i = i + 1;
+    }
+    if at < 0 { return none; }
+    let body: string = substring(raw, at + 4, len(raw) - at - 4);
+    let r: JResult = json_parse(body);
+    if !r.ok || r.v.kind != 6 { return none; }
+    return DpApi {ok: true, v: r.v};
+}
+
+fn dp_truthy(v: JVal) -> bool {
+    if v.kind == 0 { return false; }
+    if v.kind == 1 { return v.b; }
+    if v.kind == 2 { return v.i != 0; }
+    if v.kind == 3 { return to_f64(v.raw) != 0.0; }
+    if v.kind == 4 { return len(v.raw) > 0; }
+    if v.kind == 5 { return len(v.items) > 0; }
+    if v.kind == 6 { return len(v.keys) > 0; }
+    return false;
+}
+
+fn dp_count(d: DpApi) -> bool {
+    if !d.ok { return false; }
+    if !json_has(d.v, "count") { return false; }
+    return dp_truthy(json_get(d.v, "count"));
+}
+
+
+fn dp_hits(d: DpApi, field: string) -> Array<string> {
+    var out: Array<string> = [];
+    if !d.ok || !json_has(d.v, "hits") { return out; }
+    let hits: JVal = json_get(d.v, "hits");
+    if hits.kind != 5 { return out; }
+    var i: i64 = 0;
+    while i < len(hits.items) {
+        let h: JVal = hits.items[i];
+        var s: string = "";
+        if h.kind == 6 && json_has(h, field) {
+            let fv: JVal = json_get(h, field);
+            if fv.kind == 4 { s = fv.raw; }
+        }
+        push(out, s);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Python max(ts, key=len): the FIRST longest wins ties.
+fn dp_longest(ts: Array<string>) -> string {
+    var best: string = "";
+    var i: i64 = 0;
+    while i < len(ts) {
+        if len(ts[i]) > len(best) { best = ts[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn dp_ask(cfg: DpCfg, q: string) -> DpAsk {
+    let none: DpAsk = DpAsk {kind: "none", texts: [], srcs: []};
+    let t: string = dp_def_target(q);
+    if len(t) > 0 {
+        let d: DpApi = dp_api(cfg, "atom", "{\"term\": " + pj_escape_ascii(t) + "}");
+        if dp_count(d) {
+            return DpAsk {kind: "atom", texts: dp_hits(d, "meaning"), srcs: dp_hits(d, "source")};
+        }
+    }
+    let ts: Array<string> = dp_terms(q);
+    if len(ts) == 0 { return none; }
+    let d1: DpApi = dp_api(cfg, "search", "{\"query\": " + pj_escape_ascii(join(ts, " ")) + ", \"limit\": 5}");
+    if dp_count(d1) {
+        return DpAsk {kind: "search", texts: dp_hits(d1, "text"), srcs: dp_hits(d1, "source")};
+    }
+    var red: string = "";
+    if len(ts) >= 2 { red = ts[0] + " " + ts[1]; } else { red = dp_longest(ts); }
+    let d2: DpApi = dp_api(cfg, "search", "{\"query\": " + pj_escape_ascii(red) + ", \"limit\": 5}");
+    if dp_count(d2) {
+        return DpAsk {kind: "search", texts: dp_hits(d2, "text"), srcs: dp_hits(d2, "source")};
+    }
+    if len(ts) >= 3 {
+        let d3: DpApi = dp_api(cfg, "search", "{\"query\": " + pj_escape_ascii(dp_longest(ts)) + ", \"limit\": 5}");
+        if dp_count(d3) {
+            return DpAsk {kind: "search", texts: dp_hits(d3, "text"), srcs: dp_hits(d3, "source")};
+        }
+    }
+    return none;
+}
+
+// ---------- file loading ----------
+
+// Lines of a file: split on \n; a trailing \n does not produce
+// a final empty line (Python file iteration).
+fn dp_lines(content: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(content) {
+        if ord_at(content, i) == 10 {
+            push(out, substring(content, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < len(content) { push(out, substring(content, start, len(content) - start)); }
+    return out;
+}
+
+fn dp_split_char(s: string, code: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == code {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    push(out, substring(s, start, len(s) - start));
+    return out;
+}
+
+// CHUNK|(\d+)\|([^|]+)\|(\d+)\| anchored at the line start.
+// On match fills ord_out[0] and returns the source; "" if none.
+fn dp_chunk_header(line: string, var ord_out: Array<i64>) -> string {
+    ord_out[0] = -1;
+    let pre: string = "CHUNK|";
+    if len(line) <= len(pre) || substring(line, 0, len(pre)) != pre { return ""; }
+    var i: i64 = len(pre);
+    var ordv: i64 = 0;
+    var ndig: i64 = 0;
+    while i < len(line) && ord_at(line, i) >= 48 && ord_at(line, i) <= 57 {
+        ordv = ordv * 10 + (ord_at(line, i) - 48);
+        ndig = ndig + 1;
+        i = i + 1;
+    }
+    if ndig == 0 || i >= len(line) || ord_at(line, i) != 124 { return ""; }
+    i = i + 1;
+    let sstart: i64 = i;
+    while i < len(line) && ord_at(line, i) != 124 { i = i + 1; }
+    if i == sstart || i >= len(line) { return ""; }
+    let src: string = substring(line, sstart, i - sstart);
+    i = i + 1;
+    var ndig2: i64 = 0;
+    while i < len(line) && ord_at(line, i) >= 48 && ord_at(line, i) <= 57 { ndig2 = ndig2 + 1; i = i + 1; }
+    if ndig2 == 0 || i >= len(line) || ord_at(line, i) != 124 { return ""; }
+    ord_out[0] = ordv;
+    return src;
+}
+
+fn dp_load_chunks(path: string) -> DpChunks {
+    var ck: DpChunks = DpChunks {srcs: [], ords: [], texts: []};
+    let lines: Array<string> = dp_lines(read_file(path));
+    var cur_src: string = "";
+    var cur_ord: Array<i64> = [-1];
+    var have: bool = false;
+    var buf: string = "";
+    var li: i64 = 0;
+    while li < len(lines) {
+        var ordtmp: Array<i64> = [-1];
+        let src: string = dp_chunk_header(lines[li], ordtmp);
+        if ordtmp[0] >= 0 {
+            if have {
+                push(ck.srcs, cur_src);
+                push(ck.ords, cur_ord[0]);
+                push(ck.texts, dp_norm_ws(buf));
+            }
+            cur_src = src;
+            cur_ord[0] = ordtmp[0];
+            have = true;
+            buf = "";
+        } else {
+            buf = buf + lines[li] + "\n";
+        }
+        li = li + 1;
+    }
+    if have {
+        push(ck.srcs, cur_src);
+        push(ck.ords, cur_ord[0]);
+        push(ck.texts, dp_norm_ws(buf));
+    }
+    return ck;
+}
+
+fn dp_chunk_get(ck: DpChunks, src: string, ordv: i64) -> string {
+    var found: string = "";
+    var i: i64 = 0;
+    while i < len(ck.srcs) {
+        if ck.srcs[i] == src && ck.ords[i] == ordv { found = ck.texts[i]; }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn dp_load_df(path: string) -> DpDf {
+    var df: DpDf = DpDf {terms: [], counts: []};
+    let lines: Array<string> = dp_lines(read_file(path));
+    var li: i64 = 0;
+    while li < len(lines) {
+        let p: Array<string> = dp_split_char(lines[li], 124);
+        if len(p) == 3 && p[0] == "TERM" {
+            var val: i64 = 0;
+            if len(p[2]) > 0 {
+                var commas: i64 = 0;
+                var i: i64 = 0;
+                while i < len(p[2]) {
+                    if ord_at(p[2], i) == 44 { commas = commas + 1; }
+                    i = i + 1;
+                }
+                val = commas + 1;
+            }
+            var at: i64 = -1;
+            var j: i64 = 0;
+            while j < len(df.terms) {
+                if df.terms[j] == p[1] { at = j; }
+                j = j + 1;
+            }
+            if at >= 0 { df.counts[at] = val; } else { push(df.terms, p[1]); push(df.counts, val); }
+        }
+        li = li + 1;
+    }
+    return df;
+}
+
+fn dp_df_get(df: DpDf, t: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(df.terms) {
+        if df.terms[i] == t { return df.counts[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn dp_in_list(list: Array<string>, s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(list) {
+        if list[i] == s { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// t.rstrip("s"): trailing s chars removed (terms are lowercase).
+fn dp_rstrip_s(t: string) -> string {
+    var b: i64 = len(t);
+    while b > 0 && ord_at(t, b - 1) == 115 { b = b - 1; }
+    return substring(t, 0, b);
+}
+
+// a["ref"].rsplit(":", 1): text after the LAST colon.
+fn dp_ref_tail(ref: string) -> string {
+    var at: i64 = -1;
+    var i: i64 = 0;
+    while i < len(ref) {
+        if ord_at(ref, i) == 58 { at = i; }
+        i = i + 1;
+    }
+    if at < 0 { return ref; }
+    return substring(ref, at + 1, len(ref) - at - 1);
+}
+
+fn dp_ref_head(ref: string) -> string {
+    var at: i64 = -1;
+    var i: i64 = 0;
+    while i < len(ref) {
+        if ord_at(ref, i) == 58 { at = i; }
+        i = i + 1;
+    }
+    if at < 0 { return ""; }
+    return substring(ref, 0, at);
+}
+
+fn dp_bool(b: bool) -> string {
+    if b { return "True"; }
+    return "False";
+}
+
+fn dp_jstr(v: JVal, field: string) -> string {
+    if v.kind == 6 && json_has(v, field) {
+        let fv: JVal = json_get(v, field);
+        if fv.kind == 4 { return fv.raw; }
+    }
+    return "";
+}
+
+fn main() {
+    let cfg: DpCfg = dp_cfg();
+    let a: Array<string> = args();
+    // probes: lines with any non-whitespace, split on tab.
+    var pq: Array<string> = [];
+    var pe: Array<string> = [];
+    var ps: Array<string> = [];
+    let plines: Array<string> = dp_lines(read_file(a[0]));
+    var li: i64 = 0;
+    while li < len(plines) {
+        if len(dp_strip(plines[li])) > 0 {
+            let f: Array<string> = dp_split_char(plines[li], 9);
+            push(pq, f[0]);
+            push(pe, f[1]);
+            push(ps, f[2]);
+        }
+        li = li + 1;
+    }
+    // artefacts: one JSON object per line.
+    var at_text: Array<string> = [];
+    var at_title: Array<string> = [];
+    var at_ref: Array<string> = [];
+    var at_src: Array<string> = [];
+    let alines: Array<string> = dp_lines(read_file(a[1]));
+    li = 0;
+    while li < len(alines) {
+        let r: JResult = json_parse(alines[li]);
+        push(at_text, dp_jstr(r.v, "text"));
+        push(at_title, dp_jstr(r.v, "title"));
+        push(at_ref, dp_jstr(r.v, "ref"));
+        push(at_src, dp_jstr(r.v, "source"));
+        li = li + 1;
+    }
+    let ck: DpChunks = dp_load_chunks(cfg.chunks_path);
+    let df: DpDf = dp_load_df(cfg.index_path);
+    var b_ans: i64 = 0;
+    var b_ans_tot: i64 = 0;
+    var b_abs: i64 = 0;
+    var b_abs_tot: i64 = 0;
+    var d_ans: i64 = 0;
+    var d_ans_tot: i64 = 0;
+    var d_abs: i64 = 0;
+    var d_abs_tot: i64 = 0;
+    var flips: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(pq) {
+        let q: string = pq[i];
+        let exp: string = pe[i];
+        let src: string = ps[i];
+        let abstain: bool = exp == "ABSTAIN";
+        let ask: DpAsk = dp_ask(cfg, q);
+        var base_hit: bool = false;
+        if ask.kind != "none" && (src == "-" || dp_in_list(ask.srcs, src)) {
+            let joined: string = dp_lower(dp_norm_ws(join(ask.texts, " ")));
+            base_hit = dp_contains(joined, dp_lower(exp));
+        }
+        // derived auxiliary index
+        var ts_set: Array<string> = [];
+        let tlist: Array<string> = dp_terms(q);
+        var ti: i64 = 0;
+        while ti < len(tlist) {
+            if !dp_in_list(ts_set, tlist[ti]) { push(ts_set, tlist[ti]); }
+            ti = ti + 1;
+        }
+        let dt: string = dp_def_target(q);
+        if len(dt) > 0 {
+            let dwords: Array<string> = dp_split_ws(dt);
+            ti = 0;
+            while ti < len(dwords) {
+                if !dp_in_list(ts_set, dwords[ti]) { push(ts_set, dwords[ti]); }
+                ti = ti + 1;
+            }
+        }
+        var best: Array<i64> = [];
+        var ai: i64 = 0;
+        while ai < len(at_text) {
+            let atext: string = dp_lower(at_text[ai] + " " + at_title[ai] + " " + at_ref[ai]);
+            var matched: Array<string> = [];
+            ti = 0;
+            while ti < len(ts_set) {
+                let t: string = ts_set[ti];
+                if dp_contains(atext, t) || dp_contains(atext, dp_rstrip_s(t)) { push(matched, t); }
+                ti = ti + 1;
+            }
+            var disc: bool = false;
+            ti = 0;
+            while ti < len(matched) {
+                if dp_df_get(df, matched[ti]) <= 1023 { disc = true; }
+                ti = ti + 1;
+            }
+            if (len(matched) >= 2 && disc) || (len(dt) > 0 && at_src[ai] == "websters-1913" && dp_contains(atext, dt)) {
+                push(best, ai);
+            }
+            ai = ai + 1;
+        }
+        var der_hit: bool = base_hit;
+        var der_answered: bool = ask.kind != "none";
+        if len(best) > 0 {
+            der_answered = true;
+            var bi: i64 = 0;
+            while bi < len(best) {
+                let aidx: i64 = best[bi];
+                if at_src[aidx] == "websters-1913" {
+                    if len(dt) > 0 {
+                        let d: DpApi = dp_api(cfg, "atom", "{\"term\": " + pj_escape_ascii(dt) + "}");
+                        let txts: Array<string> = dp_hits(d, "meaning");
+                        if src == "websters-1913" {
+                            var hi: i64 = 0;
+                            while hi < len(txts) {
+                                if dp_contains(dp_lower(dp_norm_ws(txts[hi])), dp_lower(exp)) { der_hit = true; }
+                                hi = hi + 1;
+                            }
+                        }
+                    }
+                } else {
+                    let s: string = dp_ref_head(at_ref[aidx]);
+                    let o: i64 = to_i64(dp_ref_tail(at_ref[aidx]));
+                    let ctxt: string = dp_chunk_get(ck, s, o);
+                    if (src == "-" || src == s) && dp_contains(dp_lower(dp_norm_ws(ctxt)), dp_lower(exp)) { der_hit = true; }
+                }
+                bi = bi + 1;
+            }
+        }
+        if abstain {
+            b_abs_tot = b_abs_tot + 1;
+            if ask.kind == "none" { b_abs = b_abs + 1; }
+            d_abs_tot = d_abs_tot + 1;
+            if !der_answered { d_abs = d_abs + 1; }
+        } else {
+            b_ans_tot = b_ans_tot + 1;
+            if base_hit { b_ans = b_ans + 1; }
+            d_ans_tot = d_ans_tot + 1;
+            if der_hit { d_ans = d_ans + 1; }
+        }
+        if base_hit != der_hit {
+            var q40: string = q;
+            if len(q) > 40 { q40 = substring(q, 0, 40); }
+            push(flips, "probe " + str_i64(i + 1) + " (" + q40 + "): base=" + dp_bool(base_hit) + " derived=" + dp_bool(der_hit));
+        }
+        i = i + 1;
+    }
+    print("base: answerable " + str_i64(b_ans) + "/" + str_i64(b_ans_tot) + "  abstain-correct " + str_i64(b_abs) + "/" + str_i64(b_abs_tot));
+    print("der: answerable " + str_i64(d_ans) + "/" + str_i64(d_ans_tot) + "  abstain-correct " + str_i64(d_abs) + "/" + str_i64(d_abs_tot));
+    print("flips:");
+    var fi: i64 = 0;
+    while fi < len(flips) {
+        print("  " + flips[fi]);
+        fi = fi + 1;
+    }
+}
