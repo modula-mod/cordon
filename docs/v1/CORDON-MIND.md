@@ -134,3 +134,12 @@ this track's job is to make sure that when the core changes — size,
 representation, architecture — it changes because neuron-level and
 behavioural evidence named the change, not because scale was easier
 than teaching.
+
+## Addendum (2026-12-30): the affect state layer
+
+CORDON-AFFECT.md designs an **affect state layer** — named, inspectable state variables (seeking, loss, care, caution, frustration, play, baseline), a bounded appraisal step over a fixed event vocabulary, and four modulation points. Reconciled against this document (CORDON-AFFECT.md §3.6), its place in the picture above is:
+
+- **Not a component and not an interface.** The component table gains one row, of a different kind: *Affect — cross-cutting state layer: appraises events from the existing interfaces; modulates attention, persist/abstain thresholds, register, and consolidation priority — DESIGN, research-only (CORDON-AFFECT.md); nothing built.*
+- **Appraisal sits at the head of the loop.** Each write → compile → execute → verify → learn iteration runs under the state the previous iteration's events produced. Its inputs are the logged events of the interfaces above — Bleed verdicts, AKI outcomes, ACE lineage events, Seal revocations, session events — and, by construction, nothing else: engagement metrics and session length arrive over no interface and are not events.
+- **Two requirements land on existing entries.** The core↔Nodus (remember) interface carries a schema requirement: every write bears the affect state at writing time (the tag present from the first memory, per CORDON-AFFECT.md §3.4 as reconciled). And the layer's own state is private state held with Nodus — never shared, never merged, per the remember boundary.
+- **Honesty rules, restated because they bound the design:** the layer's variables are reportable as facts about the instrument; any claim of subjective feeling stays TESTING/UNKNOWN permanently; affect modulates the system's behaviour only, never the user's — no manufactured state, no performed distress, no engagement-optimised display.

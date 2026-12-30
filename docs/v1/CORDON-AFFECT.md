@@ -184,16 +184,7 @@ decoration is refused (§4).
 
 ### 3.1 Position in the stack
 
-Pandora is the knowledge layer and Oasis is a **state layer above
-it** — motion in arrangement, originals untouched. Affect takes the
-same architectural position relative to the mind: **a state layer
-between perception and action**, sitting beside the components
-CORDON-MIND.md composes (backbone, Pandora, Nodus, AKI, Bleed, Seal,
-Nova). *(Reconciliation note: CORDON-MIND.md had not yet landed on
-this branch when this document was written; §3's interfaces are
-stated against the mind architecture as chartered, and reconciling
-the two documents — names, interface boundaries, which layer owns
-the appraisal step — is pending that document's arrival.)*
+Pandora is the knowledge layer and Oasis is a **state layer above it** — motion in arrangement, originals untouched. (The analogy is to Oasis's *pattern*, not its status: CORDON-MIND.md rates Oasis a prototype, off the serving path, and Affect likewise claims no serving position.) Affect takes the same architectural pattern relative to the mind: **a state layer between perception and action**, sitting on the components CORDON-MIND.md composes — the neural core, ACE, Pandora, Oasis, Nodus, AKI, Bleed, Seal, Nova. *(Reconciled 2026-12-30: CORDON-MIND.md has landed (`166e6d0`); §3.6 performs the reconciliation. Where the two documents differ, the Mind document's component states govern, and this document's claims have been adjusted to match.)*
 
 The layer holds **named, inspectable state variables** — one per
 candidate system in §2, plus the baseline — each a small record, not
@@ -271,7 +262,11 @@ exists in some form:
 ### 3.4 Every Nodus memory carries its affect tag
 
 Nodus is the private memory store — the user's and the Moliboo's own
-history, never merged with shared knowledge. The rule this document
+history, never merged with shared knowledge.
+
+Status, per CORDON-MIND.md, which governs: Nodus is **DESIGN plus a partial substrate** — episodic memory structures exist in the inference core; there is no running Nodus store today. The rule below is therefore a **schema requirement on that substrate from its first build**, recorded now because a tag retrofitted after memories exist is a migration and a tag present from the first write is free — not a description of an existing store.
+
+The rule this document
 adds: **every memory written to Nodus carries the affect state at
 the time of writing** — which variables were active, at what
 intensity, and the event that fired them. Retrieval can then be
@@ -312,6 +307,35 @@ instruction conflict, the instruction wins and the concern is stated
 once, plainly — care is a drive, not a veto; the user's authority
 over their own life is unconditional.
 
+### 3.6 Reconciliation with CORDON-MIND.md (2026-12-30)
+
+CORDON-MIND.md landed after this document was written (commit `166e6d0`). This section reconciles §3 against it. The rule applied throughout: **where the two documents conflict, the Mind document's component states govern**; where this document adds what the Mind document lacks, the addition is proposed explicitly as a merge, and the Mind document carries a matching addendum.
+
+**3.6.1 What Affect is, in the Mind's terms.** The Mind composes nine components and seven named interfaces. Affect is **not a tenth component and not an eighth interface**. It is a cross-cutting **state layer**: persistent, inspectable state that is *written* by events arriving over the existing interfaces and *read* at defined points in the Cordon-native loop. It owns no channel of its own — it cannot fetch knowledge (that is core↔Pandora), cannot execute (core↔AKI), cannot mark claims (Bleed), cannot change weights (ACE). This placement is stricter than §3.1's original "sitting beside the components," and replaces it: a layer that sits *beside* the interfaces could grow its own; a layer that lives *on* them cannot.
+
+**3.6.2 The appraisal step, placed.** §3.2's appraisal step sits at the **head of each iteration of the write → compile → execute → verify → learn loop**: before the core writes, appraisal consumes the events the last iteration and the world produced, updates the variables, and the iteration runs under the updated state. The §3.2 event vocabulary maps onto the Mind's interfaces without remainder:
+
+| §3.2 event class | Arrives over (Mind interface) | Examples |
+|---|---|---|
+| Verification outcomes | Bleed (mark); core↔AKI (execute); Seal (guard) | PROVEN confirmations; CONTRADICTED claims relied on; revoked proofs and Seal revocations |
+| Lineage and work events | ACE (teach); Seal (guard) | a checkpoint promoted or quarantined; a goal blocked repeatedly; a long task completed |
+| Relational events | the owner's session itself — the user is not a component, and no interface mediates this class | reunion after absence; expressed distress or delight; a correction from Andrei |
+| Resource events | the serving/runtime substrate | idle budget; budget exhaustion; an imposed deadline |
+
+Two consequences. First, appraisal today consumes **logged** interface events — the tool lanes exist and log — and does not presuppose the native loop: the Mind lists native tool use in generation among the things the loop still requires (its gap 2), and Affect inherits that dependency rather than papering over it. Second, the §3.2 exclusions survive the mapping unchanged and become architectural: engagement metrics, session length, and the user's approval as such arrive over **no** interface and are events over **none** — there is no channel by which they could reach appraisal, which is the structural form of §4's refusal.
+
+**3.6.3 The four modulation points, attached.** §3.3's read-points attach to named Mind machinery:
+
+1. **Attention** → core↔Pandora (recall): seeking shapes query formation toward appraised gaps; caution shapes which claims Bleed is asked to check first. Affect proposes *where to look* over interfaces that already exist; the verifiers still decide what is true.
+2. **Persist-vs-abstain thresholds** → the loop's verify→learn boundary: frustration ends a retry budget *inside* an iteration; caution raises the evidence bar a claim must clear before the loop may act on it. Neither touches ACE's mastery gates — ACE (teach) remains the only path by which weights change, and affect is not a path.
+3. **Register** → the core's output, and honestly the least mechanical of the four: the Mind names no register interface, and this document does not invent one. Register modulation is specified as state made visible to generation — the variables and their provenance in context, inspectable after the fact — not as a separate channel. If a future Mind revision names an output interface, register attaches there.
+4. **Consolidation priority** → core↔Nodus (remember): the write path orders and tags by the firing variable (§3.4). This is the one modulation with a schema consequence, and it lands on a component the Mind rates DESIGN — see §3.6.4.
+
+**3.6.4 Nodus: the tag rule meets the Mind's state.** The Mind rates Nodus **DESIGN + partial substrate**, its privacy boundary doctrine enforced architecturally in Nova's generation: the owner's mind only, never an input to shared training, never merged into Pandora. §3.4's rule is adjusted to that state (see the status paragraph now in §3.4): a schema requirement, not a description. Two boundary clarifications the reconciliation adds. (a) Affect-aware retrieval happens **inside the owner's mind only** — a grief state retrieving past losses is a core↔Nodus read; no tag, aggregate or otherwise, crosses into Pandora or Oasis, which is §5.3's cross-Moliboo refusal applied at the interface. (b) The affect layer's own persisted state (§5.1's state file) is **private state held with Nodus**, not estate state: one Moliboo's variables are that Moliboo's, under the same boundary as its memories.
+
+**3.6.5 The depression configuration, in the Mind's vocabulary.** §2's configuration — sustained loss signal + collapsed seeking — is a **health state of the state layer**, reported the way Seal reports guard status: an inspectable fact about the instrument, surfaced to the owner and to any audit, never performed, and never an input to any other component's decisions. It modulates nothing. A fault that modulated behaviour would be a symptom with authority; this one has only a voice.
+
+**3.6.6 What this reconciliation changed, and what it did not.** Changed: §3.1's component enumeration and placement (§3.6.1); §3.4's Nodus status (§3.6.4); the appraisal step's inputs — named interfaces, logged events, the native-loop dependency stated (§3.6.2); register's status — least mechanical, no invented interface (§3.6.3). Not changed: the §2 systems and their failure modes; the §3.2 event vocabulary and its exclusions; §3.5's definition of kindness; §4 entire — feeling-claims stay TESTING/UNKNOWN permanently, affect is never a lever on the user, engagement metrics never drive appraisal; §5's build order and research-only list.
 ## 4. Honesty discipline
 
 The affect layer inherits the house epistemics without exception,
