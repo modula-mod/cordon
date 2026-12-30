@@ -1,0 +1,804 @@
+// tools/opsreg/opsreg_lib.cor — Operations Engine (Engine 1):
+// the operation registry. Versioned, exactly implemented
+// operations over digit arrays, an independent native-i64
+// reference implementation per operation, generated-case
+// harnesses, and the registered mutation-qualification sets.
+//
+// Design: docs/v1/OPERATIONS-ENGINE.md (bars registered there
+// before measurement). Interface contract:
+// docs/v1/SYMBOLIC-CONTROLLER.md sections 3-4. Semantics mirror
+// the Stage 1 executor (tools/controller/ctrl_lib.cor at 55285ea);
+// equivalence is PROVEN by the differential driver
+// (tools/opsreg/opsreg_diff.cor), not assumed.
+//
+// Operation codes (fixed, identical to Stage 1):
+//   0 DIGIT_AT        (a1 = N, a2 = place)
+//   1 PLACE_VALUE     (a1 = N, a2 = place)
+//   2 WORTH           (a1 = N, a2 = digit D)
+//   3 ASSEMBLE        (a1 = tens part, a2 = ones part)
+//   4 COMPOSE         (a1 = tens count, a2 = ones count)
+//   5 MISSING_PART    (a1 = N, a2 = known part)
+//   6 EXPAND          (a1 = N)
+//   7 WORDS_TO_NUMBER (phrase)
+//   8 NUMBER_TO_WORDS (a1 = N)
+//   9 ADD_TEN         (a1 = N, a2 = +1 more / -1 less)
+//  10 ROUND_TEN       (a1 = N)
+//  11 ADD             (a1 = A, a2 = B)
+//  12 OOV             (declared, never executed)
+
+struct OExec {
+    ok: bool;
+    value: i64;
+    text: string;
+}
+
+fn oreg_fail() -> OExec {
+    return OExec { ok: false, value: 0, text: "" };
+}
+
+fn oreg_ok(v: i64) -> OExec {
+    return OExec { ok: true, value: v, text: str_i64(v) };
+}
+
+fn oreg_op_name(op: i64) -> string {
+    if op == 0 { return "DIGIT_AT"; }
+    if op == 1 { return "PLACE_VALUE"; }
+    if op == 2 { return "WORTH"; }
+    if op == 3 { return "ASSEMBLE"; }
+    if op == 4 { return "COMPOSE"; }
+    if op == 5 { return "MISSING_PART"; }
+    if op == 6 { return "EXPAND"; }
+    if op == 7 { return "WORDS_TO_NUMBER"; }
+    if op == 8 { return "NUMBER_TO_WORDS"; }
+    if op == 9 { return "ADD_TEN"; }
+    if op == 10 { return "ROUND_TEN"; }
+    if op == 11 { return "ADD"; }
+    return "OOV";
+}
+
+fn oreg_op_trained(op: i64) -> bool {
+    // The four pool-trainable classes (Stage 1 design section 3).
+    return op == 0 || op == 1 || op == 3 || op == 5;
+}
+
+// ---------- digit-array primitives ----------
+
+fn oreg_pow10(k: i64) -> i64 {
+    var v: i64 = 1;
+    var i: i64 = 0;
+    while i < k { v = v * 10; i = i + 1; }
+    return v;
+}
+
+fn oreg_digits(n: i64) -> Array<i64> {
+    var d: Array<i64> = [];
+    if n == 0 { push(d, 0); return d; }
+    var v: i64 = n;
+    while v > 0 {
+        push(d, v - (v / 10) * 10);
+        v = v / 10;
+    }
+    return d;
+}
+
+fn oreg_from_digits(d: Array<i64>) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = len(d) - 1;
+    while i >= 0 {
+        v = v * 10 + d[i];
+        i = i - 1;
+    }
+    return v;
+}
+
+fn oreg_dig_add(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var carry: i64 = 0;
+    var n: i64 = len(a);
+    if len(b) > n { n = len(b); }
+    for i in 0..n {
+        var s: i64 = carry;
+        if i < len(a) { s = s + a[i]; }
+        if i < len(b) { s = s + b[i]; }
+        if s >= 10 { push(out, s - 10); carry = 1; } else { push(out, s); carry = 0; }
+    }
+    if carry > 0 { push(out, carry); }
+    return out;
+}
+
+fn oreg_dig_sub(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var borrow: i64 = 0;
+    for i in 0..len(a) {
+        var s: i64 = a[i] - borrow;
+        if i < len(b) { s = s - b[i]; }
+        if s < 0 { s = s + 10; borrow = 1; } else { borrow = 0; }
+        push(out, s);
+    }
+    var m: i64 = len(out);
+    while m > 1 && out[m - 1] == 0 { m = m - 1; }
+    var res: Array<i64> = [];
+    for i in 0..m { push(res, out[i]); }
+    return res;
+}
+
+fn oreg_num_digits(n: i64) -> i64 {
+    if n < 10 { return 1; }
+    if n < 100 { return 2; }
+    if n < 1000 { return 3; }
+    return 4;
+}
+
+// ---------- number words (estate tables) ----------
+
+fn oreg_unit_word(i: i64) -> string {
+    let w: Array<string> = ["zero", "one", "two", "three", "four", "five",
+        "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+        "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen"];
+    if i < 0 || i > 19 { return ""; }
+    return w[i];
+}
+
+fn oreg_tens_word(i: i64) -> string {
+    let w: Array<string> = ["", "", "twenty", "thirty", "forty", "fifty",
+        "sixty", "seventy", "eighty", "ninety"];
+    if i < 0 || i > 9 { return ""; }
+    return w[i];
+}
+
+fn oreg_render_words(n: i64) -> string {
+    if n < 0 || n > 99 { return ""; }
+    if n < 20 { return oreg_unit_word(n); }
+    let t: i64 = n / 10;
+    let o: i64 = n - t * 10;
+    if o == 0 { return oreg_tens_word(t); }
+    return oreg_tens_word(t) + "-" + oreg_unit_word(o);
+}
+
+fn oreg_word_value(tok: string) -> i64 {
+    for i in 0..20 {
+        if oreg_unit_word(i) == tok { return i; }
+    }
+    for i in 2..10 {
+        if oreg_tens_word(i) == tok { return i * 10; }
+    }
+    return -1;
+}
+
+fn oreg_word_tokens(phrase: string) -> Array<string> {
+    var toks: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(phrase) {
+        if i == len(phrase) || ord_at(phrase, i) == 45 || ord_at(phrase, i) == 32 {
+            if len(cur) > 0 { push(toks, cur); }
+            cur = "";
+        } else {
+            cur = cur + chr(ord_at(phrase, i));
+        }
+        i = i + 1;
+    }
+    return toks;
+}
+
+fn oreg_parse_words(phrase: string) -> i64 {
+    let toks: Array<string> = oreg_word_tokens(phrase);
+    if len(toks) == 1 {
+        return oreg_word_value(toks[0]);
+    }
+    if len(toks) == 2 {
+        let t: i64 = oreg_word_value(toks[0]);
+        let u: i64 = oreg_word_value(toks[1]);
+        if t >= 20 && u >= 0 && u < 10 { return t + u; }
+        return -1;
+    }
+    return -1;
+}
+
+// ---------- the registry executor ----------
+
+fn oreg_exec(op: i64, a1: i64, a2: i64, phrase: string) -> OExec {
+    if op == 0 { // DIGIT_AT
+        let d: Array<i64> = oreg_digits(a1);
+        var v: i64 = 0;
+        if a2 >= 0 && a2 < len(d) { v = d[a2]; }
+        return oreg_ok(v);
+    }
+    if op == 1 { // PLACE_VALUE
+        let d: Array<i64> = oreg_digits(a1);
+        var v: i64 = 0;
+        if a2 >= 0 && a2 < len(d) { v = d[a2] * oreg_pow10(a2); }
+        return oreg_ok(v);
+    }
+    if op == 2 { // WORTH: most significant occurrence of digit a2
+        let d: Array<i64> = oreg_digits(a1);
+        var p: i64 = -1;
+        var i: i64 = len(d) - 1;
+        while i >= 0 {
+            if d[i] == a2 && p < 0 { p = i; }
+            i = i - 1;
+        }
+        if p < 0 { return oreg_fail(); }
+        return oreg_ok(a2 * oreg_pow10(p));
+    }
+    if op == 3 { // ASSEMBLE
+        return oreg_ok(oreg_from_digits(oreg_dig_add(oreg_digits(a1), oreg_digits(a2))));
+    }
+    if op == 4 { // COMPOSE: digits(t) shifted one place, plus digits(o)
+        var td: Array<i64> = oreg_digits(a1);
+        var shifted: Array<i64> = [0];
+        for i in 0..len(td) { push(shifted, td[i]); }
+        return oreg_ok(oreg_from_digits(oreg_dig_add(shifted, oreg_digits(a2))));
+    }
+    if op == 5 { // MISSING_PART
+        if a2 > a1 { return oreg_fail(); }
+        return oreg_ok(oreg_from_digits(oreg_dig_sub(oreg_digits(a1), oreg_digits(a2))));
+    }
+    if op == 6 { // EXPAND
+        let ones: i64 = a1 - (a1 / 10) * 10;
+        let tens: i64 = a1 - ones;
+        var r: OExec = oreg_ok(a1);
+        r.text = str_i64(tens) + " + " + str_i64(ones);
+        return r;
+    }
+    if op == 7 { // WORDS_TO_NUMBER
+        let v: i64 = oreg_parse_words(phrase);
+        if v < 0 { return oreg_fail(); }
+        return oreg_ok(v);
+    }
+    if op == 8 { // NUMBER_TO_WORDS
+        let t: string = oreg_render_words(a1);
+        if len(t) == 0 { return oreg_fail(); }
+        var r: OExec = oreg_ok(a1);
+        r.text = t;
+        return r;
+    }
+    if op == 9 { // ADD_TEN
+        if a2 == 1 {
+            return oreg_ok(oreg_from_digits(oreg_dig_add(oreg_digits(a1), oreg_digits(10))));
+        }
+        if a2 == -1 {
+            if a1 < 10 { return oreg_fail(); }
+            return oreg_ok(oreg_from_digits(oreg_dig_sub(oreg_digits(a1), oreg_digits(10))));
+        }
+        return oreg_fail();
+    }
+    if op == 10 { // ROUND_TEN (half up)
+        let d: Array<i64> = oreg_digits(a1);
+        let ones: i64 = d[0];
+        if ones >= 5 {
+            return oreg_ok(oreg_from_digits(oreg_dig_add(oreg_digits(a1), oreg_digits(10 - ones))));
+        }
+        if ones > 0 {
+            return oreg_ok(oreg_from_digits(oreg_dig_sub(oreg_digits(a1), oreg_digits(ones))));
+        }
+        return oreg_ok(a1);
+    }
+    if op == 11 { // ADD
+        return oreg_ok(oreg_from_digits(oreg_dig_add(oreg_digits(a1), oreg_digits(a2))));
+    }
+    return oreg_fail(); // OOV / unknown
+}
+
+// ---------- independent native-i64 references ----------
+// Written with plain arithmetic, deliberately NOT digit arrays:
+// the harness's second implementation of every operation.
+
+fn oreg_ref(op: i64, a1: i64, a2: i64, phrase: string) -> OExec {
+    if op == 0 { // DIGIT_AT
+        if a2 < 0 { return oreg_ok(0); }
+        return oreg_ok((a1 / oreg_pow10(a2)) - ((a1 / oreg_pow10(a2)) / 10) * 10);
+    }
+    if op == 1 { // PLACE_VALUE
+        if a2 < 0 { return oreg_ok(0); }
+        let dig: i64 = (a1 / oreg_pow10(a2)) - ((a1 / oreg_pow10(a2)) / 10) * 10;
+        return oreg_ok(dig * oreg_pow10(a2));
+    }
+    if op == 2 { // WORTH: scan places high to low
+        var p: i64 = oreg_num_digits(a1) - 1;
+        while p >= 0 {
+            let dig: i64 = (a1 / oreg_pow10(p)) - ((a1 / oreg_pow10(p)) / 10) * 10;
+            if dig == a2 { return oreg_ok(a2 * oreg_pow10(p)); }
+            p = p - 1;
+        }
+        return oreg_fail();
+    }
+    if op == 3 { return oreg_ok(a1 + a2); } // ASSEMBLE
+    if op == 4 { return oreg_ok(a1 * 10 + a2); } // COMPOSE
+    if op == 5 { // MISSING_PART
+        if a2 > a1 { return oreg_fail(); }
+        return oreg_ok(a1 - a2);
+    }
+    if op == 6 { // EXPAND
+        let ones: i64 = a1 - (a1 / 10) * 10;
+        var r: OExec = oreg_ok(a1);
+        r.text = str_i64(a1 - ones) + " + " + str_i64(ones);
+        return r;
+    }
+    if op == 7 { // WORDS_TO_NUMBER: accumulate token values, then validate shape
+        let toks: Array<string> = oreg_word_tokens(phrase);
+        if len(toks) == 1 {
+            let v: i64 = oreg_word_value(toks[0]);
+            if v < 0 { return oreg_fail(); }
+            return oreg_ok(v);
+        }
+        if len(toks) == 2 {
+            let t: i64 = oreg_word_value(toks[0]);
+            let u: i64 = oreg_word_value(toks[1]);
+            if t < 20 || t - (t / 10) * 10 != 0 { return oreg_fail(); }
+            if u < 0 || u >= 10 { return oreg_fail(); }
+            return oreg_ok(t + u);
+        }
+        return oreg_fail();
+    }
+    if op == 8 { // NUMBER_TO_WORDS
+        if a1 < 0 || a1 > 99 { return oreg_fail(); }
+        var r: OExec = oreg_ok(a1);
+        if a1 < 20 { r.text = oreg_unit_word(a1); return r; }
+        let t: i64 = a1 / 10;
+        let o: i64 = a1 - t * 10;
+        if o == 0 { r.text = oreg_tens_word(t); } else { r.text = oreg_tens_word(t) + "-" + oreg_unit_word(o); }
+        return r;
+    }
+    if op == 9 { // ADD_TEN
+        if a2 == 1 { return oreg_ok(a1 + 10); }
+        if a2 == -1 {
+            if a1 < 10 { return oreg_fail(); }
+            return oreg_ok(a1 - 10);
+        }
+        return oreg_fail();
+    }
+    if op == 10 { // ROUND_TEN
+        let ones: i64 = a1 - (a1 / 10) * 10;
+        if ones >= 5 { return oreg_ok(a1 + (10 - ones)); }
+        return oreg_ok(a1 - ones);
+    }
+    if op == 11 { return oreg_ok(a1 + a2); } // ADD
+    return oreg_fail();
+}
+
+// ---------- registered mutants (design section 5.2) ----------
+// oreg_exec_mut(op, defect, ...) with defect in 1..4 per operation.
+// Each variant is a genuine defect of the operation's semantics.
+
+fn oreg_digit_at(n: i64, place: i64) -> i64 {
+    let d: Array<i64> = oreg_digits(n);
+    if place >= 0 && place < len(d) { return d[place]; }
+    return 0;
+}
+
+fn oreg_exec_mut(op: i64, defect: i64, a1: i64, a2: i64, phrase: string) -> OExec {
+    if op == 0 { // DIGIT_AT
+        if defect == 1 { return oreg_ok(oreg_digit_at(a1, a2 + 1)); }
+        if defect == 2 {
+            let mp: i64 = oreg_num_digits(a1) - 1 - a2;
+            return oreg_ok(oreg_digit_at(a1, mp));
+        }
+        if defect == 3 { return oreg_ok(oreg_digit_at(a1, a2) * oreg_pow10(a2)); }
+        if defect == 4 { return oreg_ok(oreg_digit_at(a1, 0)); }
+    }
+    if op == 1 { // PLACE_VALUE
+        if defect == 1 { return oreg_ok(oreg_digit_at(a1, a2)); }
+        if defect == 2 { return oreg_ok(oreg_digit_at(a1, a2) * oreg_pow10(a2 + 1)); }
+        if defect == 3 { return oreg_ok(oreg_digit_at(a1, a2 + 1) * oreg_pow10(a2)); }
+        if defect == 4 { return oreg_ok(a1); }
+    }
+    if op == 2 { // WORTH
+        if defect == 1 { // least significant occurrence
+            let d: Array<i64> = oreg_digits(a1);
+            for i in 0..len(d) {
+                if d[i] == a2 { return oreg_ok(a2 * oreg_pow10(i)); }
+            }
+            return oreg_fail();
+        }
+        if defect == 2 { // digit unscaled, if present
+            let d: Array<i64> = oreg_digits(a1);
+            for i in 0..len(d) {
+                if d[i] == a2 { return oreg_ok(a2); }
+            }
+            return oreg_fail();
+        }
+        if defect == 3 { // position index of most significant occurrence
+            let d: Array<i64> = oreg_digits(a1);
+            var i: i64 = len(d) - 1;
+            while i >= 0 {
+                if d[i] == a2 { return oreg_ok(i); }
+                i = i - 1;
+            }
+            return oreg_fail();
+        }
+        if defect == 4 { // searches for digit a2 + 1
+            let d: Array<i64> = oreg_digits(a1);
+            var i: i64 = len(d) - 1;
+            while i >= 0 {
+                if d[i] == a2 + 1 { return oreg_ok((a2 + 1) * oreg_pow10(i)); }
+                i = i - 1;
+            }
+            return oreg_fail();
+        }
+    }
+    if op == 3 { // ASSEMBLE
+        if defect == 1 {
+            if a2 > a1 { return oreg_fail(); }
+            return oreg_ok(a1 - a2);
+        }
+        if defect == 2 { return oreg_ok(a1 * 10 + a2); }
+        if defect == 3 { return oreg_ok(a1 + a2 + 1); }
+        if defect == 4 { return oreg_ok(a1 * 100 + a2); }
+    }
+    if op == 4 { // COMPOSE
+        if defect == 1 { return oreg_ok(a1 + a2); }
+        if defect == 2 { return oreg_ok(a2 * 10 + a1); }
+        if defect == 3 { return oreg_ok(a1 * 10); }
+        if defect == 4 { return oreg_ok(a1 * 10 + a2 + 1); }
+    }
+    if op == 5 { // MISSING_PART
+        if defect == 1 { return oreg_ok(a1 + a2); }
+        if defect == 2 { // role-swapped: absolute difference, always ok
+            if a2 >= a1 { return oreg_ok(a2 - a1); }
+            return oreg_ok(a1 - a2);
+        }
+        if defect == 3 {
+            if a2 > a1 { return oreg_fail(); }
+            return oreg_ok(a1 - a2 + 1);
+        }
+        if defect == 4 {
+            if a2 > a1 { return oreg_fail(); }
+            return oreg_ok(a2);
+        }
+    }
+    if op == 6 { // EXPAND (text defects; value stays a1)
+        let ones: i64 = a1 - (a1 / 10) * 10;
+        let tens: i64 = a1 - ones;
+        var r: OExec = oreg_ok(a1);
+        if defect == 1 { r.text = str_i64(ones) + " + " + str_i64(tens); return r; }
+        if defect == 2 { r.text = str_i64(a1 / 10) + " + " + str_i64(ones); return r; }
+        if defect == 3 { r.text = str_i64(a1); return r; }
+        if defect == 4 { r.text = str_i64(tens) + " + " + str_i64(tens); return r; }
+    }
+    if op == 7 { // WORDS_TO_NUMBER
+        let toks: Array<string> = oreg_word_tokens(phrase);
+        if defect == 1 { // tens token only
+            if len(toks) == 2 {
+                let t: i64 = oreg_word_value(toks[0]);
+                if t < 0 { return oreg_fail(); }
+                return oreg_ok(t);
+            }
+            let v: i64 = oreg_parse_words(phrase);
+            if v < 0 { return oreg_fail(); }
+            return oreg_ok(v);
+        }
+        if defect == 2 { // unit token only
+            if len(toks) == 2 {
+                let u: i64 = oreg_word_value(toks[1]);
+                if u < 0 { return oreg_fail(); }
+                return oreg_ok(u);
+            }
+            let v: i64 = oreg_parse_words(phrase);
+            if v < 0 { return oreg_fail(); }
+            return oreg_ok(v);
+        }
+        if defect == 3 { // value + 1
+            let v: i64 = oreg_parse_words(phrase);
+            if v < 0 { return oreg_fail(); }
+            return oreg_ok(v + 1);
+        }
+        if defect == 4 { // tens word read as its count
+            if len(toks) == 2 {
+                let t: i64 = oreg_word_value(toks[0]);
+                let u: i64 = oreg_word_value(toks[1]);
+                if t < 20 || u < 0 || u >= 10 { return oreg_fail(); }
+                return oreg_ok(t / 10 + u);
+            }
+            if len(toks) == 1 {
+                let v: i64 = oreg_word_value(toks[0]);
+                if v < 0 { return oreg_fail(); }
+                if v >= 20 { return oreg_ok(v / 10); }
+                return oreg_ok(v);
+            }
+            return oreg_fail();
+        }
+    }
+    if op == 8 { // NUMBER_TO_WORDS
+        if defect == 1 {
+            let t: string = oreg_render_words(a1 + 1);
+            if len(t) == 0 { return oreg_fail(); }
+            var r: OExec = oreg_ok(a1);
+            r.text = t;
+            return r;
+        }
+        if defect == 2 {
+            if a1 < 0 || a1 > 99 { return oreg_fail(); }
+            var r: OExec = oreg_ok(a1);
+            if a1 < 20 { r.text = oreg_unit_word(a1); } else { r.text = oreg_tens_word(a1 / 10); }
+            return r;
+        }
+        if defect == 3 {
+            if a1 < 0 || a1 > 99 { return oreg_fail(); }
+            var r: OExec = oreg_ok(a1);
+            if a1 >= 20 && a1 - (a1 / 10) * 10 > 0 {
+                r.text = oreg_unit_word(a1 - (a1 / 10) * 10) + "-" + oreg_tens_word(a1 / 10);
+            } else {
+                r.text = oreg_render_words(a1);
+            }
+            return r;
+        }
+        if defect == 4 {
+            if a1 < 0 || a1 > 99 { return oreg_fail(); }
+            let t: i64 = a1 / 10;
+            var r: OExec = oreg_ok(a1);
+            r.text = oreg_render_words(t * 10 + t);
+            return r;
+        }
+    }
+    if op == 9 { // ADD_TEN
+        if defect == 1 {
+            if a2 == 1 { return oreg_ok(a1 + 1); }
+            if a2 == -1 {
+                if a1 < 1 { return oreg_fail(); }
+                return oreg_ok(a1 - 1);
+            }
+            return oreg_fail();
+        }
+        if defect == 2 {
+            if a2 == 1 { return oreg_ok(a1 + 100); }
+            if a2 == -1 {
+                if a1 < 100 { return oreg_fail(); }
+                return oreg_ok(a1 - 100);
+            }
+            return oreg_fail();
+        }
+        if defect == 3 { return oreg_ok(a1 + 10); }
+        if defect == 4 {
+            if a2 == 1 {
+                if a1 < 10 { return oreg_fail(); }
+                return oreg_ok(a1 - 10);
+            }
+            if a2 == -1 { return oreg_ok(a1 + 10); }
+            return oreg_fail();
+        }
+    }
+    if op == 10 { // ROUND_TEN
+        let ones: i64 = a1 - (a1 / 10) * 10;
+        if defect == 1 { return oreg_ok(a1 - ones); }
+        if defect == 2 {
+            if ones > 0 { return oreg_ok(a1 + (10 - ones)); }
+            return oreg_ok(a1);
+        }
+        if defect == 3 {
+            if ones >= 4 { return oreg_ok(a1 + (10 - ones)); }
+            return oreg_ok(a1 - ones);
+        }
+        if defect == 4 {
+            if ones > 5 { return oreg_ok(a1 + (10 - ones)); }
+            return oreg_ok(a1 - ones);
+        }
+    }
+    if op == 11 { // ADD
+        if defect == 1 { // digitwise, no carry propagation
+            var out: Array<i64> = [];
+            var n: i64 = oreg_num_digits(a1);
+            if oreg_num_digits(a2) > n { n = oreg_num_digits(a2); }
+            for i in 0..n {
+                let s: i64 = oreg_digit_at(a1, i) + oreg_digit_at(a2, i);
+                push(out, s - (s / 10) * 10);
+            }
+            return oreg_ok(oreg_from_digits(out));
+        }
+        if defect == 2 { // spurious carry-in 1 at every column
+            var out: Array<i64> = [];
+            var n: i64 = oreg_num_digits(a1);
+            if oreg_num_digits(a2) > n { n = oreg_num_digits(a2); }
+            for i in 0..n {
+                let s: i64 = oreg_digit_at(a1, i) + oreg_digit_at(a2, i) + 1;
+                push(out, s - (s / 10) * 10);
+            }
+            return oreg_ok(oreg_from_digits(out));
+        }
+        if defect == 3 {
+            if a2 > a1 { return oreg_fail(); }
+            return oreg_ok(a1 - a2);
+        }
+        if defect == 4 { return oreg_ok(a1 + a2 + 1); }
+    }
+    return oreg_fail();
+}
+
+fn oreg_mutant_count(op: i64) -> i64 {
+    if op >= 0 && op <= 11 { return 4; }
+    return 0;
+}
+
+// ---------- generated cases (design section 5.1) ----------
+
+struct OCases {
+    a1: Array<i64>;
+    a2: Array<i64>;
+    ph: Array<string>;
+}
+
+fn oreg_cases(op: i64) -> OCases {
+    var c: OCases = OCases { a1: [], a2: [], ph: [] };
+    if op == 0 || op == 1 { // DIGIT_AT / PLACE_VALUE
+        var n: i64 = 0;
+        while n <= 9999 {
+            for p in 0..4 { push(c.a1, n); push(c.a2, p); push(c.ph, ""); }
+            n = n + 3;
+        }
+        return c;
+    }
+    if op == 2 { // WORTH
+        var n: i64 = 0;
+        while n <= 9999 {
+            for d in 0..10 { push(c.a1, n); push(c.a2, d); push(c.ph, ""); }
+            n = n + 7;
+        }
+        var m: i64 = 0;
+        while m <= 999 { // repeated-digit density for D in {5, 8}
+            push(c.a1, m); push(c.a2, 5); push(c.ph, "");
+            push(c.a1, m); push(c.a2, 8); push(c.ph, "");
+            m = m + 1;
+        }
+        return c;
+    }
+    if op == 3 || op == 4 { // ASSEMBLE / COMPOSE: exhaustive pairs
+        for a in 0..100 {
+            for b in 0..100 { push(c.a1, a); push(c.a2, b); push(c.ph, ""); }
+        }
+        return c;
+    }
+    if op == 5 { // MISSING_PART: known in {0, N/2, N, N+10}
+        var n: i64 = 0;
+        while n <= 9999 {
+            push(c.a1, n); push(c.a2, 0); push(c.ph, "");
+            push(c.a1, n); push(c.a2, n / 2); push(c.ph, "");
+            push(c.a1, n); push(c.a2, n); push(c.ph, "");
+            push(c.a1, n); push(c.a2, n + 10); push(c.ph, "");
+            n = n + 2;
+        }
+        return c;
+    }
+    if op == 6 { // EXPAND
+        for n in 0..10000 { push(c.a1, n); push(c.a2, 0); push(c.ph, ""); }
+        return c;
+    }
+    if op == 7 { // WORDS_TO_NUMBER: phrases from the REFERENCE renderer
+        for n in 0..100 {
+            let r: OExec = oreg_ref(8, n, 0, "");
+            push(c.a1, n); push(c.a2, 0); push(c.ph, r.text);
+        }
+        return c;
+    }
+    if op == 8 { // NUMBER_TO_WORDS: whole domain
+        for n in 0..100 { push(c.a1, n); push(c.a2, 0); push(c.ph, ""); }
+        return c;
+    }
+    if op == 9 { // ADD_TEN
+        for n in 0..10000 { push(c.a1, n); push(c.a2, 1); push(c.ph, ""); }
+        var n: i64 = 10;
+        while n <= 9999 {
+            push(c.a1, n); push(c.a2, -1); push(c.ph, "");
+            n = n + 3;
+        }
+        return c;
+    }
+    if op == 10 { // ROUND_TEN
+        for n in 0..10000 { push(c.a1, n); push(c.a2, 0); push(c.ph, ""); }
+        return c;
+    }
+    if op == 11 { // ADD: exhaustive small + deterministic wide sample
+        for a in 0..100 {
+            for b in 0..100 { push(c.a1, a); push(c.a2, b); push(c.ph, ""); }
+        }
+        var s: i64 = 501001;
+        for i in 0..10000 {
+            s = (s * 1103515245 + 12345) - ((s * 1103515245 + 12345) / 2147483648) * 2147483648;
+            let x: i64 = s - (s / 10000) * 10000;
+            s = (s * 1103515245 + 12345) - ((s * 1103515245 + 12345) / 2147483648) * 2147483648;
+            let y: i64 = s - (s / 10000) * 10000;
+            push(c.a1, x); push(c.a2, y); push(c.ph, "");
+        }
+        return c;
+    }
+    return c;
+}
+
+fn oreg_same(x: OExec, y: OExec) -> bool {
+    if x.ok != y.ok { return false; }
+    if !x.ok { return true; }
+    return x.value == y.value && x.text == y.text;
+}
+
+// Returns [cases, ok]: registry executor vs independent reference.
+fn oreg_exec_check(op: i64) -> Array<i64> {
+    let c: OCases = oreg_cases(op);
+    var ok: i64 = 0;
+    for i in 0..len(c.a1) {
+        let got: OExec = oreg_exec(op, c.a1[i], c.a2[i], c.ph[i]);
+        let want: OExec = oreg_ref(op, c.a1[i], c.a2[i], c.ph[i]);
+        if oreg_same(got, want) { ok = ok + 1; }
+    }
+    var out: Array<i64> = [];
+    push(out, len(c.a1));
+    push(out, ok);
+    return out;
+}
+
+// Returns [killed (0/1), cases_run]: mutant vs reference, stopping
+// at the first disagreement (the kill).
+fn oreg_mutant_check(op: i64, defect: i64) -> Array<i64> {
+    let c: OCases = oreg_cases(op);
+    var run: i64 = 0;
+    var killed: i64 = 0;
+    var i: i64 = 0;
+    while i < len(c.a1) && killed == 0 {
+        let got: OExec = oreg_exec_mut(op, defect, c.a1[i], c.a2[i], c.ph[i]);
+        let want: OExec = oreg_ref(op, c.a1[i], c.a2[i], c.ph[i]);
+        run = run + 1;
+        if !oreg_same(got, want) { killed = 1; }
+        i = i + 1;
+    }
+    var out: Array<i64> = [];
+    push(out, killed);
+    push(out, run);
+    return out;
+}
+
+// Word round-trip: parse(render(n)) == n for the whole domain.
+fn oreg_words_roundtrip() -> Array<i64> {
+    var ok: i64 = 0;
+    for n in 0..100 {
+        let t: string = oreg_render_words(n);
+        if oreg_parse_words(t) == n { ok = ok + 1; }
+    }
+    var out: Array<i64> = [];
+    push(out, 100);
+    push(out, ok);
+    return out;
+}
+
+// ---------- registry descriptors ----------
+
+struct ODesc {
+    code: i64;
+    name: string;
+    version: i64;
+    sig: string;
+    slots: string;
+    domain: string;
+    render: string;
+    trained: bool;
+}
+
+fn oreg_registry_version() -> i64 { return 1; }
+
+fn oreg_descriptors() -> Array<ODesc> {
+    var d: Array<ODesc> = [];
+    push(d, ODesc { code: 0, name: "DIGIT_AT", version: 1, sig: "(N, place) -> digit", slots: "N=DECODED,place=DECODED", domain: "N 0..9999, place 0..3", render: "decimal", trained: true });
+    push(d, ODesc { code: 1, name: "PLACE_VALUE", version: 1, sig: "(N, place) -> digit x 10^place", slots: "N=DECODED,place=DECODED", domain: "N 0..9999, place 0..3", render: "decimal", trained: true });
+    push(d, ODesc { code: 2, name: "WORTH", version: 1, sig: "(N, D) -> value of digit D in N", slots: "N=DECODED,D=DECODED,place=DERIVED", domain: "N 0..9999, D 0..9", render: "decimal", trained: false });
+    push(d, ODesc { code: 3, name: "ASSEMBLE", version: 1, sig: "(a, b) -> a + b", slots: "span0=DECODED,span1=DECODED", domain: "parts 0..99", render: "decimal", trained: true });
+    push(d, ODesc { code: 4, name: "COMPOSE", version: 1, sig: "(t, o) -> 10t + o", slots: "span0=DECODED,span1=DECODED", domain: "t, o 0..99", render: "decimal", trained: false });
+    push(d, ODesc { code: 5, name: "MISSING_PART", version: 1, sig: "(N, known) -> N - known", slots: "N=DECODED,known=DECODED(+DERIVED x10 groups form)", domain: "N 0..9999, known <= N", render: "decimal", trained: true });
+    push(d, ODesc { code: 6, name: "EXPAND", version: 1, sig: "(N) -> (tens part, ones part)", slots: "N=DECODED", domain: "N 0..9999", render: "\"T + O\"", trained: false });
+    push(d, ODesc { code: 7, name: "WORDS_TO_NUMBER", version: 1, sig: "(phrase) -> N", slots: "phrase=EXTRACTED", domain: "estate number words, 0..99", render: "decimal", trained: false });
+    push(d, ODesc { code: 8, name: "NUMBER_TO_WORDS", version: 1, sig: "(N) -> phrase", slots: "N=DECODED", domain: "N 0..99", render: "estate number words", trained: false });
+    push(d, ODesc { code: 9, name: "ADD_TEN", version: 1, sig: "(N, dir) -> N + 10 x dir", slots: "N=DECODED,dir=EXTRACTED", domain: "N 0..9999 (dir=-1 needs N >= 10)", render: "decimal", trained: false });
+    push(d, ODesc { code: 10, name: "ROUND_TEN", version: 1, sig: "(N) -> nearest ten (half up)", slots: "N=DECODED", domain: "N 0..9999", render: "decimal", trained: false });
+    push(d, ODesc { code: 11, name: "ADD", version: 1, sig: "(A, B) -> A + B (column carry)", slots: "span0=DECODED,span1=DECODED", domain: "A, B 0..9999", render: "decimal", trained: false });
+    return d;
+}
+
+// The registry bundle form (design section 2): a claim's
+// reproduction bundle names the operation AND its registry
+// version, so a PROVEN verdict identifies the exact procedure.
+fn oreg_bundle(op: i64, a1: i64, a2: i64, phrase: string, text: string) -> string {
+    let ds: Array<ODesc> = oreg_descriptors();
+    var ver: i64 = 0;
+    for i in 0..len(ds) {
+        if ds[i].code == op { ver = ds[i].version; }
+    }
+    return oreg_op_name(op) + "@v" + str_i64(ver) + "(" + str_i64(a1) + "," + str_i64(a2) + "," + phrase + ")=" + text
+        + "|registry=opsreg-" + str_i64(oreg_registry_version()) + ";checker=opsreg-qual-1";
+}
