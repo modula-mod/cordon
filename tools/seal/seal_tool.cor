@@ -1,0 +1,198 @@
+// seal_tool.cor — Cordon Seal issuance tool (cordon-seal/2,
+// signed), ported from tools/seal/seal_tool.py (Language
+// Programme Phase A; shared layer: tools/seal/seal_common.cor).
+//
+// Issues seal files bound to model artefacts. Issuance is
+// mechanical, not discretionary: the tool computes the artefact
+// manifest itself and consults the lineage registry; a canonical
+// seal is issued ONLY for a manifest the registry records as
+// canonical. There is no override flag.
+//
+// SIGNING AUTHORITY IS SEPARATE FROM THE SERVING PROCESS. This
+// tool is an operator-side step: it reads the issuer private key
+// from a root-only path outside the repo and outside the serving
+// tree (default /root/.cordon-seal/issuer-ed25519.private.pem,
+// mode 0600). The key is never copied into the repo, the seal or
+// the serving tree, and never printed.
+//
+// Build: ./build/cordon build runtime/sha512.cor
+//   runtime/ed25519.cor runtime/json.cor runtime/base64.cor
+//   tools/seal/seal_common.cor tools/seal/seal_tool.cor
+//   -o build/seal_tool
+
+fn st_terms(seal_class: string) -> string {
+    if seal_class == "canonical" {
+        return "May serve as a member of the canonical lineage, under this seal's guardrails and Bleed policy. The scoreboard row in this seal is the capability claim; the class is not.";
+    }
+    return "Restricted mode only (seal engine): neural lane disabled for factual and arithmetic claims, neural output carries Bleed TESTING marks, presentation must banner EXPERIMENTAL. Never serves as proven.";
+}
+
+fn st_dirname(path: string) -> string {
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if ord_at(path, i) == 47 {
+            return substring(path, 0, i);
+        }
+        i = i - 1;
+    }
+    return ".";
+}
+
+fn st_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn st_refused(msg: string) -> i64 {
+    eprint("REFUSED: " + msg);
+    return 3;
+}
+
+fn st_error(msg: string) -> i64 {
+    eprint("ERROR: " + msg);
+    return 1;
+}
+
+fn st_issue(a: Array<string>) -> i64 {
+    let artefact: string = st_flag(a, "--artefact");
+    let seal_class: string = st_flag(a, "--class");
+    let profile_path: string = st_flag(a, "--profile");
+    let registry_path: string = st_flag(a, "--registry");
+    let out: string = st_flag(a, "--out");
+    var issuer_key_path: string = st_flag(a, "--issuer-key");
+    if len(artefact) == 0 || len(seal_class) == 0 || len(profile_path) == 0
+        || len(registry_path) == 0 || len(out) == 0 {
+        eprint("usage: seal_tool issue --artefact DIR --class canonical|experimental --profile FILE --registry FILE --out FILE [--issuer-key FILE]");
+        return 2;
+    }
+    if seal_class != "canonical" && seal_class != "experimental" {
+        eprint("usage: seal_tool issue --class must be canonical or experimental");
+        return 2;
+    }
+
+    let man: ScManifest = compute_manifest(artefact, true);
+    if man.err != "" {
+        return st_error(man.err);
+    }
+    let reg: ScRegistry = load_registry(registry_path);
+    if reg.err != "" {
+        return st_error(reg.err);
+    }
+    var status: string = "unregistered";
+    if registry_has(reg.reg, man.hash) {
+        status = json_get(registry_entry(reg.reg, man.hash), "status").raw;
+    }
+    if status == "quarantined" {
+        return st_refused("manifest " + man.hash + " is recorded QUARANTINED — quarantined artefacts receive no seal of any class (Lineage Doctrine)");
+    }
+    if seal_class == "canonical" && status != "canonical" {
+        return st_refused("canonical seal refused: manifest " + man.hash + " has registry status '" + status + "', not 'canonical'. Canonical seals follow the recorded lineage, never the request (Lineage Doctrine: the canonical lineage advances only on demonstrated improvement and approval). No override exists.");
+    }
+
+    if len(issuer_key_path) == 0 {
+        issuer_key_path = getenv("CORDON_SEAL_ISSUER_KEY");
+    }
+    if len(issuer_key_path) == 0 {
+        issuer_key_path = "/root/.cordon-seal/issuer-ed25519.private.pem";
+    }
+    let key: ScKey = load_issuer_key(issuer_key_path);
+    if key.err != "" {
+        return st_error(key.err);
+    }
+    let pub: Array<i64> = ed25519_derive_pub(key.seed);
+    let key_id: string = key_id_of_pub(pub);
+
+    if !file_exists(profile_path) {
+        return st_error("profile not found: " + profile_path);
+    }
+    let prof_parsed: JResult = json_parse(read_file(profile_path));
+    if !prof_parsed.ok {
+        return st_error("profile does not parse: " + profile_path);
+    }
+    let profile: JVal = prof_parsed.v;
+
+    var prev: JVal = jnull();
+    if file_exists(out) {
+        let prev_parsed: JResult = json_parse(read_file(out));
+        if prev_parsed.ok {
+            prev = json_get(prev_parsed.v, "seal_id");
+        }
+    }
+
+    var art: JVal = jobj();
+    art = json_set(art, "checkpoint", json_get(profile, "checkpoint"));
+    art = json_set(art, "manifest_sha256", jstr(man.hash));
+    art = json_set(art, "files", man.files);
+    art = json_set(art, "params", json_get(profile, "params"));
+    art = json_set(art, "training_tokens", json_get(profile, "training_tokens"));
+
+    var lineage: JVal = jobj();
+    lineage = json_set(lineage, "name", json_get(profile, "lineage"));
+    lineage = json_set(lineage, "parent", json_get(profile, "parent"));
+    lineage = json_set(lineage, "registry_status_at_issuance", jstr(status));
+
+    var issuer: JVal = jobj();
+    issuer = json_set(issuer, "name", jstr("Matei Milea"));
+    issuer = json_set(issuer, "role", jstr("Cordon Seal issuer (agent, for Andrei)"));
+    issuer = json_set(issuer, "key_id", jstr(key_id));
+    issuer = json_set(issuer, "signature_note", jstr("Signed seal (cordon-seal/2): the Ed25519 issuer signature over the canonical form of this body is carried in the seal envelope's `signature` block and verified by the engine against its pinned trusted key (docs/v1/CORDON-SEAL.md §7)."));
+
+    var body: JVal = jobj();
+    body = json_set(body, "seal_format", jstr("cordon-seal/2"));
+    body = json_set(body, "seal_class", jstr(seal_class));
+    body = json_set(body, "artefact", art);
+    body = json_set(body, "lineage", lineage);
+    body = json_set(body, "status", json_get(profile, "status"));
+    body = json_set(body, "bleed_policy", json_get(profile, "bleed_policy"));
+    body = json_set(body, "guardrails", json_get(profile, "guardrails"));
+    body = json_set(body, "terms", jstr(st_terms(seal_class)));
+    body = json_set(body, "issuer", issuer);
+    body = json_set(body, "issued_at", jstr(sc_now_iso()));
+    body = json_set(body, "prev_seal_sha256", prev);
+
+    let sid: string = seal_id_of(body);
+    let canon: JCanon = json_canonical(body);
+    if !canon.ok {
+        return st_error("seal body is not canonically serialisable (non-integer number in profile?)");
+    }
+    let made: EdSig = ed25519_sign(key.seed, sc_str_bytes(canon.text));
+    if !ed_bytes_eq(made.pub, pub) {
+        return st_error("internal: derived key mismatch");
+    }
+
+    var sig_obj: JVal = jobj();
+    sig_obj = json_set(sig_obj, "algorithm", jstr("Ed25519"));
+    sig_obj = json_set(sig_obj, "key_id", jstr(key_id));
+    sig_obj = json_set(sig_obj, "value", jstr(b64_encode(made.sig)));
+
+    var seal: JVal = jobj();
+    seal = json_set(seal, "seal_id", jstr(sid));
+    seal = json_set(seal, "body", body);
+    seal = json_set(seal, "signature", sig_obj);
+
+    let mkrc: i64 = system("mkdir -p \"" + st_dirname(out) + "\"");
+    write_file(out, json_pretty(seal) + "\n");
+
+    print("ISSUED " + seal_class + " seal for " + json_get(profile, "checkpoint").raw);
+    print("  manifest: " + man.hash);
+    print("  registry status: " + status);
+    print("  seal_id:  " + sid);
+    print("  signed:   Ed25519, key_id " + key_id);
+    print("  written:  " + out);
+    return 0;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) > 0 && a[0] == "issue" {
+        exit(st_issue(a));
+    }
+    eprint("usage: seal_tool issue --artefact DIR --class canonical|experimental --profile FILE --registry FILE --out FILE [--issuer-key FILE]");
+    exit(2);
+}

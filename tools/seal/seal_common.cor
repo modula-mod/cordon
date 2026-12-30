@@ -1,0 +1,504 @@
+// seal_common.cor — the shared layer of the Cordon Seal tools,
+// ported from tools/seal/seal_tool.py (Language Programme
+// Phase A). Canonical JSON, artefact manifests, the lineage
+// registry, issuer-key handling: everything seal_tool.cor and
+// seal_engine.cor share, as the Python engine shared seal_tool's
+// functions. Behaviour mirrors the Python original, including
+// its error message texts, which are part of the tools' output
+// surface; the differential fixtures live in
+// tools/seal/seal_diff_fixtures.md and the port record.
+//
+// Stated bounds (not silent):
+// - Directory listing goes through find(1) via system() — the
+//   tree's existing idiom for tree walks (tools/compliance.cor).
+//   File names containing newlines are outside the domain.
+// - Artefact files are hashed via read_file (whole file in
+//   memory) rather than the Python streaming reader; the hashes
+//   are identical, the memory profile is not.
+// - A registry or seal that does not parse produces the same
+//   verdicts and reasons as the Python, but the detail suffix
+//   after "does not parse:" / "does not load:" is this port's
+//   own text — the Python embeds its runtime's exception
+//   strings, which no port can reproduce verbatim.
+
+// split on a byte code, trailing piece included (the semantics
+// of runtime/lm.cor's str_split, kept local so the Seal tools do
+// not depend on the language-model runtime)
+fn sc_split(s: string, code: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == code {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+fn sc_str_cmp(a: string, b: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(a) && i < len(b) {
+        let ca: i64 = ord_at(a, i);
+        let cb: i64 = ord_at(b, i);
+        if ca != cb {
+            return ca - cb;
+        }
+        i = i + 1;
+    }
+    return len(a) - len(b);
+}
+
+fn sc_str_bytes(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        push(out, ord_at(s, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_bytes_str(b: Array<i64>) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(b) {
+        out = out + chr(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_sha256_file(path: string) -> string {
+    return sha256(read_file(path));
+}
+
+fn sc_join(items: Array<string>, sep: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(items) {
+        if i > 0 {
+            out = out + sep;
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+// Python repr of a list of strings: ['a', 'b'] — used verbatim
+// in the manifest mismatch message
+fn sc_py_list(items: Array<string>) -> string {
+    var parts: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        push(parts, "'" + items[i] + "'");
+        i = i + 1;
+    }
+    return "[" + sc_join(parts, ", ") + "]";
+}
+
+fn sc_sorted(items: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        push(out, items[i]);
+        i = i + 1;
+    }
+    var a: i64 = 1;
+    while a < len(out) {
+        var b: i64 = a;
+        while b > 0 && sc_str_cmp(out[b - 1], out[b]) > 0 {
+            let tmp: string = out[b - 1];
+            out[b - 1] = out[b];
+            out[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sc_ends_with(s: string, suffix: string) -> bool {
+    if len(suffix) > len(s) {
+        return false;
+    }
+    return substring(s, len(s) - len(suffix), len(suffix)) == suffix;
+}
+
+// names of the regular files directly inside dir (unsorted)
+fn sc_dir_files(dir: string) -> Array<string> {
+    let tmp: string = "/tmp/cordon-seal-ls-" + substring(sha256(dir), 0, 12) + ".txt";
+    let rc: i64 = system("find \"" + dir + "\" -maxdepth 1 -type f -printf \"%f\\n\" > \"" + tmp + "\" 2>/dev/null");
+    var names: Array<string> = [];
+    if !file_exists(tmp) {
+        return names;
+    }
+    let listing: string = read_file(tmp);
+    let lines: Array<string> = sc_split(listing, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 0 {
+            push(names, lines[i]);
+        }
+        i = i + 1;
+    }
+    return names;
+}
+
+fn sc_is_dir(dir: string) -> bool {
+    let tmp: string = "/tmp/cordon-seal-isdir-" + substring(sha256(dir), 0, 12) + ".txt";
+    let rc: i64 = system("if [ -d \"" + dir + "\" ]; then echo 1; else echo 0; fi > \"" + tmp + "\"");
+    if !file_exists(tmp) {
+        return false;
+    }
+    return substring(read_file(tmp), 0, 1) == "1";
+}
+
+// ----------------------------------------------------------------
+// compute_manifest, mirroring seal_tool.compute_manifest.
+// err != "" is the SealError the Python raises; self_errors are
+// the disagreements the engine collects with self_check=false.
+
+struct ScManifest {
+    err: string;
+    hash: string;
+    files: JVal;
+    self_errors: Array<string>;
+}
+
+fn sc_manifest_error(msg: string) -> ScManifest {
+    return ScManifest {err: msg, hash: "", files: jarr(), self_errors: []};
+}
+
+fn compute_manifest(artefact_dir: string, self_check: bool) -> ScManifest {
+    if !sc_is_dir(artefact_dir) {
+        return sc_manifest_error("artefact directory not found: " + artefact_dir);
+    }
+    let all_names: Array<string> = sc_dir_files(artefact_dir);
+    var present: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(all_names) {
+        let n: string = all_names[i];
+        if n != "SHA256SUMS.txt" && n != "verified" && !sc_ends_with(n, ".seal.json") {
+            push(present, n);
+        }
+        i = i + 1;
+    }
+    var recorded_names: Array<string> = [];
+    var recorded_dig: Array<string> = [];
+    var raw_sums: string = "";
+    var has_sums: bool = false;
+    let sums_path: string = artefact_dir + "/SHA256SUMS.txt";
+    if file_exists(sums_path) {
+        has_sums = true;
+        raw_sums = read_file(sums_path);
+        let lines: Array<string> = sc_split(raw_sums, 10);
+        var li: i64 = 0;
+        while li < len(lines) {
+            let line: string = lines[li];
+            if len(sc_strip(line)) > 0 {
+                // partition("  "): digest, name — strip()ed
+                var dig: string = line;
+                var nm: string = "";
+                var k: i64 = 0;
+                var found: bool = false;
+                while k + 1 < len(line) {
+                    if ord_at(line, k) == 32 && ord_at(line, k + 1) == 32 {
+                        dig = substring(line, 0, k);
+                        nm = substring(line, k + 2, len(line) - k - 2);
+                        found = true;
+                        k = len(line);
+                    }
+                    k = k + 1;
+                }
+                push(recorded_names, sc_strip(nm));
+                push(recorded_dig, sc_strip(dig));
+            }
+            li = li + 1;
+        }
+    }
+    var order: Array<string> = [];
+    if len(recorded_names) > 0 {
+        // the recorded set must equal the present set
+        let so: Array<string> = sc_sorted(recorded_names);
+        let sp: Array<string> = sc_sorted(present);
+        if !sc_str_arr_eq(so, sp) {
+            return sc_manifest_error("payload set mismatch: SHA256SUMS.txt lists "
+                + sc_py_list(so) + ", directory holds " + sc_py_list(sp));
+        }
+        order = recorded_names;
+    } else {
+        order = sc_sorted(present);
+    }
+    var files: JVal = jarr();
+    var self_errors: Array<string> = [];
+    var listing: string = "";
+    var fi: i64 = 0;
+    while fi < len(order) {
+        let name: string = order[fi];
+        let path: string = artefact_dir + "/" + name;
+        if !file_exists(path) {
+            return sc_manifest_error("artefact file listed in SHA256SUMS.txt is missing: " + name);
+        }
+        let content: string = read_file(path);
+        let digest: string = sha256(content);
+        var rec: string = "";
+        var has_rec: bool = false;
+        var ri: i64 = 0;
+        while ri < len(recorded_names) {
+            if recorded_names[ri] == name {
+                rec = recorded_dig[ri];
+                has_rec = true;
+            }
+            ri = ri + 1;
+        }
+        if has_rec && rec != digest {
+            let msg: string = "artefact fails its own SHA256SUMS.txt: " + name
+                + " (recorded " + rec + ", recomputed " + digest + ")";
+            if self_check {
+                return sc_manifest_error(msg);
+            }
+            push(self_errors, msg);
+        }
+        var entry: JVal = jobj();
+        entry = json_set(entry, "name", jstr(name));
+        entry = json_set(entry, "sha256", jstr(digest));
+        entry = json_set(entry, "bytes", jint(len(content)));
+        push(files.items, entry);
+        listing = listing + digest + "  " + name + "\n";
+        fi = fi + 1;
+    }
+    if has_sums && listing != raw_sums {
+        let msg2: string = "reconstructed sums listing is not byte-identical to SHA256SUMS.txt";
+        if self_check {
+            return sc_manifest_error(msg2);
+        }
+        push(self_errors, msg2);
+    }
+    return ScManifest {err: "", hash: sha256(listing), files: files, self_errors: self_errors};
+}
+
+fn sc_str_arr_eq(a: Array<string>, b: Array<string>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// strip spaces, tabs, CR and LF from both ends (Python strip()
+// on the ASCII whitespace this domain carries)
+fn sc_strip(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && (ord_at(s, a) == 32 || ord_at(s, a) == 9 || ord_at(s, a) == 13 || ord_at(s, a) == 10) {
+        a = a + 1;
+    }
+    while b > a && (ord_at(s, b - 1) == 32 || ord_at(s, b - 1) == 9 || ord_at(s, b - 1) == 13 || ord_at(s, b - 1) == 10) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+// ----------------------------------------------------------------
+// registry
+
+struct ScRegistry {
+    err: string;
+    reg: JVal;
+}
+
+fn load_registry(path: string) -> ScRegistry {
+    if !file_exists(path) {
+        return ScRegistry {err: "registry file not found: " + path, reg: jnull()};
+    }
+    let parsed: JResult = json_parse(read_file(path));
+    if !parsed.ok {
+        return ScRegistry {err: "registry does not parse: " + path, reg: jnull()};
+    }
+    if json_get(parsed.v, "registry_format").raw != "cordon-seal-registry/1" {
+        return ScRegistry {err: "bad registry format in " + path, reg: jnull()};
+    }
+    return ScRegistry {err: "", reg: parsed.v};
+}
+
+fn registry_entry(reg: JVal, manifest: string) -> JVal {
+    let entries: JVal = json_get(reg, "entries");
+    var i: i64 = 0;
+    while i < len(entries.items) {
+        if json_get(entries.items[i], "manifest_sha256").raw == manifest {
+            return entries.items[i];
+        }
+        i = i + 1;
+    }
+    return jnull();
+}
+
+fn registry_has(reg: JVal, manifest: string) -> bool {
+    return registry_entry(reg, manifest).kind == 6;
+}
+
+fn sc_str_in(v: JVal, s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(v.items) {
+        if v.items[i].raw == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ----------------------------------------------------------------
+// seal identity and issuer key
+
+fn seal_id_of(body: JVal) -> string {
+    let canon: JCanon = json_canonical(body);
+    if !canon.ok {
+        return "";
+    }
+    return sha256(canon.text);
+}
+
+fn sc_file_mode(path: string) -> i64 {
+    let tmp: string = "/tmp/cordon-seal-mode-" + substring(sha256(path), 0, 12) + ".txt";
+    let rc: i64 = system("stat -c %a \"" + path + "\" > \"" + tmp + "\" 2>/dev/null");
+    if !file_exists(tmp) {
+        return -1;
+    }
+    return to_i64(sc_strip(read_file(tmp)));
+}
+
+struct ScKey {
+    err: string;
+    seed: Array<i64>;
+}
+
+// Load the issuer Ed25519 private key from its PEM file, with
+// the Python tool's refusals: the file must exist, must carry no
+// group/other permission bits, and must be an Ed25519 PKCS#8
+// key. The seed is extracted from the DER (fixed 16-byte prefix
+// for this key type); the key material never leaves this
+// function's caller and is never printed.
+fn load_issuer_key(path: string) -> ScKey {
+    if !file_exists(path) {
+        return ScKey {err: "issuer private key not found at " + path
+            + " — signing happens in the operator context only (docs/v1/CORDON-SEAL.md §7)", seed: []};
+    }
+    let mode: i64 = sc_file_mode(path);
+    // stat %a is decimal-looking octal (600, 644, ...): the
+    // group/other digits are the last two
+    let group_other: i64 = mode % 100;
+    if group_other != 0 {
+        return ScKey {err: "issuer private key at " + path + " has mode 0o"
+            + str_i64(mode) + " — it must be root-only (0600); refusing to sign with an exposed key", seed: []};
+    }
+    let pem: string = read_file(path);
+    let begin: string = "-----BEGIN PRIVATE KEY-----";
+    let endm: string = "-----END PRIVATE KEY-----";
+    var bi: i64 = -1;
+    var ei: i64 = -1;
+    var i: i64 = 0;
+    while i + len(begin) <= len(pem) {
+        if substring(pem, i, len(begin)) == begin {
+            bi = i + len(begin);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i + len(endm) <= len(pem) {
+        if substring(pem, i, len(endm)) == endm {
+            ei = i;
+        }
+        i = i + 1;
+    }
+    if bi < 0 || ei < 0 || ei <= bi {
+        return ScKey {err: "issuer private key at " + path + " does not load: no PKCS#8 PEM block", seed: []};
+    }
+    var b64: string = "";
+    i = bi;
+    while i < ei {
+        let c: i64 = ord_at(pem, i);
+        if c != 10 && c != 13 && c != 32 && c != 9 {
+            b64 = b64 + chr(c);
+        }
+        i = i + 1;
+    }
+    let dec: B64Dec = b64_decode(b64);
+    if !dec.ok || len(dec.bytes) != 48 {
+        return ScKey {err: "issuer private key at " + path + " does not load: not an Ed25519 PKCS#8 key", seed: []};
+    }
+    let prefix: Array<i64> = [48, 46, 2, 1, 0, 48, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32];
+    var pi: i64 = 0;
+    while pi < 16 {
+        if dec.bytes[pi] != prefix[pi] {
+            return ScKey {err: "issuer key at " + path + " is not an Ed25519 key", seed: []};
+        }
+        pi = pi + 1;
+    }
+    return ScKey {err: "", seed: ed_bytes_slice(dec.bytes, 16, 32)};
+}
+
+fn key_id_of_pub(pub: Array<i64>) -> string {
+    return sha256(sc_bytes_str(pub));
+}
+
+// current UTC time as YYYY-MM-DDTHH:MM:SSZ (the seal's issued_at)
+fn sc_now_iso() -> string {
+    let ms: i64 = now_ms();
+    let secs: i64 = ms / 1000;
+    let days: i64 = secs / 86400;
+    let sod: i64 = secs - days * 86400;
+    let hh: i64 = sod / 3600;
+    let mm: i64 = (sod - hh * 3600) / 60;
+    let ss: i64 = sod - hh * 3600 - mm * 60;
+    // civil from days (Howard Hinnant's algorithm)
+    let z: i64 = days + 719468;
+    var era: i64 = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era = era - 1;
+    }
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    var m: i64 = mp + 3;
+    if mp >= 10 {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+    return sc_pad4(y) + "-" + sc_pad2(m) + "-" + sc_pad2(d)
+        + "T" + sc_pad2(hh) + ":" + sc_pad2(mm) + ":" + sc_pad2(ss) + "Z";
+}
+
+fn sc_pad2(n: i64) -> string {
+    if n < 10 {
+        return "0" + str_i64(n);
+    }
+    return str_i64(n);
+}
+
+fn sc_pad4(n: i64) -> string {
+    var s: string = str_i64(n);
+    while len(s) < 4 {
+        s = "0" + s;
+    }
+    return s;
+}

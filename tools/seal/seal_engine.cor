@@ -1,0 +1,310 @@
+// seal_engine.cor — Cordon Seal engine: load-time verification
+// and enforcement, ported from tools/seal/seal_engine.py
+// (Language Programme Phase A; shared layer:
+// tools/seal/seal_common.cor).
+//
+// Recomputes everything and trusts nothing in the seal file
+// (docs/v1/CORDON-SEAL.md §6). Emits a JSON verdict:
+//   SERVE     (exit 0)  valid signed canonical seal
+//   RESTRICTED(exit 2)  valid signed experimental seal
+//   REFUSE    (exit 3)  no valid seal — the artefact does not serve
+//
+// Authority comes from the Ed25519 issuer signature, verified
+// against the TRUSTED VERIFICATION KEY PINNED BELOW — in this
+// file, in the repo, never read from the seal itself. The issuer
+// private key is never present in, readable by, or reachable
+// from this process. An unsigned seal (format cordon-seal/1) is
+// an integrity record only: it establishes no authority and this
+// engine refuses it (SIGNATURE_MISSING). No valid seal means the
+// artefact is UNKNOWN, and UNKNOWN never serves as PROVEN.
+//
+// Build: ./build/cordon build runtime/sha512.cor
+//   runtime/ed25519.cor runtime/json.cor runtime/base64.cor
+//   tools/seal/seal_common.cor tools/seal/seal_engine.cor
+//   -o build/seal_engine
+
+// TRUSTED VERIFICATION KEYS — pinned in the engine.
+// key_id := sha256 of the raw Ed25519 public key. Re-pinning
+// (key rotation) is a deliberate code change to this table plus
+// redeployment of the engine, per docs/v1/CORDON-SEAL.md §7. A
+// key listed in the registry's revoked_key_ids is refused even
+// while it remains pinned here.
+fn se_trusted_key(key_id: string) -> string {
+    if key_id == "6853ebf898f00d55b5e211e174baa258593106752d784ce0fbd822fb09edfed3" {
+        return "quMFOzOejcabCmuYnt28haAu/UiujtIBuYG6ROo5eSo=";
+    }
+    return "";
+}
+
+fn se_restricted_policy() -> JVal {
+    var lanes: JVal = jobj();
+    lanes = json_set(lanes, "neural_free", jstr("disabled-for-factual-and-arithmetic-claims"));
+    lanes = json_set(lanes, "tool_assisted_aki", jstr("permitted"));
+    lanes = json_set(lanes, "retrieval_pandora", jstr("permitted"));
+    var claims: JVal = jobj();
+    claims = json_set(claims, "arithmetic", jstr("AKI execution only; bare neural arithmetic is not served"));
+    claims = json_set(claims, "factual", jstr("tool-assisted or Bleed PROVEN only; neural factual output must be marked TESTING"));
+    claims = json_set(claims, "missing_premise", jstr("abstain"));
+    var presentation: JVal = jobj();
+    presentation = json_set(presentation, "status_banner", jstr("EXPERIMENTAL artefact — not sealed as proven; neural output carries Bleed TESTING marks"));
+    var p: JVal = jobj();
+    p = json_set(p, "mode", jstr("restricted"));
+    p = json_set(p, "lanes", lanes);
+    p = json_set(p, "claims", claims);
+    p = json_set(p, "presentation", presentation);
+    return p;
+}
+
+fn se_verdict(v: string, reason: JVal, detail: string, seal_id: JVal, checkpoint: JVal, policy: JVal) -> i64 {
+    var out: JVal = jobj();
+    out = json_set(out, "verdict", jstr(v));
+    out = json_set(out, "reason", reason);
+    out = json_set(out, "detail", jstr(detail));
+    out = json_set(out, "seal_id", seal_id);
+    out = json_set(out, "checkpoint", checkpoint);
+    out = json_set(out, "policy", policy);
+    print(json_pretty(out));
+    if v == "SERVE" {
+        return 0;
+    }
+    if v == "RESTRICTED" {
+        return 2;
+    }
+    return 3;
+}
+
+fn se_refuse(reason: string, detail: string, seal_id: JVal, checkpoint: JVal) -> i64 {
+    return se_verdict("REFUSE", jstr(reason), detail, seal_id, checkpoint, jnull());
+}
+
+// returns a refusal exit code, or -1 with the outputs filled
+// when the signature verifies; sig_out carries (reason, detail)
+// via a two-field struct
+struct SeSig {
+    code: i64;
+    key_id: string;
+}
+
+fn se_check_signature(seal: JVal, body: JVal, reg: JVal) -> SeSig {
+    let sig: JVal = json_get(seal, "signature");
+    let value: JVal = json_get(sig, "value");
+    let kid: JVal = json_get(sig, "key_id");
+    if sig.kind != 6 || value.kind != 4 || len(value.raw) == 0 || kid.kind != 4 || len(kid.raw) == 0 {
+        return SeSig {code: 1, key_id: ""};
+    }
+    if json_get(sig, "algorithm").raw != "Ed25519" {
+        return SeSig {code: 2, key_id: kid.raw};
+    }
+    if sc_str_in(json_get(reg, "revoked_key_ids"), kid.raw) {
+        return SeSig {code: 3, key_id: kid.raw};
+    }
+    let pinned: string = se_trusted_key(kid.raw);
+    if len(pinned) == 0 {
+        return SeSig {code: 4, key_id: kid.raw};
+    }
+    let pub_dec: B64Dec = b64_decode(pinned);
+    let sig_dec: B64Dec = b64_decode(value.raw);
+    let canon: JCanon = json_canonical(body);
+    if !pub_dec.ok || !sig_dec.ok || !canon.ok {
+        return SeSig {code: 5, key_id: kid.raw};
+    }
+    if !ed25519_verify(pub_dec.bytes, sc_str_bytes(canon.text), sig_dec.bytes) {
+        return SeSig {code: 6, key_id: kid.raw};
+    }
+    return SeSig {code: -1, key_id: kid.raw};
+}
+
+fn se_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn se_check(a: Array<string>) -> i64 {
+    let artefact: string = se_flag(a, "--artefact");
+    let seal_path: string = se_flag(a, "--seal");
+    let registry_path: string = se_flag(a, "--registry");
+    if len(artefact) == 0 || len(seal_path) == 0 || len(registry_path) == 0 {
+        eprint("usage: seal_engine check --artefact DIR --seal FILE --registry FILE");
+        return 2;
+    }
+    if !file_exists(seal_path) {
+        return se_refuse("NO_SEAL",
+            "no seal file at " + seal_path + " — an unsealed artefact is UNKNOWN and never serves as proven",
+            jnull(), jnull());
+    }
+    let parsed: JResult = json_parse(read_file(seal_path));
+    if !parsed.ok || !json_has(parsed.v, "body") || !json_has(parsed.v, "seal_id") {
+        return se_refuse("SEAL_UNREADABLE",
+            "seal file does not parse: invalid JSON or missing body/seal_id",
+            jnull(), jnull());
+    }
+    let seal: JVal = parsed.v;
+    let body: JVal = json_get(seal, "body");
+    let claimed: JVal = json_get(seal, "seal_id");
+    let body_art: JVal = json_get(body, "artefact");
+    let checkpoint: JVal = json_get(body_art, "checkpoint");
+
+    if seal_id_of(body) != claimed.raw {
+        return se_refuse("SEAL_TAMPERED",
+            "seal body does not hash to its seal_id — a field was edited after issuance",
+            claimed, checkpoint);
+    }
+
+    let reg: ScRegistry = load_registry(registry_path);
+    if reg.err != "" {
+        return se_verdict("REFUSE", jstr("REGISTRY_UNREADABLE"),
+            "registry does not load: " + reg.err, claimed, jnull(), jnull());
+    }
+
+    let sig_res: SeSig = se_check_signature(seal, body, reg.reg);
+    if sig_res.code == 1 {
+        return se_refuse("SIGNATURE_MISSING",
+            "seal carries no issuer signature — an unsigned seal is an integrity record only and establishes no authority (docs/v1/CORDON-SEAL.md §7)",
+            claimed, checkpoint);
+    }
+    if sig_res.code == 2 {
+        return se_refuse("SIGNATURE_INVALID",
+            "signature algorithm '" + json_get(json_get(seal, "signature"), "algorithm").raw + "' is not Ed25519",
+            claimed, checkpoint);
+    }
+    if sig_res.code == 3 {
+        return se_refuse("KEY_REVOKED",
+            "issuer key " + sig_res.key_id + " is recorded in the registry's revoked_key_ids — every seal under this key is refused, whatever its signature (docs/v1/CORDON-SEAL.md §7)",
+            claimed, checkpoint);
+    }
+    if sig_res.code == 4 {
+        return se_refuse("SIGNATURE_UNTRUSTED_KEY",
+            "issuer key " + sig_res.key_id + " is not among the verification keys pinned in the engine — a seal cannot bring its own trust",
+            claimed, checkpoint);
+    }
+    if sig_res.code == 5 {
+        return se_refuse("SIGNATURE_INVALID",
+            "signature does not parse: base64 or canonical form invalid",
+            claimed, checkpoint);
+    }
+    if sig_res.code == 6 {
+        return se_refuse("SIGNATURE_INVALID",
+            "Ed25519 signature does not verify over the canonical form of the seal body under the pinned trusted key — the body was rewritten after signing, or signed by another key",
+            claimed, checkpoint);
+    }
+    var sig_info: JVal = jobj();
+    sig_info = json_set(sig_info, "verified", jbool(true));
+    sig_info = json_set(sig_info, "key_id", jstr(sig_res.key_id));
+    sig_info = json_set(sig_info, "algorithm", jstr("Ed25519"));
+
+    let man: ScManifest = compute_manifest(artefact, false);
+    if man.err != "" {
+        // the Python passes no checkpoint on this path
+        return se_refuse("ARTEFACT_UNVERIFIABLE", man.err, claimed, jnull());
+    }
+    let bound: JVal = json_get(body_art, "manifest_sha256");
+    if man.hash != bound.raw {
+        return se_refuse("ARTEFACT_TAMPERED",
+            "artefact manifest recomputed as " + man.hash + ", seal binds " + bound.raw + " — the artefact bytes differ from what was sealed",
+            claimed, checkpoint);
+    }
+    // per-file {name: sha256} comparison
+    var files_differ: bool = false;
+    let sealed_files: JVal = json_get(body_art, "files");
+    if len(sealed_files.items) != len(man.files.items) {
+        files_differ = true;
+    }
+    var fi: i64 = 0;
+    while fi < len(man.files.items) {
+        let cf: JVal = man.files.items[fi];
+        var found: bool = false;
+        var si: i64 = 0;
+        while si < len(sealed_files.items) {
+            let sf: JVal = sealed_files.items[si];
+            if json_get(sf, "name").raw == json_get(cf, "name").raw {
+                found = true;
+                if json_get(sf, "sha256").raw != json_get(cf, "sha256").raw {
+                    files_differ = true;
+                }
+            }
+            si = si + 1;
+        }
+        if !found {
+            files_differ = true;
+        }
+        fi = fi + 1;
+    }
+    if files_differ {
+        return se_refuse("ARTEFACT_TAMPERED",
+            "per-file hashes differ from the seal's bound file list",
+            claimed, checkpoint);
+    }
+    if len(man.self_errors) > 0 {
+        var joined: string = "";
+        var ei: i64 = 0;
+        while ei < len(man.self_errors) {
+            if ei > 0 {
+                joined = joined + "; ";
+            }
+            joined = joined + man.self_errors[ei];
+            ei = ei + 1;
+        }
+        return se_refuse("ARTEFACT_UNVERIFIABLE",
+            "artefact matches the seal but fails its own SHA256SUMS.txt: " + joined,
+            claimed, checkpoint);
+    }
+
+    if sc_str_in(json_get(reg.reg, "revoked_seal_ids"), claimed.raw) {
+        return se_refuse("SEAL_REVOKED",
+            "this seal_id is recorded in the registry's revocation list",
+            claimed, checkpoint);
+    }
+    var status: string = "unregistered";
+    if registry_has(reg.reg, man.hash) {
+        status = json_get(registry_entry(reg.reg, man.hash), "status").raw;
+    }
+    if status == "quarantined" {
+        return se_refuse("QUARANTINED",
+            "the registry records this manifest as quarantined — it does not serve under any seal",
+            claimed, checkpoint);
+    }
+    let seal_class: string = json_get(body, "seal_class").raw;
+    if seal_class == "canonical" && status != "canonical" {
+        return se_refuse("LINEAGE_NOT_CANONICAL",
+            "seal claims canonical but the registry records status '" + status + "' — the registry outranks the seal",
+            claimed, checkpoint);
+    }
+    if seal_class == "canonical" {
+        var policy: JVal = jobj();
+        policy = json_set(policy, "mode", jstr("serve-under-guardrails"));
+        policy = json_set(policy, "guardrails", json_get(body, "guardrails"));
+        policy = json_set(policy, "bleed_policy", json_get(body, "bleed_policy"));
+        policy = json_set(policy, "terms", json_get(body, "terms"));
+        policy = json_set(policy, "signature", sig_info);
+        return se_verdict("SERVE", jnull(),
+            "signed canonical seal verifies (signature, artefact hashes, registry); serve under the seal's guardrails",
+            claimed, checkpoint, policy);
+    }
+    if seal_class == "experimental" {
+        var policy2: JVal = se_restricted_policy();
+        policy2 = json_set(policy2, "seal_guardrails", json_get(body, "guardrails"));
+        policy2 = json_set(policy2, "bleed_policy", json_get(body, "bleed_policy"));
+        policy2 = json_set(policy2, "signature", sig_info);
+        return se_verdict("RESTRICTED", jnull(),
+            "signed experimental seal verifies; the artefact may load in restricted mode only and never serves as proven",
+            claimed, checkpoint, policy2);
+    }
+    return se_refuse("UNKNOWN_SEAL_CLASS",
+        "seal_class '" + seal_class + "' is not recognised",
+        claimed, checkpoint);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) > 0 && a[0] == "check" {
+        exit(se_check(a));
+    }
+    eprint("usage: seal_engine check --artefact DIR --seal FILE --registry FILE");
+    exit(2);
+}
