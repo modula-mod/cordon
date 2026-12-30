@@ -58,11 +58,23 @@ struct InfLayerState {
     kv_k: Array<f32>;
     kv_v: Array<f32>;
     kv_len: i64;
+    // Architecture-phase B2 state (column register, delta layers
+    // only): the register vector r (D floats), carried across
+    // positions exactly like S. Allocated D for kind 0, 1 for kind 1;
+    // read and written only when the caller's reg_on hook is set, so
+    // stock state handling is unchanged.
+    reg: Array<f32>;
 }
 
 struct InfStreamState {
     stream_pos: i64;
     layers: Array<InfLayerState>;
+    // Architecture-phase B2: count of digit tokens at the end of the
+    // stream so far (the current run's length; 0 = previous token was
+    // not a digit). Used by the chunk forward to detect a run start
+    // at a chunk boundary. Maintained only alongside the register;
+    // stock callers never read it.
+    reg_run: i64;
 }
 
 // Fixed-size zero-allocation scratchpad for single-token O(1)-RAM streaming
@@ -92,6 +104,30 @@ struct InfStepScratch {
     place: Array<f32>;
     place_on: i64;
     place_run: i64;
+    // Architecture-phase B2 hooks (column register, streaming path):
+    // regA / regB hold the register factors PER LAYER (slot = the
+    // layer's own index; attention layers carry size-1 dummies):
+    // A is D x 64 stored input-major ([d * 64 + j]), B is 64 x D
+    // ([j * D + d]). When reg_on == 1, the embedding section
+    // classifies the token (reg_isdigit / reg_runstart, from reg_run
+    // — the count of digit tokens fed before this one on this
+    // stream), each delta layer updates its register (state in
+    // InfLayerState.reg) after its head loop using the stashed
+    // per-head decays (reg_dec), and the register is added to the
+    // residual at the output-projection step. reg_on == 0 for every
+    // stock caller: every hook is skipped and the step is
+    // bit-identical to stock. A caller that installs factors sets
+    // reg_on before the stream starts and resets reg_run whenever a
+    // stream restarts.
+    regA: Array<Array<f32>>;
+    regB: Array<Array<f32>>;
+    reg_on: i64;
+    reg_run: i64;
+    reg_isdigit: i64;
+    reg_runstart: i64;
+    reg_dec: Array<f32>;
+    reg_u: Array<f32>;
+    reg_w: Array<f32>;
 }
 
 // Chunk activation buffer for exact analytical BPTT + chunked SW attention
@@ -112,6 +148,18 @@ struct InfLayerAct {
     beta: Array<f32>;
     err: Array<f32>;
     S_prev_hist: Array<f32>;
+    // Architecture-phase B2 saved tensors (column register, delta
+    // layers only; size-1 dummies on attention layers): reg_hist is
+    // the post-update register at every position (T x D), reg_u /
+    // reg_w the low-rank factors' activations (T x 64, T x D),
+    // reg_in0 the register entering the chunk (D), and reg_dw /
+    // reg_du the backward's per-position write / factor gradients.
+    reg_hist: Array<f32>;
+    reg_u: Array<f32>;
+    reg_w: Array<f32>;
+    reg_in0: Array<f32>;
+    reg_dw: Array<f32>;
+    reg_du: Array<f32>;
     // RoPE-SW specific saved tensors
     kv_k_ctx: Array<f32>;
     kv_v_ctx: Array<f32>;
@@ -150,6 +198,28 @@ struct InfBuf {
     place: Array<f32>;
     dplace: Array<f32>;
     place_on: i64;
+    // Architecture-phase B2 hooks (column register, chunk path):
+    // regA / regB hold the register factors PER LAYER (slot = the
+    // layer's own index; attention layers carry size-1 dummies):
+    // A is D x 64 stored input-major ([d * 64 + j]), B is 64 x D
+    // ([j * D + d]). When reg_on == 1, inf_forward_chunk runs each
+    // delta layer's register (state in InfLayerState.reg) and adds
+    // it to x_mid, and inf_backward_from_dlogits accumulates the
+    // factor gradients into dregA / dregB (zeroed per backward call,
+    // like dplace). reg_run_start records the stream's run length at
+    // chunk entry (set unconditionally; nothing stock reads it).
+    // reg_dr / reg_state / reg_dg are the backward's D-wide
+    // recurrence scratch. reg_on == 0 for every stock caller: both
+    // hooks are skipped and training is bit-identical to stock.
+    regA: Array<Array<f32>>;
+    regB: Array<Array<f32>>;
+    dregA: Array<Array<f32>>;
+    dregB: Array<Array<f32>>;
+    reg_on: i64;
+    reg_run_start: i64;
+    reg_dr: Array<f32>;
+    reg_state: Array<f32>;
+    reg_dg: Array<f32>;
     dq: Array<f32>;
     dk: Array<f32>;
     dv: Array<f32>;
@@ -822,7 +892,8 @@ fn inf_alloc_state(c: InfConfig) -> InfStreamState {
                 S: zeros_f32(c.H * HD * HD),
                 kv_k: zeros_f32(1),
                 kv_v: zeros_f32(1),
-                kv_len: 0
+                kv_len: 0,
+                reg: zeros_f32(c.D)
             });
         } else {
             push(ls, InfLayerState {
@@ -830,18 +901,21 @@ fn inf_alloc_state(c: InfConfig) -> InfStreamState {
                 S: zeros_f32(1),
                 kv_k: zeros_f32(c.W * c.D),
                 kv_v: zeros_f32(c.W * c.D),
-                kv_len: 0
+                kv_len: 0,
+                reg: zeros_f32(1)
             });
         }
     }
-    return InfStreamState { stream_pos: 0, layers: ls };
+    return InfStreamState { stream_pos: 0, layers: ls, reg_run: 0 };
 }
 
 fn inf_reset_state(var st: InfStreamState) {
     st.stream_pos = 0;
+    st.reg_run = 0;
     for l in 0..len(st.layers) {
         if st.layers[l].kind == 0 {
             inf_fill_val(st.layers[l].S, 0.0);
+            inf_fill_val(st.layers[l].reg, 0.0);
         } else {
             inf_fill_val(st.layers[l].kv_k, 0.0);
             inf_fill_val(st.layers[l].kv_v, 0.0);
@@ -863,15 +937,19 @@ fn inf_clone_state(var src: InfStreamState) -> InfStreamState {
             kc[i] = src.layers[l].kv_k[i];
             vc[i] = src.layers[l].kv_v[i];
         }
+        let nr: i64 = len(src.layers[l].reg);
+        var rc: Array<f32> = zeros_f32(nr);
+        for i in 0..nr { rc[i] = src.layers[l].reg[i]; }
         push(ls, InfLayerState {
             kind: src.layers[l].kind,
             S: Sc,
             kv_k: kc,
             kv_v: vc,
-            kv_len: src.layers[l].kv_len
+            kv_len: src.layers[l].kv_len,
+            reg: rc
         });
     }
-    return InfStreamState { stream_pos: src.stream_pos, layers: ls };
+    return InfStreamState { stream_pos: src.stream_pos, layers: ls, reg_run: src.reg_run };
 }
 
 fn inf_state_frob_norm(var st: InfStreamState) -> f64 {
@@ -903,6 +981,17 @@ fn inf_state_nonfinite(var st: InfStreamState) -> i64 {
 
 fn inf_alloc_step_scratch(c: InfConfig) -> InfStepScratch {
     let HD: i64 = c.D / c.H;
+    var ra: Array<Array<f32>> = [];
+    var rb: Array<Array<f32>> = [];
+    for l in 0..c.L {
+        if inf_layer_kind(l) == 0 {
+            push(ra, zeros_f32(64 * c.D));
+            push(rb, zeros_f32(64 * c.D));
+        } else {
+            push(ra, zeros_f32(1));
+            push(rb, zeros_f32(1));
+        }
+    }
     return InfStepScratch {
         x: zeros_f32(c.D),
         xn: zeros_f32(c.D),
@@ -918,12 +1007,38 @@ fn inf_alloc_step_scratch(c: InfConfig) -> InfStepScratch {
         logits: zeros_f32(c.V),
         place: zeros_f32(5 * c.D),
         place_on: 0,
-        place_run: 0
+        place_run: 0,
+        regA: ra,
+        regB: rb,
+        reg_on: 0,
+        reg_run: 0,
+        reg_isdigit: 0,
+        reg_runstart: 0,
+        reg_dec: zeros_f32(c.H),
+        reg_u: zeros_f32(64),
+        reg_w: zeros_f32(c.D)
     };
 }
 
 fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
     let HD: i64 = c.D / c.H;
+    var ra: Array<Array<f32>> = [];
+    var rb: Array<Array<f32>> = [];
+    var dra: Array<Array<f32>> = [];
+    var drb: Array<Array<f32>> = [];
+    for l in 0..c.L {
+        if inf_layer_kind(l) == 0 {
+            push(ra, zeros_f32(64 * c.D));
+            push(rb, zeros_f32(64 * c.D));
+            push(dra, zeros_f32(64 * c.D));
+            push(drb, zeros_f32(64 * c.D));
+        } else {
+            push(ra, zeros_f32(1));
+            push(rb, zeros_f32(1));
+            push(dra, zeros_f32(1));
+            push(drb, zeros_f32(1));
+        }
+    }
     var ls: Array<InfLayerAct> = [];
     for l in 0..c.L {
         let knd: i64 = inf_layer_kind(l);
@@ -944,6 +1059,12 @@ fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
                 beta: zeros_f32(T_cap * c.H),
                 err: zeros_f32(T_cap * c.D),
                 S_prev_hist: zeros_f32(T_cap * c.H * HD * HD),
+                reg_hist: zeros_f32(T_cap * c.D),
+                reg_u: zeros_f32(T_cap * 64),
+                reg_w: zeros_f32(T_cap * c.D),
+                reg_in0: zeros_f32(c.D),
+                reg_dw: zeros_f32(T_cap * c.D),
+                reg_du: zeros_f32(T_cap * 64),
                 kv_k_ctx: zeros_f32(1),
                 kv_v_ctx: zeros_f32(1),
                 kv_ctx_len: 0,
@@ -973,6 +1094,12 @@ fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
                 beta: zeros_f32(1),
                 err: zeros_f32(1),
                 S_prev_hist: zeros_f32(1),
+                reg_hist: zeros_f32(1),
+                reg_u: zeros_f32(1),
+                reg_w: zeros_f32(1),
+                reg_in0: zeros_f32(1),
+                reg_dw: zeros_f32(1),
+                reg_du: zeros_f32(1),
                 kv_k_ctx: zeros_f32(c.W * c.D),
                 kv_v_ctx: zeros_f32(c.W * c.D),
                 kv_ctx_len: 0,
@@ -1003,6 +1130,15 @@ fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
         place: zeros_f32(5 * c.D),
         dplace: zeros_f32(5 * c.D),
         place_on: 0,
+        regA: ra,
+        regB: rb,
+        dregA: dra,
+        dregB: drb,
+        reg_on: 0,
+        reg_run_start: 0,
+        reg_dr: zeros_f32(c.D),
+        reg_state: zeros_f32(c.D),
+        reg_dg: zeros_f32(c.D),
         dq: zeros_f32(T_cap * c.D),
         dk: zeros_f32(T_cap * c.D),
         dv: zeros_f32(T_cap * c.D),
@@ -1184,6 +1320,17 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
             sc.place_run = 0;
         }
     }
+    if sc.reg_on == 1 {
+        if tok_id >= 48 && tok_id <= 57 {
+            sc.reg_isdigit = 1;
+            if sc.reg_run == 0 { sc.reg_runstart = 1; } else { sc.reg_runstart = 0; }
+            sc.reg_run = sc.reg_run + 1;
+        } else {
+            sc.reg_isdigit = 0;
+            sc.reg_runstart = 0;
+            sc.reg_run = 0;
+        }
+    }
 
     for l in 0..m.cfg.L {
         // Pre-RMSNorm 1
@@ -1218,6 +1365,7 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
                 }
                 let dec: f32 = inf_sigmoid(a_log);
                 let bet: f32 = inf_sigmoid(b_log);
+                if sc.reg_on == 1 { sc.reg_dec[h] = dec; }
 
                 // L2 normalize q_h and k_h
                 var qss: f32 = 0.0;
@@ -1261,6 +1409,22 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
                         st.layers[l].S[row_off + j] = s_new;
                         sc.y[hoff + j] = sc.y[hoff + j] + s_new * qi;
                     }
+                }
+            }
+            // B2 register update (after the head loop, so every
+            // head's decay for this token is stashed): digit tokens
+            // only; a run start resets the register before the write.
+            if sc.reg_on == 1 && sc.reg_isdigit == 1 {
+                if sc.reg_runstart == 1 {
+                    for d in 0..D {
+                        st.layers[l].reg[d] = 0.0;
+                    }
+                }
+                inf_gemv(sc.xn, sc.regA[l], sc.reg_u, D, 64);
+                inf_gemv(sc.reg_u, sc.regB[l], sc.reg_w, 64, D);
+                for d in 0..D {
+                    let g: f32 = sc.reg_dec[d / HD];
+                    st.layers[l].reg[d] = g * st.layers[l].reg[d] + (1.0 - g) * sc.reg_w[d];
                 }
             }
         } else {
@@ -1322,6 +1486,11 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
         inf_gemv(sc.y, m.layers[l].wo, sc.out, D, D);
         for d in 0..D {
             sc.x[d] = sc.x[d] + sc.out[d];
+        }
+        if sc.reg_on == 1 && m.layers[l].kind == 0 {
+            for d in 0..D {
+                sc.x[d] = sc.x[d] + st.layers[l].reg[d];
+            }
         }
 
         // Pre-RMSNorm 2
@@ -1404,6 +1573,27 @@ fn inf_place_class(seq: Array<i64>, tok_off: i64, t: i64) -> i64 {
     return k;
 }
 
+// B2 register classification of the token at chunk position t:
+// 1 if it is a digit token (ids 48..57) that STARTS a new digit run,
+// 0 if it is a digit token continuing a run, -1 if it is not a digit
+// token. A run start at t == 0 is decided by run_in, the count of
+// digit tokens at the end of the stream before this chunk (0 = the
+// previous stream token was not a digit, or the stream is fresh).
+// The register resets at a run start (before that token's write) and
+// otherwise persists — see docs/v1/ARCHPHASE-B2-RESULTS.md,
+// Amendment A.
+fn inf_reg_class(seq: Array<i64>, tok_off: i64, t: i64, run_in: i64) -> i64 {
+    let id: i64 = seq[tok_off + t];
+    if id < 48 || id > 57 { return -1; }
+    if t == 0 {
+        if run_in == 0 { return 1; }
+        return 0;
+    }
+    let prev: i64 = seq[tok_off + t - 1];
+    if prev < 48 || prev > 57 { return 1; }
+    return 0;
+}
+
 fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, has_targets: i64, T: i64, var st: InfStreamState, var buf: InfBuf) -> f64 {
     let D: i64 = m.cfg.D;
     let H: i64 = m.cfg.H;
@@ -1413,6 +1603,7 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
     let V: i64 = m.cfg.V;
     let start_pos: i64 = st.stream_pos;
     buf.chunk_start_pos = start_pos;
+    buf.reg_run_start = st.reg_run;
     let eps: f32 = 0.00001;
     let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
     let S_stride: i64 = HD * HD;
@@ -1512,6 +1703,39 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
                             st.layers[l].S[row_off + j] = s_new;
                             buf.layers[l].mix_out[hoff + j] = buf.layers[l].mix_out[hoff + j] + s_new * qi;
                         }
+                    }
+                }
+            }
+            // B2 column register (after the S recurrence, before the
+            // residual join): u = xn1 @ A and w = u @ B for the whole
+            // chunk in two GEMMs, then the sequential blend over
+            // positions. The running register is st.layers[l].reg
+            // itself (mutated in place, like S); reg_hist snapshots
+            // the post-update register at every position.
+            if buf.reg_on == 1 {
+                for d in 0..D {
+                    buf.layers[l].reg_in0[d] = st.layers[l].reg[d];
+                }
+                inf_mm_nn(buf.layers[l].xn1, buf.regA[l], buf.layers[l].reg_u, T, D, 64, 0);
+                inf_mm_nn(buf.layers[l].reg_u, buf.regB[l], buf.layers[l].reg_w, T, 64, D, 0);
+                for t in 0..T {
+                    let cls: i64 = inf_reg_class(seq, tok_off, t, buf.reg_run_start);
+                    if cls >= 0 {
+                        if cls == 1 {
+                            for d in 0..D {
+                                st.layers[l].reg[d] = 0.0;
+                            }
+                        }
+                        let w_off: i64 = t * D;
+                        let hb2: i64 = t * H;
+                        for d in 0..D {
+                            let g: f32 = buf.layers[l].decay[hb2 + d / HD];
+                            st.layers[l].reg[d] = g * st.layers[l].reg[d] + (1.0 - g) * buf.layers[l].reg_w[w_off + d];
+                        }
+                    }
+                    let r_off: i64 = t * D;
+                    for d in 0..D {
+                        buf.layers[l].reg_hist[r_off + d] = st.layers[l].reg[d];
                     }
                 }
             }
@@ -1630,6 +1854,11 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
         parallel for i in 0..(T * D) {
             buf.layers[l].x_mid[i] = buf.layers[l].x_in[i] + buf.layers[l].x_mid[i];
         }
+        if buf.reg_on == 1 && m.layers[l].kind == 0 {
+            parallel for i in 0..(T * D) {
+                buf.layers[l].x_mid[i] = buf.layers[l].x_mid[i] + buf.layers[l].reg_hist[i];
+            }
+        }
 
         // FFN Pre-RMSNorm + SwiGLU
         inf_rmsnorm_fwd(buf.layers[l].x_mid, m.layers[l].rms_ffn, buf.layers[l].xn2, buf.layers[l].inv_rms2, T, D);
@@ -1652,6 +1881,15 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
                 buf.x_final[i] = buf.layers[l].x_mid[i] + buf.x_final[i];
             }
         }
+    }
+
+    if buf.reg_on == 1 {
+        var run_end: i64 = buf.reg_run_start;
+        for t in 0..T {
+            let id2: i64 = seq[tok_off + t];
+            if id2 >= 48 && id2 <= 57 { run_end = run_end + 1; } else { run_end = 0; }
+        }
+        st.reg_run = run_end;
     }
 
     st.stream_pos = start_pos + T;
@@ -1699,6 +1937,20 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
     let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
     let S_stride: i64 = HD * HD;
     let att_stride: i64 = W + T;
+
+    // B2: per-call zeroing of the register factor gradients (the
+    // trainer accumulates them across lanes after each call, exactly
+    // like dplace for B1).
+    if buf.reg_on == 1 {
+        for lz in 0..m.cfg.L {
+            if m.layers[lz].kind == 0 {
+                for i in 0..(64 * D) {
+                    buf.dregA[lz][i] = 0.0;
+                    buf.dregB[lz][i] = 0.0;
+                }
+            }
+        }
+    }
 
     // Output projection (tied wte): dxn = dlogits @ wte, dwte += dlogits^T @ x_norm_f
     // Both products go through the parallel GEMM kernels. Per-element
@@ -1859,6 +2111,80 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
                 }
                 t = t - 1;
             }
+
+            // B2 register BPTT (exact, elementwise): walk positions
+            // in reverse. buf.reg_dr carries dL/dr_t arriving from
+            // position t+1's dependence on r_t (zero beyond the
+            // chunk: the incoming-register gradient is dropped,
+            // exactly like the incoming-S gradient in the loop
+            // above). At each position dL/dr_t = dx_next[t] (the
+            // x_mid join) + reg_dr.
+            if buf.reg_on == 1 {
+                for i in 0..(T * D) { buf.layers[l].reg_dw[i] = 0.0; }
+                for d in 0..D { buf.reg_dr[d] = 0.0; }
+                var rt: i64 = T - 1;
+                while rt >= 0 {
+                    let rcls: i64 = inf_reg_class(seq, tok_off, rt, buf.reg_run_start);
+                    let x_off: i64 = rt * D;
+                    for d in 0..D {
+                        buf.reg_state[d] = buf.dx_next[x_off + d] + buf.reg_dr[d];
+                    }
+                    if rcls >= 0 {
+                        // Digit position: r_t = g (.) r_in + (1-g) (.) w_t,
+                        // with r_in = 0 at a run start (rcls == 1).
+                        for d in 0..D {
+                            let gv: f32 = buf.layers[l].decay[rt * H + d / HD];
+                            var rin: f32 = 0.0;
+                            if rcls == 0 {
+                                if rt == 0 { rin = buf.layers[l].reg_in0[d]; }
+                                else { rin = buf.layers[l].reg_hist[(rt - 1) * D + d]; }
+                            }
+                            buf.layers[l].reg_dw[x_off + d] = buf.reg_state[d] * (1.0 - gv);
+                            buf.reg_dg[d] = buf.reg_state[d] * (rin - buf.layers[l].reg_w[x_off + d]);
+                        }
+                        // Gate gradient into the decay logits (the
+                        // sigmoid backward is applied here; the
+                        // shared section below consumes da_logit into
+                        // w_decay / b_decay / dxn).
+                        for h in 0..H {
+                            var sg: f32 = 0.0;
+                            for i in 0..HD {
+                                sg = sg + buf.reg_dg[h * HD + i];
+                            }
+                            let dec_h: f32 = buf.layers[l].decay[rt * H + h];
+                            buf.da_logit[rt * H + h] = buf.da_logit[rt * H + h] + sg * dec_h * (1.0 - dec_h);
+                        }
+                        // Carry to position rt - 1: a run start cuts
+                        // the recurrence; otherwise dr scales by g.
+                        if rcls == 1 {
+                            for d in 0..D { buf.reg_dr[d] = 0.0; }
+                        } else {
+                            for d in 0..D {
+                                let gv: f32 = buf.layers[l].decay[rt * H + d / HD];
+                                buf.reg_dr[d] = buf.reg_state[d] * gv;
+                            }
+                        }
+                    } else {
+                        // Non-digit position: r_t = r_{t-1} (identity).
+                        for d in 0..D { buf.reg_dr[d] = buf.reg_state[d]; }
+                    }
+                    rt = rt - 1;
+                }
+                // Factor gradients in GEMM form: du = dw @ B^T,
+                // dB += u^T @ dw, dA += xn1^T @ du. (The dxn1
+                // contribution of du lands in the shared section
+                // below, after dxn is finalised.)
+                // inf_mm_nt_add(dY, W, dX, M, K, N) computes
+                // dX[M, K] += dY[M, N] @ W[K, N]^T: K is dX's
+                // width, N the contraction width. This arm's first
+                // build swapped K and N on both nt_add calls (and
+                // wrote out of bounds); the FD gradient check
+                // caught it before the burst.
+                for i in 0..(T * 64) { buf.layers[l].reg_du[i] = 0.0; }
+                inf_mm_nt_add(buf.layers[l].reg_dw, buf.regB[l], buf.layers[l].reg_du, T, 64, D);
+                inf_mm_tn_add(buf.layers[l].reg_u, buf.layers[l].reg_dw, buf.dregB[l], T, 64, D);
+                inf_mm_tn_add(buf.layers[l].xn1, buf.layers[l].reg_du, buf.dregA[l], T, D, 64);
+            }
         } else {
             // --- Sliding-Window RoPE Attention Backward ---
             let ctx_len: i64 = buf.layers[l].kv_ctx_len;
@@ -1940,6 +2266,11 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
             inf_mm_tn_add(buf.layers[l].xn1, buf.da_logit, g.layers[l].w_decay, T, D, H);
             inf_mm_nt_add(buf.db_logit, m.layers[l].w_beta, buf.dxn, T, D, H);
             inf_mm_tn_add(buf.layers[l].xn1, buf.db_logit, g.layers[l].w_beta, T, D, H);
+        }
+
+        if buf.reg_on == 1 && m.layers[l].kind == 0 {
+            // B2: dxn1 += du @ A^T (A stored [d * 64 + j]).
+            inf_mm_nt_add(buf.layers[l].reg_du, buf.regA[l], buf.dxn, T, D, 64);
         }
 
         // Residual around mixer: dx = dx_next + rmsnorm_bwd(dxn)

@@ -7,6 +7,12 @@
 //   actdump MODEL.cinf ITEMS.tsv OUT.tsv
 //   actdumpb1 MODEL.cinf PLACE.bin ITEMS.tsv OUT.tsv
 //       actdump with the B1 place-class table installed (arm B1).
+//   actdumpb2 MODEL.cinf REG.bin ITEMS.tsv OUT.tsv
+//       actdump with the B2 column register installed (arm B2); in
+//       addition to the standard rows it dumps the register vectors
+//       (tensor "reg", delta layers only) at three positions:
+//       tenspos (first token of the number span), numlast and
+//       promptlast.
 //       Teacher-forced forward pass per item (read-only on the checkpoint).
 //       Locates the target number's token span in the prompt (params field
 //       "pv:<num>,<place>"), then dumps residual-stream (x_in per layer,
@@ -185,7 +191,45 @@ fn mind_b1_table(path: string, D: i64) -> Array<f32> {
     return w;
 }
 
-fn mind_actdump(model_path: string, place_path: string, items_path: string, out_path: string) {
+struct MindB2 {
+    a: Array<Array<f32>>;
+    b: Array<Array<f32>>;
+}
+
+// B2 register sidecar (weights only; format owned by
+// tools/ace/ace_model.cor — "RGB2" | u32 version | u32 D | u32 rank |
+// u32 L | per delta layer wA | wB | mA | mB | vA | vB | FNV-1a). Read
+// with the same integrity checks as the writer; moments are skipped.
+fn mind_b2_weights(path: string, c: InfConfig) -> MindB2 {
+    var bts: Array<u8> = read_bytes(path);
+    var nd: i64 = 0;
+    for l in 0..c.L { if inf_layer_kind(l) == 0 { nd = nd + 1; } }
+    let blk: i64 = 64 * c.D;
+    m01_require(len(bts) == 20 + nd * blk * 24 + 8, "reg sidecar size in " + path);
+    m01_require(bts[0] == 82 && bts[1] == 71 && bts[2] == 66 && bts[3] == 50, "reg sidecar magic in " + path);
+    m01_require(cinf_get_u32(bts, 4) == 1 && cinf_get_u32(bts, 8) == c.D && cinf_get_u32(bts, 12) == 64 && cinf_get_u32(bts, 16) == c.L, "reg sidecar header in " + path);
+    m01_require(cinf_get_i64(bts, len(bts) - 8) == cinf_fnv1a_bytes(bts, len(bts) - 8), "reg sidecar checksum in " + path);
+    var wa: Array<Array<f32>> = [];
+    var wb: Array<Array<f32>> = [];
+    for l in 0..c.L {
+        push(wa, zeros_f32(1));
+        push(wb, zeros_f32(1));
+    }
+    var p: i64 = 20;
+    for l in 0..c.L {
+        if inf_layer_kind(l) != 0 { continue; }
+        var a: Array<f32> = zeros_f32(blk);
+        var bb: Array<f32> = zeros_f32(blk);
+        for i in 0..blk { a[i] = cinf_u32_to_f32(cinf_get_u32(bts, p)); p = p + 4; }
+        for i in 0..blk { bb[i] = cinf_u32_to_f32(cinf_get_u32(bts, p)); p = p + 4; }
+        wa[l] = a;
+        wb[l] = bb;
+        p = p + blk * 16;
+    }
+    return MindB2 { a: wa, b: wb };
+}
+
+fn mind_actdump(model_path: string, place_path: string, reg_path: string, items_path: string, out_path: string) {
     var items: Array<MindItem> = mind_load_items(items_path);
     var mdl: InfModel = v1_read_model(model_path);
     var tok: InfTok = m01_tok();
@@ -196,6 +240,11 @@ fn mind_actdump(model_path: string, place_path: string, items_path: string, out_
     if len(place_path) > 0 {
         buf.place = mind_b1_table(place_path, D);
         buf.place_on = 1;
+    }
+    if len(reg_path) > 0 {
+        var regw: MindB2 = mind_b2_weights(reg_path, mdl.cfg);
+        for l in 0..len(regw.a) { buf.regA[l] = regw.a[l]; buf.regB[l] = regw.b[l]; }
+        buf.reg_on = 1;
     }
     var out: string = "# cfg L=" + str_i64(L) + " D=" + str_i64(D) + " MLP=" + str_i64(MLP) + " model=" + model_path + "\n";
     var skipped: i64 = 0;
@@ -235,6 +284,19 @@ fn mind_actdump(model_path: string, place_path: string, items_path: string, out_
                 for l in 0..L {
                     out = out + str_i64(i) + "\t" + items[i].structure + "\t" + num + "\t" + labs[pi]
                         + "\thact\t" + str_i64(l) + "\t" + mind_vec_csv(buf.layers[l].h_act, pos * MLP, MLP) + "\n";
+                }
+            }
+        }
+        if len(reg_path) > 0 {
+            var rposs: Array<i64> = [len(pre), numlast, promptlast];
+            var rlabs: Array<string> = ["tenspos", "numlast", "promptlast"];
+            for pi in 0..3 {
+                let pos: i64 = rposs[pi];
+                if pos < 0 || pos >= n { continue; }
+                for l in 0..L {
+                    if inf_layer_kind(l) != 0 { continue; }
+                    out = out + str_i64(i) + "\t" + items[i].structure + "\t" + num + "\t" + rlabs[pi]
+                        + "\treg\t" + str_i64(l) + "\t" + mind_vec_csv(buf.layers[l].reg_hist, pos * D, D) + "\n";
                 }
             }
         }
@@ -300,12 +362,17 @@ fn main() {
     }
     if a[0] == "actdump" {
         m01_require(len(a) == 4, "actdump MODEL.cinf ITEMS.tsv OUT.tsv");
-        mind_actdump(a[1], "", a[2], a[3]);
+        mind_actdump(a[1], "", "", a[2], a[3]);
         return;
     }
     if a[0] == "actdumpb1" {
         m01_require(len(a) == 5, "actdumpb1 MODEL.cinf PLACE.bin ITEMS.tsv OUT.tsv");
-        mind_actdump(a[1], a[2], a[3], a[4]);
+        mind_actdump(a[1], a[2], "", a[3], a[4]);
+        return;
+    }
+    if a[0] == "actdumpb2" {
+        m01_require(len(a) == 5, "actdumpb2 MODEL.cinf REG.bin ITEMS.tsv OUT.tsv");
+        mind_actdump(a[1], "", a[2], a[3], a[4]);
         return;
     }
     m01_require(false, "unknown subcommand");
