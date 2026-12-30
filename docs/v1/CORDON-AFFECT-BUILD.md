@@ -91,6 +91,10 @@ care = 0.400 · caution = 0.250 · loss = 0.000 · play = 0.200 (never moved)
 HEALTH: no fault configuration active.
 ```
 
+A later ingest, after the deploy restart's guard verdicts, stands at
+8 events: seeking = 0.616, baseline = 0.782, frustration decayed back
+to 0.000 — the layer tracking the estate as it changes.
+
 ## Measure (b) — the depression-configuration fault check
 
 `affect_tool fault` (black-box, through the public vocabulary only):
