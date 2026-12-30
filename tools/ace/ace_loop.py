@@ -44,6 +44,7 @@ ACE_DIFF_BIN = os.environ.get("ACE_DIFF_BIN", "/root/cordon-ace/build/ace_diff")
 # ace_gen was ported to Cordon in Language Programme Phase B
 # (tools/ace/ace_gen.cor); the loop calls the built binary.
 ACE_GEN_BIN = os.environ.get("ACE_GEN_BIN", "/root/cordon-ace/build/ace_gen")
+ACE_PROFILE_BIN = os.environ.get("ACE_PROFILE_BIN", "/root/cordon-ace/build/ace_profile")
 CWD = os.environ.get("ACE_CWD", "/workspace/cordon-one-v1")
 GATE_DIR = os.environ.get("ACE_GATE_DIR", "/root/cordon-diagnosis/runs/v2gate")
 CERT_DIR = os.environ.get("ACE_CERT_DIR", "/root/cordon-ace/tools/certification/forms")
@@ -93,7 +94,7 @@ def save_state(workdir, st):
 def profile_acc(scores_tsv, workdir, tag):
     prof = os.path.join(workdir, "profile-%s.json" % tag)
     plan = os.path.join(workdir, "plan-%s.json" % tag)
-    run([sys.executable, os.path.join(HERE, "ace_profile.py"), scores_tsv,
+    run([ACE_PROFILE_BIN, scores_tsv,
          "--out", prof, "--plan", plan])
     with open(prof, encoding="utf-8") as f:
         return json.load(f), plan

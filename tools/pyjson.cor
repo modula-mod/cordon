@@ -1,0 +1,219 @@
+// pyjson.cor — general CPython json.dumps over runtime/json.cor
+// JVal trees, for the Language Programme Phase B ports. The
+// Phase A json_canonical/json_pretty cover the Seal's two fixed
+// shapes; the programme tools use dumps with (indent=1,
+// sort_keys=True), (indent=2), (indent=1, ensure_ascii=False)
+// and the compact canonical form with ensure_ascii=True, which
+// is what lives here:
+//
+//   pj_dumps(v, indent, sort_keys, ensure_ascii)
+//     indent 0 = compact with separators (",", ":") — the
+//     canonical form; indent N > 0 = pretty with N-space units,
+//     item separator "," + newline, key separator ": ".
+//     Floats are kind-3 JVals whose raw text the CALLER sets to
+//     py_repr_f64 of the value (json_parse preserves literals,
+//     and files these tools re-emit were written in repr form).
+//   pj_escape_ascii(s): the quoted string under ensure_ascii=
+//     True — non-ASCII code points become \uXXXX with surrogate
+//     pairs above U+FFFF, lowercase hex, as CPython emits.
+//     ensure_ascii=False is runtime json_escape (already exact).
+
+fn pj_hex4(cp: i64) -> string {
+    let hexd: string = "0123456789abcdef";
+    return "\\u" + substring(hexd, (cp >> 12) & 15, 1) + substring(hexd, (cp >> 8) & 15, 1)
+        + substring(hexd, (cp >> 4) & 15, 1) + substring(hexd, cp & 15, 1);
+}
+
+fn pj_escape_ascii(s: string) -> string {
+    var out: string = "\"";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c < 128 {
+            if c == 34 {
+                out = out + "\\\"";
+            } else {
+                if c == 92 {
+                    out = out + "\\\\";
+                } else {
+                    if c == 8 {
+                        out = out + "\\b";
+                    } else {
+                        if c == 9 {
+                            out = out + "\\t";
+                        } else {
+                            if c == 10 {
+                                out = out + "\\n";
+                            } else {
+                                if c == 12 {
+                                    out = out + "\\f";
+                                } else {
+                                    if c == 13 {
+                                        out = out + "\\r";
+                                    } else {
+                                        if c < 32 {
+                                            out = out + pj_hex4(c);
+                                        } else {
+                                            out = out + chr(c);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        } else {
+            // decode one UTF-8 code point
+            var cp: i64 = 0;
+            var adv: i64 = 1;
+            if c >= 240 {
+                cp = ((c & 7) << 18) | ((ord_at(s, i + 1) & 63) << 12)
+                    | ((ord_at(s, i + 2) & 63) << 6) | (ord_at(s, i + 3) & 63);
+                adv = 4;
+            } else {
+                if c >= 224 {
+                    cp = ((c & 15) << 12) | ((ord_at(s, i + 1) & 63) << 6) | (ord_at(s, i + 2) & 63);
+                    adv = 3;
+                } else {
+                    cp = ((c & 31) << 6) | (ord_at(s, i + 1) & 63);
+                    adv = 2;
+                }
+            }
+            if cp <= 65535 {
+                out = out + pj_hex4(cp);
+            } else {
+                let v: i64 = cp - 65536;
+                out = out + pj_hex4(55296 + (v >> 10)) + pj_hex4(56320 + (v & 1023));
+            }
+            i = i + adv;
+        }
+    }
+    return out + "\"";
+}
+
+fn pj_quote(s: string, ascii: bool) -> string {
+    if ascii {
+        return pj_escape_ascii(s);
+    }
+    return json_escape(s);
+}
+
+fn pj_indent(level: i64, unit: i64) -> string {
+    var out: string = "";
+    var n: i64 = level * unit;
+    while n > 0 {
+        out = out + " ";
+        n = n - 1;
+    }
+    return out;
+}
+
+fn pj_write(v: JVal, indent: i64, sort_keys: bool, ascii: bool, level: i64) -> string {
+    if v.kind == 0 {
+        return "null";
+    }
+    if v.kind == 1 {
+        if v.b {
+            return "true";
+        }
+        return "false";
+    }
+    if v.kind == 2 {
+        return str_i64(v.i);
+    }
+    if v.kind == 3 {
+        return v.raw;
+    }
+    if v.kind == 4 {
+        return pj_quote(v.raw, ascii);
+    }
+    if v.kind == 5 {
+        if len(v.items) == 0 {
+            return "[]";
+        }
+        var out: string = "[";
+        var i: i64 = 0;
+        while i < len(v.items) {
+            if i > 0 {
+                out = out + ",";
+            }
+            if indent > 0 {
+                out = out + "\n" + pj_indent(level + 1, indent);
+            }
+            out = out + pj_write(v.items[i], indent, sort_keys, ascii, level + 1);
+            i = i + 1;
+        }
+        if indent > 0 {
+            out = out + "\n" + pj_indent(level, indent);
+        }
+        return out + "]";
+    }
+    // object
+    if len(v.keys) == 0 {
+        return "{}";
+    }
+    var order: Array<i64> = [];
+    var oi: i64 = 0;
+    if sort_keys {
+        order = json_sorted_key_idx(v);
+    } else {
+        while oi < len(v.keys) {
+            push(order, oi);
+            oi = oi + 1;
+        }
+    }
+    var out2: string = "{";
+    var j: i64 = 0;
+    while j < len(order) {
+        let idx: i64 = order[j];
+        if j > 0 {
+            out2 = out2 + ",";
+        }
+        if indent > 0 {
+            out2 = out2 + "\n" + pj_indent(level + 1, indent);
+        }
+        out2 = out2 + pj_quote(v.keys[idx], ascii);
+        if indent > 0 {
+            out2 = out2 + ": ";
+        } else {
+            out2 = out2 + ":";
+        }
+        out2 = out2 + pj_write(v.vals[idx], indent, sort_keys, ascii, level + 1);
+        j = j + 1;
+    }
+    if indent > 0 {
+        out2 = out2 + "\n" + pj_indent(level, indent);
+    }
+    return out2 + "}";
+}
+
+fn pj_dumps(v: JVal, indent: i64, sort_keys: bool, ascii: bool) -> string {
+    return pj_write(v, indent, sort_keys, ascii, 0);
+}
+
+// constructors for computed values
+fn pj_float(x: f64) -> JVal {
+    return JVal {kind: 3, b: false, i: 0, raw: py_repr_f64(x), items: [], keys: [], vals: []};
+}
+
+fn pj_int(x: i64) -> JVal {
+    return jint(x);
+}
+
+fn pj_str(s: string) -> JVal {
+    return jstr(s);
+}
+
+fn pj_obj() -> JVal {
+    return jobj();
+}
+
+fn pj_arr(items: Array<JVal>) -> JVal {
+    return JVal {kind: 5, b: false, i: 0, raw: "", items: items, keys: [], vals: []};
+}
+
+fn pj_put(var o: JVal, key: string, val: JVal) -> JVal {
+    return json_set(o, key, val);
+}

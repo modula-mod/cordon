@@ -1,0 +1,261 @@
+// ace_profile.cor — ACE weakness profiler + mix planner,
+// ported from tools/ace/ace_profile.py (Language Programme
+// Phase B). Consumes an ace_model probe score TSV and emits the
+// weakness profile JSON, the mix plan JSON (both in CPython
+// json.dumps(indent=1, sort_keys=True) form via tools/pyjson.cor)
+// and the stdout table in the Python's exact formats (float
+// cells via tools/pyfmt.cor). Divergence class (Phase A
+// pattern): argparse text is the port's own (exit 2 preserved);
+// a score row whose level/ok fields are not integers aborts with
+// exit 1 where Python raises ValueError (traceback, exit 1).
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor \
+//     tools/pyjson.cor tools/ace/ace_shape.cor \
+//     tools/ace/ace_genlib.cor tools/ace/ace_profile.cor \
+//     -o build/ace_profile
+
+struct ApCell {
+    fam: i64;
+    level: i64;
+    hits: i64;
+    n: i64;
+}
+
+fn ap_flag(a: Array<string>, name: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn ap_cell_idx(cells: Array<ApCell>, fam: i64, level: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len(cells) {
+        if cells[i].fam == fam && cells[i].level == level {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ap_sorted(names0: Array<string>) -> Array<string> {
+    var names: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(names0) {
+        push(names, names0[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(names) {
+        let key: string = names[i];
+        var j: i64 = i - 1;
+        while j >= 0 && names[j] > key {
+            names[j + 1] = names[j];
+            j = j - 1;
+        }
+        names[j + 1] = key;
+        i = i + 1;
+    }
+    return names;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    var scores_path: string = "";
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] == "--out" || a[i] == "--plan" {
+            i = i + 2;
+        } else {
+            if len(scores_path) == 0 {
+                scores_path = a[i];
+            }
+            i = i + 1;
+        }
+    }
+    let out_path: string = ap_flag(a, "--out", "");
+    let plan_path: string = ap_flag(a, "--plan", "");
+    if len(scores_path) == 0 || len(out_path) == 0 || len(plan_path) == 0 {
+        eprint("usage: ace_profile SCORES.tsv --out PROFILE.json --plan PLAN.json");
+        exit(2);
+    }
+    let text: string = read_file(scores_path);
+    var fam_names: Array<string> = [];
+    var fam_hits: Array<i64> = [];
+    var fam_n: Array<i64> = [];
+    var cells: Array<ApCell> = [];
+    let lines: Array<string> = as_split_char(text, 10);
+    var li: i64 = 0;
+    while li < len(lines) {
+        var line: string = lines[li];
+        if len(line) > 0 && substring(line, len(line) - 1, 1) == "\r" {
+            line = substring(line, 0, len(line) - 1);
+        }
+        let parts: Array<string> = as_split_char(line, 9);
+        if len(parts) >= 4 {
+            var fi: i64 = -1;
+            var k: i64 = 0;
+            while k < len(fam_names) {
+                if fam_names[k] == parts[0] {
+                    fi = k;
+                }
+                k = k + 1;
+            }
+            if fi < 0 {
+                push(fam_names, parts[0]);
+                push(fam_hits, 0);
+                push(fam_n, 0);
+                fi = len(fam_names) - 1;
+            }
+            let lv: AgInt = ag_py_int(parts[1]);
+            let okv: AgInt = ag_py_int(parts[3]);
+            if !lv.ok || !okv.ok {
+                eprint("error: bad integer in scores row");
+                exit(1);
+            }
+            var ci: i64 = ap_cell_idx(cells, fi, lv.val);
+            if ci < 0 {
+                push(cells, ApCell {fam: fi, level: lv.val, hits: 0, n: 0});
+                ci = len(cells) - 1;
+            }
+            cells[ci].hits = cells[ci].hits + okv.val;
+            cells[ci].n = cells[ci].n + 1;
+            fam_hits[fi] = fam_hits[fi] + okv.val;
+            fam_n[fi] = fam_n[fi] + 1;
+        }
+        li = li + 1;
+    }
+    var profile: JVal = pj_obj();
+    profile = pj_put(profile, "edge_bar", pj_float(0.8));
+    var prof_fams: JVal = pj_obj();
+    var plan: JVal = pj_obj();
+    var plan_fams: JVal = pj_obj();
+    print(py_pad_right("family", 10) + " " + py_pad_left("acc", 6) + " | per-level accuracy (edge marked *)");
+    let sorted: Array<string> = ap_sorted(fam_names);
+    var si: i64 = 0;
+    while si < len(sorted) {
+        var fi2: i64 = -1;
+        var k2: i64 = 0;
+        while k2 < len(fam_names) {
+            if fam_names[k2] == sorted[si] {
+                fi2 = k2;
+            }
+            k2 = k2 + 1;
+        }
+        let hits: i64 = fam_hits[fi2];
+        let n: i64 = fam_n[fi2];
+        var acc: f64 = 0.0;
+        if n != 0 {
+            acc = hits * 1.0 / (n * 1.0);
+        }
+        var edge: i64 = 0;
+        var meas_sum: f64 = 0.0;
+        var meas_n: i64 = 0;
+        var levels_o: JVal = pj_obj();
+        var cell_txts: Array<string> = [];
+        var lv: i64 = 1;
+        while lv <= 5 {
+            var h: i64 = 0;
+            var m: i64 = 0;
+            let ci2: i64 = ap_cell_idx(cells, fi2, lv);
+            if ci2 >= 0 {
+                h = cells[ci2].hits;
+                m = cells[ci2].n;
+            }
+            var lo: JVal = pj_obj();
+            lo = pj_put(lo, "n", pj_int(m));
+            lo = pj_put(lo, "hits", pj_int(h));
+            if m != 0 {
+                let la: f64 = h * 1.0 / (m * 1.0);
+                lo = pj_put(lo, "acc", pj_float(la));
+                meas_sum = meas_sum + la;
+                meas_n = meas_n + 1;
+                if la >= 0.8 && lv == edge + 1 {
+                    edge = lv;
+                }
+                push(cell_txts, py_pad_left(py_fixed(la, 2), 5));
+            } else {
+                lo = pj_put(lo, "acc", jnull());
+                push(cell_txts, "    -");
+            }
+            levels_o = pj_put(levels_o, str_i64(lv), lo);
+            lv = lv + 1;
+        }
+        // the marker uses the FINAL edge, as in the Python (the row
+        // is formatted after the levels loop completes)
+        var row: string = "";
+        lv = 1;
+        while lv <= 5 {
+            if lv > 1 {
+                row = row + " ";
+            }
+            var marker: string = " ";
+            if lv == edge {
+                marker = "*";
+            }
+            if cell_txts[lv - 1] == "    -" {
+                row = row + "    - ";
+            } else {
+                row = row + cell_txts[lv - 1] + marker;
+            }
+            lv = lv + 1;
+        }
+        var weakness: f64 = 1.0;
+        if meas_n > 0 {
+            weakness = 1.0 - meas_sum / (meas_n * 1.0);
+        }
+        let weight: f64 = 0.15 + weakness;
+        var shares_o: JVal = pj_obj();
+        if edge == 0 || edge == 1 {
+            shares_o = pj_put(shares_o, "1", pj_float(0.7));
+            shares_o = pj_put(shares_o, "2", pj_float(0.3));
+        } else {
+            if edge >= 5 {
+                shares_o = pj_put(shares_o, "4", pj_float(0.25));
+                shares_o = pj_put(shares_o, "5", pj_float(0.75));
+            } else {
+                shares_o = pj_put(shares_o, str_i64(edge), pj_float(0.5));
+                shares_o = pj_put(shares_o, str_i64(edge + 1), pj_float(0.3));
+                let each: f64 = 0.2 / ((edge - 1) * 1.0);
+                var l2: i64 = 1;
+                while l2 < edge {
+                    shares_o = pj_put(shares_o, str_i64(l2), pj_float(each));
+                    l2 = l2 + 1;
+                }
+            }
+        }
+        var pf: JVal = pj_obj();
+        pf = pj_put(pf, "n", pj_int(n));
+        pf = pj_put(pf, "hits", pj_int(hits));
+        pf = pj_put(pf, "acc", pj_float(acc));
+        pf = pj_put(pf, "edge", pj_int(edge));
+        pf = pj_put(pf, "weakness", pj_float(weakness));
+        pf = pj_put(pf, "levels", levels_o);
+        prof_fams = pj_put(prof_fams, sorted[si], pf);
+        var pl: JVal = pj_obj();
+        pl = pj_put(pl, "weight", pj_float(weight));
+        pl = pj_put(pl, "edge", pj_int(edge));
+        pl = pj_put(pl, "level_shares", shares_o);
+        plan_fams = pj_put(plan_fams, sorted[si], pl);
+        print(py_pad_right(sorted[si], 10) + " " + py_pad_left(py_fixed(acc, 3), 6) + " | " + row);
+        si = si + 1;
+    }
+    profile = pj_put(profile, "families", prof_fams);
+    plan = pj_put(plan, "families", plan_fams);
+    if !write_file(out_path, pj_dumps(profile, 1, true, true)) {
+        eprint("error: could not write " + out_path);
+        exit(1);
+    }
+    if !write_file(plan_path, pj_dumps(plan, 1, true, true)) {
+        eprint("error: could not write " + plan_path);
+        exit(1);
+    }
+    print("profile -> " + out_path + " ; plan -> " + plan_path);
+}
