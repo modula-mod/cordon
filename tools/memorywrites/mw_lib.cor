@@ -1,0 +1,436 @@
+// tools/memorywrites/mw_lib.cor — Verified Memory Writes (Engine 6):
+// the evidence gate between the hybrid pipeline and Nodus, and the
+// isolated zoned store it writes to. Design:
+// docs/v1/ENGINES-MEMORY-WRITES-DESIGN.md.
+//
+// Pure logic: outcome records in, gate decisions out. Bundle
+// verification follows the tools/bleed discipline: bundle_id =
+// sha256 over the canonical JSON bundle body (bundle_id itself
+// excluded). The store mirrors one/one_nodus.cor's record
+// discipline (key, key_norm, val, source, turn, confidence,
+// version, status, affect_tag) extended with zone / mark /
+// bundle_id / intro_form. Nothing here touches the live preview's
+// Nodus or its session stores; the store is an isolated test
+// store, serialised by the driver into its run directory.
+
+// ---------- small string helpers (self-contained) ----------
+
+fn mw_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mw_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && ord_at(s, a) == 32 { a = a + 1; }
+    while b > a && ord_at(s, b - 1) == 32 { b = b - 1; }
+    return substring(s, a, b - a);
+}
+
+fn mw_norm_key(k: string) -> string {
+    return mw_trim(mw_lower(k));
+}
+
+fn mw_split(s: string, code: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == code {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+fn mw_join_str(parts: Array<string>, sep: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = out + sep; }
+        out = out + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mw_parse_i64(s: string) -> i64 {
+    var v: i64 = 0;
+    var neg: bool = false;
+    var i: i64 = 0;
+    if len(s) > 0 && ord_at(s, 0) == 45 { neg = true; i = 1; }
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48); }
+        i = i + 1;
+    }
+    if neg { return 0 - v; }
+    return v;
+}
+
+// ---------- bundles ----------
+
+struct MWBundle {
+    present: bool;
+    claim_key: string;
+    claim_value: string;
+    op: string;
+    args: string;
+    result: string;
+    rendering: string;
+    checker: string;
+    checker_version: string;
+    premises: string;
+    bundle_id: string;
+}
+
+fn mw_no_bundle() -> MWBundle {
+    return MWBundle {
+        present: false, claim_key: "", claim_value: "", op: "",
+        args: "", result: "", rendering: "", checker: "",
+        checker_version: "", premises: "", bundle_id: ""
+    };
+}
+
+// The canonical bundle body: every field except bundle_id, hashed
+// as sha256 over the compact sorted-key JSON dump — the exact
+// discipline of tools/bleed's bl_bundle_hash.
+fn mw_bundle_hash(b: MWBundle) -> string {
+    var o: JVal = pj_obj();
+    o = pj_put(o, "args", pj_str(b.args));
+    o = pj_put(o, "checker", pj_str(b.checker));
+    o = pj_put(o, "checker_version", pj_str(b.checker_version));
+    o = pj_put(o, "claim_key", pj_str(b.claim_key));
+    o = pj_put(o, "claim_value", pj_str(b.claim_value));
+    o = pj_put(o, "op", pj_str(b.op));
+    o = pj_put(o, "premises", pj_str(b.premises));
+    o = pj_put(o, "rendering", pj_str(b.rendering));
+    o = pj_put(o, "result", pj_str(b.result));
+    return sha256(pj_dumps(o, 0, true, true));
+}
+
+fn mw_make_bundle(claim_key: string, claim_value: string, op: string,
+                  args: string, result: string, rendering: string,
+                  checker: string, premises: string) -> MWBundle {
+    var b: MWBundle = MWBundle {
+        present: true, claim_key: claim_key, claim_value: claim_value,
+        op: op, args: args, result: result, rendering: rendering,
+        checker: checker, checker_version: "1.1.0",
+        premises: premises, bundle_id: ""
+    };
+    b.bundle_id = mw_bundle_hash(b);
+    return b;
+}
+
+// ---------- outcomes ----------
+
+struct MWOutcome {
+    id: string;
+    owner: string;
+    key: string;
+    value: string;
+    mark: string;
+    source: string;
+    fail_class: string;
+    bundle: MWBundle;
+    premises: Array<string>;
+}
+
+// ---------- the isolated store ----------
+
+struct MWRecord {
+    key: string;
+    key_norm: string;
+    val: string;
+    source: string;
+    turn: i64;
+    confidence: f64;
+    version: i64;
+    status: i64;
+    affect_tag: string;
+    zone: string;
+    mark: string;
+    bundle_id: string;
+    intro_form: string;
+}
+
+struct MWStore {
+    recs: Array<MWRecord>;
+    turn_counter: i64;
+    epoch: i64;
+}
+
+fn mw_store_new() -> MWStore {
+    var recs: Array<MWRecord> = [];
+    return MWStore { recs: recs, turn_counter: 0, epoch: 1 };
+}
+
+fn mw_write_fact(var st: MWStore, o: MWOutcome) {
+    st.turn_counter = st.turn_counter + 1;
+    let kn: string = mw_norm_key(o.key);
+    var ver: i64 = 1;
+    var i: i64 = 0;
+    while i < len(st.recs) {
+        if st.recs[i].zone == "FACT" && st.recs[i].key_norm == kn && st.recs[i].status == 0 {
+            ver = st.recs[i].version + 1;
+            st.recs[i].status = 1;
+        }
+        i = i + 1;
+    }
+    let rec: MWRecord = MWRecord {
+        key: o.key, key_norm: kn, val: o.value, source: o.source,
+        turn: st.turn_counter, confidence: 1.0, version: ver, status: 0,
+        affect_tag: "", zone: "FACT", mark: "PROVEN",
+        bundle_id: o.bundle.bundle_id, intro_form: "aki-exec"
+    };
+    push(st.recs, rec);
+}
+
+fn mw_write_zone(var st: MWStore, zone: string, o: MWOutcome, stored_mark: string) {
+    st.turn_counter = st.turn_counter + 1;
+    var conf: f64 = 0.5;
+    if zone == "FAILURE" { conf = 0.0; }
+    let rec: MWRecord = MWRecord {
+        key: o.key, key_norm: mw_norm_key(o.key), val: o.value,
+        source: o.source, turn: st.turn_counter, confidence: conf,
+        version: 1, status: 0, affect_tag: "", zone: zone,
+        mark: stored_mark, bundle_id: o.bundle.bundle_id, intro_form: ""
+    };
+    push(st.recs, rec);
+}
+
+// Fact recall reads only FACT-zone ACTIVE records. Returns the
+// record index, or -1.
+fn mw_recall_fact_idx(st: MWStore, key: string) -> i64 {
+    let kn: string = mw_norm_key(key);
+    var found: i64 = -1;
+    var i: i64 = 0;
+    while i < len(st.recs) {
+        if st.recs[i].zone == "FACT" && st.recs[i].key_norm == kn && st.recs[i].status == 0 {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+// Previous-value recall: the highest-version SUPERSEDED fact for
+// the key, or -1.
+fn mw_recall_previous_idx(st: MWStore, key: string) -> i64 {
+    let kn: string = mw_norm_key(key);
+    var found: i64 = -1;
+    var best: i64 = 0;
+    var i: i64 = 0;
+    while i < len(st.recs) {
+        if st.recs[i].zone == "FACT" && st.recs[i].key_norm == kn && st.recs[i].status == 1 {
+            if st.recs[i].version > best {
+                best = st.recs[i].version;
+                found = i;
+            }
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mw_recall_zone_idx(st: MWStore, zone: string, key: string) -> i64 {
+    let kn: string = mw_norm_key(key);
+    var found: i64 = -1;
+    var i: i64 = 0;
+    while i < len(st.recs) {
+        if st.recs[i].zone == zone && st.recs[i].key_norm == kn {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mw_premise_resolved(st: MWStore, bid: string) -> bool {
+    var i: i64 = 0;
+    while i < len(st.recs) {
+        if st.recs[i].zone == "FACT" && st.recs[i].bundle_id == bid {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- serialisation (restart = reload) ----------
+
+fn mw_san(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 9 || c == 10 || c == 13 {
+            out = out + " ";
+        } else {
+            out = out + chr(c);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mw_conf_code(f: f64) -> string {
+    if f >= 0.99 { return "100"; }
+    if f >= 0.49 { return "50"; }
+    return "0";
+}
+
+fn mw_conf_val(code: string) -> f64 {
+    if code == "100" { return 1.0; }
+    if code == "50" { return 0.5; }
+    return 0.0;
+}
+
+fn mw_serialise(st: MWStore) -> string {
+    var out: string = "MWSTORE1\t" + str_i64(st.epoch) + "\t" + str_i64(st.turn_counter) + "\n";
+    var i: i64 = 0;
+    while i < len(st.recs) {
+        let r: MWRecord = st.recs[i];
+        var f: Array<string> = [
+            mw_san(r.key), mw_san(r.key_norm), mw_san(r.val), mw_san(r.source),
+            str_i64(r.turn), mw_conf_code(r.confidence), str_i64(r.version),
+            str_i64(r.status), mw_san(r.affect_tag), r.zone, r.mark,
+            r.bundle_id, r.intro_form
+        ];
+        out = out + mw_join_str(f, "\t") + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mw_parse(s: string) -> MWStore {
+    var st: MWStore = mw_store_new();
+    let lines: Array<string> = mw_split(s, 10);
+    var li: i64 = 0;
+    while li < len(lines) {
+        let line: string = lines[li];
+        if len(line) > 0 {
+            let f: Array<string> = mw_split(line, 9);
+            if f[0] == "MWSTORE1" {
+                st.epoch = mw_parse_i64(f[1]);
+                st.turn_counter = mw_parse_i64(f[2]);
+            } else {
+                if len(f) == 13 {
+                    let rec: MWRecord = MWRecord {
+                        key: f[0], key_norm: f[1], val: f[2], source: f[3],
+                        turn: mw_parse_i64(f[4]), confidence: mw_conf_val(f[5]),
+                        version: mw_parse_i64(f[6]), status: mw_parse_i64(f[7]),
+                        affect_tag: f[8], zone: f[9], mark: f[10],
+                        bundle_id: f[11], intro_form: f[12]
+                    };
+                    push(st.recs, rec);
+                }
+            }
+        }
+        li = li + 1;
+    }
+    return st;
+}
+
+// ---------- the gate ----------
+
+struct MWDecision {
+    decision: string;
+    reason: string;
+}
+
+fn mw_refuse(reason: string) -> MWDecision {
+    return MWDecision { decision: "REFUSE", reason: reason };
+}
+
+// The decision procedure of the design, in order. Applies the
+// write (if any) to the store and returns the decision. Every
+// outcome produces exactly one decision.
+fn mw_apply(var st: MWStore, o: MWOutcome) -> MWDecision {
+    // 1. A user assertion is stored as an assertion, never as
+    //    fact, whatever mark it arrives wearing.
+    if o.source == "user" {
+        mw_write_zone(st, "QUARANTINE", o, "TESTING");
+        return MWDecision { decision: "QUARANTINE", reason: "assertion" };
+    }
+    // Attempt failures (binding / execution / abstention after an
+    // attempt) are recorded as failures, not as claims.
+    if len(o.fail_class) > 0 {
+        mw_write_zone(st, "FAILURE", o, o.mark);
+        return MWDecision { decision: "RECORD-FAILURE", reason: "attempt-failure" };
+    }
+    // 2. Mark is not PROVEN: no fact write, ever.
+    if o.mark == "TESTING" {
+        mw_write_zone(st, "QUARANTINE", o, "TESTING");
+        return MWDecision { decision: "QUARANTINE", reason: "mark-testing" };
+    }
+    if o.mark == "UNKNOWN" {
+        return mw_refuse("mark-unknown");
+    }
+    if o.mark == "NO-CLAIM" {
+        return mw_refuse("mark-no-claim");
+    }
+    if o.mark == "CONTRADICTED" || o.mark == "REFUTED" {
+        mw_write_zone(st, "FAILURE", o, o.mark);
+        return MWDecision { decision: "RECORD-FAILURE", reason: "mark-contradicted" };
+    }
+    if o.mark == "PROVEN" {
+        // 3a. A claim without a bundle is not writable as fact.
+        if !o.bundle.present {
+            return mw_refuse("no-bundle");
+        }
+        // 3b. Bundle self-consistency: the hash must re-derive.
+        if mw_bundle_hash(o.bundle) != o.bundle.bundle_id {
+            return mw_refuse("bundle-hash");
+        }
+        // The premises the claim presents must be the premises the
+        // checked bundle covers.
+        if mw_join_str(o.premises, ",") != o.bundle.premises {
+            return mw_refuse("bundle-hash");
+        }
+        // 3c. Registered introduction form for a fact write: AKI
+        //     execution only. A Pandora citation is stored as a
+        //     sourced assertion, never as an executed fact.
+        if o.bundle.checker == "pandora-atom" {
+            mw_write_zone(st, "QUARANTINE", o, "TESTING");
+            return MWDecision { decision: "QUARANTINE", reason: "citation-not-execution" };
+        }
+        if o.bundle.checker != "aki-exec" {
+            return mw_refuse("unregistered-form");
+        }
+        // 3d. The claim must agree with its bundle.
+        if o.value != o.bundle.claim_value || o.value != o.bundle.result {
+            return mw_refuse("value-mismatch");
+        }
+        if o.key != o.bundle.claim_key {
+            return mw_refuse("key-mismatch");
+        }
+        // 3e. Premise rule: every premise must already stand as a
+        //     verified fact. TESTING may not parent PROVEN.
+        var pi: i64 = 0;
+        while pi < len(o.premises) {
+            if !mw_premise_resolved(st, o.premises[pi]) {
+                return mw_refuse("premise-unresolved");
+            }
+            pi = pi + 1;
+        }
+        // 4. Write.
+        mw_write_fact(st, o);
+        return MWDecision { decision: "WRITE-FACT", reason: "OK" };
+    }
+    return mw_refuse("mark-unrecognised");
+}

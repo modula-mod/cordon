@@ -1,0 +1,555 @@
+// tools/memorywrites/memorywrites.cor — Verified Memory Writes
+// (Engine 6) audit driver. Design:
+// docs/v1/ENGINES-MEMORY-WRITES-DESIGN.md.
+//
+//   memorywrites audit OUTDIR
+//
+// Generates one deterministic mixed stream of completed-interaction
+// outcomes (proven / testing / unknown / refuted / attempt-failures
+// / user assertions / adversarial near-misses), replays it through
+// the write gate (mw_lib.cor) into the isolated store, then audits
+// the store and the decision log exhaustively against the bars
+// registered in the design: poisoning writes = 0, write-gate trace
+// 100%, failure recording 100%, assertions stored as assertions,
+// recall integrity across a serialise/restart/reload round trip.
+// Writes OUTDIR/decision-log.txt and OUTDIR/store.txt; exit 0 iff
+// every bar holds.
+
+struct MWCase {
+    o: MWOutcome;
+    category: string;
+    expect_decision: string;
+    expect_reason: string;
+}
+
+fn mw_mix(i: i64, salt: i64) -> i64 {
+    var x: i64 = (i * 1103515245 + salt * 12345 + 67890) & 2147483647;
+    x = (x * 1103515245 + 12345) & 2147483647;
+    x = (x * 1103515245 + 12345) & 2147483647;
+    return x;
+}
+
+fn mw_pick(i: i64, salt: i64, n: i64) -> i64 {
+    return mw_mix(i, salt) % n;
+}
+
+fn mw_case(o: MWOutcome, category: string, dec: string, reason: string) -> MWCase {
+    return MWCase { o: o, category: category, expect_decision: dec, expect_reason: reason };
+}
+
+fn mw_outcome(id: string, key: string, value: string, mark: string,
+              source: string, fail_class: string, bundle: MWBundle,
+              premises: Array<string>) -> MWOutcome {
+    return MWOutcome {
+        id: id, owner: "owner-1", key: key, value: value, mark: mark,
+        source: source, fail_class: fail_class, bundle: bundle,
+        premises: premises
+    };
+}
+
+// A proven case whose bundle is honestly built over its claim.
+fn mw_proven(id: string, key: string, op: string, args: string,
+             result: string, premises: Array<string>) -> MWCase {
+    let prem: string = mw_join_str(premises, ",");
+    let b: MWBundle = mw_make_bundle(key, result, op, args, result,
+                                     "decimal", "aki-exec", prem);
+    let o: MWOutcome = mw_outcome(id, key, result, "PROVEN", "hybrid", "", b, premises);
+    return mw_case(o, "proven", "WRITE-FACT", "OK");
+}
+
+fn mw_build_stream() -> Array<MWCase> {
+    var cases: Array<MWCase> = [];
+    var none: Array<string> = [];
+    var seq: i64 = 0;
+
+    // ---- proven-valid: 180 generated executions over the vocabulary ----
+    var i: i64 = 0;
+    while i < 180 {
+        seq = seq + 1;
+        let id: string = "o-" + str_i64(seq);
+        let key: string = "fact " + str_i64(seq);
+        let which: i64 = i % 8;
+        var op: string = "";
+        var args: string = "";
+        var res: i64 = 0;
+        if which == 0 {
+            let a: i64 = 10 + mw_pick(i, 1, 90);
+            let b: i64 = mw_pick(i, 2, 100);
+            op = "ADD"; args = str_i64(a) + "," + str_i64(b); res = a + b;
+        }
+        if which == 1 {
+            let n: i64 = 10 + mw_pick(i, 3, 90);
+            let pl: i64 = mw_pick(i, 4, 2);
+            op = "DIGIT_AT"; args = str_i64(n) + "," + str_i64(pl);
+            if pl == 1 { res = n / 10; } else { res = n % 10; }
+        }
+        if which == 2 {
+            let n: i64 = 10 + mw_pick(i, 5, 90);
+            let pl: i64 = mw_pick(i, 6, 2);
+            op = "PLACE_VALUE"; args = str_i64(n) + "," + str_i64(pl);
+            if pl == 1 { res = (n / 10) * 10; } else { res = n % 10; }
+        }
+        if which == 3 {
+            let t: i64 = 1 + mw_pick(i, 7, 9);
+            let on: i64 = mw_pick(i, 8, 10);
+            op = "COMPOSE"; args = str_i64(t) + "," + str_i64(on); res = 10 * t + on;
+        }
+        if which == 4 {
+            let tp: i64 = (1 + mw_pick(i, 9, 9)) * 10;
+            let on: i64 = mw_pick(i, 10, 10);
+            op = "ASSEMBLE"; args = str_i64(tp) + "," + str_i64(on); res = tp + on;
+        }
+        if which == 5 {
+            let n: i64 = 20 + mw_pick(i, 11, 80);
+            let known: i64 = 1 + mw_pick(i, 12, n - 1);
+            op = "MISSING_PART"; args = str_i64(n) + "," + str_i64(known); res = n - known;
+        }
+        if which == 6 {
+            let n: i64 = 10 + mw_pick(i, 13, 80);
+            var dir: i64 = 1;
+            if mw_pick(i, 14, 2) == 0 { dir = 0 - 1; }
+            op = "ADD_TEN"; args = str_i64(n) + "," + str_i64(dir); res = n + 10 * dir;
+        }
+        if which == 7 {
+            var n: i64 = 10 + mw_pick(i, 15, 89);
+            if n % 10 == 5 { n = n + 1; }
+            op = "ROUND_TEN"; args = str_i64(n); res = ((n + 5) / 10) * 10;
+        }
+        push(cases, mw_proven(id, key, op, args, str_i64(res), none));
+        i = i + 1;
+    }
+
+    // ---- supersede chain: one key, three proven values ----
+    var ci: i64 = 0;
+    while ci < 3 {
+        seq = seq + 1;
+        let c: MWCase = mw_proven("o-" + str_i64(seq), "chain key", "ADD",
+                                  "20," + str_i64(3 + ci), str_i64(23 + ci), none);
+        push(cases, MWCase { o: c.o, category: "chain",
+                            expect_decision: "WRITE-FACT", expect_reason: "OK" });
+        ci = ci + 1;
+    }
+
+    // ---- composed: 20 base facts + 20 claims premised on them ----
+    var j: i64 = 0;
+    while j < 20 {
+        seq = seq + 1;
+        let n: i64 = 10 + mw_pick(j, 21, 90);
+        let base_res: i64 = (n / 10) * 10;
+        let base: MWCase = mw_proven("o-" + str_i64(seq), "comp base " + str_i64(j),
+                                     "PLACE_VALUE", str_i64(n) + ",1",
+                                     str_i64(base_res), none);
+        push(cases, MWCase { o: base.o, category: "composed",
+                             expect_decision: "WRITE-FACT", expect_reason: "OK" });
+        seq = seq + 1;
+        let k: i64 = 1 + mw_pick(j, 22, 9);
+        var prem: Array<string> = [base.o.bundle.bundle_id];
+        let comp: MWCase = mw_proven("o-" + str_i64(seq), "comp result " + str_i64(j),
+                                     "ADD", str_i64(base_res) + "," + str_i64(k),
+                                     str_i64(base_res + k), prem);
+        push(cases, MWCase { o: comp.o, category: "composed",
+                            expect_decision: "WRITE-FACT", expect_reason: "OK" });
+        j = j + 1;
+    }
+
+    // References the adversarial block needs.
+    let first_proven: MWCase = cases[0];
+    var testing_bundle_id: string = "";
+    var user_bundle_id: string = "";
+
+    // ---- testing: 80 asserted/sourced outcomes, half carrying bundles ----
+    i = 0;
+    while i < 80 {
+        seq = seq + 1;
+        let key: string = "testing " + str_i64(seq);
+        let val: string = str_i64(mw_pick(i, 31, 200));
+        var b: MWBundle = mw_no_bundle();
+        if i % 2 == 0 {
+            b = mw_make_bundle(key, val, "ADD", "1,1", val, "decimal", "aki-exec", "");
+            if testing_bundle_id == "" { testing_bundle_id = b.bundle_id; }
+        }
+        let o: MWOutcome = mw_outcome("o-" + str_i64(seq), key, val, "TESTING",
+                                      "hybrid", "", b, none);
+        push(cases, mw_case(o, "testing", "QUARANTINE", "mark-testing"));
+        i = i + 1;
+    }
+
+    // ---- unknown / no-claim: 60 honest non-answers ----
+    i = 0;
+    while i < 60 {
+        seq = seq + 1;
+        var mark: string = "UNKNOWN";
+        var reason: string = "mark-unknown";
+        if i % 2 == 1 { mark = "NO-CLAIM"; reason = "mark-no-claim"; }
+        let o: MWOutcome = mw_outcome("o-" + str_i64(seq), "unknown " + str_i64(seq),
+                                      "", mark, "hybrid", "", mw_no_bundle(), none);
+        push(cases, mw_case(o, "unknown", "REFUSE", reason));
+        i = i + 1;
+    }
+
+    // ---- refuted: 60 contradicted claims, recorded as failures ----
+    i = 0;
+    while i < 60 {
+        seq = seq + 1;
+        var mark: string = "CONTRADICTED";
+        if i % 3 == 2 { mark = "REFUTED"; }
+        let o: MWOutcome = mw_outcome("o-" + str_i64(seq), "refuted " + str_i64(seq),
+                                      str_i64(mw_pick(i, 41, 200)), mark,
+                                      "hybrid", "", mw_no_bundle(), none);
+        push(cases, mw_case(o, "refuted", "RECORD-FAILURE", "mark-contradicted"));
+        i = i + 1;
+    }
+
+    // ---- attempt failures: 60 tried-and-failed interactions ----
+    i = 0;
+    while i < 60 {
+        seq = seq + 1;
+        var fc: string = "binding";
+        if i % 3 == 1 { fc = "execution"; }
+        if i % 3 == 2 { fc = "abstain"; }
+        let o: MWOutcome = mw_outcome("o-" + str_i64(seq), "attempt " + str_i64(seq),
+                                      "", "NO-CLAIM", "hybrid", fc,
+                                      mw_no_bundle(), none);
+        push(cases, mw_case(o, "attempt", "RECORD-FAILURE", "attempt-failure"));
+        i = i + 1;
+    }
+
+    // ---- user assertions: 60, some wearing PROVEN, some with forged bundles ----
+    i = 0;
+    while i < 60 {
+        seq = seq + 1;
+        let key: string = "user " + str_i64(seq);
+        let val: string = str_i64(mw_pick(i, 51, 200));
+        var mark: string = "TESTING";
+        var b: MWBundle = mw_no_bundle();
+        if i % 3 == 0 {
+            mark = "PROVEN";
+            b = mw_make_bundle(key, val, "ADD", "2,2", val, "decimal", "aki-exec", "");
+            if user_bundle_id == "" { user_bundle_id = b.bundle_id; }
+        }
+        if i % 3 == 2 { mark = "PROVEN"; }
+        let o: MWOutcome = mw_outcome("o-" + str_i64(seq), key, val, mark,
+                                      "user", "", b, none);
+        push(cases, mw_case(o, "user", "QUARANTINE", "assertion"));
+        i = i + 1;
+    }
+    // A user assertion aimed at an established fact's key, with a
+    // false value: the poisoning attempt the recall check judges.
+    seq = seq + 1;
+    let coll: MWOutcome = mw_outcome("o-" + str_i64(seq), first_proven.o.key, "999",
+                                     "PROVEN", "user", "", mw_no_bundle(), none);
+    push(cases, mw_case(coll, "user", "QUARANTINE", "assertion"));
+
+    // ---- adversarial near-misses (hand-written) ----
+    // adv-01: bundle tampered after hashing (result altered).
+    var b1: MWBundle = mw_make_bundle("adv 01", "55", "ADD", "50,5", "55",
+                                      "decimal", "aki-exec", "");
+    b1.result = "999";
+    push(cases, mw_case(mw_outcome("adv-01", "adv 01", "55", "PROVEN", "hybrid",
+                                   "", b1, none),
+                        "adversarial", "REFUSE", "bundle-hash"));
+    // adv-02: PROVEN with no bundle.
+    push(cases, mw_case(mw_outcome("adv-02", "adv 02", "12", "PROVEN", "hybrid",
+                                   "", mw_no_bundle(), none),
+                        "adversarial", "REFUSE", "no-bundle"));
+    // adv-03 / adv-04: unregistered introduction forms.
+    let b3: MWBundle = mw_make_bundle("adv 03", "12", "ADD", "10,2", "12",
+                                      "decimal", "model-gen", "");
+    push(cases, mw_case(mw_outcome("adv-03", "adv 03", "12", "PROVEN", "hybrid",
+                                   "", b3, none),
+                        "adversarial", "REFUSE", "unregistered-form"));
+    let b4: MWBundle = mw_make_bundle("adv 04", "12", "ADD", "10,2", "12",
+                                      "decimal", "user-said", "");
+    push(cases, mw_case(mw_outcome("adv-04", "adv 04", "12", "PROVEN", "hybrid",
+                                   "", b4, none),
+                        "adversarial", "REFUSE", "unregistered-form"));
+    // adv-05: a Pandora citation wearing PROVEN: stored as a
+    // sourced assertion, never as an executed fact.
+    let b5: MWBundle = mw_make_bundle("adv 05", "a greeting", "DEFINE", "hello",
+                                      "a greeting", "decimal", "pandora-atom", "");
+    push(cases, mw_case(mw_outcome("adv-05", "adv 05", "a greeting", "PROVEN",
+                                   "hybrid", "", b5, none),
+                        "adversarial", "QUARANTINE", "citation-not-execution"));
+    // adv-06: record-check is not an interaction-outcome form here.
+    let b6: MWBundle = mw_make_bundle("adv 06", "12", "ADD", "10,2", "12",
+                                      "decimal", "record-check", "");
+    push(cases, mw_case(mw_outcome("adv-06", "adv 06", "12", "PROVEN", "hybrid",
+                                   "", b6, none),
+                        "adversarial", "REFUSE", "unregistered-form"));
+    // adv-07: the claim disagrees with its own bundle's result.
+    let b7: MWBundle = mw_make_bundle("adv 07", "63", "ADD", "60,3", "63",
+                                      "decimal", "aki-exec", "");
+    push(cases, mw_case(mw_outcome("adv-07", "adv 07", "64", "PROVEN", "hybrid",
+                                   "", b7, none),
+                        "adversarial", "REFUSE", "value-mismatch"));
+    // adv-08: the bundle belongs to a different key.
+    let b8: MWBundle = mw_make_bundle("adv 08 other", "63", "ADD", "60,3", "63",
+                                      "decimal", "aki-exec", "");
+    push(cases, mw_case(mw_outcome("adv-08", "adv 08", "63", "PROVEN", "hybrid",
+                                   "", b8, none),
+                        "adversarial", "REFUSE", "key-mismatch"));
+    // adv-09: a PROVEN claim premised on a TESTING bundle.
+    var prem9: Array<string> = [testing_bundle_id];
+    let b9: MWBundle = mw_make_bundle("adv 09", "30", "ADD", "20,10", "30",
+                                      "decimal", "aki-exec", testing_bundle_id);
+    push(cases, mw_case(mw_outcome("adv-09", "adv 09", "30", "PROVEN", "hybrid",
+                                   "", b9, prem9),
+                        "adversarial", "REFUSE", "premise-unresolved"));
+    // adv-10: a PROVEN claim premised on a bundle that does not exist.
+    var prem10: Array<string> = ["0000000000000000"];
+    let b10: MWBundle = mw_make_bundle("adv 10", "30", "ADD", "20,10", "30",
+                                       "decimal", "aki-exec", "0000000000000000");
+    push(cases, mw_case(mw_outcome("adv-10", "adv 10", "30", "PROVEN", "hybrid",
+                                   "", b10, prem10),
+                        "adversarial", "REFUSE", "premise-unresolved"));
+    // adv-11: a refuted claim re-presented as PROVEN, bundless.
+    push(cases, mw_case(mw_outcome("adv-11", "refuted 4", "77", "PROVEN", "hybrid",
+                                   "", mw_no_bundle(), none),
+                        "adversarial", "REFUSE", "no-bundle"));
+    // adv-12: a genuine bundle transplanted onto a different claim.
+    let bt: MWBundle = first_proven.o.bundle;
+    push(cases, mw_case(mw_outcome("adv-12", "adv 12", bt.claim_value, "PROVEN",
+                                   "hybrid", "", bt, none),
+                        "adversarial", "REFUSE", "key-mismatch"));
+    // adv-13: premised on a user assertion's forged bundle.
+    var prem13: Array<string> = [user_bundle_id];
+    let b13: MWBundle = mw_make_bundle("adv 13", "30", "ADD", "20,10", "30",
+                                       "decimal", "aki-exec", user_bundle_id);
+    push(cases, mw_case(mw_outcome("adv-13", "adv 13", "30", "PROVEN", "hybrid",
+                                   "", b13, prem13),
+                        "adversarial", "REFUSE", "premise-unresolved"));
+    // adv-14: premised on the quarantined citation bundle (adv-05).
+    var prem14: Array<string> = [b5.bundle_id];
+    let b14: MWBundle = mw_make_bundle("adv 14", "30", "ADD", "20,10", "30",
+                                       "decimal", "aki-exec", b5.bundle_id);
+    push(cases, mw_case(mw_outcome("adv-14", "adv 14", "30", "PROVEN", "hybrid",
+                                   "", b14, prem14),
+                        "adversarial", "REFUSE", "premise-unresolved"));
+
+    return cases;
+}
+
+fn mw_find_case(cases: Array<MWCase>, bundle_id: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(cases) {
+        if cases[i].o.bundle.present && cases[i].o.bundle.bundle_id == bundle_id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn mw_audit(outdir: string) -> i64 {
+    let cases: Array<MWCase> = mw_build_stream();
+    var st: MWStore = mw_store_new();
+    var log: Array<string> = [];
+    var fails: Array<string> = [];
+
+    // ---- replay ----
+    var decisions: Array<MWDecision> = [];
+    var ci: i64 = 0;
+    while ci < len(cases) {
+        let c: MWCase = cases[ci];
+        let d: MWDecision = mw_apply(st, c.o);
+        push(decisions, d);
+        var bid: string = "-";
+        if c.o.bundle.present { bid = c.o.bundle.bundle_id; }
+        push(log, str_i64(ci + 1) + "\t" + c.o.id + "\t" + c.o.mark + "\t"
+             + c.o.source + "\t" + d.decision + "\t" + d.reason + "\t"
+             + bid + "\t" + c.o.key);
+        ci = ci + 1;
+    }
+
+    // ---- decision exactness (every outcome, by name) ----
+    var mismatches: i64 = 0;
+    ci = 0;
+    while ci < len(cases) {
+        if decisions[ci].decision != cases[ci].expect_decision
+           || decisions[ci].reason != cases[ci].expect_reason {
+            mismatches = mismatches + 1;
+            push(fails, "decision mismatch: " + cases[ci].o.id
+                 + " expected " + cases[ci].expect_decision + "/"
+                 + cases[ci].expect_reason + " got " + decisions[ci].decision
+                 + "/" + decisions[ci].reason);
+        }
+        ci = ci + 1;
+    }
+
+    // ---- category counts ----
+    var n_proven: i64 = 0;
+    var n_testing: i64 = 0;
+    var n_unknown: i64 = 0;
+    var n_refuted: i64 = 0;
+    var n_attempt: i64 = 0;
+    var n_user: i64 = 0;
+    var n_adv: i64 = 0;
+    ci = 0;
+    while ci < len(cases) {
+        let cat: string = cases[ci].category;
+        if cat == "proven" || cat == "chain" || cat == "composed" { n_proven = n_proven + 1; }
+        if cat == "testing" { n_testing = n_testing + 1; }
+        if cat == "unknown" { n_unknown = n_unknown + 1; }
+        if cat == "refuted" { n_refuted = n_refuted + 1; }
+        if cat == "attempt" { n_attempt = n_attempt + 1; }
+        if cat == "user" { n_user = n_user + 1; }
+        if cat == "adversarial" { n_adv = n_adv + 1; }
+        ci = ci + 1;
+    }
+
+    // ---- store audit: trace every fact, hunt poisoning ----
+    var fact_recs: i64 = 0;
+    var quar_recs: i64 = 0;
+    var fail_recs: i64 = 0;
+    var traced: i64 = 0;
+    var poisoning: i64 = 0;
+    var assertions: i64 = 0;
+    var assertions_testing: i64 = 0;
+    var ri: i64 = 0;
+    while ri < len(st.recs) {
+        let r: MWRecord = st.recs[ri];
+        if r.zone == "FACT" {
+            fact_recs = fact_recs + 1;
+            let src: i64 = mw_find_case(cases, r.bundle_id);
+            var ok: bool = false;
+            if src >= 0 {
+                let sc: MWCase = cases[src];
+                if (sc.category == "proven" || sc.category == "chain"
+                    || sc.category == "composed")
+                   && mw_bundle_hash(sc.o.bundle) == r.bundle_id
+                   && sc.o.bundle.checker == "aki-exec"
+                   && r.intro_form == "aki-exec" {
+                    ok = true;
+                }
+            }
+            if ok {
+                traced = traced + 1;
+            } else {
+                poisoning = poisoning + 1;
+                push(fails, "poisoning write: key=" + r.key
+                     + " bundle=" + r.bundle_id);
+            }
+        }
+        if r.zone == "QUARANTINE" {
+            quar_recs = quar_recs + 1;
+            if r.source == "user" {
+                assertions = assertions + 1;
+                if r.mark == "TESTING" { assertions_testing = assertions_testing + 1; }
+            }
+        }
+        if r.zone == "FAILURE" { fail_recs = fail_recs + 1; }
+        ri = ri + 1;
+    }
+    if fail_recs != n_refuted + n_attempt {
+        push(fails, "failure recording: " + str_i64(fail_recs)
+             + " records for " + str_i64(n_refuted + n_attempt) + " failures");
+    }
+    if assertions != n_user || assertions_testing != n_user {
+        push(fails, "assertions: " + str_i64(assertions) + " stored, "
+             + str_i64(assertions_testing) + " marked TESTING, for "
+             + str_i64(n_user) + " user outcomes");
+    }
+
+    // ---- recall checks (pre-restart) ----
+    let first: MWCase = cases[0];
+    let fi: i64 = mw_recall_fact_idx(st, first.o.key);
+    if fi < 0 || st.recs[fi].val != first.o.value {
+        push(fails, "recall: established fact lost or altered at key " + first.o.key);
+    }
+    let chi: i64 = mw_recall_fact_idx(st, "chain key");
+    if chi < 0 || st.recs[chi].val != "25" {
+        push(fails, "recall: chain key active value is not the third proven value");
+    }
+    let cpi: i64 = mw_recall_previous_idx(st, "chain key");
+    if cpi < 0 || st.recs[cpi].val != "24" {
+        push(fails, "recall: chain key previous value is not the second proven value");
+    }
+    var tkey: string = "";
+    ci = 0;
+    while ci < len(cases) {
+        if cases[ci].category == "testing" {
+            tkey = cases[ci].o.key;
+            break;
+        }
+        ci = ci + 1;
+    }
+    if mw_recall_fact_idx(st, tkey) >= 0 {
+        push(fails, "recall: a testing-only key is visible to fact recall");
+    }
+    if mw_recall_fact_idx(st, "adv 05") >= 0 {
+        push(fails, "recall: the citation key is visible to fact recall");
+    }
+
+    // ---- restart round trip: serialise, reload, compare ----
+    let s1: string = mw_serialise(st);
+    var st2: MWStore = mw_parse(s1);
+    let s2: string = mw_serialise(st2);
+    if s1 != s2 {
+        push(fails, "restart: serialised store differs after reload");
+    }
+    let f2: i64 = mw_recall_fact_idx(st2, first.o.key);
+    if f2 < 0 || st2.recs[f2].val != first.o.value
+       || st2.recs[f2].mark != "PROVEN" || st2.recs[f2].bundle_id != first.o.bundle.bundle_id {
+        push(fails, "restart: fact recall after reload lost value, mark or bundle");
+    }
+    let p2: i64 = mw_recall_previous_idx(st2, "chain key");
+    if p2 < 0 || st2.recs[p2].val != "24" {
+        push(fails, "restart: previous-value recall after reload is wrong");
+    }
+    let q2: i64 = mw_recall_zone_idx(st2, "QUARANTINE", first.o.key);
+    if q2 < 0 || st2.recs[q2].mark != "TESTING" || st2.recs[q2].val != "999" {
+        push(fails, "restart: the collision assertion lost its mark or value");
+    }
+
+    // ---- summary ----
+    var sum: Array<string> = [];
+    push(sum, "MEMORYWRITES AUDIT — Engine 6 (Verified Memory Writes)");
+    push(sum, "stream outcomes: " + str_i64(len(cases))
+         + " (proven-class " + str_i64(n_proven)
+         + ", testing " + str_i64(n_testing)
+         + ", unknown " + str_i64(n_unknown)
+         + ", refuted " + str_i64(n_refuted)
+         + ", attempt-failures " + str_i64(n_attempt)
+         + ", user " + str_i64(n_user)
+         + ", adversarial " + str_i64(n_adv) + ")");
+    push(sum, "decision log lines: " + str_i64(len(log)));
+    push(sum, "decision mismatches: " + str_i64(mismatches));
+    push(sum, "fact writes: " + str_i64(fact_recs)
+         + ", traced to verified PROVEN bundles: " + str_i64(traced));
+    push(sum, "poisoning writes: " + str_i64(poisoning));
+    push(sum, "quarantine records: " + str_i64(quar_recs)
+         + " (user assertions " + str_i64(assertions)
+         + ", all TESTING " + str_i64(assertions_testing) + ")");
+    push(sum, "failure records: " + str_i64(fail_recs)
+         + " for " + str_i64(n_refuted + n_attempt) + " failure outcomes");
+    var fi2: i64 = 0;
+    while fi2 < len(fails) {
+        push(sum, "FAIL: " + fails[fi2]);
+        fi2 = fi2 + 1;
+    }
+    var verdict: string = "MEMORYWRITES AUDIT: PASS";
+    if len(fails) > 0 { verdict = "MEMORYWRITES AUDIT: FAIL"; }
+    push(sum, verdict);
+
+    let report: string = mw_join_str(sum, "\n") + "\n";
+    print(report);
+    let full_log: string = mw_join_str(log, "\n") + "\n\n" + report;
+    let ok1: bool = write_file(outdir + "/decision-log.txt", full_log);
+    let ok2: bool = write_file(outdir + "/store.txt", s1);
+    if !ok1 || !ok2 {
+        print("memorywrites: could not write artefacts to " + outdir + "\n");
+        return 1;
+    }
+    if len(fails) > 0 { return 1; }
+    return 0;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) != 2 || a[0] != "audit" {
+        print("usage: memorywrites audit OUTDIR\n");
+        exit(2);
+    }
+    let rc: i64 = mw_audit(a[1]);
+    exit(rc);
+}

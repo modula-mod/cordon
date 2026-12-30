@@ -177,3 +177,18 @@ separate call. No widening of the registered introduction-form
 list by this engine — adding a form is a governed decision of
 the same gravity as the epistemic design's §2 rule, not a
 library change.
+
+## 7. Threat-model note (added at build time; bars unchanged)
+
+The gate verifies bundle self-consistency, the registered
+introduction form, claim–bundle agreement, and premise
+resolution. A bundle forged from scratch — self-consistent hash,
+registered checker identity, agreeing claim — is
+indistinguishable at this gate by construction: in the real
+pipeline, bundles are produced by the Bleed checker, not by the
+claimant, and authorisation against forged producers is Seal's
+layer, not this gate's. The audit's adversarial block covers the
+near-misses a write gate can in principle catch (tampering,
+transplantation, mismatch, unregistered forms, citation-as-fact,
+premise attacks). This note clarifies §3's scope; it changes no
+rule and no bar in §5.
