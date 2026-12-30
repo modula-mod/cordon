@@ -451,6 +451,17 @@ ok "crypto library: SHA-512 (FIPS vectors + differential byte-array vectors)"
 /tmp/cordon-ed25519-proofs > /tmp/cordon-ed25519.log 2>&1 || { echo "FAIL - ed25519 proofs"; cat /tmp/cordon-ed25519.log; exit 1; }
 grep -q "ED25519: ALL VECTORS PASS" /tmp/cordon-ed25519.log || { echo "FAIL - ed25519 proofs incomplete"; cat /tmp/cordon-ed25519.log; exit 1; }
 ok "crypto library: Ed25519 sign/verify (RFC 8032 + differential fixtures)"
+# The independent review battery is the standing acceptance test
+# for STRICT verification semantics (docs/v1/ED25519-REVIEW.md,
+# docs/v1/ED25519-SEMANTICS-DECISION.md): 27 verify cases against
+# a strict reference (canonical encodings + small-order screening
+# enforced) must run divergence-free, and the 117 arithmetic
+# differentials must stay green. Exit 0 is required, so the
+# semantics cannot silently widen again.
+"$CORDON" build runtime/sha512.cor runtime/ed25519.cor tests/ed25519_review_battery.cor -o /tmp/cordon-ed25519-battery > /dev/null || { echo "FAIL - ed25519 review battery build"; exit 1; }
+/tmp/cordon-ed25519-battery > /tmp/cordon-ed25519-battery.log 2>&1 || { echo "FAIL - ed25519 review battery"; cat /tmp/cordon-ed25519-battery.log; exit 1; }
+grep -q "REVIEW-BATTERY: CLEAN" /tmp/cordon-ed25519-battery.log || { echo "FAIL - ed25519 review battery incomplete"; cat /tmp/cordon-ed25519-battery.log; exit 1; }
+ok "crypto library: Ed25519 strict-semantics review battery (27 verify cases, divergence-free + 117 arithmetic differentials)"
 "$CORDON" build runtime/sha512.cor runtime/ed25519.cor runtime/json.cor runtime/base64.cor tests/json_proofs.cor -o /tmp/cordon-json-proofs > /dev/null || { echo "FAIL - json proofs build"; exit 1; }
 /tmp/cordon-json-proofs tools/seal > /tmp/cordon-json.log 2>&1 || { echo "FAIL - json proofs"; cat /tmp/cordon-json.log; exit 1; }
 grep -q "JSON: ALL CHECKS PASS" /tmp/cordon-json.log || { echo "FAIL - json proofs incomplete"; cat /tmp/cordon-json.log; exit 1; }

@@ -297,3 +297,24 @@ The signing-side timing findings (§2.2) do not block replacement of the
 *verifier*; they are recorded as a known limitation of the *signer*,
 acceptable for offline operator use, and must be revisited before any
 online or shared-host signing.
+
+---
+
+## Outcome addendum (2026-12-30)
+
+Andrei's decision on the two paths above was **"Both"**: path (a)
+was executed, and path (b)'s formal record was made — as a recorded
+decision *against* ZIP-215 semantics for Seal. The hardening landed
+on `cordon-one/first-useful`: `ed25519_verify` now rejects
+noncanonical encodings (`y < p` required, the `x == 0 / sign == 1`
+guard kept) and screens both `A` and `R` to non-identity members
+of the prime-order subgroup (`[l]P == identity` subgroup check
+plus small-order rejection). This battery now runs
+divergence-free (27/27 MATCH — the 12 divergences recorded above
+all reject, every valid case still accepts; 117/117 arithmetic
+differentials green) and is wired into `tests/run_tests.sh` as a
+standing acceptance test. The decision, the threat model, and the
+standing signing-side timing constraint are recorded in
+`docs/v1/ED25519-SEMANTICS-DECISION.md`. The deployed Seal
+verifier was **not** switched by this work; replacement remains a
+separate governed act for Andrei.
