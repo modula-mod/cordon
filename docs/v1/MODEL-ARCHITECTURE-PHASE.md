@@ -620,3 +620,27 @@ stream (`inf_state_bytes`): delta layers H·HD²·4 B, window layers
 
 *Design ends. The phase begins on the investigation's verdict,
 recorded in REPRESENTATION-INVESTIGATION.md §9 — and not before.*
+
+---
+
+## Decision record — 2026-12-30 (Andrei, adopting Matei's recommendation in full, "Do it !" 10:23 GMT)
+
+Two decisions, recorded here; they amend §7 (C3) and §8 (sequence) of
+this document and govern the phase until superseded by a later record.
+
+**1. Arm order.** The phase opens **C1 → B1 → B2 → A2a**, superseding
+the sequence in §8; the remaining arms follow in the order those four
+teach. Rationale: C1 is the sharpest discriminator — if tens factorises
+under the auxiliary heads, the objective, not the architecture, was the
+gap, and the fix costs zero serving parameters; B1 and B2 are the
+structural-place arms, B2's column register being the strongest
+mechanistic bet; A2a is demoted because the pair already fits in state
+(joint value decoding 0.978 under the WS1 probes), so capacity is not
+presumed to be the binding constraint.
+
+**2. C3 ruling.** The format-invariance consistency loss (C3, §7) is
+ruled a **model change** and is admitted to the phase. Guard: C3 may
+only pair items already in the frozen pool — composition of existing
+items is objective; authoring new items is dataset work and remains
+stopped under the stop rule. The moment any arm needs newly authored
+text, that arm stops.
