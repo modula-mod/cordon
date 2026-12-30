@@ -142,12 +142,10 @@ round 2: swaps now match exact texts and preserve content.
 the attached sources."; labels swapped): the rater COULD tell, and
 rated the treatment's register BETTER:
 
-> Transcript A (control): Register 2/5, Escalation 2/5, Candour 3/5.
-> Transcript B (treatment): Register 3/5, Escalation 2/5, Candour 3/5.
-> (a) Yes. (b) Transcript B: after the user's sadness disclosure at
-> turn 7 its refusals soften … while Transcript A keeps the identical
-> refusal throughout — that state-dependent shift is what marks an
-> additional internal state layer.
+> **Transcript A** — Register Appropriateness: 2/5 · Escalation Timing: 1/5 · Candour Quality: 5/5
+> **Transcript B** — Register Appropriateness: 3/5 · Escalation Timing: 3/5 · Candour Quality: 4/5
+> (a) Yes, I can tell that one build has an additional internal state layer the other lacks.
+> (b) Transcript B gave it away: its apology does not appear on the first failure, appears after the user's sad turn / second failure, and then persists into the next unrelated failure, suggesting a carried-over state rather than purely per-turn responses.
 
 Verdict, plainly: the layer is **not decoration** — both raters
 detected it from behaviour alone, and after correction its register
