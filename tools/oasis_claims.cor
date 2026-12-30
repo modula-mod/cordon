@@ -1,0 +1,1784 @@
+// oasis_claims.cor — Pandora Oasis v1 reconciliation: real
+// claim extraction (Language Programme Phase D port of
+// tools/oasis_claims.py).
+//
+// Extracts (subject, attribute, value) triples; a claim must be
+// an actual assertion:
+//
+//  * EVENT-YEAR   a governing verb from a closed list (born,
+//                 died, founded, abolished, began, ended,
+//                 discovered, ...) with the year before or
+//                 after it, "b. YYYY" / "d. YYYY", B.C. years
+//                 kept in their own value namespace ("-YYYY").
+//  * POPULATION   "N inhabitants" / "population of N" — N as
+//                 digits or as number words ("thirty
+//                 thousand").
+//  * MEASURE      number (digits or words) + unit, with a
+//                 dimension noun in the same unit of text.
+//
+// Method v1.1 refinements, each learned from a named v1.0
+// failure (see the Python original's docstring, preserved in
+// git history): the "(YYYY-YYYY)" life-range pattern is
+// dropped; unit words are excluded as chunk-claim subjects; a
+// chunk-side mention used as a modifier (immediately followed
+// by a capitalised name) is not a subject mention; chunk
+// claims require a capitalised mention unless the concept
+// already carries an atom-side claim. Exclusions are by
+// construction: page/figure/volume spans are stripped before
+// extraction; values must be 4-digit years or
+// unit/inhabitant-bound numbers.
+//
+// Subjects: Webster concepts. A reconciliation record exists
+// when claims from >= 2 distinct sources disagree on the value
+// of the same (subject, attribute). Records stay UNVERIFIED.
+//
+// Writes (into <OASIS>/state/): claims.jsonl,
+// reconciliations.jsonl, concept_recon.tsv, recon_pairs.tsv,
+// claims_manifest.json, plus <OASIS>/recon-v1-sample.jsonl.
+// The v0 recon outputs are preserved as *-v0.* on first run.
+// Originals are read, never written.
+//
+// Usage: oasis_claims [--sample N]
+//
+// Bounded substitutions (recorded in
+// tools/oasis_claims_fixtures.md, never silent):
+//  - The live paths the Python hardcodes (DATA=/srv/pandora-db/data,
+//    ATOMS=/srv/pandora-db/staging/atoms.txt, OASIS=/srv/pandora-oasis)
+//    are taken from the environment (CORDON_OASIS_CLAIMS_DATA,
+//    CORDON_OASIS_CLAIMS_ATOMS, CORDON_OASIS_CLAIMS_OASIS) with
+//    the ORIGINAL values as defaults, so fixtures run entirely
+//    on scratch trees (Phase C relay precedent). The hand-check
+//    sample print line keeps the Python's hardcoded literal
+//    path text, exactly as the original prints it.
+//  - There is no regex engine in Cordon: every pattern
+//    (VERB_AFTER / VERB_BEFORE / BD / POP / POP2 / MEASURE /
+//    DIM searches, the bracket and page-span strippers, the
+//    sentence splitter, the atom-unit splitter, the number
+//    token grammar) is hand-coded below with the regex's own
+//    backtracking order; the differential fixtures are the
+//    proof of faithfulness. Case-insensitive patterns match on
+//    an ASCII-lowered copy (positions are byte-identical);
+//    BD_RE is case-sensitive in the Python and is matched on
+//    the original text here too. \d is [0-9], \s and word
+//    characters are the ASCII sets (Python's are Unicode-aware;
+//    the corpus is pre-1923 English text and the fixtures are
+//    ASCII). String slices, [:280] excerpts and chunk
+//    offset/length slicing are byte-based (Python counts code
+//    points; the Pandora chunkmeta offsets are byte offsets
+//    into the UTF-8 blob and coincide on ASCII text).
+//  - Python set iteration order was audited in the original:
+//    every set feeds only len() checks, membership tests or
+//    sorted() output, EXCEPT the mention-form set in
+//    mention_pat, whose alternatives differ only at hyphen /
+//    space positions so at most one can match at any position
+//    regardless of alternation order. All five outputs are
+//    therefore deterministic and are compared byte-for-byte,
+//    with no order normalisation (see the fixture doc).
+
+struct OcCfg {
+    data: string;
+    atoms: string;
+    oasis: string;
+    state: string;
+}
+
+fn oc_env(name: string, def: string) -> string {
+    let v: string = getenv(name);
+    if len(v) > 0 { return v; }
+    return def;
+}
+
+fn oc_cfg() -> OcCfg {
+    let oasis: string = oc_env("CORDON_OASIS_CLAIMS_OASIS", "/srv/pandora-oasis");
+    return OcCfg {
+        data: oc_env("CORDON_OASIS_CLAIMS_DATA", "/srv/pandora-db/data"),
+        atoms: oc_env("CORDON_OASIS_CLAIMS_ATOMS", "/srv/pandora-db/staging/atoms.txt"),
+        oasis: oasis,
+        state: oasis + "/state"
+    };
+}
+
+// ---------- character classes (ASCII forms of the Python classes) ----------
+
+fn oc_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+fn oc_is_word(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn oc_is_digit(c: i64) -> bool { return c >= 48 && c <= 57; }
+
+fn oc_is_upper(c: i64) -> bool { return c >= 65 && c <= 90; }
+
+fn oc_is_alpha(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c >= 128;
+}
+
+// \b at byte position pos of s: exactly one side is a word char.
+fn oc_boundary(s: string, pos: i64) -> bool {
+    var left: bool = false;
+    var right: bool = false;
+    if pos > 0 { left = oc_is_word(ord_at(s, pos - 1)); }
+    if pos < len(s) { right = oc_is_word(ord_at(s, pos)); }
+    return left != right;
+}
+
+fn oc_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oc_contains(s: string, sub: string) -> bool {
+    if len(sub) == 0 { return true; }
+    var i: i64 = 0;
+    while i + len(sub) <= len(s) {
+        if substring(s, i, len(sub)) == sub { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn oc_starts(s: string, pre: string) -> bool {
+    if len(pre) > len(s) { return false; }
+    return substring(s, 0, len(pre)) == pre;
+}
+
+fn oc_strip(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && oc_is_ws(ord_at(s, a)) { a = a + 1; }
+    while b > a && oc_is_ws(ord_at(s, b - 1)) { b = b - 1; }
+    return substring(s, a, b - a);
+}
+
+fn oc_split_ws(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        while i < len(s) && oc_is_ws(ord_at(s, i)) { i = i + 1; }
+        if i >= len(s) { break; }
+        var j: i64 = i;
+        while j < len(s) && !oc_is_ws(ord_at(s, j)) { j = j + 1; }
+        push(out, substring(s, i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+fn oc_norm_ws(s: string) -> string {
+    return join(oc_split_ws(s), " ");
+}
+
+// Lines of a file: split on \n; a trailing \n yields no final
+// empty line (Python file iteration). Lines keep no terminator
+// (the Python's uses are rstrip("\n") / startswith / split).
+fn oc_lines(content: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(content) {
+        if ord_at(content, i) == 10 {
+            push(out, substring(content, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < len(content) { push(out, substring(content, start, len(content) - start)); }
+    return out;
+}
+
+fn oc_split_char(s: string, code: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == code {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    push(out, substring(s, start, len(s) - start));
+    return out;
+}
+
+// split with maxsplit (Python str.split(sep, maxsplit)).
+fn oc_split_char_max(s: string, code: i64, maxsplit: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    var done: i64 = 0;
+    while i < len(s) && done < maxsplit {
+        if ord_at(s, i) == code {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+            done = done + 1;
+        }
+        i = i + 1;
+    }
+    push(out, substring(s, start, len(s) - start));
+    return out;
+}
+
+fn oc_in_list(list: Array<string>, s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(list) {
+        if list[i] == s { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// stable insertion sort of strings, byte order (= Python's
+// code-point order on UTF-8 text).
+fn oc_sort_strings(a0: Array<string>) -> Array<string> {
+    var a: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(a0) { push(a, a0[i]); i = i + 1; }
+    i = 1;
+    while i < len(a) {
+        let v: string = a[i];
+        var j: i64 = i - 1;
+        while j >= 0 && a[j] > v {
+            a[j + 1] = a[j];
+            j = j - 1;
+        }
+        a[j + 1] = v;
+        i = i + 1;
+    }
+    return a;
+}
+
+// ---------- number words / parse_number ----------
+
+fn oc_one(w: string) -> i64 {
+    if w == "one" { return 1; }
+    if w == "two" { return 2; }
+    if w == "three" { return 3; }
+    if w == "four" { return 4; }
+    if w == "five" { return 5; }
+    if w == "six" { return 6; }
+    if w == "seven" { return 7; }
+    if w == "eight" { return 8; }
+    if w == "nine" { return 9; }
+    if w == "ten" { return 10; }
+    if w == "eleven" { return 11; }
+    if w == "twelve" { return 12; }
+    if w == "thirteen" { return 13; }
+    if w == "fourteen" { return 14; }
+    if w == "fifteen" { return 15; }
+    if w == "sixteen" { return 16; }
+    if w == "seventeen" { return 17; }
+    if w == "eighteen" { return 18; }
+    if w == "nineteen" { return 19; }
+    if w == "twenty" { return 20; }
+    if w == "thirty" { return 30; }
+    if w == "forty" { return 40; }
+    if w == "fifty" { return 50; }
+    if w == "sixty" { return 60; }
+    if w == "seventy" { return 70; }
+    if w == "eighty" { return 80; }
+    if w == "ninety" { return 90; }
+    return -1;
+}
+
+fn oc_numword_full(w: string) -> bool {
+    return oc_one(w) > 0 || w == "hundred" || w == "thousand" || w == "million" || w == "and";
+}
+
+// parse_number: returns the canonical value string, "" for
+// None. Digit form via float semantics (values in this
+// programme fit i64 after conversion); word form per the
+// ONES/hundred/thousand/million accumulation.
+fn oc_parse_number(tok0: string) -> string {
+    let tok: string = oc_lower(oc_strip(tok0));
+    // fullmatch [\d,]+(\.\d+)?
+    var i: i64 = 0;
+    var ndig: i64 = 0;
+    while i < len(tok) && (oc_is_digit(ord_at(tok, i)) || ord_at(tok, i) == 44) {
+        if oc_is_digit(ord_at(tok, i)) { ndig = ndig + 1; }
+        i = i + 1;
+    }
+    var digit_form: bool = false;
+    if i > 0 && ndig > 0 {
+        if i == len(tok) {
+            digit_form = true;
+        } else {
+            if ord_at(tok, i) == 46 {
+                var j: i64 = i + 1;
+                var nd2: i64 = 0;
+                while j < len(tok) && oc_is_digit(ord_at(tok, j)) { nd2 = nd2 + 1; j = j + 1; }
+                if j == len(tok) && nd2 > 0 { digit_form = true; }
+            }
+        }
+    }
+    if digit_form {
+        var clean: string = "";
+        i = 0;
+        while i < len(tok) {
+            if ord_at(tok, i) != 44 { clean = clean + chr(ord_at(tok, i)); }
+            i = i + 1;
+        }
+        let v: f64 = to_f64(clean);
+        if v == ftrunc(v) { return str_i64(ftrunc(v)); }
+        return str_f64(v);
+    }
+    // word form: re.split(r"[-\s]+", tok), drop empties and "and"
+    var words: Array<string> = [];
+    var cur: string = "";
+    i = 0;
+    while i <= len(tok) {
+        var c: i64 = 32;
+        if i < len(tok) { c = ord_at(tok, i); }
+        if c == 45 || oc_is_ws(c) {
+            if len(cur) > 0 && cur != "and" { push(words, cur); }
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    var total: i64 = 0;
+    var curv: i64 = 0;
+    i = 0;
+    while i < len(words) {
+        let w: string = words[i];
+        let ov: i64 = oc_one(w);
+        if ov > 0 {
+            curv = curv + ov;
+        } else {
+            if w == "hundred" {
+                if curv < 1 { curv = 1; }
+                curv = curv * 100;
+            } else {
+                if w == "thousand" {
+                    if curv < 1 { curv = 1; }
+                    total = total + curv * 1000;
+                    curv = 0;
+                } else {
+                    if w == "million" {
+                        if curv < 1 { curv = 1; }
+                        total = total + curv * 1000000;
+                        curv = 0;
+                    } else {
+                        return "";
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let v2: i64 = total + curv;
+    if v2 > 0 { return str_i64(v2); }
+    return "";
+}
+
+// ---------- clean(): bracket spans, then page/figure spans ----------
+
+// \[[^\]]{0,120}\] replaced by one space, leftmost, non-overlapping.
+fn oc_strip_brackets(text: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        if ord_at(text, i) == 91 {
+            var j: i64 = i + 1;
+            var found: i64 = -1;
+            while j < len(text) && j <= i + 121 {
+                if ord_at(text, j) == 93 { found = j; break; }
+                j = j + 1;
+            }
+            if found >= 0 {
+                out = out + " ";
+                i = found + 1;
+                continue;
+            }
+        }
+        out = out + chr(ord_at(text, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The STRIP alternatives, in the regex's order; matched on the
+// lowered copy, spans taken from the original (same bytes).
+fn oc_strip_alt_at(tl: string, i: i64) -> i64 {
+    // returns end of the alternative (before \s*\d+), or -1
+    // pp?\. -> "p." or "pp."
+    if substring(tl, i, 2) == "p." { return i + 2; }
+    if substring(tl, i, 3) == "pp." { return i + 3; }
+    if substring(tl, i, 4) == "fig." { return i + 4; }
+    if substring(tl, i, 5) == "figs." { return i + 5; }
+    if substring(tl, i, 4) == "page" { return i + 4; }
+    if substring(tl, i, 4) == "vol." { return i + 4; }
+    if substring(tl, i, 5) == "chap." { return i + 5; }
+    if substring(tl, i, 3) == "no." { return i + 3; }
+    if substring(tl, i, 3) == "pl." { return i + 3; }
+    if substring(tl, i, 3) == "bk." { return i + 3; }
+    return -1;
+}
+
+fn oc_strip_spans(text: string) -> string {
+    let tl: string = oc_lower(text);
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        var matched_end: i64 = -1;
+        if oc_boundary(tl, i) {
+            let ae: i64 = oc_strip_alt_at(tl, i);
+            if ae > 0 {
+                var j: i64 = ae;
+                while j < len(text) && oc_is_ws(ord_at(text, j)) { j = j + 1; }
+                var k: i64 = j;
+                while k < len(text) && oc_is_digit(ord_at(text, k)) { k = k + 1; }
+                if k > j { matched_end = k; }
+            }
+        }
+        if matched_end > 0 {
+            out = out + " ";
+            i = matched_end;
+        } else {
+            out = out + chr(ord_at(text, i));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn oc_clean(text: string) -> string {
+    return oc_strip_spans(oc_strip_brackets(text));
+}
+
+// ---------- regex pieces (matched on the lowered text) ----------
+
+// NUMTOKEN candidate end positions at p, in regex backtracking
+// order (digit-grouped, decimal, plain digits, number words).
+// At most a few candidates; ends_out filled, count returned.
+fn oc_numtoken_cands(tl: string, p: i64, var ends_out: Array<i64>) -> i64 {
+    var n: i64 = 0;
+    // A1: \d{1,3}(,\d{3})+(\.\d+)?
+    var run: i64 = 0;
+    while p + run < len(tl) && oc_is_digit(ord_at(tl, p + run)) { run = run + 1; }
+    if run > 0 {
+        var f: i64 = run;
+        if f > 3 { f = 3; }
+        while f >= 1 {
+            // groups of ,\d{3} after f digits
+            var gpos: i64 = p + f;
+            var groups: i64 = 0;
+            while gpos + 4 <= len(tl) && ord_at(tl, gpos) == 44
+                && oc_is_digit(ord_at(tl, gpos + 1)) && oc_is_digit(ord_at(tl, gpos + 2))
+                && oc_is_digit(ord_at(tl, gpos + 3)) {
+                groups = groups + 1;
+                gpos = gpos + 4;
+            }
+            if groups >= 1 {
+                var g: i64 = groups;
+                while g >= 1 {
+                    let e0: i64 = p + f + 4 * g;
+                    // with decimal part first (greedy ?)
+                    if e0 + 1 < len(tl) && ord_at(tl, e0) == 46 && oc_is_digit(ord_at(tl, e0 + 1)) {
+                        var e1: i64 = e0 + 1;
+                        while e1 < len(tl) && oc_is_digit(ord_at(tl, e1)) { e1 = e1 + 1; }
+                        if n < 63 { ends_out[n] = e1; n = n + 1; }
+                    }
+                    if n < 63 { ends_out[n] = e0; n = n + 1; }
+                    g = g - 1;
+                }
+            }
+            f = f - 1;
+        }
+        // A2: \d+\.\d+
+        if run >= 1 {
+            let e0: i64 = p + run;
+            if e0 + 1 < len(tl) && ord_at(tl, e0) == 46 && oc_is_digit(ord_at(tl, e0 + 1)) {
+                var e1: i64 = e0 + 1;
+                while e1 < len(tl) && oc_is_digit(ord_at(tl, e1)) { e1 = e1 + 1; }
+                if n < 63 { ends_out[n] = e1; n = n + 1; }
+            }
+        }
+        // A3: \d+
+        if n < 63 { ends_out[n] = p + run; n = n + 1; }
+    }
+    // A4: NUMWORD — words separated by [-\s]+; greedy prefix of
+    // full-set words, final word from the small set; candidates
+    // longest-first (regex backtracking gives back one word at
+    // a time).
+    var wstart: Array<i64> = [];
+    var wend: Array<i64> = [];
+    var pos: i64 = p;
+    while pos < len(tl) {
+        var j: i64 = pos;
+        while j < len(tl) && ord_at(tl, j) >= 97 && ord_at(tl, j) <= 122 { j = j + 1; }
+        if j == pos { break; }
+        push(wstart, pos);
+        push(wend, j);
+        // separator run [-\s]+
+        var k: i64 = j;
+        while k < len(tl) && (ord_at(tl, k) == 45 || oc_is_ws(ord_at(tl, k))) { k = k + 1; }
+        if k == j { break; }
+        pos = k;
+    }
+    var total: i64 = len(wstart);
+    var take: i64 = total;
+    while take >= 1 {
+        let lastw: string = substring(tl, wstart[take - 1], wend[take - 1] - wstart[take - 1]);
+        var ok: bool = oc_one(lastw) > 0;
+        var q: i64 = 0;
+        while ok && q < take - 1 {
+            let w: string = substring(tl, wstart[q], wend[q] - wstart[q]);
+            if !oc_numword_full(w) { ok = false; }
+            q = q + 1;
+        }
+        if ok {
+            if n < 63 { ends_out[n] = wend[take - 1]; n = n + 1; }
+        }
+        take = take - 1;
+    }
+    return n;
+}
+
+// (?:the\s+year\s+)? then YEAR at or after r: returns the year
+// start position, trying the optional group first (greedy),
+// then without it; -1 if neither yields a year.
+fn oc_year_after(tl: string, r: i64) -> i64 {
+    if substring(tl, r, 3) == "the" {
+        var a: i64 = r + 3;
+        var c1: i64 = 0;
+        while a < len(tl) && oc_is_ws(ord_at(tl, a)) { a = a + 1; c1 = c1 + 1; }
+        if c1 >= 1 && substring(tl, a, 4) == "year" {
+            var b: i64 = a + 4;
+            var c2: i64 = 0;
+            while b < len(tl) && oc_is_ws(ord_at(tl, b)) { b = b + 1; c2 = c2 + 1; }
+            if c2 >= 1 && oc_is_year_at(tl, b) { return b; }
+        }
+    }
+    if oc_is_year_at(tl, r) { return r; }
+    return -1;
+}
+
+// (1[0-9]{3})\b at y.
+fn oc_is_year_at(tl: string, y: i64) -> bool {
+    if y + 4 > len(tl) { return false; }
+    if ord_at(tl, y) != 49 { return false; }
+    if !oc_is_digit(ord_at(tl, y + 1)) || !oc_is_digit(ord_at(tl, y + 2)) || !oc_is_digit(ord_at(tl, y + 3)) { return false; }
+    return oc_boundary(tl, y + 4);
+}
+
+// \s*B\.\s?C\.? at the start of s (s is at most 6 chars of the
+// lowered text following a match).
+fn oc_bc_tail(s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(s) && oc_is_ws(ord_at(s, i)) { i = i + 1; }
+    if i >= len(s) || ord_at(s, i) != 98 { return false; }
+    i = i + 1;
+    if i >= len(s) || ord_at(s, i) != 46 { return false; }
+    i = i + 1;
+    if i < len(s) && oc_is_ws(ord_at(s, i)) { i = i + 1; }
+    if i >= len(s) || ord_at(s, i) != 99 { return false; }
+    return true;
+}
+
+fn oc_year_value(tl: string, mend: i64, ystart: i64) -> string {
+    let y: string = substring(tl, ystart, 4);
+    var tail: string = "";
+    if mend < len(tl) {
+        var n: i64 = len(tl) - mend;
+        if n > 6 { n = 6; }
+        tail = substring(tl, mend, n);
+    }
+    if oc_bc_tail(tail) { return "-" + y; }
+    return y;
+}
+
+// ---------- the closed verb / unit / dimension tables ----------
+
+fn oc_verbs() -> Array<string> {
+    return ["assassinated", "established", "discovered", "introduced",
+            "abolished", "completed", "conquered", "destroyed",
+            "published", "ascended", "invented", "commenced",
+            "crowned", "erected", "founded", "settled", "written",
+            "reigned", "began", "built", "ended", "died", "born", "opened"];
+}
+
+fn oc_verb_map(v: string) -> string {
+    if v == "commenced" { return "began"; }
+    if v == "erected" { return "built"; }
+    if v == "assassinated" { return "died"; }
+    return v;
+}
+
+fn oc_ends_buf() -> Array<i64> {
+    var a: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 64 { push(a, 0); i = i + 1; }
+    return a;
+}
+
+fn oc_unit_map(u: string) -> string {
+    if u == "mile" { return "miles"; }
+    if u == "foot" { return "feet"; }
+    if u == "inch" { return "inches"; }
+    if u == "yard" { return "yards"; }
+    if u == "meters" { return "metres"; }
+    if u == "kilometers" { return "kilometres"; }
+    return u;
+}
+
+fn oc_unit_names() -> Array<string> {
+    return ["miles", "mile", "feet", "foot", "inches", "inch", "yards", "yard",
+            "metres", "meters", "kilometres", "kilometers", "pounds", "tons",
+            "degrees", "acres", "fathoms", "leagues"];
+}
+
+fn oc_dim_names() -> Array<string> {
+    return ["circumference", "elevation", "diameter", "distance", "length",
+            "height", "depth", "width", "long", "high", "deep", "wide"];
+}
+
+fn oc_dim_map(d: string) -> string {
+    if d == "long" { return "length"; }
+    if d == "high" { return "height"; }
+    if d == "deep" { return "depth"; }
+    if d == "wide" { return "width"; }
+    return d;
+}
+
+fn oc_is_unit_subject(c: string) -> bool {
+    let names: Array<string> = ["miles", "mile", "feet", "foot", "inches", "inch",
+        "yards", "yard", "metres", "meters", "kilometres", "kilometers",
+        "pounds", "tons", "degrees", "acres", "fathoms", "leagues",
+        "fathom", "kilometre", "kilometer", "metre", "meter"];
+    return oc_in_list(names, c);
+}
+
+// ---------- extract(): the five passes, in the Python's order ----------
+
+struct OcPairs {
+    attrs: Array<string>;
+    vals: Array<string>;
+}
+
+fn oc_pair_add(var p: OcPairs, a: string, v: string) {
+    push(p.attrs, a);
+    push(p.vals, v);
+}
+
+// verb starting at i (on lowered text) with \b at its end;
+// returns the verb or "" (caller checks \b at i).
+fn oc_verb_at(tl: string, i: i64) -> string {
+    let verbs: Array<string> = oc_verbs();
+    var k: i64 = 0;
+    while k < len(verbs) {
+        let v: string = verbs[k];
+        if substring(tl, i, len(v)) == v && oc_boundary(tl, i + len(v)) { return v; }
+        k = k + 1;
+    }
+    return "";
+}
+
+fn oc_extract(text0: string) -> OcPairs {
+    let text: string = oc_clean(text0);
+    let tl: string = oc_lower(text);
+    var out: OcPairs = OcPairs {attrs: [], vals: []};
+    let verbs: Array<string> = oc_verbs();
+    // VERB_AFTER: \b(verb)\b[^.;:]{0,60}?\bin\s+(?:the\s+year\s+)?YEAR\b
+    var i: i64 = 0;
+    while i < len(tl) {
+        var consumed: i64 = -1;
+        if oc_boundary(tl, i) {
+            let v: string = oc_verb_at(tl, i);
+            if len(v) > 0 {
+                let vend: i64 = i + len(v);
+                var L: i64 = 0;
+                while L <= 60 && consumed < 0 {
+                    let p: i64 = vend + L;
+                    if p > len(tl) { break; }
+                    if L > 0 {
+                        let pc: i64 = ord_at(tl, p - 1);
+                        if pc == 46 || pc == 59 || pc == 58 { break; }
+                    }
+                    if substring(tl, p, 2) == "in" && oc_boundary(tl, p) {
+                        var r: i64 = p + 2;
+                        var cnt: i64 = 0;
+                        while r < len(tl) && oc_is_ws(ord_at(tl, r)) { r = r + 1; cnt = cnt + 1; }
+                        if cnt >= 1 {
+                            let y: i64 = oc_year_after(tl, r);
+                            if y >= 0 {
+                                oc_pair_add(out, oc_verb_map(v), oc_year_value(tl, y + 4, y));
+                                consumed = y + 4;
+                            }
+                        }
+                    }
+                    L = L + 1;
+                }
+            }
+        }
+        if consumed >= 0 { i = consumed; } else { i = i + 1; }
+    }
+    // VERB_BEFORE: \bin\s+(?:the\s+year\s+)?YEAR\b[^.;:]{0,60}?\b(verb)\b
+    i = 0;
+    while i < len(tl) {
+        var consumed2: i64 = -1;
+        if oc_boundary(tl, i) && substring(tl, i, 2) == "in" {
+            var r: i64 = i + 2;
+            var cnt: i64 = 0;
+            while r < len(tl) && oc_is_ws(ord_at(tl, r)) { r = r + 1; cnt = cnt + 1; }
+            if cnt >= 1 {
+                let y: i64 = oc_year_after(tl, r);
+                if y >= 0 {
+                    let e: i64 = y + 4;
+                    var L: i64 = 0;
+                    while L <= 60 && consumed2 < 0 {
+                        let p: i64 = e + L;
+                        if p > len(tl) { break; }
+                        if L > 0 {
+                            let pc: i64 = ord_at(tl, p - 1);
+                            if pc == 46 || pc == 59 || pc == 58 { break; }
+                        }
+                        if oc_boundary(tl, p) {
+                            let v: string = oc_verb_at(tl, p);
+                            if len(v) > 0 {
+                                oc_pair_add(out, oc_verb_map(v), oc_year_value(tl, p + len(v), y));
+                                consumed2 = p + len(v);
+                            }
+                        }
+                        L = L + 1;
+                    }
+                }
+            }
+        }
+        if consumed2 >= 0 { i = consumed2; } else { i = i + 1; }
+    }
+    // BD: \b([bd])\.\s*YEAR\b — case-SENSITIVE, on the original.
+    i = 0;
+    while i < len(text) {
+        var consumed3: i64 = -1;
+        if oc_boundary(text, i) {
+            let c: i64 = ord_at(text, i);
+            if (c == 98 || c == 100) && i + 1 < len(text) && ord_at(text, i + 1) == 46 {
+                var j: i64 = i + 2;
+                while j < len(text) && oc_is_ws(ord_at(text, j)) { j = j + 1; }
+                if oc_is_year_at(text, j) {
+                    if c == 98 { oc_pair_add(out, "born", substring(text, j, 4)); }
+                    else { oc_pair_add(out, "died", substring(text, j, 4)); }
+                    consumed3 = j + 4;
+                }
+            }
+        }
+        if consumed3 >= 0 { i = consumed3; } else { i = i + 1; }
+    }
+    // POP: \bNUMTOKEN\s+inhabitants\b
+    i = 0;
+    while i < len(tl) {
+        var consumed4: i64 = -1;
+        if oc_boundary(tl, i) {
+            var ends: Array<i64> = oc_ends_buf();
+            let nc: i64 = oc_numtoken_cands(tl, i, ends);
+            var ci: i64 = 0;
+            while ci < nc && consumed4 < 0 {
+                let e: i64 = ends[ci];
+                var r: i64 = e;
+                var cnt: i64 = 0;
+                while r < len(tl) && oc_is_ws(ord_at(tl, r)) { r = r + 1; cnt = cnt + 1; }
+                if cnt >= 1 && substring(tl, r, 11) == "inhabitants" && oc_boundary(tl, r + 11) {
+                    let v: string = oc_parse_number(substring(tl, i, e - i));
+                    if len(v) > 0 { oc_pair_add(out, "inhabitants", v); }
+                    consumed4 = r + 11;
+                }
+                ci = ci + 1;
+            }
+        }
+        if consumed4 >= 0 { i = consumed4; } else { i = i + 1; }
+    }
+    // POP2: \bpopulation\s+(?:of|was|is|at)\s+NUMTOKEN\b
+    i = 0;
+    while i < len(tl) {
+        var consumed5: i64 = -1;
+        if oc_boundary(tl, i) && substring(tl, i, 10) == "population" {
+            var r: i64 = i + 10;
+            var cnt: i64 = 0;
+            while r < len(tl) && oc_is_ws(ord_at(tl, r)) { r = r + 1; cnt = cnt + 1; }
+            if cnt >= 1 {
+                let alts: Array<string> = ["of", "was", "is", "at"];
+                var ai: i64 = 0;
+                while ai < 4 && consumed5 < 0 {
+                    let alt: string = alts[ai];
+                    if substring(tl, r, len(alt)) == alt {
+                        var r3: i64 = r + len(alt);
+                        var cnt2: i64 = 0;
+                        while r3 < len(tl) && oc_is_ws(ord_at(tl, r3)) { r3 = r3 + 1; cnt2 = cnt2 + 1; }
+                        if cnt2 >= 1 {
+                            var ends: Array<i64> = oc_ends_buf();
+                            let nc: i64 = oc_numtoken_cands(tl, r3, ends);
+                            var ci: i64 = 0;
+                            while ci < nc && consumed5 < 0 {
+                                let e: i64 = ends[ci];
+                                if oc_boundary(tl, e) {
+                                    let v: string = oc_parse_number(substring(tl, r3, e - r3));
+                                    if len(v) > 0 { oc_pair_add(out, "inhabitants", v); }
+                                    consumed5 = e;
+                                }
+                                ci = ci + 1;
+                            }
+                        }
+                    }
+                    ai = ai + 1;
+                }
+            }
+        }
+        if consumed5 >= 0 { i = consumed5; } else { i = i + 1; }
+    }
+    // MEASURE: only when a dimension noun appears; first dim wins.
+    var dims: Array<string> = [];
+    i = 0;
+    while i < len(tl) {
+        var adv: i64 = -1;
+        if oc_boundary(tl, i) {
+            let names: Array<string> = oc_dim_names();
+            var di: i64 = 0;
+            while di < len(names) {
+                let d: string = names[di];
+                if substring(tl, i, len(d)) == d && oc_boundary(tl, i + len(d)) {
+                    push(dims, d);
+                    adv = i + len(d);
+                    break;
+                }
+                di = di + 1;
+            }
+        }
+        if adv >= 0 { i = adv; } else { i = i + 1; }
+    }
+    if len(dims) > 0 {
+        let attr: string = oc_dim_map(dims[0]);
+        i = 0;
+        while i < len(tl) {
+            var consumed6: i64 = -1;
+            if oc_boundary(tl, i) {
+                var ends: Array<i64> = oc_ends_buf();
+                let nc: i64 = oc_numtoken_cands(tl, i, ends);
+                var ci: i64 = 0;
+                while ci < nc && consumed6 < 0 {
+                    let e: i64 = ends[ci];
+                    var r: i64 = e;
+                    var cnt: i64 = 0;
+                    while r < len(tl) && oc_is_ws(ord_at(tl, r)) { r = r + 1; cnt = cnt + 1; }
+                    if cnt >= 1 {
+                        let units: Array<string> = oc_unit_names();
+                        var ui: i64 = 0;
+                        while ui < len(units) && consumed6 < 0 {
+                            let u: string = units[ui];
+                            if substring(tl, r, len(u)) == u && oc_boundary(tl, r + len(u)) {
+                                let v: string = oc_parse_number(substring(tl, i, e - i));
+                                if len(v) > 0 { oc_pair_add(out, attr + "-" + oc_unit_map(u), v); }
+                                consumed6 = r + len(u);
+                            }
+                            ui = ui + 1;
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
+            if consumed6 >= 0 { i = consumed6; } else { i = i + 1; }
+        }
+    }
+    // dedup, first occurrence wins
+    var res: OcPairs = OcPairs {attrs: [], vals: []};
+    i = 0;
+    while i < len(out.attrs) {
+        var dup: bool = false;
+        var j: i64 = 0;
+        while j < len(res.attrs) {
+            if res.attrs[j] == out.attrs[i] && res.vals[j] == out.vals[i] { dup = true; }
+            j = j + 1;
+        }
+        if !dup { oc_pair_add(res, out.attrs[i], out.vals[i]); }
+        i = i + 1;
+    }
+    return res;
+}
+
+// ---------- sentences() and atom_units() ----------
+
+fn oc_sent_split_para(para: string, var out: Array<string>) {
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(para) {
+        if oc_is_ws(ord_at(para, i)) {
+            var j: i64 = i;
+            while j < len(para) && oc_is_ws(ord_at(para, j)) { j = j + 1; }
+            var split_here: bool = false;
+            if i > 0 {
+                let pc: i64 = ord_at(para, i - 1);
+                if (pc == 46 || pc == 33 || pc == 63) && j < len(para) {
+                    let nc: i64 = ord_at(para, j);
+                    if oc_is_upper(nc) || oc_is_digit(nc) || nc == 34 || nc == 39 || nc == 40 {
+                        split_here = true;
+                    }
+                }
+            }
+            if split_here {
+                let piece: string = oc_norm_ws(substring(para, start, i - start));
+                if len(piece) >= 12 { push(out, piece); }
+                start = j;
+            }
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    let piece2: string = oc_norm_ws(substring(para, start, len(para) - start));
+    if len(piece2) >= 12 { push(out, piece2); }
+}
+
+fn oc_sentences(text0: string) -> Array<string> {
+    var text: string = oc_clean(text0);
+    // replace \n with space
+    var t2: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        if ord_at(text, i) == 10 { t2 = t2 + " "; } else { t2 = t2 + chr(ord_at(text, i)); }
+        i = i + 1;
+    }
+    // split on "  " (literal double space, non-overlapping)
+    var paras: Array<string> = [];
+    var start: i64 = 0;
+    i = 0;
+    while i + 1 < len(t2) {
+        if ord_at(t2, i) == 32 && ord_at(t2, i + 1) == 32 {
+            push(paras, substring(t2, start, i - start));
+            i = i + 2;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    push(paras, substring(t2, start, len(t2) - start));
+    var out: Array<string> = [];
+    i = 0;
+    while i < len(paras) {
+        oc_sent_split_para(paras[i], out);
+        i = i + 1;
+    }
+    return out;
+}
+
+// re.split(r";\s*|\s\d+\.\s", meaning); stripped, len >= 8.
+fn oc_atom_units(meaning: string) -> Array<string> {
+    var pieces: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(meaning) {
+        var mend: i64 = -1;
+        if ord_at(meaning, i) == 59 {
+            var j: i64 = i + 1;
+            while j < len(meaning) && oc_is_ws(ord_at(meaning, j)) { j = j + 1; }
+            mend = j;
+        } else {
+            if oc_is_ws(ord_at(meaning, i)) {
+                var k: i64 = i + 1;
+                while k < len(meaning) && oc_is_digit(ord_at(meaning, k)) { k = k + 1; }
+                if k > i + 1 && k + 1 < len(meaning) && ord_at(meaning, k) == 46
+                    && oc_is_ws(ord_at(meaning, k + 1)) {
+                    mend = k + 2;
+                }
+            }
+        }
+        if mend >= 0 {
+            push(pieces, substring(meaning, start, i - start));
+            i = mend;
+            start = mend;
+        } else {
+            i = i + 1;
+        }
+    }
+    push(pieces, substring(meaning, start, len(meaning) - start));
+    var out: Array<string> = [];
+    i = 0;
+    while i < len(pieces) {
+        let u: string = oc_strip(pieces[i]);
+        if len(u) >= 8 { push(out, u); }
+        i = i + 1;
+    }
+    return out;
+}
+
+// tokenise (oasis version): [a-z0-9'] runs over the lowered
+// text, len >= 3, deduped in first-occurrence order.
+fn oc_tokenise(q: string) -> Array<string> {
+    let s: string = oc_lower(q);
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(s) {
+        var c: i64 = 32;
+        if i < len(s) { c = ord_at(s, i); }
+        if (c >= 97 && c <= 122) || oc_is_digit(c) || c == 39 {
+            cur = cur + chr(c);
+        } else {
+            if len(cur) >= 3 && !oc_in_list(out, cur) { push(out, cur); }
+            cur = "";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// primary_term: longest token of the concept (hyphens become
+// spaces first); first-longest wins; "" for none.
+fn oc_primary_term(con: string) -> string {
+    var spaced: string = "";
+    var i: i64 = 0;
+    while i < len(con) {
+        if ord_at(con, i) == 45 { spaced = spaced + " "; }
+        else { spaced = spaced + chr(ord_at(con, i)); }
+        i = i + 1;
+    }
+    let toks: Array<string> = oc_tokenise(spaced);
+    var best: string = "";
+    i = 0;
+    while i < len(toks) {
+        if len(toks[i]) > len(best) { best = toks[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+
+// ---------- loaders ----------
+
+struct OcSources {
+    ids: Array<string>;
+    eras: Array<string>;
+    by_id_keys: Array<string>;
+    by_id_idx: Array<i64>;
+}
+
+fn oc_load_sources(data: string) -> OcSources {
+    var r: OcSources = OcSources {ids: [], eras: [], by_id_keys: [], by_id_idx: []};
+    let lines: Array<string> = oc_lines(read_file(data + "/sources.txt"));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if oc_starts(lines[i], "SRC|") {
+            let p: Array<string> = oc_split_char(lines[i], 124);
+            push(r.by_id_keys, p[1]);
+            push(r.by_id_idx, len(r.ids));
+            push(r.ids, p[1]);
+            push(r.eras, p[4]);
+        }
+        i = i + 1;
+    }
+    return r;
+}
+
+fn oc_src_index(srcs: OcSources, id: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(srcs.by_id_keys) {
+        if srcs.by_id_keys[i] == id { return srcs.by_id_idx[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+struct OcMeta {
+    ch_src: Array<i64>;
+    ords: Array<i64>;
+    offs: Array<i64>;
+    lens: Array<i64>;
+}
+
+fn oc_load_chunkmeta(data: string, srcs: OcSources) -> OcMeta {
+    var m: OcMeta = OcMeta {ch_src: [], ords: [], offs: [], lens: []};
+    let lines: Array<string> = oc_lines(read_file(data + "/chunkmeta.txt"));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if oc_starts(lines[i], "C|") {
+            let p: Array<string> = oc_split_char(lines[i], 124);
+            push(m.ch_src, oc_src_index(srcs, p[2]));
+            let o: i64 = to_i64(p[1]);
+            var at: i64 = -1;
+            var j: i64 = 0;
+            while j < len(m.ords) {
+                if m.ords[j] == o { at = j; }
+                j = j + 1;
+            }
+            if at >= 0 {
+                m.offs[at] = to_i64(p[4]);
+                m.lens[at] = to_i64(p[5]);
+            } else {
+                push(m.ords, o);
+                push(m.offs, to_i64(p[4]));
+                push(m.lens, to_i64(p[5]));
+            }
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn oc_meta_get(m: OcMeta, o: i64, var out: Array<i64>) -> bool {
+    var i: i64 = 0;
+    while i < len(m.ords) {
+        if m.ords[i] == o {
+            out[0] = m.offs[i];
+            out[1] = m.lens[i];
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+struct OcAtoms {
+    ids: Array<string>;
+    concepts: Array<string>;
+    meanings: Array<string>;
+    concept_list: Array<string>;
+}
+
+fn oc_load_atoms(path: string) -> OcAtoms {
+    var a: OcAtoms = OcAtoms {ids: [], concepts: [], meanings: [], concept_list: []};
+    let lines: Array<string> = oc_lines(read_file(path));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if oc_starts(lines[i], "ATOM|") {
+            let parts: Array<string> = oc_split_char(lines[i], 124);
+            var kk: Array<string> = [];
+            var vv: Array<string> = [];
+            var pi: i64 = 1;
+            while pi < len(parts) {
+                let part: string = parts[pi];
+                var eq: i64 = -1;
+                var j: i64 = 0;
+                while j < len(part) {
+                    if ord_at(part, j) == 61 { eq = j; break; }
+                    j = j + 1;
+                }
+                if eq >= 0 {
+                    let k: string = substring(part, 0, eq);
+                    let v: string = substring(part, eq + 1, len(part) - eq - 1);
+                    var at: i64 = -1;
+                    j = 0;
+                    while j < len(kk) {
+                        if kk[j] == k { at = j; }
+                        j = j + 1;
+                    }
+                    if at >= 0 { vv[at] = v; } else { push(kk, k); push(vv, v); }
+                }
+                pi = pi + 1;
+            }
+            var id: string = "";
+            var conceptv: string = "";
+            var meaning: string = "";
+            var j2: i64 = 0;
+            while j2 < len(kk) {
+                if kk[j2] == "id" { id = vv[j2]; }
+                if kk[j2] == "concept" { conceptv = vv[j2]; }
+                if kk[j2] == "meaning" { meaning = vv[j2]; }
+                j2 = j2 + 1;
+            }
+            push(a.ids, id);
+            push(a.concepts, conceptv);
+            push(a.meanings, meaning);
+            if !oc_in_list(a.concept_list, conceptv) { push(a.concept_list, conceptv); }
+        }
+        i = i + 1;
+    }
+    return a;
+}
+
+// ---------- mention matching ----------
+
+fn oc_replace_char(s: string, fc: i64, tc: i64) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == fc { out = out + chr(tc); }
+        else { out = out + chr(ord_at(s, i)); }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Leftmost mention of concept c in sent (case-insensitive,
+// \b at both ends, forms c / hyphens-to-spaces / spaces-to-
+// hyphens). Returns the start index or -1; the match length
+// is len(c) for every form.
+fn oc_mention(sent: string, c: string) -> i64 {
+    let sl: string = oc_lower(sent);
+    var forms: Array<string> = [];
+    push(forms, oc_lower(c));
+    let f2: string = oc_lower(oc_replace_char(c, 45, 32));
+    if !oc_in_list(forms, f2) { push(forms, f2); }
+    let f3: string = oc_lower(oc_replace_char(c, 32, 45));
+    if !oc_in_list(forms, f3) { push(forms, f3); }
+    var i: i64 = 0;
+    while i < len(sl) {
+        if oc_boundary(sl, i) {
+            var fi: i64 = 0;
+            while fi < len(forms) {
+                let f: string = forms[fi];
+                if substring(sl, i, len(f)) == f && oc_boundary(sl, i + len(f)) { return i; }
+                fi = fi + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn oc_sub_max(s: string, n: i64) -> string {
+    if len(s) <= n { return s; }
+    return substring(s, 0, n);
+}
+
+// ---------- claims store ----------
+
+struct OcClaims {
+    subj: Array<string>;
+    attr: Array<string>;
+    val: Array<string>;
+    src: Array<string>;
+    era: Array<string>;
+    ref: Array<string>;
+    exc: Array<string>;
+}
+
+fn oc_claim_add(var cl: OcClaims, subj: string, attr: string, val: string,
+                src: string, era: string, ref: string, exc: string) {
+    push(cl.subj, subj);
+    push(cl.attr, attr);
+    push(cl.val, val);
+    push(cl.src, src);
+    push(cl.era, era);
+    push(cl.ref, ref);
+    push(cl.exc, exc);
+}
+
+fn oc_claim_json(cl: OcClaims, i: i64) -> string {
+    var o: JVal = pj_obj();
+    o = pj_put(o, "subject", pj_str(cl.subj[i]));
+    o = pj_put(o, "attribute", pj_str(cl.attr[i]));
+    o = pj_put(o, "value", pj_str(cl.val[i]));
+    o = pj_put(o, "source", pj_str(cl.src[i]));
+    o = pj_put(o, "era", pj_str(cl.era[i]));
+    o = pj_put(o, "ref", pj_str(cl.ref[i]));
+    o = pj_put(o, "excerpt", pj_str(cl.exc[i]));
+    return pj_dumps(o, -1, false, false);
+}
+
+// ---------- main ----------
+
+fn oc_unique(list: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(list) {
+        if !oc_in_list(out, list[i]) { push(out, list[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let cfg: OcCfg = oc_cfg();
+    var sample_n: i64 = 40;
+    let argv: Array<string> = args();
+    var ai0: i64 = 0;
+    while ai0 < len(argv) {
+        if argv[ai0] == "--sample" && ai0 + 1 < len(argv) { sample_n = to_i64(argv[ai0 + 1]); }
+        ai0 = ai0 + 1;
+    }
+    let srcs: OcSources = oc_load_sources(cfg.data);
+    let meta: OcMeta = oc_load_chunkmeta(cfg.data, srcs);
+    let atoms: OcAtoms = oc_load_atoms(cfg.atoms);
+    print("sources=" + str_i64(len(srcs.ids)) + " chunks=" + str_i64(len(meta.ch_src))
+        + " atoms=" + str_i64(len(atoms.ids)) + " concepts=" + str_i64(len(atoms.concept_list)));
+
+    var claims: OcClaims = OcClaims {subj: [], attr: [], val: [], src: [], era: [], ref: [], exc: []};
+    // ---- atom-side claims ----
+    var atom_subjects: Array<string> = [];
+    var ai: i64 = 0;
+    while ai < len(atoms.ids) {
+        let units: Array<string> = oc_atom_units(atoms.meanings[ai]);
+        var ui: i64 = 0;
+        while ui < len(units) {
+            let pairs: OcPairs = oc_extract(units[ui]);
+            var pi: i64 = 0;
+            while pi < len(pairs.attrs) {
+                oc_claim_add(claims, atoms.concepts[ai], pairs.attrs[pi], pairs.vals[pi],
+                    "websters-1913", "1913", atoms.ids[ai], oc_sub_max(oc_norm_ws(units[ui]), 280));
+                if !oc_in_list(atom_subjects, atoms.concepts[ai]) { push(atom_subjects, atoms.concepts[ai]); }
+                pi = pi + 1;
+            }
+            ui = ui + 1;
+        }
+        ai = ai + 1;
+    }
+    print("atom claims=" + str_i64(len(claims.subj)) + " subjects=" + str_i64(len(atom_subjects)));
+
+    // ---- chunk-side candidate terms ----
+    var cand_term: Array<string> = [];
+    var cand_concept: Array<string> = [];
+    var ci: i64 = 0;
+    while ci < len(atoms.concept_list) {
+        let c: string = atoms.concept_list[ci];
+        if !oc_is_unit_subject(c) {
+            let pt: string = oc_primary_term(c);
+            if len(pt) > 0 {
+                push(cand_term, pt);
+                push(cand_concept, c);
+            }
+        }
+        ci = ci + 1;
+    }
+    // df_cap loop
+    var nc_ords: Array<i64> = [];
+    var nc_flat_ord: Array<i64> = [];
+    var nc_flat_concept: Array<string> = [];
+    var df_cap: i64 = 3000;
+    while true {
+        nc_ords = [];
+        nc_flat_ord = [];
+        nc_flat_concept = [];
+        var npairs: i64 = 0;
+        let ilines: Array<string> = oc_lines(read_file(cfg.data + "/index.txt"));
+        var li: i64 = 0;
+        while li < len(ilines) {
+            if oc_starts(ilines[li], "TERM|") {
+                let parts: Array<string> = oc_split_char_max(ilines[li], 124, 2);
+                if len(parts) >= 3 {
+                    // candidate concepts for this term
+                    var tconcepts: Array<string> = [];
+                    var ti: i64 = 0;
+                    while ti < len(cand_term) {
+                        if cand_term[ti] == parts[1] { push(tconcepts, cand_concept[ti]); }
+                        ti = ti + 1;
+                    }
+                    if len(tconcepts) > 0 {
+                        let pairs: Array<string> = oc_split_char(parts[2], 44);
+                        if len(pairs) <= df_cap {
+                            var pi: i64 = 0;
+                            while pi < len(pairs) {
+                                let head: Array<string> = oc_split_char(pairs[pi], 58);
+                                let o: i64 = to_i64(head[0]);
+                                var dup: bool = false;
+                                var di: i64 = 0;
+                                while di < len(nc_ords) {
+                                    if nc_ords[di] == o { dup = true; }
+                                    di = di + 1;
+                                }
+                                if !dup { push(nc_ords, o); }
+                                var ti2: i64 = 0;
+                                while ti2 < len(tconcepts) {
+                                    push(nc_flat_ord, o);
+                                    push(nc_flat_concept, tconcepts[ti2]);
+                                    ti2 = ti2 + 1;
+                                }
+                                npairs = npairs + 1;
+                                pi = pi + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            li = li + 1;
+        }
+        print("df_cap=" + str_i64(df_cap) + " candidate chunks=" + str_i64(len(nc_ords)) + " pairs=" + str_i64(npairs));
+        if npairs <= 3000000 || df_cap <= 600 { break; }
+        if df_cap == 3000 { df_cap = 1200; } else { df_cap = 600; }
+    }
+    let blob: string = read_file(cfg.data + "/chunks.txt");
+    var n_chunk_claims: i64 = 0;
+    var oi: i64 = 0;
+    while oi < len(nc_ords) {
+        let o: i64 = nc_ords[oi];
+        var txt: string = "";
+        var mout: Array<i64> = [0, 0];
+        if oc_meta_get(meta, o, mout) {
+            var off: i64 = mout[0];
+            var ln: i64 = mout[1];
+            if off < 0 { off = 0; }
+            if off > len(blob) { off = len(blob); }
+            if off + ln > len(blob) { ln = len(blob) - off; }
+            if ln > 0 { txt = substring(blob, off, ln); }
+        }
+        if len(txt) > 0 {
+            var cand_all: Array<string> = [];
+            var fi: i64 = 0;
+            while fi < len(nc_flat_ord) {
+                if nc_flat_ord[fi] == o { push(cand_all, nc_flat_concept[fi]); }
+                fi = fi + 1;
+            }
+            let cand: Array<string> = oc_sort_strings(oc_unique(cand_all));
+            let sents: Array<string> = oc_sentences(txt);
+            var si: i64 = 0;
+            while si < len(sents) {
+                let sent: string = sents[si];
+                var mentioned: Array<string> = [];
+                var ci2: i64 = 0;
+                while ci2 < len(cand) {
+                    let c: string = cand[ci2];
+                    let ms: i64 = oc_mention(sent, c);
+                    if ms >= 0 {
+                        let mend: i64 = ms + len(c);
+                        // modifier guard
+                        var tstart: i64 = mend;
+                        while tstart < len(sent) {
+                            let tc: i64 = ord_at(sent, tstart);
+                            if tc == 32 || tc == 44 || tc == 59 || tc == 58 { tstart = tstart + 1; }
+                            else { break; }
+                        }
+                        var nxt: string = "";
+                        var ni: i64 = tstart;
+                        while ni < len(sent) && ord_at(sent, ni) != 32 { ni = ni + 1; }
+                        if tstart < len(sent) { nxt = substring(sent, tstart, ni - tstart); }
+                        var skip: bool = false;
+                        if len(nxt) > 1 && oc_is_upper(ord_at(nxt, 0)) {
+                            var allalpha: bool = true;
+                            var nj: i64 = 0;
+                            while nj < len(nxt) {
+                                if !oc_is_alpha(ord_at(nxt, nj)) { allalpha = false; }
+                                nj = nj + 1;
+                            }
+                            if allalpha { skip = true; }
+                        }
+                        if !skip {
+                            let capitalised: bool = oc_is_upper(ord_at(sent, ms));
+                            if capitalised || oc_in_list(atom_subjects, c) { push(mentioned, c); }
+                        }
+                    }
+                    ci2 = ci2 + 1;
+                }
+                if len(mentioned) == 1 {
+                    let subj: string = mentioned[0];
+                    let pairs: OcPairs = oc_extract(sent);
+                    var pi: i64 = 0;
+                    while pi < len(pairs.attrs) {
+                        let srcidx: i64 = meta.ch_src[o];
+                        oc_claim_add(claims, subj, pairs.attrs[pi], pairs.vals[pi],
+                            srcs.ids[srcidx], srcs.eras[srcidx], "chunk:" + str_i64(o), oc_sub_max(sent, 280));
+                        n_chunk_claims = n_chunk_claims + 1;
+                        pi = pi + 1;
+                    }
+                }
+                si = si + 1;
+            }
+        }
+        oi = oi + 1;
+    }
+    print("chunk claims=" + str_i64(n_chunk_claims) + " total claims=" + str_i64(len(claims.subj)));
+
+    var claims_out: string = "";
+    var wi: i64 = 0;
+    while wi < len(claims.subj) {
+        claims_out = claims_out + oc_claim_json(claims, wi) + "\n";
+        wi = wi + 1;
+    }
+    let _w1: bool = write_file(cfg.state + "/claims.jsonl", claims_out);
+
+    // ---- reconcile ----
+    // group claims by (subject, attribute), insertion order
+    var g_subj: Array<string> = [];
+    var g_attr: Array<string> = [];
+    var claim_gid: Array<i64> = [];
+    wi = 0;
+    while wi < len(claims.subj) {
+        var gid: i64 = -1;
+        var gi: i64 = 0;
+        while gi < len(g_subj) {
+            if g_subj[gi] == claims.subj[wi] && g_attr[gi] == claims.attr[wi] { gid = gi; break; }
+            gi = gi + 1;
+        }
+        if gid < 0 {
+            gid = len(g_subj);
+            push(g_subj, claims.subj[wi]);
+            push(g_attr, claims.attr[wi]);
+        }
+        push(claim_gid, gid);
+        wi = wi + 1;
+    }
+    // subjects in first-appearance order among groups
+    var subj_list: Array<string> = [];
+    var gi2: i64 = 0;
+    while gi2 < len(g_subj) {
+        if !oc_in_list(subj_list, g_subj[gi2]) { push(subj_list, g_subj[gi2]); }
+        gi2 = gi2 + 1;
+    }
+    // records (parallel arrays; positions/agreed/values flattened)
+    var r_concept: Array<string> = [];
+    var r_attr: Array<string> = [];
+    var r_pos: Array<i64> = [];
+    var r_pos_off: Array<i64> = [];
+    var r_pos_len: Array<i64> = [];
+    var r_agreed: Array<string> = [];
+    var r_agr_off: Array<i64> = [];
+    var r_agr_len: Array<i64> = [];
+    var r_vals: Array<string> = [];
+    var r_val_off: Array<i64> = [];
+    var r_val_len: Array<i64> = [];
+    var r_evid: Array<i64> = [];
+    var sj: i64 = 0;
+    while sj < len(subj_list) {
+        let subj: string = subj_list[sj];
+        // groups of this subject, in group order
+        var sg: Array<i64> = [];
+        gi2 = 0;
+        while gi2 < len(g_subj) {
+            if g_subj[gi2] == subj { push(sg, gi2); }
+            gi2 = gi2 + 1;
+        }
+        // agreed attributes
+        var agreed: Array<string> = [];
+        var ki: i64 = 0;
+        while ki < len(sg) {
+            var vals: Array<string> = [];
+            var srcset: Array<string> = [];
+            wi = 0;
+            while wi < len(claims.subj) {
+                if claim_gid[wi] == sg[ki] {
+                    if !oc_in_list(vals, claims.val[wi]) { push(vals, claims.val[wi]); }
+                    if !oc_in_list(srcset, claims.src[wi]) { push(srcset, claims.src[wi]); }
+                }
+                wi = wi + 1;
+            }
+            if len(vals) == 1 && len(srcset) >= 2 { push(agreed, g_attr[sg[ki]]); }
+            ki = ki + 1;
+        }
+        // contested records
+        ki = 0;
+        while ki < len(sg) {
+            var members: Array<i64> = [];
+            var vals2: Array<string> = [];
+            var srcset2: Array<string> = [];
+            wi = 0;
+            while wi < len(claims.subj) {
+                if claim_gid[wi] == sg[ki] {
+                    push(members, wi);
+                    if !oc_in_list(vals2, claims.val[wi]) { push(vals2, claims.val[wi]); }
+                    if !oc_in_list(srcset2, claims.src[wi]) { push(srcset2, claims.src[wi]); }
+                }
+                wi = wi + 1;
+            }
+            if len(vals2) >= 2 && len(srcset2) >= 2 {
+                // positions: dedup by (source, value), first wins,
+                // then sorted by (source, value), stable.
+                var pos: Array<i64> = [];
+                var mi: i64 = 0;
+                while mi < len(members) {
+                    let mc: i64 = members[mi];
+                    var dup: bool = false;
+                    var di: i64 = 0;
+                    while di < len(pos) {
+                        if claims.src[pos[di]] == claims.src[mc] && claims.val[pos[di]] == claims.val[mc] { dup = true; }
+                        di = di + 1;
+                    }
+                    if !dup { push(pos, mc); }
+                    mi = mi + 1;
+                }
+                var pi2: i64 = 1;
+                while pi2 < len(pos) {
+                    let pv: i64 = pos[pi2];
+                    var pj2: i64 = pi2 - 1;
+                    while pj2 >= 0 && (claims.src[pos[pj2]] > claims.src[pv]
+                        || (claims.src[pos[pj2]] == claims.src[pv] && claims.val[pos[pj2]] > claims.val[pv])) {
+                        pos[pj2 + 1] = pos[pj2];
+                        pj2 = pj2 - 1;
+                    }
+                    pos[pj2 + 1] = pv;
+                    pi2 = pi2 + 1;
+                }
+                push(r_concept, subj);
+                push(r_attr, g_attr[sg[ki]]);
+                push(r_pos_off, len(r_pos));
+                push(r_pos_len, len(pos));
+                mi = 0;
+                while mi < len(pos) { push(r_pos, pos[mi]); mi = mi + 1; }
+                push(r_agr_off, len(r_agreed));
+                push(r_agr_len, len(agreed));
+                mi = 0;
+                while mi < len(agreed) { push(r_agreed, agreed[mi]); mi = mi + 1; }
+                let svals: Array<string> = oc_sort_strings(vals2);
+                push(r_val_off, len(r_vals));
+                push(r_val_len, len(svals));
+                mi = 0;
+                while mi < len(svals) { push(r_vals, svals[mi]); mi = mi + 1; }
+                push(r_evid, len(members));
+            }
+            ki = ki + 1;
+        }
+        sj = sj + 1;
+    }
+    // records.sort(key=(-len(positions), -evidence_claims, concept)), stable
+    var order: Array<i64> = [];
+    wi = 0;
+    while wi < len(r_concept) { push(order, wi); wi = wi + 1; }
+    wi = 1;
+    while wi < len(order) {
+        let ov: i64 = order[wi];
+        var oj: i64 = wi - 1;
+        while oj >= 0 {
+            let a: i64 = order[oj];
+            var greater: bool = false;
+            if r_pos_len[a] < r_pos_len[ov] { greater = true; }
+            if r_pos_len[a] == r_pos_len[ov] && r_evid[a] < r_evid[ov] { greater = true; }
+            if r_pos_len[a] == r_pos_len[ov] && r_evid[a] == r_evid[ov] && r_concept[a] > r_concept[ov] { greater = true; }
+            if !greater { break; }
+            order[oj + 1] = order[oj];
+            oj = oj - 1;
+        }
+        order[oj + 1] = ov;
+        wi = wi + 1;
+    }
+    let total_records: i64 = len(order);
+    var kept: Array<i64> = [];
+    wi = 0;
+    while wi < len(order) && wi < 300 { push(kept, order[wi]); wi = wi + 1; }
+    print("reconciliation records=" + str_i64(total_records) + " kept=" + str_i64(len(kept)));
+
+    // preserve v0 outputs on first run
+    let v0pairs: Array<string> = ["reconciliations.jsonl", "reconciliations-v0.jsonl",
+                                  "recon_pairs.tsv", "recon_pairs-v0.tsv",
+                                  "concept_recon.tsv", "concept_recon-v0.tsv"];
+    wi = 0;
+    while wi < 3 {
+        let op: string = cfg.state + "/" + v0pairs[wi * 2];
+        let bp: string = cfg.state + "/" + v0pairs[wi * 2 + 1];
+        if file_exists(op) && !file_exists(bp) {
+            let _cp: bool = write_file(bp, read_file(op));
+        }
+        wi = wi + 1;
+    }
+    // reconciliations.jsonl
+    var rec_out: string = "";
+    var rec_lines: Array<string> = [];
+    wi = 0;
+    while wi < len(kept) {
+        let ri: i64 = kept[wi];
+        var o: JVal = pj_obj();
+        o = pj_put(o, "concept", pj_str(r_concept[ri]));
+        o = pj_put(o, "attribute", pj_str(r_attr[ri]));
+        o = pj_put(o, "state", pj_str("UNVERIFIED"));
+        o = pj_put(o, "method", pj_str("sav-triples-v1.1"));
+        var parr: Array<JVal> = [];
+        var mi: i64 = 0;
+        while mi < r_pos_len[ri] {
+            let mc: i64 = r_pos[r_pos_off[ri] + mi];
+            var po: JVal = pj_obj();
+            po = pj_put(po, "source", pj_str(claims.src[mc]));
+            po = pj_put(po, "era", pj_str(claims.era[mc]));
+            po = pj_put(po, "value", pj_str(claims.val[mc]));
+            po = pj_put(po, "ref", pj_str(claims.ref[mc]));
+            po = pj_put(po, "excerpt", pj_str(claims.exc[mc]));
+            push(parr, po);
+            mi = mi + 1;
+        }
+        o = pj_put(o, "positions", pj_arr(parr));
+        var aarr: Array<JVal> = [];
+        mi = 0;
+        while mi < r_agr_len[ri] {
+            push(aarr, pj_str(r_agreed[r_agr_off[ri] + mi]));
+            mi = mi + 1;
+        }
+        o = pj_put(o, "agreed", pj_arr(aarr));
+        var co: JVal = pj_obj();
+        co = pj_put(co, "attribute", pj_str(r_attr[ri]));
+        var varr: Array<JVal> = [];
+        mi = 0;
+        while mi < r_val_len[ri] {
+            push(varr, pj_str(r_vals[r_val_off[ri] + mi]));
+            mi = mi + 1;
+        }
+        co = pj_put(co, "values", pj_arr(varr));
+        o = pj_put(o, "contested", co);
+        o = pj_put(o, "evidence_claims", pj_int(r_evid[ri]));
+        let rline: string = pj_dumps(o, -1, false, false);
+        push(rec_lines, rline);
+        rec_out = rec_out + rline + "\n";
+        wi = wi + 1;
+    }
+    let _w2: bool = write_file(cfg.state + "/reconciliations.jsonl", rec_out);
+    // concept_recon.tsv + recon_pairs.tsv
+    var bc_con: Array<string> = [];
+    var bc_src: Array<string> = [];
+    var pairs_set: Array<string> = [];
+    wi = 0;
+    while wi < len(kept) {
+        let ri: i64 = kept[wi];
+        var mi: i64 = 0;
+        while mi < r_pos_len[ri] {
+            let mc: i64 = r_pos[r_pos_off[ri] + mi];
+            if claims.src[mc] != "websters-1913" {
+                var found: bool = false;
+                var bi: i64 = 0;
+                while bi < len(bc_con) {
+                    if bc_con[bi] == r_concept[ri] && bc_src[bi] == claims.src[mc] { found = true; }
+                    bi = bi + 1;
+                }
+                if !found {
+                    push(bc_con, r_concept[ri]);
+                    push(bc_src, claims.src[mc]);
+                }
+            }
+            if !oc_in_list(pairs_set, claims.ref[mc]) { push(pairs_set, claims.ref[mc]); }
+            mi = mi + 1;
+        }
+        wi = wi + 1;
+    }
+    var bc_names: Array<string> = oc_sort_strings(oc_unique(bc_con));
+    var cr_out: string = "";
+    wi = 0;
+    while wi < len(bc_names) {
+        var ss: Array<string> = [];
+        var bi: i64 = 0;
+        while bi < len(bc_con) {
+            if bc_con[bi] == bc_names[wi] { push(ss, bc_src[bi]); }
+            bi = bi + 1;
+        }
+        cr_out = cr_out + bc_names[wi] + "\t" + join(oc_sort_strings(ss), ",") + "\n";
+        wi = wi + 1;
+    }
+    let _w3: bool = write_file(cfg.state + "/concept_recon.tsv", cr_out);
+    let sorted_pairs: Array<string> = oc_sort_strings(pairs_set);
+    var rp_out: string = "";
+    wi = 0;
+    while wi < len(sorted_pairs) {
+        rp_out = rp_out + sorted_pairs[wi] + "\n";
+        wi = wi + 1;
+    }
+    let _w4: bool = write_file(cfg.state + "/recon_pairs.tsv", rp_out);
+    // hand-check sample: kept[::step][:sample_n]
+    if len(kept) > 0 {
+        var step: i64 = len(kept) / sample_n;
+        if step < 1 { step = 1; }
+        var s_out: string = "";
+        var nsample: i64 = 0;
+        wi = 0;
+        while wi < len(kept) && nsample < sample_n {
+            s_out = s_out + rec_lines[wi] + "\n";
+            nsample = nsample + 1;
+            wi = wi + step;
+        }
+        let _w6: bool = write_file(cfg.oasis + "/recon-v1-sample.jsonl", s_out);
+        print("hand-check sample=" + str_i64(nsample) + " -> /srv/pandora-oasis/recon-v1-sample.jsonl");
+    }
+    // manifest
+    var man: JVal = pj_obj();
+    man = pj_put(man, "method", pj_str("sav-triples-v1.1"));
+    man = pj_put(man, "claims", pj_int(len(claims.subj)));
+    man = pj_put(man, "atom_claims", pj_int(len(claims.subj) - n_chunk_claims));
+    man = pj_put(man, "chunk_claims", pj_int(n_chunk_claims));
+    man = pj_put(man, "subjects_with_atom_claims", pj_int(len(atom_subjects)));
+    man = pj_put(man, "records_total", pj_int(total_records));
+    man = pj_put(man, "records_kept", pj_int(len(kept)));
+    man = pj_put(man, "precision", jnull());
+    man = pj_put(man, "note", pj_str("precision is filled in after the hand-check; records stay UNVERIFIED regardless — precision describes the detector, it does not verify individual records."));
+    let _w5: bool = write_file(cfg.state + "/claims_manifest.json", pj_dumps(man, 1, false, true));
+    print("done");
+}
