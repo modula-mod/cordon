@@ -1,0 +1,582 @@
+// pandora_public_proxy.cor — Pandora public proxy
+// (pandora-public/1). Language Programme Phase C port of
+// tools/pandora_public_proxy.py.
+//
+// Sits between nginx (pandora.modula.digital) and the
+// loopback-only Pandora DB service on 127.0.0.1:18773. The
+// upstream stays localhost-only; this proxy is the only public
+// path to it and enforces:
+//  - allowlist only: GET /health, GET /v1/stats,
+//    POST /v1/search, POST /v1/atom
+//  - all other methods/paths: 404/405
+//  - request body <= 4096 bytes; query/term <= 200 chars
+//  - search limit capped server-side at 10 regardless of the
+//    client request
+//  - per-IP rate limit: 60 requests / 60s sliding window
+//    (429 on excess)
+//  - public query log:
+//    /srv/pandora-public/logs/public-queries.jsonl
+//  - /v1/stats build field stripped (internal paths/hashes
+//    are not public)
+//  - Four-States Doctrine: every JSON body carries an explicit
+//    "state": OK, UNKNOWN, UNAVAILABLE (503, never a count:0
+//    body), DENIED (429/404/405/400/413).
+//
+// Configuration is by environment for loopback fixture
+// harnesses (CORDON_PANDORA_PUBLIC_*); every default is the
+// deployed value, unchanged. Connections are handled
+// sequentially, one request per connection (the Python used a
+// threading server with keep-alive). Bounded differences are
+// recorded in tools/pandora_public_proxy_fixtures.md.
+
+struct PpConfig {
+    listen_port: i64;
+    upstream_host: string;
+    upstream_port: i64;
+    log_path: string;
+}
+
+struct PpIpHits {
+    ip: string;
+    ts: Array<i64>;
+}
+
+struct PpRequest {
+    status: i64;   // 0 = close silently, 1 = ok
+    method: string;
+    path: string;
+    keys: Array<string>;
+    vals: Array<string>;
+    body: string;
+}
+
+fn pp_env(name: string, def: string) -> string {
+    let v: string = getenv(name);
+    if len(v) > 0 { return v; }
+    return def;
+}
+
+fn pp_env_i64(name: string, def: i64) -> i64 {
+    let v: string = getenv(name);
+    if len(v) > 0 { return to_i64(v); }
+    return def;
+}
+
+fn pp_config() -> PpConfig {
+    return PpConfig {
+        listen_port: pp_env_i64("CORDON_PANDORA_PUBLIC_LISTEN_PORT", 18774),
+        upstream_host: pp_env("CORDON_PANDORA_PUBLIC_UPSTREAM_HOST", "127.0.0.1"),
+        upstream_port: pp_env_i64("CORDON_PANDORA_PUBLIC_UPSTREAM_PORT", 18773),
+        log_path: pp_env("CORDON_PANDORA_PUBLIC_LOG_PATH", "/srv/pandora-public/logs/public-queries.jsonl")
+    };
+}
+
+// first header value wins (the Python's email-message get
+// returns the first match)
+fn pp_header_first(r: PpRequest, name: string) -> string {
+    var i: i64 = 0;
+    while i < len(r.keys) {
+        if px_lower(r.keys[i]) == name { return r.vals[i]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn pp_header_has(r: PpRequest, name: string) -> bool {
+    var i: i64 = 0;
+    while i < len(r.keys) {
+        if px_lower(r.keys[i]) == name { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pp_rate_ok(var rates: Array<PpIpHits>, ip: string, now_ms: i64) -> bool {
+    var idx: i64 = -1;
+    var i: i64 = 0;
+    while i < len(rates) {
+        if rates[i].ip == ip { idx = i; break; }
+        i = i + 1;
+    }
+    if idx < 0 {
+        push(rates, PpIpHits {ip: ip, ts: []});
+        idx = len(rates) - 1;
+    }
+    var kept: Array<i64> = [];
+    var j: i64 = 0;
+    while j < len(rates[idx].ts) {
+        if rates[idx].ts[j] > now_ms - 60000 {
+            push(kept, rates[idx].ts[j]);
+        }
+        j = j + 1;
+    }
+    rates[idx].ts = kept;
+    if len(rates[idx].ts) >= 60 { return false; }
+    push(rates[idx].ts, now_ms);
+    return true;
+}
+
+fn pp_reason(code: i64) -> string {
+    if code == 200 { return "OK"; }
+    if code == 400 { return "Bad Request"; }
+    if code == 404 { return "Not Found"; }
+    if code == 405 { return "Method Not Allowed"; }
+    if code == 413 { return "Request Entity Too Large"; }
+    if code == 429 { return "Too Many Requests"; }
+    if code == 503 { return "Service Unavailable"; }
+    return "Status";
+}
+
+fn pp_send(fd: i64, code: i64, body: string) {
+    let resp: string = "HTTP/1.0 " + str_i64(code) + " " + pp_reason(code)
+        + "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+        + str_i64(len(body)) + "\r\nCache-Control: no-store\r\n\r\n" + body;
+    let _w: i64 = net_write(fd, resp);
+}
+
+fn pp_send_val(fd: i64, code: i64, v: JVal) {
+    pp_send(fd, code, pj_dumps(v, -1, false, false));
+}
+
+fn pp_reject(fd: i64, code: i64, msg: string) {
+    var o: JVal = jobj();
+    o = json_set(o, "api", jstr("pandora-public/1"));
+    o = json_set(o, "error", jstr(msg));
+    o = json_set(o, "state", jstr("DENIED"));
+    o = json_set(o, "count", jint(0));
+    var hits: JVal = jarr();
+    o = json_set(o, "hits", hits);
+    pp_send_val(fd, code, o);
+}
+
+fn pp_unavailable(fd: i64) {
+    var o: JVal = jobj();
+    o = json_set(o, "api", jstr("pandora-public/1"));
+    o = json_set(o, "error", jstr("upstream unavailable"));
+    o = json_set(o, "state", jstr("UNAVAILABLE"));
+    pp_send_val(fd, 503, o);
+}
+
+// re-render raw number literals (kind 3) the way a Python
+// json.loads -> json.dumps round trip renders them: the
+// literal goes through the float repr. Kind-2 ints already
+// print exactly.
+fn pp_normalise(var v: JVal) -> JVal {
+    if v.kind == 3 {
+        if px_contains(v.raw, ".") || px_contains(v.raw, "e") || px_contains(v.raw, "E") {
+            v.raw = py_repr_f64(to_f64(v.raw));
+        }
+        return v;
+    }
+    if v.kind == 5 {
+        var i: i64 = 0;
+        while i < len(v.items) {
+            v.items[i] = pp_normalise(v.items[i]);
+            i = i + 1;
+        }
+        return v;
+    }
+    if v.kind == 6 {
+        var i: i64 = 0;
+        while i < len(v.vals) {
+            v.vals[i] = pp_normalise(v.vals[i]);
+            i = i + 1;
+        }
+        return v;
+    }
+    return v;
+}
+
+fn pp_without(v: JVal, drop: string) -> JVal {
+    var o: JVal = jobj();
+    var i: i64 = 0;
+    while i < len(v.keys) {
+        if v.keys[i] != drop {
+            push(o.keys, v.keys[i]);
+            push(o.vals, v.vals[i]);
+        }
+        i = i + 1;
+    }
+    return o;
+}
+
+fn pp_log(cfg: PpConfig, ip: string, kind: string, detail: string, count: JVal) {
+    var rec: JVal = jobj();
+    rec = json_set(rec, "ts", jint(now_epoch_ms() / 1000));
+    rec = json_set(rec, "ip", jstr(ip));
+    rec = json_set(rec, "kind", jstr(kind));
+    rec = json_set(rec, "detail", jstr(px_utf8_prefix(detail, 200)));
+    rec = json_set(rec, "count", count);
+    rec = json_set(rec, "surface", jstr("public"));
+    let _ok: bool = px_append_file(cfg.log_path, pj_dumps(rec, -1, false, false) + "\n");
+}
+
+// upstream call; on success returns the body and sets
+// code_out[0]; on any failure (connect, malformed status,
+// non-2xx) returns "" with code_out[0] = -1 — the Python's
+// urllib raises for all of these and the handlers answer
+// UNAVAILABLE
+fn pp_upstream(cfg: PpConfig, method: string, path: string, body: string, var code_out: Array<i64>) -> string {
+    code_out[0] = -1;
+    let fd: i64 = net_connect(cfg.upstream_host, cfg.upstream_port);
+    if fd < 0 { return ""; }
+    var req: string = method + " " + path + " HTTP/1.1\r\nHost: "
+        + cfg.upstream_host + ":" + str_i64(cfg.upstream_port)
+        + "\r\nContent-Type: application/json\r\n";
+    if method == "POST" {
+        req = req + "Content-Length: " + str_i64(len(body)) + "\r\n";
+    }
+    req = req + "Connection: close\r\n\r\n" + body;
+    let _w: i64 = net_write(fd, req);
+    let resp: string = net_read(fd, 16777216 + 65536);
+    let _c: i64 = net_close(fd);
+    let he: i64 = px_find_from(resp, "\r\n\r\n", 0);
+    if he < 0 { return ""; }
+    let head: string = substring(resp, 0, he);
+    let sp1: i64 = px_find_from(head, " ", 0);
+    if sp1 < 0 { return ""; }
+    let sp2: i64 = px_find_from(head, " ", sp1 + 1);
+    var code_txt: string = "";
+    if sp2 < 0 {
+        code_txt = substring(head, sp1 + 1, len(head) - sp1 - 1);
+    } else {
+        code_txt = substring(head, sp1 + 1, sp2 - sp1 - 1);
+    }
+    let parsed: PxInt = px_parse_i64(code_txt, 999999);
+    if !parsed.ok { return ""; }
+    if parsed.v < 200 || parsed.v >= 300 { return ""; }
+    code_out[0] = parsed.v;
+    return substring(resp, he + 4, len(resp) - he - 4);
+}
+
+// the Python's forward_ok: a JSON object gets its state made
+// explicit and is re-serialised; anything else (including a
+// count of a non-numeric type, which raises in the Python and
+// falls through) is forwarded byte-for-byte
+fn pp_forward_ok(fd: i64, code: i64, data: string) {
+    let pr: JResult = json_parse(data);
+    if !pr.ok {
+        pp_send(fd, code, data);
+        return;
+    }
+    var obj: JVal = pp_normalise(pr.v);
+    if obj.kind != 6 {
+        pp_send(fd, code, data);
+        return;
+    }
+    if json_has(obj, "count") {
+        let c: JVal = json_get(obj, "count");
+        var state: string = "";
+        var raw_fall: bool = false;
+        if c.kind == 0 {
+            state = "UNKNOWN";
+        } else {
+            if c.kind == 1 {
+                if c.b { state = "OK"; } else { state = "UNKNOWN"; }
+            } else {
+                if c.kind == 2 {
+                    if c.i > 0 { state = "OK"; } else { state = "UNKNOWN"; }
+                } else {
+                    if c.kind == 3 {
+                        state = "UNKNOWN";
+                        if px_contains(c.raw, ".") || px_contains(c.raw, "e") || px_contains(c.raw, "E") {
+                            if to_f64(c.raw) > 0.0 { state = "OK"; }
+                        } else {
+                            // integer literal beyond i64: sign
+                            // and zero decide, as Python's
+                            // arbitrary-precision compare does
+                            var t: string = c.raw;
+                            var neg: bool = false;
+                            if px_starts(t, "-") {
+                                neg = true;
+                                t = substring(t, 1, len(t) - 1);
+                            } else {
+                                if px_starts(t, "+") { t = substring(t, 1, len(t) - 1); }
+                            }
+                            var nonzero: bool = false;
+                            var i: i64 = 0;
+                            while i < len(t) {
+                                if ord_at(t, i) != 48 { nonzero = true; }
+                                i = i + 1;
+                            }
+                            if nonzero && !neg { state = "OK"; }
+                        }
+                    } else {
+                        raw_fall = true;
+                    }
+                }
+            }
+        }
+        if raw_fall {
+            pp_send(fd, code, data);
+            return;
+        }
+        obj = json_set(obj, "state", jstr(state));
+        pp_send_val(fd, code, obj);
+        return;
+    }
+    if !json_has(obj, "state") {
+        obj = json_set(obj, "state", jstr("OK"));
+    }
+    pp_send_val(fd, code, obj);
+}
+
+// Python int() coercion for the search limit, with the
+// caller's default on any failure
+fn pp_py_int(v: JVal, has: bool, def: i64) -> i64 {
+    if !has { return def; }
+    if v.kind == 1 {
+        if v.b { return 1; }
+        return 0;
+    }
+    if v.kind == 2 { return v.i; }
+    if v.kind == 4 {
+        let p: PxInt = px_parse_i64(px_trim(v.raw), 4611686018427387903);
+        if p.ok { return p.v; }
+        return def;
+    }
+    if v.kind == 3 {
+        if px_contains(v.raw, ".") || px_contains(v.raw, "e") || px_contains(v.raw, "E") {
+            let f: f64 = to_f64(v.raw);
+            if f != f { return def; }   // int(NaN) raises
+            if f >= 1000000000000000.0 { return 4611686018427387903; }
+            if f <= 0.0 - 1000000000000000.0 { return 0 - 4611686018427387903; }
+            let r: string = py_repr_f64(f);
+            let dot: i64 = px_find_from(r, ".", 0);
+            var intpart: string = r;
+            if dot >= 0 { intpart = substring(r, 0, dot); }
+            let p2: PxInt = px_parse_i64(intpart, 4611686018427387903);
+            if p2.ok { return p2.v; }
+            return def;
+        }
+        var t: string = v.raw;
+        var neg: bool = false;
+        if px_starts(t, "-") {
+            neg = true;
+            t = substring(t, 1, len(t) - 1);
+        } else {
+            if px_starts(t, "+") { t = substring(t, 1, len(t) - 1); }
+        }
+        if len(t) > 18 {
+            if neg { return 0 - 4611686018427387903; }
+            return 4611686018427387903;
+        }
+        let p3: PxInt = px_parse_i64(v.raw, 4611686018427387903);
+        if p3.ok { return p3.v; }
+        return def;
+    }
+    return def;
+}
+
+fn pp_parse_request(raw: string) -> PpRequest {
+    var r: PpRequest = PpRequest {status: 0, method: "", path: "", keys: [], vals: [], body: ""};
+    let he: i64 = px_find_from(raw, "\r\n\r\n", 0);
+    if he < 0 { return r; }
+    let head: string = substring(raw, 0, he);
+    let lines: Array<string> = px_split_str(head, "\r\n");
+    if len(lines) < 1 { return r; }
+    let p1: i64 = px_find_from(lines[0], " ", 0);
+    if p1 < 0 { return r; }
+    let p2: i64 = px_find_from(lines[0], " ", p1 + 1);
+    if p2 < 0 { return r; }
+    r.method = substring(lines[0], 0, p1);
+    r.path = substring(lines[0], p1 + 1, p2 - p1 - 1);
+    var clen: i64 = 0;
+    var seen_cl: bool = false;
+    var i: i64 = 1;
+    while i < len(lines) {
+        let ln: string = lines[i];
+        let colon: i64 = px_find_from(ln, ":", 0);
+        var k: string = ln;
+        var v: string = "";
+        if colon >= 0 {
+            k = substring(ln, 0, colon);
+            v = substring(ln, colon + 1, len(ln) - colon - 1);
+        }
+        k = px_trim(k);
+        v = px_trim(v);
+        push(r.keys, k);
+        push(r.vals, v);
+        if px_lower(k) == "content-length" && !seen_cl {
+            seen_cl = true;
+            let parsed: PxInt = px_parse_i64(v, 4611686018427387903);
+            if parsed.ok { clen = parsed.v; }
+        }
+        i = i + 1;
+    }
+    var body: string = substring(raw, he + 4, len(raw) - he - 4);
+    if len(body) > clen { body = substring(body, 0, clen); }
+    r.body = body;
+    r.status = 1;
+    return r;
+}
+
+fn pp_client_ip(fd: i64, r: PpRequest) -> string {
+    if pp_header_has(r, "x-forwarded-for") {
+        let xff: string = pp_header_first(r, "x-forwarded-for");
+        if len(xff) > 0 {
+            var first: string = xff;
+            let comma: i64 = px_find_from(xff, ",", 0);
+            if comma >= 0 { first = substring(xff, 0, comma); }
+            first = px_trim(first);
+            if len(first) > 64 { first = substring(first, 0, 64); }
+            return first;
+        }
+    }
+    return net_peer_name(fd);
+}
+
+fn pp_handle(fd: i64, cfg: PpConfig, var rates: Array<PpIpHits>) {
+    let raw: string = net_read(fd, 1048576);
+    let req: PpRequest = pp_parse_request(raw);
+    if req.status == 0 { return; }
+    if req.method == "PUT" || req.method == "DELETE" || req.method == "PATCH"
+        || req.method == "OPTIONS" || req.method == "HEAD" {
+        pp_reject(fd, 405, "method not allowed: Pandora is read-only");
+        return;
+    }
+    if req.method == "GET" {
+        let ip: string = pp_client_ip(fd, req);
+        if !pp_rate_ok(rates, ip, now_epoch_ms()) {
+            pp_reject(fd, 429, "rate limit exceeded: 60 requests per minute per IP");
+            return;
+        }
+        if req.path == "/health" {
+            var code: Array<i64> = [-1];
+            let data: string = pp_upstream(cfg, "GET", "/health", "", code);
+            if code[0] < 0 {
+                pp_unavailable(fd);
+                return;
+            }
+            pp_log(cfg, ip, "health", "", jint(0 - 1));
+            pp_forward_ok(fd, code[0], data);
+            return;
+        }
+        if req.path == "/v1/stats" {
+            var code2: Array<i64> = [-1];
+            let data2: string = pp_upstream(cfg, "GET", "/v1/stats", "", code2);
+            if code2[0] < 0 {
+                pp_unavailable(fd);
+                return;
+            }
+            let pr2: JResult = json_parse(data2);
+            if !pr2.ok {
+                pp_unavailable(fd);
+                return;
+            }
+            var obj: JVal = pp_normalise(pr2.v);
+            if obj.kind != 6 {
+                pp_unavailable(fd);
+                return;
+            }
+            obj = pp_without(obj, "build");
+            obj = json_set(obj, "state", jstr("OK"));
+            pp_log(cfg, ip, "stats", "", jint(0 - 1));
+            pp_send_val(fd, 200, obj);
+            return;
+        }
+        pp_reject(fd, 404, "not found");
+        return;
+    }
+    if req.method == "POST" {
+        if req.path != "/v1/search" && req.path != "/v1/atom" {
+            pp_reject(fd, 404, "not found");
+            return;
+        }
+        let ip2: string = pp_client_ip(fd, req);
+        if !pp_rate_ok(rates, ip2, now_epoch_ms()) {
+            pp_reject(fd, 429, "rate limit exceeded: 60 requests per minute per IP");
+            return;
+        }
+        var length: i64 = 0;
+        if pp_header_has(req, "content-length") {
+            let parsed: PxInt = px_parse_i64(px_trim(pp_header_first(req, "content-length")), 4611686018427387903);
+            if parsed.ok { length = parsed.v; }
+        }
+        if length <= 0 || length > 4096 {
+            pp_reject(fd, 413, "request body must be 1..4096 bytes");
+            return;
+        }
+        let prp: JResult = json_parse(req.body);
+        if !prp.ok || prp.v.kind != 6 {
+            pp_reject(fd, 400, "invalid JSON");
+            return;
+        }
+        let payload: JVal = prp.v;
+        var fwd: string = "";
+        var kind: string = "";
+        var detail: string = "";
+        if req.path == "/v1/search" {
+            if !json_has(payload, "query") {
+                pp_reject(fd, 400, "query must be a non-empty string up to 200 characters");
+                return;
+            }
+            let qv: JVal = json_get(payload, "query");
+            if qv.kind != 4 || len(px_unicode_trim(qv.raw)) == 0 || px_utf8_len(qv.raw) > 200 {
+                pp_reject(fd, 400, "query must be a non-empty string up to 200 characters");
+                return;
+            }
+            let q: string = px_unicode_trim(qv.raw);
+            var lim: i64 = pp_py_int(json_get(payload, "limit"), json_has(payload, "limit"), 5);
+            if lim < 1 { lim = 1; }
+            if lim > 10 { lim = 10; }
+            var fo: JVal = jobj();
+            fo = json_set(fo, "query", jstr(q));
+            fo = json_set(fo, "limit", jint(lim));
+            fwd = pj_dumps(fo, -1, false, true);
+            kind = "search";
+            detail = q;
+        } else {
+            if !json_has(payload, "term") {
+                pp_reject(fd, 400, "term must be a non-empty string up to 200 characters");
+                return;
+            }
+            let tv: JVal = json_get(payload, "term");
+            if tv.kind != 4 || len(px_unicode_trim(tv.raw)) == 0 || px_utf8_len(tv.raw) > 200 {
+                pp_reject(fd, 400, "term must be a non-empty string up to 200 characters");
+                return;
+            }
+            let t: string = px_unicode_trim(tv.raw);
+            var fo2: JVal = jobj();
+            fo2 = json_set(fo2, "term", jstr(t));
+            fwd = pj_dumps(fo2, -1, false, true);
+            kind = "atom";
+            detail = t;
+        }
+        var code3: Array<i64> = [-1];
+        let data3: string = pp_upstream(cfg, "POST", req.path, fwd, code3);
+        if code3[0] < 0 {
+            pp_unavailable(fd);
+            return;
+        }
+        var cnt: JVal = jint(0 - 1);
+        let prr: JResult = json_parse(data3);
+        if prr.ok {
+            let resp_obj: JVal = pp_normalise(prr.v);
+            if resp_obj.kind == 6 && json_has(resp_obj, "count") {
+                cnt = json_get(resp_obj, "count");
+            }
+        }
+        pp_log(cfg, ip2, kind, detail, cnt);
+        pp_forward_ok(fd, code3[0], data3);
+        return;
+    }
+    pp_reject(fd, 405, "method not allowed: Pandora is read-only");
+}
+
+fn main() {
+    let cfg: PpConfig = pp_config();
+    var rates: Array<PpIpHits> = [];
+    let lfd: i64 = net_listen_local(cfg.listen_port);
+    if lfd < 0 {
+        eprint("pandora-public: cannot listen on 127.0.0.1:" + str_i64(cfg.listen_port));
+        exit(1);
+    }
+    while true {
+        let fd: i64 = net_accept(lfd);
+        if fd < 0 { break; }
+        pp_handle(fd, cfg, rates);
+        let _c: i64 = net_close(fd);
+    }
+    let _cl: i64 = net_close(lfd);
+}
