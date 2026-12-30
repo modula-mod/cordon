@@ -438,6 +438,20 @@ ok "separation by construction: GAIA's module contains no promotion, approval or
 grep -q "ALL INTEGRITY PROOFS PASSED" /tmp/cordon-integrity.log || { echo "FAIL - integrity proofs incomplete"; cat /tmp/cordon-integrity.log; exit 1; }
 ok "MISSION-02 Extension: intelligence integrity - trustworthy when a component is wrong (46 checks)"
 
+# Language Programme Phase A: the Cordon crypto library proofs —
+# SHA-512 (FIPS 180-4 vectors + byte-array differential against the
+# reference implementation) and Ed25519 (RFC 8032 vectors +
+# differential fixtures), the runtime features the Seal port
+# stands on (runtime/sha512.cor, runtime/ed25519.cor).
+"$CORDON" build runtime/sha512.cor tests/sha512_proofs.cor -o /tmp/cordon-sha512-proofs > /dev/null || { echo "FAIL - sha512 proofs build"; exit 1; }
+/tmp/cordon-sha512-proofs > /tmp/cordon-sha512.log 2>&1 || { echo "FAIL - sha512 proofs"; cat /tmp/cordon-sha512.log; exit 1; }
+grep -q "SHA512: ALL VECTORS PASS" /tmp/cordon-sha512.log || { echo "FAIL - sha512 proofs incomplete"; cat /tmp/cordon-sha512.log; exit 1; }
+ok "crypto library: SHA-512 (FIPS vectors + differential byte-array vectors)"
+"$CORDON" build runtime/sha512.cor runtime/ed25519.cor tests/ed25519_proofs.cor -o /tmp/cordon-ed25519-proofs > /dev/null || { echo "FAIL - ed25519 proofs build"; exit 1; }
+/tmp/cordon-ed25519-proofs > /tmp/cordon-ed25519.log 2>&1 || { echo "FAIL - ed25519 proofs"; cat /tmp/cordon-ed25519.log; exit 1; }
+grep -q "ED25519: ALL VECTORS PASS" /tmp/cordon-ed25519.log || { echo "FAIL - ed25519 proofs incomplete"; cat /tmp/cordon-ed25519.log; exit 1; }
+ok "crypto library: Ed25519 sign/verify (RFC 8032 + differential fixtures)"
+
 # v1.8: the Cordon-Only compliance gate (ADR-004, mission C-02)
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/compliance.cor -o /tmp/cordon-compliance > /dev/null || { echo "FAIL - compliance build"; exit 1; }
 (cd "$OLDPWD" 2>/dev/null; true)

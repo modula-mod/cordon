@@ -1,0 +1,648 @@
+// ed25519.cor — Ed25519 signatures (RFC 8032) in pure Cordon:
+// public-key derivation, signing, and verification.
+//
+// Why this exists: the Language Programme (Phase A) ports the
+// Cordon Seal engine and issuance tool from Python, and their
+// authority is an Ed25519 issuer signature. The Python stack gets
+// that primitive from a foreign library — precisely what C-001
+// removes. Per the programme's rule, the missing primitive becomes
+// a Cordon runtime feature, built as one, with its own proofs
+// (tests/ed25519_proofs.cor): RFC 8032 vectors plus differential
+// fixtures against the reference library the Seal stack used.
+//
+// Design:
+// - Field arithmetic mod p = 2^255 - 19 in 10 signed i64 limbs,
+//   alternating radix 2^26 / 2^25 (the ref10 layout). Products of
+//   normalised limbs stay below 2^60, so no intermediate overflows
+//   i64. fe_mul / fe_sq return the fully reduced canonical form,
+//   which makes limbwise equality a sound equality test.
+// - Points in extended coordinates (a = -1), addition and
+//   doubling by the Hisil–Wong–Carter–Dawson formulas.
+// - Scalars mod l (the group order) by byte schoolbook and a
+//   bitwise reduction: slow, small, and obviously correct.
+// - Verification is the classic RFC 8032 equation
+//   [S]B == R + [H(R,A,M) mod l]A with S < l enforced and both
+//   encodings required to decompress. Stated bound: this is the
+//   cofactorless check for honestly generated keys (every key the
+//   Seal programme has ever issued); it does not add the
+//   small-order / cofactor screening some verifiers layer on top.
+//
+// Depends on runtime/sha512.cor (sha512_arr).
+
+// ----------------------------------------------------------------
+// byte helpers (bytes are Array<i64> with values in [0, 256))
+
+fn ed_bytes_eq(a: Array<i64>, b: Array<i64>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ed_bytes_cat(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(a) {
+        push(out, a[i]);
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < len(b) {
+        push(out, b[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn ed_bytes_slice(a: Array<i64>, start: i64, n: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(out, a[start + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ed_bytes_of(items: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        push(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------
+// constants (little-endian byte encodings, computed by exact
+// integer arithmetic and proven by the proofs file: d * 121666
+// == -121665 (mod p), i^2 == -1 (mod p), B encodes (4/5, ...))
+
+fn ed_d_bytes() -> Array<i64> {
+    return ed_bytes_of([163, 120, 89, 19, 202, 77, 235, 117, 171, 216, 65, 65, 77, 10, 112, 0, 152, 232, 121, 119, 121, 64, 199, 140, 115, 254, 111, 43, 238, 108, 3, 82]);
+}
+
+fn ed_i_bytes() -> Array<i64> {
+    return ed_bytes_of([176, 160, 14, 74, 39, 27, 238, 196, 120, 228, 47, 173, 6, 24, 67, 47, 167, 215, 251, 61, 153, 0, 77, 43, 11, 223, 193, 79, 128, 36, 131, 43]);
+}
+
+fn ed_l_bytes() -> Array<i64> {
+    return ed_bytes_of([237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]);
+}
+
+fn ed_pm2_bytes() -> Array<i64> {
+    return ed_bytes_of([235, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127]);
+}
+
+fn ed_p38_bytes() -> Array<i64> {
+    return ed_bytes_of([254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15]);
+}
+
+fn ed_base_bytes() -> Array<i64> {
+    return ed_bytes_of([88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102]);
+}
+
+// ----------------------------------------------------------------
+// field elements: 10 limbs, limb i holds bits starting at
+// fe_bitpos(i) with width fe_bits(i) (26, 25 alternating)
+
+fn fe_bits(i: i64) -> i64 {
+    if i % 2 == 0 {
+        return 26;
+    }
+    return 25;
+}
+
+fn fe_bitpos(i: i64) -> i64 {
+    var pos: i64 = 0;
+    var k: i64 = 0;
+    while k < i {
+        pos = pos + fe_bits(k);
+        k = k + 1;
+    }
+    return pos;
+}
+
+fn fe_zero() -> Array<i64> {
+    return ed_bytes_of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+fn fe_one() -> Array<i64> {
+    return ed_bytes_of([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+fn fe_copy(a: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 10 {
+        push(out, a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_p_limbs() -> Array<i64> {
+    return ed_bytes_of([67108845, 33554431, 67108863, 33554431, 67108863, 33554431, 67108863, 33554431, 67108863, 33554431]);
+}
+
+fn fe_carry(a: Array<i64>) -> Array<i64> {
+    var h: Array<i64> = fe_copy(a);
+    var pass: i64 = 0;
+    while pass < 3 {
+        var i: i64 = 0;
+        while i < 9 {
+            let c: i64 = h[i] >> fe_bits(i);
+            h[i] = h[i] - (c << fe_bits(i));
+            h[i + 1] = h[i + 1] + c;
+            i = i + 1;
+        }
+        let c9: i64 = h[9] >> 25;
+        h[9] = h[9] - (c9 << 25);
+        h[0] = h[0] + 19 * c9;
+        pass = pass + 1;
+    }
+    return h;
+}
+
+// Fully reduced canonical form in [0, p): carry, then subtract p
+// iff the value reaches it. Canonical forms are unique, so
+// equality after fe_reduce is limbwise equality.
+fn fe_reduce(a: Array<i64>) -> Array<i64> {
+    let h: Array<i64> = fe_carry(a);
+    let pl: Array<i64> = fe_p_limbs();
+    var d: Array<i64> = [];
+    var borrow: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        var v: i64 = h[i] - pl[i] - borrow;
+        if v < 0 {
+            v = v + (1 << fe_bits(i));
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        push(d, v);
+        i = i + 1;
+    }
+    if borrow == 0 {
+        return d;
+    }
+    return h;
+}
+
+fn fe_add(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 10 {
+        push(out, a[i] + b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_sub(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 10 {
+        push(out, a[i] - b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_neg(a: Array<i64>) -> Array<i64> {
+    return fe_reduce(fe_sub(fe_zero(), a));
+}
+
+fn fe_mul(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    let x: Array<i64> = fe_reduce(a);
+    let y: Array<i64> = fe_reduce(b);
+    var c: Array<i64> = [];
+    var z: i64 = 0;
+    while z < 19 {
+        push(c, 0);
+        z = z + 1;
+    }
+    var i: i64 = 0;
+    while i < 10 {
+        var j: i64 = 0;
+        while j < 10 {
+            var term: i64 = x[i] * y[j];
+            // Radix subtlety: bitpos(i) + bitpos(j) equals
+            // bitpos(i + j) when at least one index is even, and
+            // bitpos(i + j) + 1 when both are odd (the alternating
+            // 26/25 widths) — an odd*odd product lands one bit
+            // higher than its convolution index, hence the double.
+            // (This is what ref10's pre-doubled odd limbs encode.)
+            if i % 2 == 1 && j % 2 == 1 {
+                term = term * 2;
+            }
+            c[i + j] = c[i + j] + term;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    // positions >= 10 wrap by 2^255 == 19 (mod p)
+    var k: i64 = 10;
+    while k < 19 {
+        c[k - 10] = c[k - 10] + 19 * c[k];
+        k = k + 1;
+    }
+    var low: Array<i64> = [];
+    var m: i64 = 0;
+    while m < 10 {
+        push(low, c[m]);
+        m = m + 1;
+    }
+    return fe_reduce(low);
+}
+
+fn fe_sq(a: Array<i64>) -> Array<i64> {
+    return fe_mul(a, a);
+}
+
+fn fe_byte_at(s: Array<i64>, idx: i64) -> i64 {
+    if idx < len(s) {
+        return s[idx];
+    }
+    return 0;
+}
+
+// extract n bits starting at absolute bit position pos from a
+// little-endian byte string
+fn fe_getbits(s: Array<i64>, pos: i64, n: i64) -> i64 {
+    let byte: i64 = pos / 8;
+    let off: i64 = pos % 8;
+    var u: i64 = fe_byte_at(s, byte);
+    u = u + fe_byte_at(s, byte + 1) * 256;
+    u = u + fe_byte_at(s, byte + 2) * 65536;
+    u = u + fe_byte_at(s, byte + 3) * 16777216;
+    u = u + fe_byte_at(s, byte + 4) * 4294967296;
+    let v: i64 = u >> off;
+    return v & ((1 << n) - 1);
+}
+
+fn fe_frombytes(s: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 10 {
+        push(out, fe_getbits(s, fe_bitpos(i), fe_bits(i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_tobytes(a: Array<i64>) -> Array<i64> {
+    let h: Array<i64> = fe_reduce(a);
+    var out: Array<i64> = [];
+    var z: i64 = 0;
+    while z < 32 {
+        push(out, 0);
+        z = z + 1;
+    }
+    var i: i64 = 0;
+    while i < 10 {
+        let pos: i64 = fe_bitpos(i);
+        var b: i64 = 0;
+        while b < fe_bits(i) {
+            if ((h[i] >> b) & 1) == 1 {
+                let bp: i64 = pos + b;
+                out[bp / 8] = out[bp / 8] + (1 << (bp % 8));
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_eq(a: Array<i64>, b: Array<i64>) -> bool {
+    return ed_bytes_eq(fe_tobytes(a), fe_tobytes(b));
+}
+
+fn fe_iszero(a: Array<i64>) -> bool {
+    let t: Array<i64> = fe_tobytes(a);
+    var i: i64 = 0;
+    while i < 32 {
+        if t[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn fe_isnegative(a: Array<i64>) -> i64 {
+    let t: Array<i64> = fe_tobytes(a);
+    return t[0] & 1;
+}
+
+// a^e for a 32-byte little-endian exponent, scanning bits from
+// `top` down to 0 (leading zero bits are harmless)
+fn fe_pow(a: Array<i64>, e: Array<i64>, top: i64) -> Array<i64> {
+    var r: Array<i64> = fe_one();
+    var i: i64 = top;
+    while i >= 0 {
+        r = fe_sq(r);
+        let bit: i64 = (e[i / 8] >> (i % 8)) & 1;
+        if bit == 1 {
+            r = fe_mul(r, a);
+        }
+        i = i - 1;
+    }
+    return r;
+}
+
+fn fe_invert(a: Array<i64>) -> Array<i64> {
+    return fe_pow(a, ed_pm2_bytes(), 254);
+}
+
+fn fe_pow_p38(a: Array<i64>) -> Array<i64> {
+    return fe_pow(a, ed_p38_bytes(), 252);
+}
+
+fn fe_d() -> Array<i64> {
+    return fe_frombytes(ed_d_bytes());
+}
+
+fn fe_sqrt_m1() -> Array<i64> {
+    return fe_frombytes(ed_i_bytes());
+}
+
+// ----------------------------------------------------------------
+// points in extended coordinates: x = X/Z, y = Y/Z, T = XY/Z.
+// `valid` is set false only by a failed decompression.
+
+struct GeP {
+    x: Array<i64>;
+    y: Array<i64>;
+    z: Array<i64>;
+    t: Array<i64>;
+    valid: bool;
+}
+
+fn ge_identity() -> GeP {
+    return GeP {x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero(), valid: true};
+}
+
+fn ge_add(p: GeP, q: GeP) -> GeP {
+    let a: Array<i64> = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x));
+    let b: Array<i64> = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x));
+    let d2: Array<i64> = fe_add(fe_d(), fe_d());
+    let c: Array<i64> = fe_mul(fe_mul(d2, p.t), q.t);
+    let dd: Array<i64> = fe_mul(fe_add(p.z, p.z), q.z);
+    let e: Array<i64> = fe_sub(b, a);
+    let f: Array<i64> = fe_sub(dd, c);
+    let g: Array<i64> = fe_add(dd, c);
+    let h: Array<i64> = fe_add(b, a);
+    return GeP {x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h), valid: true};
+}
+
+fn ge_double(p: GeP) -> GeP {
+    let a: Array<i64> = fe_sq(p.x);
+    let b: Array<i64> = fe_sq(p.y);
+    let c: Array<i64> = fe_add(fe_sq(p.z), fe_sq(p.z));
+    let dd: Array<i64> = fe_neg(a);
+    let e: Array<i64> = fe_sub(fe_sub(fe_sq(fe_add(p.x, p.y)), a), b);
+    let g: Array<i64> = fe_add(dd, b);
+    let f: Array<i64> = fe_sub(g, c);
+    let h: Array<i64> = fe_sub(dd, b);
+    return GeP {x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h), valid: true};
+}
+
+fn ge_decompress(s: Array<i64>) -> GeP {
+    let y: Array<i64> = fe_frombytes(s);
+    let sign: i64 = fe_byte_at(s, 31) >> 7;
+    let yy: Array<i64> = fe_sq(y);
+    let u: Array<i64> = fe_sub(yy, fe_one());
+    let v: Array<i64> = fe_add(fe_mul(fe_d(), yy), fe_one());
+    let xx: Array<i64> = fe_mul(u, fe_invert(v));
+    var x: Array<i64> = fe_pow_p38(xx);
+    if !fe_eq(fe_sq(x), xx) {
+        x = fe_mul(x, fe_sqrt_m1());
+    }
+    if !fe_eq(fe_sq(x), xx) {
+        return GeP {x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero(), valid: false};
+    }
+    if fe_iszero(x) && sign == 1 {
+        return GeP {x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero(), valid: false};
+    }
+    if fe_isnegative(x) != sign {
+        x = fe_neg(x);
+    }
+    return GeP {x: x, y: y, z: fe_one(), t: fe_mul(x, y), valid: true};
+}
+
+fn ge_encode(p: GeP) -> Array<i64> {
+    let zinv: Array<i64> = fe_invert(p.z);
+    let x: Array<i64> = fe_mul(p.x, zinv);
+    let y: Array<i64> = fe_mul(p.y, zinv);
+    var out: Array<i64> = fe_tobytes(y);
+    if fe_isnegative(x) == 1 {
+        out[31] = out[31] + 128;
+    }
+    return out;
+}
+
+fn ge_scalarmult(p: GeP, s: Array<i64>) -> GeP {
+    var r: GeP = ge_identity();
+    var i: i64 = 254;
+    while i >= 0 {
+        r = ge_double(r);
+        let bit: i64 = (s[i / 8] >> (i % 8)) & 1;
+        if bit == 1 {
+            r = ge_add(r, p);
+        }
+        i = i - 1;
+    }
+    return r;
+}
+
+fn ge_base() -> GeP {
+    return ge_decompress(ed_base_bytes());
+}
+
+fn ge_scalarmult_base(s: Array<i64>) -> GeP {
+    return ge_scalarmult(ge_base(), s);
+}
+
+// ----------------------------------------------------------------
+// scalars modulo l (byte schoolbook; bitwise reduction)
+
+fn sc_ge_l(s: Array<i64>) -> bool {
+    let l: Array<i64> = ed_l_bytes();
+    var i: i64 = 31;
+    while i >= 0 {
+        if s[i] != l[i] {
+            return s[i] > l[i];
+        }
+        i = i - 1;
+    }
+    return true;
+}
+
+// reduce a 64-byte little-endian value modulo l
+fn sc_reduce64(inp: Array<i64>) -> Array<i64> {
+    let l: Array<i64> = ed_l_bytes();
+    var rem: Array<i64> = [];
+    var z: i64 = 0;
+    while z < 33 {
+        push(rem, 0);
+        z = z + 1;
+    }
+    var bit: i64 = 511;
+    while bit >= 0 {
+        var carry: i64 = 0;
+        var j: i64 = 0;
+        while j < 33 {
+            let v: i64 = rem[j] * 2 + carry;
+            rem[j] = v & 255;
+            carry = v >> 8;
+            j = j + 1;
+        }
+        rem[0] = rem[0] + ((inp[bit / 8] >> (bit % 8)) & 1);
+        // if rem >= l (as a 33-byte value), subtract l
+        var ge: bool = true;
+        var cmp: i64 = 32;
+        while cmp >= 0 {
+            var lv: i64 = 0;
+            if cmp < 32 {
+                lv = l[cmp];
+            }
+            if rem[cmp] != lv {
+                ge = rem[cmp] > lv;
+                cmp = -1;
+            } else {
+                cmp = cmp - 1;
+            }
+        }
+        if ge {
+            var borrow: i64 = 0;
+            var m: i64 = 0;
+            while m < 33 {
+                var lv2: i64 = 0;
+                if m < 32 {
+                    lv2 = l[m];
+                }
+                var w: i64 = rem[m] - lv2 - borrow;
+                if w < 0 {
+                    w = w + 256;
+                    borrow = 1;
+                } else {
+                    borrow = 0;
+                }
+                rem[m] = w;
+                m = m + 1;
+            }
+        }
+        bit = bit - 1;
+    }
+    return ed_bytes_slice(rem, 0, 32);
+}
+
+// (a * b + c) mod l for 32-byte little-endian scalars
+fn sc_muladd(a: Array<i64>, b: Array<i64>, c: Array<i64>) -> Array<i64> {
+    var acc: Array<i64> = [];
+    var z: i64 = 0;
+    while z < 64 {
+        push(acc, 0);
+        z = z + 1;
+    }
+    var i: i64 = 0;
+    while i < 32 {
+        var j: i64 = 0;
+        while j < 32 {
+            acc[i + j] = acc[i + j] + a[i] * b[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < 63 {
+        let carry: i64 = acc[k] >> 8;
+        acc[k] = acc[k] & 255;
+        acc[k + 1] = acc[k + 1] + carry;
+        k = k + 1;
+    }
+    var carry2: i64 = 0;
+    var m: i64 = 0;
+    while m < 32 {
+        let v: i64 = acc[m] + c[m] + carry2;
+        acc[m] = v & 255;
+        carry2 = v >> 8;
+        m = m + 1;
+    }
+    var n: i64 = 32;
+    while carry2 > 0 && n < 64 {
+        let v2: i64 = acc[n] + carry2;
+        acc[n] = v2 & 255;
+        carry2 = v2 >> 8;
+        n = n + 1;
+    }
+    return sc_reduce64(acc);
+}
+
+// ----------------------------------------------------------------
+// RFC 8032 top level
+
+fn ed25519_clamp(h: Array<i64>) -> Array<i64> {
+    var a: Array<i64> = ed_bytes_slice(h, 0, 32);
+    a[0] = a[0] & 248;
+    a[31] = a[31] & 63;
+    a[31] = a[31] | 64;
+    return a;
+}
+
+fn ed25519_derive_pub(seed: Array<i64>) -> Array<i64> {
+    let h: Array<i64> = sha512_arr(seed);
+    let a: Array<i64> = ed25519_clamp(h);
+    return ge_encode(ge_scalarmult_base(a));
+}
+
+struct EdSig {
+    pub: Array<i64>;
+    sig: Array<i64>;
+}
+
+fn ed25519_sign(seed: Array<i64>, msg: Array<i64>) -> EdSig {
+    let h: Array<i64> = sha512_arr(seed);
+    let a: Array<i64> = ed25519_clamp(h);
+    let pub: Array<i64> = ge_encode(ge_scalarmult_base(a));
+    let prefix: Array<i64> = ed_bytes_slice(h, 32, 32);
+    let r: Array<i64> = sc_reduce64(sha512_arr(ed_bytes_cat(prefix, msg)));
+    let r_enc: Array<i64> = ge_encode(ge_scalarmult_base(r));
+    let k: Array<i64> = sc_reduce64(sha512_arr(ed_bytes_cat(ed_bytes_cat(r_enc, pub), msg)));
+    let s: Array<i64> = sc_muladd(k, a, r);
+    return EdSig {pub: pub, sig: ed_bytes_cat(r_enc, s)};
+}
+
+fn ed25519_verify(pub: Array<i64>, msg: Array<i64>, sig: Array<i64>) -> bool {
+    if len(pub) != 32 || len(sig) != 64 {
+        return false;
+    }
+    let a_pt: GeP = ge_decompress(pub);
+    if !a_pt.valid {
+        return false;
+    }
+    let r_enc: Array<i64> = ed_bytes_slice(sig, 0, 32);
+    let r_pt: GeP = ge_decompress(r_enc);
+    if !r_pt.valid {
+        return false;
+    }
+    let s: Array<i64> = ed_bytes_slice(sig, 32, 32);
+    if sc_ge_l(s) {
+        return false;
+    }
+    let k: Array<i64> = sc_reduce64(sha512_arr(ed_bytes_cat(ed_bytes_cat(r_enc, pub), msg)));
+    let lhs: Array<i64> = ge_encode(ge_scalarmult_base(s));
+    let rhs: Array<i64> = ge_encode(ge_add(r_pt, ge_scalarmult(a_pt, k)));
+    return ed_bytes_eq(lhs, rhs);
+}
