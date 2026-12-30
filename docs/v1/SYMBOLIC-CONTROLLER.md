@@ -372,3 +372,85 @@ files are introduced anywhere. Suites and heavy runs go through
 `modula-agent-run`, one at a time. If any part of this design is
 found to require new authored items or a dataset change, work
 stops there and the requirement is reported, not improvised.
+
+## 13. Mission addendum — "Cordon One: The Intelligence Breakthrough"
+
+Added 2026-12-30 22:33 GMT, after M1, before any building. Andrei's
+governing mission for this programme supersedes and extends the
+brief above; where it extends, this addendum governs.
+
+**Pipeline, as governed.** Neural controller (selects the
+operation, binds the arguments) → symbolic state → AKI
+(deterministic execution in its sandbox) → Bleed (verifies claims
+against execution evidence). Nodus and Pandora supply private
+memory and shared knowledge *within their existing boundaries*
+(Pandora read-only as today; Nodus per-conversation as today;
+nothing merged). Governing sentence: **"The model must learn to
+direct the reasoning, not merely have the runtime solve questions
+on its behalf."** The learned component does the selecting; the
+runtime never silently substitutes its own answer. (The router of
+§7 is a *measured comparator*, never a fallback in the hybrid
+path: a hybrid answer exists only where the learned selector
+selected.)
+
+**Composition — resolved.** §8's named-gap fallback is replaced:
+Andrei authorises a **separately sealed composition evaluation
+set**, procedurally generated from the operation vocabulary,
+sealed (hash recorded in the results document) before any
+evaluation uses it, evaluation-only forever — its labels never
+enter training, and no score changes after results arrive. The
+training-pool-only rule for the selector stands untouched. The set
+(60 items) is built from two-clause templates whose second
+operation consumes the first operation's result through symbolic
+state's R register; each item stores its operation chain and a
+follow-up question template (with an R placeholder) fixed at seal
+time, so the learned system is measured on both of its selections:
+cycle 1 on the composed question, cycle 2 on the follow-up with
+the executed R substituted. Composition measurements: per-step
+OPERATION SELECTION and ARGUMENT BINDING, end-to-end FINAL
+CORRECTNESS, reported for learned (two-cycle), oracle (label
+chains), and router systems separately.
+
+**Abstention metrics.** FINAL CORRECTNESS reporting adds **correct
+abstention** (abstaining/OOV where the labelled operation is
+outside the selector's trained classes or genuinely unanswerable)
+and **over-abstention** (abstaining where the labelled operation
+is inside the trained classes), per set. An abstention on a
+covered item is a failure of nerve, counted and named; an
+abstention on an uncovered item is the honest outcome the design
+intends.
+
+**Usable artefact.** Stage 1 additionally delivers an **isolated
+interactive hybrid checkpoint**: a standalone runnable artefact in
+the estate (run directory, not wired into the live preview, no
+deployment, no promotion) that takes an arbitrary question and
+shows the selected operation, the bound arguments, the execution
+result, and the Bleed evidence behind the answer. At least 20
+unedited conversations are captured by actually driving it —
+successes, failures, rephrased questions, unknowns — with no
+scripted or substituted outputs; the transcript is a deliverable
+preserved with the run artefacts.
+
+**Final report.** The Stage 1 results document
+(`docs/v1/SYMBOLIC-CONTROLLER-S1-RESULTS.md`) is the programme's
+one evidence-backed report: the working demonstration and raw
+answers; neural-only versus hybrid scores; model size, serving
+RAM, throughput and latency; a comparison with the served
+checkpoint s90163 (its scores on these same sets, measured, plus
+its recorded serving figures); every remaining limitation; the
+exact candidate hash (base checkpoint manifest + selector heads
+hash); and a clear release recommendation — words only. The
+release hold is in force; nothing is promoted or deployed by
+Stage 1.
+
+**Failure rule.** If Stage 1 fails its bars, the results document
+diagnoses the specific failure, the checkpoint is preserved, and
+the programme stops — no speculative successor training is
+launched on the back of a failure.
+
+**Identity constraints (standing).** Everything native in Cordon;
+no imported models or external inference engines; FP32 training
+with the estate's verified INT8 serving as the baseline; no
+compression experiments, architecture detours, or additional
+infrastructure programmes; frozen evaluation sets and canonical
+lineage preserved; autonomy remains disabled.
