@@ -44,7 +44,15 @@ CERT_DIR = os.environ.get("ACE_CERT_DIR", "/root/cordon-ace/tools/certification/
 
 def run(cmd, cwd=None):
     print("+ " + " ".join(cmd))
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    env = dict(os.environ)
+    # Scheduling hygiene for the OpenMP burst/probe path (bit-identical
+    # semantics; proof in docs/v1/TRAINING-THROUGHPUT.md): match the
+    # thread pool to the agent slice's 8-vCPU quota instead of the
+    # host's 12 hardware threads, and let idle threads sleep instead of
+    # spin-burning shared quota. Export either variable to override.
+    env.setdefault("OMP_NUM_THREADS", "8")
+    env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
     if r.stdout:
         print(r.stdout.rstrip())
     if r.stderr:
