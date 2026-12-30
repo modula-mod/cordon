@@ -1,5 +1,5 @@
 // tools/ace/ace_model.cor — ACE model tool: probe + burst + burstc1 + burst16
-// + burstb1 + probeb1 + burstb2 + probeb2.
+// + burstb1 + probeb1 + burstb2 + probeb2 + reshapea2a + bursta2a.
 //
 //   probe MODEL.cinf ITEMS.tsv OUT.tsv
 //       Greedy-score a checkpoint on an ACE item set (house V2Item TSV).
@@ -1422,6 +1422,336 @@ fn ace_burst_b2(src: string, mix_path: string, outdir: string, steps: i64, lr: f
     eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
 }
 
+// ---------------------------------------------------------------------------
+// reshapea2a / bursta2a — Model Architecture Phase, arm A2a (head
+// geometry, the phase's reshape arm; MODEL-ARCHITECTURE-PHASE.md
+// sections 3 and 5).
+//
+//   reshapea2a SRCDIR OUTDIR BASESTEP
+//   bursta2a SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP
+//
+// H is a view over the D x D projections: wq/wk/wv/wo keep their
+// shapes when H changes; only the delta layers' per-head gate
+// vectors (w_decay, b_decay, w_beta, b_beta — 2*D*H + 2*H values per
+// layer) are re-sized. reshapea2a builds the H4/HD128 checkpoint
+// from an H8/HD64 source: new head h' covers parent heads 2h' and
+// 2h'+1 (the union of their projection dims), and every merged gate
+// value is the pairwise MEAN of the two parent values, taken in
+// logit space (the forward computes sigmoid(b[h] + sum_d xn1[d] *
+// w[d*H+h])). All other tensors are copied bit-for-bit. Adam
+// moments are copied verbatim except the re-sized gate tensors,
+// whose moments restart at zero — the arm's named discontinuity
+// (12,312 of 19,692,080 values at H8 -> H4, D=512, 3 delta layers).
+// CINF is cfg-driven (the header carries H; layers are allocated
+// from cfg on load; RoPE is rebuilt from HD), so the reshaped
+// checkpoint is self-describing and every stock reader handles it —
+// no sidecar, unlike B1/B2.
+//
+// Array-copy audit note (B2's finding: this runtime copies on
+// nested-array assignment). The reshape is immune by construction —
+// every array is freshly allocated and filled element-wise, then
+// frozen to disk before any training reads it. The training path
+// is immune by inspection: the forward reads the gate vectors
+// directly from the model struct on every call and
+// inf_adamw_step updates them in place; nothing installs them into
+// a lane buf, so the B1 failure mode (install once, step elsewhere)
+// has no analogue here. The empirical half of the audit
+// (perturbation + FD gradient checks on the reshaped checkpoint,
+// plus the stepped-gate delta after a smoke burst) is recorded in
+// the arm's protocol doc.
+//
+// bursta2a is burstc1 verbatim (same pool handling, schedule, and
+// C1 auxiliary heads at lambda = 0.1 as the representation guard)
+// with the A2a cursor label; the geometry enters only through the
+// reshaped source checkpoint.
+// ---------------------------------------------------------------------------
+
+// A2a readers. v1_read_model (one/v1/checkpoint.cor) hard-requires
+// the frozen V1 config, H == 8 included — it rejects an H=4 CINF
+// outright ("incompatible CINF"). These readers keep every other
+// check of v1_read_model (L, D, V, W, MLP, tokenizer merges hash)
+// and admit the two geometries of this arm, H in {4, 8}. Used only
+// on A2a paths; all stock paths keep v1_read_model.
+fn ace_a2a_read_model(path: string) -> InfModel {
+    var x: InfLoaded = inf_load_cinf(path);
+    let c: InfConfig = x.mdl.cfg;
+    m01_require(x.ok && c.L == 6 && c.D == 512 && c.V == 768 && (c.H == 4 || c.H == 8) && c.W == 128 && c.MLP == 1408
+        && cds_tok_merges_sha(x.mdl.tok) == "0fda5a1b079480553fbb6bb5ed57ccd1e6a2685d260ce6f6932fd20333ef9abc", "incompatible CINF (a2a reader)");
+    return x.mdl;
+}
+
+fn ace_a2a_moment(path: string) -> InfGrads {
+    var part: InfModel = ace_a2a_read_model(path);
+    return InfGrads { wte: part.wte, layers: part.layers, rms_final: part.rms_final };
+}
+
+fn ace_probe_a2a(model_path: string, items_path: string, out_path: string) {
+    var items: Array<AceItem> = ace_load_items(items_path);
+    var mdl: InfModel = ace_a2a_read_model(model_path);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var out: string = "";
+    var hits: i64 = 0;
+    for i in 0..len(items) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        var hit: Array<i64> = [0, 0, 0];
+        let raw: string = one_greedy_gen(mdl, st, sc, items[i].prompt, 160, "", false, hit);
+        let ans: string = rc5_final_answer(raw, false);
+        var ok: bool = rc5_exact_answer(ans, items[i].expected);
+        if items[i].expected == "I do not know." { ok = rc5_exact_answer(ans, "I do not know"); }
+        let abst: bool = rc5_exact_answer(ans, "I do not know");
+        let capped: bool = hit[2] >= 160;
+        if ok { hits = hits + 1; }
+        out = out + items[i].kind + "\t" + str_i64(ace_level(items[i].structure)) + "\t"
+            + items[i].structure + "\t" + str_i64(cds_b2i(ok)) + "\t" + str_i64(cds_b2i(abst)) + "\t"
+            + str_i64(cds_b2i(capped)) + "\t" + ace_escape(raw) + "\n";
+        if (i + 1) % 50 == 0 { eprint("PROBE " + str_i64(i + 1) + "/" + str_i64(len(items)) + " hits=" + str_i64(hits)); }
+    }
+    m01_require(write_file(out_path, out), "write scores");
+    eprint("PROBE DONE n=" + str_i64(len(items)) + " hits=" + str_i64(hits) + " -> " + out_path);
+}
+
+fn ace_a2a_fill(var dst: Array<f32>, src: Array<f32>) {
+    for i in 0..len(src) { dst[i] = src[i]; }
+}
+
+fn ace_a2a_merge_cols_into(var dst: Array<f32>, src: Array<f32>, D: i64, hs: i64, hd: i64) {
+    for d in 0..D {
+        for h in 0..hd {
+            dst[d * hd + h] = (src[d * hs + 2 * h] + src[d * hs + 2 * h + 1]) * 0.5;
+        }
+    }
+}
+
+fn ace_a2a_merge_vec_into(var dst: Array<f32>, src: Array<f32>, hd: i64) {
+    for h in 0..hd { dst[h] = (src[2 * h] + src[2 * h + 1]) * 0.5; }
+}
+
+fn ace_a2a_copy_layer_into(var dst: InfLayer, sl: InfLayer) {
+    ace_a2a_fill(dst.rms_mix, sl.rms_mix);
+    ace_a2a_fill(dst.wq, sl.wq);
+    ace_a2a_fill(dst.wk, sl.wk);
+    ace_a2a_fill(dst.wv, sl.wv);
+    ace_a2a_fill(dst.wo, sl.wo);
+    ace_a2a_fill(dst.rms_ffn, sl.rms_ffn);
+    ace_a2a_fill(dst.w1, sl.w1);
+    ace_a2a_fill(dst.w3, sl.w3);
+    ace_a2a_fill(dst.w2, sl.w2);
+}
+
+fn ace_reshape_a2a(src: string, outdir: string, base_step: i64) {
+    let parent: string = ace_verify_dir(src);
+    var mdl: InfModel = ace_a2a_read_model(src + "/model.cinf");
+    var gm: InfGrads = ace_moment(src + "/m.cinf");
+    var gv: InfGrads = ace_moment(src + "/v.cinf");
+    let c: InfConfig = mdl.cfg;
+    m01_require(c.H == 8, "reshapea2a expects an H=8 source");
+    let h2: i64 = c.H / 2;
+    let D: i64 = c.D;
+    var c2: InfConfig = InfConfig { V: c.V, L: c.L, D: c.D, H: h2, MLP: c.MLP, W: c.W };
+    var ls: Array<InfLayer> = [];
+    var mls: Array<InfLayer> = [];
+    var vls: Array<InfLayer> = [];
+    for l in 0..c.L {
+        let knd: i64 = inf_layer_kind(l);
+        var lw: InfLayer = inf_alloc_layer(knd, D, h2, c.MLP, 0);
+        var mw: InfLayer = inf_alloc_layer(knd, D, h2, c.MLP, 0);
+        var vw: InfLayer = inf_alloc_layer(knd, D, h2, c.MLP, 0);
+        ace_a2a_copy_layer_into(lw, mdl.layers[l]);
+        ace_a2a_copy_layer_into(mw, gm.layers[l]);
+        ace_a2a_copy_layer_into(vw, gv.layers[l]);
+        if knd == 0 {
+            ace_a2a_merge_cols_into(lw.w_decay, mdl.layers[l].w_decay, D, c.H, h2);
+            ace_a2a_merge_cols_into(lw.w_beta, mdl.layers[l].w_beta, D, c.H, h2);
+            ace_a2a_merge_vec_into(lw.b_decay, mdl.layers[l].b_decay, h2);
+            ace_a2a_merge_vec_into(lw.b_beta, mdl.layers[l].b_beta, h2);
+            // mw/vw gate tensors stay exactly zero: fresh Adam state
+            // for the re-sized tensors (the named discontinuity).
+        }
+        push(ls, lw);
+        push(mls, mw);
+        push(vls, vw);
+    }
+    var wte2: Array<f32> = zeros_f32(len(mdl.wte));
+    ace_a2a_fill(wte2, mdl.wte);
+    var rf2: Array<f32> = zeros_f32(D);
+    ace_a2a_fill(rf2, mdl.rms_final);
+    var nm: InfModel = InfModel {
+        cfg: c2, tok: mdl.tok, wte: wte2, layers: ls, rms_final: rf2,
+        rope_inv_freq: inf_build_rope_inv_freq(D / h2)
+    };
+    var mwte: Array<f32> = zeros_f32(len(gm.wte));
+    ace_a2a_fill(mwte, gm.wte);
+    var mrf: Array<f32> = zeros_f32(D);
+    ace_a2a_fill(mrf, gm.rms_final);
+    var ngm: InfGrads = InfGrads { wte: mwte, layers: mls, rms_final: mrf };
+    var vwte: Array<f32> = zeros_f32(len(gv.wte));
+    ace_a2a_fill(vwte, gv.wte);
+    var vrf: Array<f32> = zeros_f32(D);
+    ace_a2a_fill(vrf, gv.rms_final);
+    var ngv: InfGrads = InfGrads { wte: vwte, layers: vls, rms_final: vrf };
+    // Freeze with house discipline: tmp dir, manifest, verified, cold check.
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "freeze target");
+    ace_save_part(nm, tmp + "/model.cinf");
+    ace_save_moment(nm, ngm, tmp + "/m.cinf");
+    ace_save_moment(nm, ngv, tmp + "/v.cinf");
+    let cursor: string = "cordon-ace-reshapea2a\n" + str_i64(base_step) + "\n0\n0\n"
+        + parent + "\n" + sha256("") + "\n0\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let note: string = "A2a reshape of the H8/HD64 parent (manifest parent above): H "
+        + str_i64(c.H) + " -> " + str_i64(h2) + " (HD " + str_i64(D / c.H) + " -> " + str_i64(D / h2)
+        + "). Gate vectors of delta layers merged by pairwise mean in logit space; all other "
+        + "tensors bit-for-bit; gate Adam moments restarted at zero. Params "
+        + str_i64(inf_param_count(c)) + " -> " + str_i64(inf_param_count(c2)) + ".\n";
+    m01_require(write_file(tmp + "/RESHAPE-A2A.txt", note), "reshape note");
+    let manifest: string = ace_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "durability");
+    m01_require(ace_manifest(outdir) == manifest && read_file(outdir + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = ace_a2a_read_model(outdir + "/model.cinf");
+    m01_require(cold.cfg.H == h2 && inf_param_count(cold.cfg) == inf_param_count(c2), "cold cfg/params");
+    eprint("RESHAPE A2A DONE params=" + str_i64(inf_param_count(c)) + " -> " + str_i64(inf_param_count(c2))
+        + " manifest=" + sha256(manifest) + " dir=" + outdir);
+}
+
+fn ace_burst_a2a(src: string, mix_path: string, outdir: string, steps: i64, lr: f32, seed: i64, base_step: i64) {
+    m01_require(lr > 0.0 && lr <= 0.0002, "LR must be in (0, 2e-4] (diagnosis stability bound)");
+    m01_require(steps > 0 && steps <= 100000, "steps bound");
+    let parent: string = ace_verify_dir(src);
+    var items: Array<AceItem> = ace_load_items(mix_path);
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = ace_a2a_read_model(src + "/model.cinf");
+    var opt: InfAdamW = InfAdamW { step: base_step, m: ace_a2a_moment(src + "/m.cinf"), v: ace_a2a_moment(src + "/v.cinf") };
+    let D: i64 = mdl.cfg.D;
+    var hd: AceC1Heads = ace_c1_heads_init(D, base_step);
+    var packs: Array<OneTokPack> = [];
+    var ppos: Array<Array<i64>> = [];
+    var ptt: Array<Array<i64>> = [];
+    var pot: Array<Array<i64>> = [];
+    var famidx: Array<i64> = [];
+    var fams: Array<string> = [];
+    var tot_pos: i64 = 0;
+    var max_pos: i64 = 0;
+    var zero_pos: i64 = 0;
+    for i in 0..len(items) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, items[i].prompt, items[i].completion, 255);
+        m01_require(pk.valid, "burst pack invalid");
+        push(packs, pk);
+        var pp: Array<i64> = [];
+        var pt2: Array<i64> = [];
+        var po2: Array<i64> = [];
+        ace_c1_targets(pk.ids, pk.mask_start, pp, pt2, po2);
+        push(ppos, pp);
+        push(ptt, pt2);
+        push(pot, po2);
+        tot_pos = tot_pos + len(pp);
+        if len(pp) > max_pos { max_pos = len(pp); }
+        if len(pp) == 0 { zero_pos = zero_pos + 1; }
+        var fi: i64 = -1;
+        for j in 0..len(fams) { if fams[j] == items[i].kind { fi = j; } }
+        if fi < 0 { push(fams, items[i].kind); fi = len(fams) - 1; }
+        push(famidx, fi);
+    }
+    var w: V1Work = v1_workspace(mdl.cfg, 256);
+    var acc: InfGrads = inf_alloc_grads(mdl.cfg);
+    var order: Array<i64> = [];
+    for i in 0..len(packs) { push(order, i); }
+    var rng: InfRng = inf_rng_make(seed);
+    ace_shuffle(rng, order);
+    var pos: i64 = 0;
+    var tokens: i64 = 0;
+    var fam_loss: Array<f64> = [];
+    var fam_cnt: Array<i64> = [];
+    for j in 0..len(fams) { push(fam_loss, 0.0); push(fam_cnt, 0); }
+    eprint("ACE BURST A2A start src_step=" + str_i64(base_step) + " steps=" + str_i64(steps)
+        + " pool=" + str_i64(len(packs)) + " lr=" + str_f64(lr) + " parent=" + parent
+        + " lambda=0.1 aux_pos_total=" + str_i64(tot_pos) + " aux_pos_max=" + str_i64(max_pos)
+        + " aux_pos_zero_items=" + str_i64(zero_pos));
+    var step: i64 = 0;
+    var win_loss: f64 = 0.0;
+    var win_n: i64 = 0;
+    var win_aux: f64 = 0.0;
+    var win_aux_pos: f64 = 0.0;
+    var win_tc: f64 = 0.0;
+    var win_oc: f64 = 0.0;
+    while step < steps {
+        inf_zero_grads(acc);
+        var mb: i64 = 0;
+        while mb < 8 {
+            var lane: i64 = 0;
+            while lane < 2 {
+                if pos >= len(order) { ace_shuffle(rng, order); pos = 0; }
+                let idx: i64 = order[pos];
+                pos = pos + 1;
+                var pk: OneTokPack = packs[idx];
+                inf_reset_state(w.states[lane]);
+                inf_zero_grads(w.grads[lane]);
+                let n: i64 = len(pk.ids) - 1;
+                inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, w.states[lane], w.bufs[lane]);
+                var ar: Array<f64> = ace_c1_lane(w.bufs[lane], D, ppos[idx], ptt[idx], pot[idx], hd);
+                let loss: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, n, pk.mask_start, w.bufs[lane], w.grads[lane], 0.0625);
+                m01_require(inf_is_finite(loss), "nonfinite lane loss");
+                fam_loss[famidx[idx]] = fam_loss[famidx[idx]] + loss;
+                fam_cnt[famidx[idx]] = fam_cnt[famidx[idx]] + 1;
+                win_loss = win_loss + loss;
+                win_n = win_n + 1;
+                win_aux = win_aux + ar[0];
+                win_aux_pos = win_aux_pos + ar[1];
+                win_tc = win_tc + ar[2];
+                win_oc = win_oc + ar[3];
+                tokens = tokens + n;
+                lane = lane + 1;
+            }
+            inf_add_grads(acc, w.grads[0]);
+            inf_add_grads(acc, w.grads[1]);
+            mb = mb + 1;
+        }
+        var lrt: f32 = lr;
+        if step < 10 { lrt = lr * (step + 1) / 10.0; }
+        let norm: f32 = inf_adamw_step(opt, mdl, acc, lrt, 0.01, 1.0);
+        m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+        ace_c1_heads_step(hd, lrt);
+        step = step + 1;
+        if step % 25 == 0 || step == steps {
+            var line: string = "BURST step=" + str_i64(step) + " loss=" + str_f64(win_loss / win_n) + " tokens=" + str_i64(tokens) + " per-family:";
+            for j in 0..len(fams) {
+                if fam_cnt[j] > 0 { line = line + " " + fams[j] + "=" + str_f64(fam_loss[j] / fam_cnt[j]); }
+            }
+            if win_aux_pos > 0.0 {
+                line = line + " aux=" + str_f64(win_aux / win_aux_pos)
+                    + " tensacc=" + str_f64(win_tc / win_aux_pos)
+                    + " onesacc=" + str_f64(win_oc / win_aux_pos);
+            }
+            eprint(line);
+            win_loss = 0.0; win_n = 0;
+            win_aux = 0.0; win_aux_pos = 0.0; win_tc = 0.0; win_oc = 0.0;
+            for j in 0..len(fams) { fam_loss[j] = 0.0; fam_cnt[j] = 0; }
+        }
+    }
+    // Freeze with house discipline: tmp dir, manifest, verified, cold check.
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "freeze target");
+    ace_save_part(mdl, tmp + "/model.cinf");
+    ace_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    ace_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    let mix_sha: string = sha256(read_file(mix_path));
+    let cursor: string = "cordon-ace-bursta2a\n" + str_i64(base_step + steps) + "\n" + str_i64(steps) + "\n"
+        + str_i64(tokens) + "\n" + parent + "\n" + mix_sha + "\n" + str_i64(seed) + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let manifest: string = ace_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "durability");
+    m01_require(ace_manifest(outdir) == manifest && read_file(outdir + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = ace_a2a_read_model(outdir + "/model.cinf");
+    var st: InfStreamState = inf_alloc_state(cold.cfg);
+    var buf: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    let closs: f64 = one_masked_loss_only(cold, packs[0].ids, len(packs[0].ids) - 1, packs[0].mask_start, st, buf);
+    m01_require(inf_is_finite(closs), "cold forward");
+    eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
+}
+
 fn main() {
     var a: Array<string> = args();
     m01_require(len(a) >= 1, "subcommand");
@@ -1462,6 +1792,22 @@ fn main() {
     if a[0] == "probeb2" {
         m01_require(len(a) == 5, "probeb2 MODEL.cinf REG.bin ITEMS.tsv OUT.tsv");
         ace_probe_b2(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    if a[0] == "reshapea2a" {
+        m01_require(len(a) == 4, "reshapea2a SRCDIR OUTDIR BASESTEP");
+        ace_reshape_a2a(a[1], a[2], to_i64(a[3]));
+        return;
+    }
+    if a[0] == "bursta2a" {
+        m01_require(len(a) == 8, "bursta2a SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
+        var lrf5: f32 = to_f64(a[5]);
+        ace_burst_a2a(a[1], a[2], a[3], to_i64(a[4]), lrf5, to_i64(a[6]), to_i64(a[7]));
+        return;
+    }
+    if a[0] == "probea2a" {
+        m01_require(len(a) == 4, "probea2a MODEL.cinf ITEMS.tsv OUT.tsv");
+        ace_probe_a2a(a[1], a[2], a[3]);
         return;
     }
 
