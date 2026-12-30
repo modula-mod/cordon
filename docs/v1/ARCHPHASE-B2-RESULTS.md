@@ -165,9 +165,161 @@ is designed until C has reported.
 
 ## Results
 
-TO BE COMPLETED AFTER THE BURST: freeze record and register norms;
-the full matrix beside C1 and B1; the WS1 probe at numlast and
-promptlast plus the reg readout (tenspos / numlast / promptlast);
-unedited samples; the verdict in the pre-registered language; what
-the result rules in and out for A2a and for the phase's substrate
-question.
+Freeze: checkpoint /root/cordon-diagnosis/runs/archphase/ckpt/b2,
+manifest c29fa734d10356b534385a55c94e8871326d6643fa7581e1b8480f7d1b9eaaab,
+cold_loss 1.718724638619281e-06, EXPERIMENTAL (lineage unmoved).
+Training loss fell to 2.09e-06 by step 800 with the aux heads
+saturated (tens/ones accuracy 1.000). Register norms at freeze:
+A 7.983 / 8.087 / 8.066 (L0/L2/L4 — essentially at their init
+magnitudes), B 0.427 / 0.488 / 0.526 (from exactly zero): the
+learning went into the readout factor B, not the write factor A.
+
+### The behavioural matrix (sealed sets, probeb2)
+
+| set | R0 | C1 | B1 | B2 |
+|---|---|---|---|---|
+| fit | 60/60 | 59/60 | 56/60 | **60/60** |
+| gen (unseen operands) | 57/60 | 57/60 | 54/60 | **59/60** |
+| phr1 (phrasing probe 1) | 7/60 | 7/60 | 10/60 | 5/60 |
+| phr2 (unfamiliar phrasing) | 5/60 | 3/60 | 8/60 | 7/60 |
+| carry | 0/60 | 0/60 | 0/60 | 0/60 |
+| code fit / var | 0/15, 0/16 | 0/15, 0/16 | 0/15, 0/16 | 0/15, 0/16 |
+
+Per family, the canary first: parts_missing is PERFECT under B2 —
+fit 10/10 (C1 9/10, B1 7/10), gen 6/6 (C1 5/6, B1 2/6). B2's single
+gen miss is one digit_at item. B2 has the best fit and gen of any
+arm in the phase. Phrasing, by family: phr1 worth 4/12 (C1 6, B1 8),
+howmany 1/12, expand / compose / words 0; phr2 left_over 4/10 (the
+best of the three arms; C1 1, B1 1), trade 3/10 (= B1), round 0
+(B1 2), first_digit 0 (B1 2), spell / ten_more 0. B2's phrasing sits
+in the C1 band overall (5/7 against C1's 7/3 and B1's 10/8): the
+phr2 gain over C1 came with a phr1 loss, and B1's level was not
+reached on either axis.
+
+### WS1 probe — the guard (numlast, xin)
+
+| layer | s2400 tens | R0 tens | C1 tens | B1 tens | B2 tens | B2 value |
+|---|---|---|---|---|---|---|
+| L1 | 0.248 | 0.178 | 0.337 | 0.133 | 0.304 | 0.996 |
+| L2 | 0.237 | 0.156 | 0.556 | 0.378 | 0.789 | 1.000 |
+| L3 | 0.274 | 0.178 | 0.693 | 0.470 | 0.907 | 1.000 |
+
+B2 continues rising past the window (L4 0.974, L5 1.000; ones
+1.000 at every layer). Tens-selective units in-window: L1 25,
+L2 126, L3 194 (C1: 21 / 76 / 112). **The guard PASSES, in-window,
+with the strongest factorisation the phase has produced.**
+
+### WS1 probe — the register readout (tensor reg)
+
+| position | layer | tens | ones | value |
+|---|---|---|---|---|
+| tenspos | L0 / L2 / L4 | 1.000 / 1.000 / 1.000 | 0.000 | 0.100 / 0.000 / 0.000 |
+| numlast | L0 | 0.333 | 0.900 | 1.000 |
+| numlast | L2 / L4 | 0.978 / 0.970 | 0.322 | 0.933 / 0.922 |
+| promptlast | L0 | 0.548 | 0.559 | 0.174 |
+| promptlast | L2 / L4 | 0.807 / 0.856 | 0.167 / 0.185 | 0.030 / 0.178 |
+
+The phase doc's prediction for this arm is borne out almost
+literally. Immediately after the tens digit is written, r is a PURE
+tens column: tens decodable at 1.000, ones at 0.000, at every delta
+layer. After the ones digit, the deeper registers keep tens
+factorised (0.97+) while ones washes out — the register specialises
+with depth. And the register's contents survive to the decision
+position: at promptlast, tens is still decodable from r at
+0.807 (L2) and 0.856 (L4). **The kill criterion does not fire** —
+it required tens < 0.35 at both readout positions; the model was
+given a dedicated channel, used it, and kept it.
+
+### WS1 probe — the decision position (promptlast, xin)
+
+tens: L1 0.244, L2 0.637, L3 0.633, L4 0.593, L5 0.574; value
+0.000–0.037 at every layer, as in every arm. B2's promptlast tens
+sits in the same band as C1 (peak 0.748) and B1 (peak 0.656) — no
+decision-position gain, matching the flat phrasing. The by-format
+split at promptlast remains wide (L2: digit_value tens 1.000 vs
+digit_at 0.322): which place the residual stream exposes at the
+decision position is still conditioned by the question's surface
+format, even though a format-independent tens column now exists
+one add away in the same layers.
+
+### Unedited samples (verified against the sealed sets)
+
+Successes:
+
+- "If you trade 96 ones for groups of ten, how many tens do you
+  get?" -> 9 (expected 9)
+- "18 = 1 groups of ten + __ ones. What belongs in the blank?" ->
+  "<|think|>The blank is the ones part of 18, which is 8.
+  <|answer|>8" (expected 8)
+- "In the number 39, what is the value of the tens digit?" -> 30
+  (expected 30)
+- "What number is 60 + 5?" -> "65" (expected 65, via a correct
+  think trace)
+
+Failures:
+
+- "What is the value of the first digit of 24?" -> 2 (expected 20 —
+  the digit, not its value: a selection failure)
+- "What number is ten more than 36?" -> 36 (expected 46 — echo)
+- "How many ones are there in 92?" -> 92 (expected 2)
+- "How many tens are there in 45?" -> "<|think|>Add the parts:
+  55 + 4 = 54.. The number is 54.<|answer|>54" (expected 4)
+- "Write sixty-two in digits." -> "<|think|>The tens digit of 7
+  is 7, and its value is 7.<|answer|>7" (expected 62)
+- "In the number 29, which digit is in the tens place?" -> 7
+  (expected 2; the arm's only gen miss)
+
+### Verdict (pre-registered language)
+
+- **Guard (i): PASS.** numlast tens 0.789 (L2) and 0.907 (L3) with
+  value 1.000 in the same window — in-window, not displaced deeper.
+- **Canary (iii): PASS.** fit 60/60 and gen 59/60 hold both floors,
+  and the canary family itself is perfect (10/10, 6/6). B2 did not
+  repeat B1's trade; it is the first arm to keep fit/gen at the
+  control's level or better on every line.
+- **Headline: NOT A WIN.** Phrasing did not reach B1's level
+  (phr1 5 vs 10; phr2 7 vs 8), and at the decision position the
+  probe is statistically in the C1/B1 band. Judged on bar (ii)'s
+  surface — promptlast and the matrix — the register bought no
+  behavioural transfer.
+- **Kill criterion: does not fire.** Tens is decodable from r at
+  1.000 after the tens token and at 0.81–0.86 at promptlast. The
+  model does use a dedicated channel when given one. What the
+  channel's presence proves is that availability was never the
+  bottleneck.
+
+### What this rules in and out
+
+B2 is the phase's cleanest negative, because it is the first arm
+where every representation-side condition was simultaneously met:
+the variable factorised in-window (C1's result, strengthened), a
+dedicated persistent state channel carried a pure tens column to
+the decision position (this arm), and fit/generalisation were
+perfect (neither predecessor managed both). Behavioural transfer
+still did not move. Three arms have now attacked the same binding
+constraint from three sides — the objective (C1), the input (B1),
+the state (B2) — and the constraint has yielded to none of them.
+What all three leave untouched is how the decision pathway SELECTS
+which place to read as a function of the question's wording: the
+promptlast format split (digit_value 1.000 vs digit_at 0.322 in
+the same layer) is that selection problem made visible.
+
+- **For A2a** (head geometry, the last arm in the adopted order):
+  nothing in B2's result singles A2a out as promising — it changes
+  the mixer's head structure, not the readout selection. It should
+  still run as registered (the order was adopted, and it is the
+  only untested structural lever), but the phase's centre of
+  evidence has moved: three representation-side levers, zero
+  behavioural wins.
+- **For the substrate question:** if A2a also fails behaviourally,
+  the evidence assembled here supports the Family C reading — the
+  binding constraint is what the objective rewards at the decision
+  position under surface variation, not the availability,
+  location, or persistence of place information. The phase doc's
+  Family C arms (C2 digit loss weighting; C3 format-invariance
+  consistency, under its frozen-pool guard) are the untested levers
+  aimed at that constraint. Beyond them stands the doc's substrate
+  fork — arithmetic held in explicit symbolic state with the
+  network as controller (AKI-first) — which B2's result, a neural
+  register that worked exactly as designed and changed nothing
+  behaviourally, makes harder to argue against.
