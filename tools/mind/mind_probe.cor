@@ -1,0 +1,285 @@
+// tools/mind/mind_probe.cor — Cordon Mind research probes (Workstream 1).
+//
+//   toknum
+//       Tokenizer facts: vocab size, all-digit tokens, and the encodings of
+//       sample numbers in isolation and in prompt context. No model needed.
+//
+//   actdump MODEL.cinf ITEMS.tsv OUT.tsv
+//       Teacher-forced forward pass per item (read-only on the checkpoint).
+//       Locates the target number's token span in the prompt (params field
+//       "pv:<num>,<place>"), then dumps residual-stream (x_in per layer,
+//       x_final) and FFN hidden (h_act per layer) vectors at three
+//       positions: numlast (last token of the number span), promptlast
+//       (last prompt token — the answer-decision position), first
+//       (position 1, control). Rows:
+//       idx \t structure \t num \t pos \t tensor \t layer \t csv floats
+//
+// The lineage rule applies: this tool never writes to a checkpoint.
+
+struct MindItem {
+    kind: string;
+    subtype: string;
+    structure: string;
+    prompt: string;
+    completion: string;
+    expected: string;
+    params: string;
+}
+
+fn mind_split_byte(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mind_unescape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        var consumed: bool = false;
+        if b == 92 && i + 1 < len(s) {
+            let c: i64 = ord_at(s, i + 1);
+            if c == 110 { out = out + chr(10); i = i + 2; consumed = true; }
+            if !consumed && c == 116 { out = out + chr(9); i = i + 2; consumed = true; }
+            if !consumed && c == 92 { out = out + chr(92); i = i + 2; consumed = true; }
+        }
+        if !consumed { out = out + chr(b); i = i + 1; }
+    }
+    return out;
+}
+
+fn mind_load_items(path: string) -> Array<MindItem> {
+    let content: string = read_file(path);
+    var lines: Array<string> = mind_split_byte(content, 10);
+    var out: Array<MindItem> = [];
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = mind_split_byte(lines[i], 9);
+        m01_require(len(f) == 7, "row shape in " + path);
+        push(out, MindItem { kind: mind_unescape(f[0]), subtype: mind_unescape(f[1]),
+            structure: mind_unescape(f[2]), prompt: mind_unescape(f[3]),
+            completion: mind_unescape(f[4]), expected: mind_unescape(f[5]),
+            params: mind_unescape(f[6]) });
+    }
+    return out;
+}
+
+fn mind_find(s: string, sub: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(sub) <= len(s) {
+        var ok: bool = true;
+        for j in 0..len(sub) {
+            if ord_at(s, i + j) != ord_at(sub, j) { ok = false; }
+        }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// params "pv:95,1" -> "95"; "" if absent
+fn mind_param_num(params: string) -> string {
+    let c: i64 = mind_find(params, ":");
+    if c < 0 { return ""; }
+    var e: i64 = c + 1;
+    while e < len(params) && ord_at(params, e) != 44 { e = e + 1; }
+    return substring(params, c + 1, e - c - 1);
+}
+
+fn mind_piece(var tok: InfTok, id: i64) -> string {
+    var bytes: Array<u8> = [];
+    inf_tok_decode_piece(tok, id, bytes);
+    var parts: Array<string> = [];
+    for i in 0..len(bytes) { push(parts, chr(bytes[i])); }
+    return join(parts, "");
+}
+
+fn mind_all_digits(s: string) -> bool {
+    if len(s) == 0 { return false; }
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        if b < 48 || b > 57 { return false; }
+    }
+    return true;
+}
+
+fn mind_show_enc(var tok: InfTok, label: string, text: string) {
+    var ids: Array<i64> = inf_tok_encode(tok, text);
+    var line: string = label + " -> " + str_i64(len(ids)) + " tok [";
+    for i in 0..len(ids) {
+        if i > 0 { line = line + " | "; }
+        line = line + str_i64(ids[i]) + ":'" + mind_piece(tok, ids[i]) + "'";
+    }
+    eprint(line + "]");
+}
+
+fn mind_toknum() {
+    var tok: InfTok = m01_tok();
+    let v: i64 = 256 + len(tok.ma);
+    eprint("VOCAB merges=" + str_i64(len(tok.ma)) + " vocab=" + str_i64(v));
+    var ndig: i64 = 0;
+    var by_len: Array<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+    var list: string = "";
+    for id in 1..v {
+        let p: string = mind_piece(tok, id);
+        if mind_all_digits(p) {
+            ndig = ndig + 1;
+            if len(p) < 8 { by_len[len(p)] = by_len[len(p)] + 1; }
+            list = list + str_i64(id) + ":'" + p + "' ";
+        }
+    }
+    eprint("DIGIT TOKENS total=" + str_i64(ndig)
+        + " len1=" + str_i64(by_len[1]) + " len2=" + str_i64(by_len[2])
+        + " len3=" + str_i64(by_len[3]) + " len4=" + str_i64(by_len[4])
+        + " len5+=" + str_i64(by_len[5] + by_len[6] + by_len[7]));
+    eprint("DIGIT TOKEN LIST: " + list);
+    mind_show_enc(tok, "enc '7'", "7");
+    mind_show_enc(tok, "enc '42'", "42");
+    mind_show_enc(tok, "enc '95'", "95");
+    mind_show_enc(tok, "enc ' 95'", " 95");
+    mind_show_enc(tok, "enc '95,'", "95,");
+    mind_show_enc(tok, "enc ' 95,'", " 95,");
+    mind_show_enc(tok, "enc '100'", "100");
+    mind_show_enc(tok, "enc '328'", "328");
+    mind_show_enc(tok, "enc ' 328'", " 328");
+    mind_show_enc(tok, "enc '1000'", "1000");
+    mind_show_enc(tok, "enc '123456'", "123456");
+    mind_show_enc(tok, "enc '8 * 42'", "8 * 42");
+    mind_show_enc(tok, "enc pv-prompt", "User: In the number 95, what is the value of the tens digit?\nAssistant: ");
+    mind_show_enc(tok, "enc think-num", "<|think|>8 * 42 = ");
+}
+
+fn mind_vec_csv(a: Array<f32>, off: i64, n: i64) -> string {
+    var s: string = "";
+    for d in 0..n {
+        if d > 0 { s = s + ","; }
+        s = s + str_f64(a[off + d]);
+    }
+    return s;
+}
+
+fn mind_actdump(model_path: string, items_path: string, out_path: string) {
+    var items: Array<MindItem> = mind_load_items(items_path);
+    var mdl: InfModel = v1_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    let L: i64 = mdl.cfg.L;
+    let D: i64 = mdl.cfg.D;
+    let MLP: i64 = mdl.cfg.MLP;
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var out: string = "# cfg L=" + str_i64(L) + " D=" + str_i64(D) + " MLP=" + str_i64(MLP) + " model=" + model_path + "\n";
+    var skipped: i64 = 0;
+    for i in 0..len(items) {
+        let num: string = mind_param_num(items[i].params);
+        if len(num) == 0 { skipped = skipped + 1; continue; }
+        let at: i64 = mind_find(items[i].prompt, num);
+        if at < 0 { skipped = skipped + 1; continue; }
+        var pre: Array<i64> = inf_tok_encode(tok, substring(items[i].prompt, 0, at));
+        var thru: Array<i64> = inf_tok_encode(tok, substring(items[i].prompt, 0, at + len(num)));
+        if len(thru) <= len(pre) { skipped = skipped + 1; continue; }
+        var span_ids: Array<i64> = [];
+        for k in len(pre)..len(thru) { push(span_ids, thru[k]); }
+        let span_txt: string = inf_tok_decode(tok, span_ids);
+        if mind_find(span_txt, num) < 0 { skipped = skipped + 1; continue; }
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, items[i].prompt, items[i].completion, 255);
+        if !pk.valid { skipped = skipped + 1; continue; }
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        inf_reset_state(st);
+        let n: i64 = len(pk.ids) - 1;
+        inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, st, buf);
+        var p_ids: Array<i64> = inf_tok_encode(tok, items[i].prompt);
+        let numlast: i64 = len(thru) - 1;
+        let promptlast: i64 = len(p_ids) - 1;
+        var poss: Array<i64> = [numlast, promptlast, 1];
+        var labs: Array<string> = ["numlast", "promptlast", "first"];
+        for pi in 0..3 {
+            let pos: i64 = poss[pi];
+            if pos < 0 || pos >= n { continue; }
+            for l in 0..L {
+                out = out + str_i64(i) + "\t" + items[i].structure + "\t" + num + "\t" + labs[pi]
+                    + "\txin\t" + str_i64(l) + "\t" + mind_vec_csv(buf.layers[l].x_in, pos * D, D) + "\n";
+            }
+            out = out + str_i64(i) + "\t" + items[i].structure + "\t" + num + "\t" + labs[pi]
+                + "\txfin\t" + str_i64(L) + "\t" + mind_vec_csv(buf.x_final, pos * D, D) + "\n";
+            if pi == 0 {
+                for l in 0..L {
+                    out = out + str_i64(i) + "\t" + items[i].structure + "\t" + num + "\t" + labs[pi]
+                        + "\thact\t" + str_i64(l) + "\t" + mind_vec_csv(buf.layers[l].h_act, pos * MLP, MLP) + "\n";
+                }
+            }
+        }
+        if (i + 1) % 50 == 0 { eprint("ACTDUMP " + str_i64(i + 1) + "/" + str_i64(len(items))); }
+    }
+    m01_require(write_file(out_path, out), "write dump");
+    eprint("ACTDUMP DONE items=" + str_i64(len(items)) + " skipped=" + str_i64(skipped) + " -> " + out_path);
+}
+
+fn mind_wd_row(name: string, x: Array<f32>, y: Array<f32>) {
+    m01_require(len(x) == len(y), "shape mismatch " + name);
+    var sd: f64 = 0.0;
+    var sx: f64 = 0.0;
+    for i in 0..len(x) {
+        let d: f64 = y[i] - x[i];
+        sd = sd + d * d;
+        let v: f64 = x[i];
+        sx = sx + v * v;
+    }
+    let dn: f64 = sqrt(sd);
+    let xn: f64 = sqrt(sx);
+    var rel: f64 = 0.0;
+    if xn > 0.0 { rel = dn / xn; }
+    eprint("WD " + name + " n=" + str_i64(len(x)) + " |base|=" + str_f64(xn) + " |delta|=" + str_f64(dn) + " rel=" + str_f64(rel));
+}
+
+fn mind_wdelta(base_path: string, new_path: string) {
+    var a: InfModel = v1_read_model(base_path);
+    var b: InfModel = v1_read_model(new_path);
+    m01_require(a.cfg.L == b.cfg.L && a.cfg.D == b.cfg.D, "cfg mismatch");
+    mind_wd_row("wte", a.wte, b.wte);
+    mind_wd_row("rms_final", a.rms_final, b.rms_final);
+    for l in 0..a.cfg.L {
+        let p: string = "L" + str_i64(l) + ".";
+        mind_wd_row(p + "rms_mix", a.layers[l].rms_mix, b.layers[l].rms_mix);
+        mind_wd_row(p + "wq", a.layers[l].wq, b.layers[l].wq);
+        mind_wd_row(p + "wk", a.layers[l].wk, b.layers[l].wk);
+        mind_wd_row(p + "wv", a.layers[l].wv, b.layers[l].wv);
+        mind_wd_row(p + "wo", a.layers[l].wo, b.layers[l].wo);
+        mind_wd_row(p + "w_decay", a.layers[l].w_decay, b.layers[l].w_decay);
+        mind_wd_row(p + "b_decay", a.layers[l].b_decay, b.layers[l].b_decay);
+        mind_wd_row(p + "w_beta", a.layers[l].w_beta, b.layers[l].w_beta);
+        mind_wd_row(p + "b_beta", a.layers[l].b_beta, b.layers[l].b_beta);
+        mind_wd_row(p + "rms_ffn", a.layers[l].rms_ffn, b.layers[l].rms_ffn);
+        mind_wd_row(p + "w1", a.layers[l].w1, b.layers[l].w1);
+        mind_wd_row(p + "w3", a.layers[l].w3, b.layers[l].w3);
+        mind_wd_row(p + "w2", a.layers[l].w2, b.layers[l].w2);
+    }
+    eprint("WDELTA DONE");
+}
+
+fn main() {
+    var a: Array<string> = args();
+    m01_require(len(a) >= 1, "subcommand");
+    if a[0] == "toknum" {
+        mind_toknum();
+        return;
+    }
+    if a[0] == "wdelta" {
+        m01_require(len(a) == 3, "wdelta BASE.cinf NEW.cinf");
+        mind_wdelta(a[1], a[2]);
+        return;
+    }
+    if a[0] == "actdump" {
+        m01_require(len(a) == 4, "actdump MODEL.cinf ITEMS.tsv OUT.tsv");
+        mind_actdump(a[1], a[2], a[3]);
+        return;
+    }
+    m01_require(false, "unknown subcommand");
+}
