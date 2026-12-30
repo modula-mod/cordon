@@ -1,0 +1,541 @@
+// tools/calibration/calibration.cor — Abstention Calibration,
+// Engines Programme Engine 5. Design: docs/v1/ABSTENTION-CALIBRATION.md.
+//
+// Subcommands:
+//   fit  POOLITEMS POOLDUMP POOLIDX POOLLABELS CALIB.out
+//       Builds out-of-fold (5-fold, seed 501001) confidence records
+//       for the 180-item training pool under Stage 1's head protocol
+//       (lambda fixed at Stage 1's chosen 1.0), fits the calibrator
+//       (binary logistic regression over the confidence features) on
+//       those records ONLY, chooses theta by the registered rule,
+//       saves the calibrator, prints pool reliability curves.
+//   eval ITEMS DUMP IDX LABELS HEADS CALIB SETNAME OUT.tsv
+//       Per sealed set: the Stage 1 tau baseline vs the calibrated
+//       system — correct abstention, over-abstention, coverage,
+//       FINAL CORRECTNESS (overall and covered), Bleed marks of
+//       answered claims, reliability bins for the calibrated
+//       probability and for the raw OP maximum probability, and a
+//       per-item decision log written to OUT.tsv.
+//
+// The head machinery is the frozen copy in calib_lib.cor (Stage 1
+// at 55285ea, verbatim). Symbolic state, executor, labels and the
+// Bleed claim-check are Stage 1's ctrl_lib.cor, used unmodified.
+// Nothing here trains on, tunes against, or selects anything from
+// sealed data.
+
+// ---------- per-item confidence record ----------
+
+struct CalRec {
+    present: i64;
+    p1: f64;
+    margin: f64;
+    entropy: f64;
+    place_conf: f64;
+    num_conf: f64;
+    span_match: i64;
+    bindfail: i64;
+    exec_ok: i64;
+    mark: string;
+    op_pred: i64;
+    op_ok: i64;
+    bind_ok: i64;
+    final_ok: i64;
+    covered: i64;
+}
+
+struct CalNum {
+    val: i64;
+    conf: f64;
+}
+
+fn cal_num_decode(heads: CHeads, slot: i64, feat: Array<f64>) -> CalNum {
+    var ht: CHead = heads.n0t;
+    var ho: CHead = heads.n0o;
+    if slot == 1 { ht = heads.n1t; ho = heads.n1o; }
+    let tp: Array<f64> = ctrl_head_probs(ht, feat);
+    let op: Array<f64> = ctrl_head_probs(ho, feat);
+    let t: i64 = ctrl_argmax(tp);
+    let o: i64 = ctrl_argmax(op);
+    var conf: f64 = tp[t];
+    if op[o] < conf { conf = op[o]; }
+    return CalNum { val: t * 10 + o, conf: conf };
+}
+
+// Full instrumented prediction: mirrors ctrl_predict's binder
+// exactly, without any tau, and records every confidence the
+// calibration layer consumes.
+fn cal_predict_full(heads: CHeads, feats: CFeats, i: i64, item: CItem, lab: CLabel) -> CalRec {
+    var r: CalRec = CalRec { present: 0, p1: 0.0, margin: 0.0, entropy: 0.0,
+        place_conf: 0.0 - 1.0, num_conf: 0.0 - 1.0, span_match: 1,
+        bindfail: 0, exec_ok: 0, mark: "NO-CLAIM", op_pred: 12,
+        op_ok: 0, bind_ok: 0, final_ok: 0, covered: 0 };
+    if ctrl_op_trained(lab.op) { r.covered = 1; }
+    if feats.present[i] != 1 { return r; }
+    r.present = 1;
+    let probs: Array<f64> = ctrl_head_probs(heads.op, ctrl_row(feats.pf, i));
+    let c: i64 = ctrl_argmax(probs);
+    r.p1 = probs[c];
+    var p2: f64 = 0.0;
+    var ent: f64 = 0.0;
+    for k in 0..len(probs) {
+        if k != c && probs[k] > p2 { p2 = probs[k]; }
+        if probs[k] > 0.000000001 { ent = ent - probs[k] * ln(probs[k]); }
+    }
+    r.margin = r.p1 - p2;
+    r.entropy = ent;
+    let op: i64 = ctrl_class_op(c);
+    r.op_pred = op;
+    if op == lab.op { r.op_ok = 1; }
+    var a1: i64 = 0;
+    var a2: i64 = 0;
+    var bindfail: bool = false;
+    var handled: bool = false;
+    if op == 0 || op == 1 {
+        handled = true;
+        if feats.span0val[i] < 0 { bindfail = true; }
+        else {
+            let nd: CalNum = cal_num_decode(heads, 0, ctrl_row(feats.s0, i));
+            a1 = nd.val;
+            r.num_conf = nd.conf;
+            if nd.val != feats.span0val[i] { r.span_match = 0; }
+            let pp: Array<f64> = ctrl_head_probs(heads.pl, ctrl_row(feats.pf, i));
+            let pc: i64 = ctrl_argmax(pp);
+            r.place_conf = pp[pc];
+            a2 = pc;
+        }
+    }
+    if op == 3 && !handled {
+        handled = true;
+        if feats.span0val[i] < 0 { bindfail = true; }
+        else {
+            let nd: CalNum = cal_num_decode(heads, 0, ctrl_row(feats.s0, i));
+            a1 = nd.val;
+            r.num_conf = nd.conf;
+            if nd.val != feats.span0val[i] { r.span_match = 0; }
+            if feats.has1[i] == 1 {
+                let nd2: CalNum = cal_num_decode(heads, 1, ctrl_row(feats.s1, i));
+                a2 = nd2.val;
+                if nd2.conf < r.num_conf { r.num_conf = nd2.conf; }
+                if nd2.val != feats.span1val[i] { r.span_match = 0; }
+            } else { a2 = 0; }
+        }
+    }
+    if op == 5 && !handled {
+        handled = true;
+        if feats.span0val[i] < 0 || feats.has1[i] != 1 { bindfail = true; }
+        else {
+            let nd: CalNum = cal_num_decode(heads, 0, ctrl_row(feats.s0, i));
+            a1 = nd.val;
+            r.num_conf = nd.conf;
+            if nd.val != feats.span0val[i] { r.span_match = 0; }
+            let nd2: CalNum = cal_num_decode(heads, 1, ctrl_row(feats.s1, i));
+            var known: i64 = nd2.val;
+            if nd2.conf < r.num_conf { r.num_conf = nd2.conf; }
+            if nd2.val != feats.span1val[i] { r.span_match = 0; }
+            if ctrl_contains(item.prompt, "groups of ten") { known = known * 10; }
+            a2 = known;
+        }
+    }
+    if !handled { bindfail = true; }
+    if bindfail { r.bindfail = 1; return r; }
+    if r.op_ok == 1 {
+        var plab: CLabel = CLabel { op: op, a1: a1, a2: a2, phrase: "" };
+        if ctrl_args_eq(op, plab, lab) { r.bind_ok = 1; }
+    }
+    let ex: CExec = ctrl_exec(op, a1, a2, "");
+    if !ex.ok { return r; }
+    r.exec_ok = 1;
+    r.mark = ctrl_bleed_check(op, a1, a2, "", ex.text);
+    if ex.text == item.expected { r.final_ok = 1; }
+    return r;
+}
+
+fn cal_attempt(rec: CalRec) -> bool {
+    return rec.present == 1 && rec.bindfail == 0 && rec.exec_ok == 1;
+}
+
+// Feature vector (design section 3): unused confidences enter as 1.0.
+fn cal_feats(rec: CalRec) -> Array<f64> {
+    var pc: f64 = rec.place_conf;
+    if pc < 0.0 { pc = 1.0; }
+    var nc: f64 = rec.num_conf;
+    if nc < 0.0 { nc = 1.0; }
+    return [rec.p1, rec.margin, rec.entropy, pc, nc, ctrl_f64i(rec.span_match)];
+}
+
+// ---------- calibrator ----------
+
+struct Calibrator {
+    w: Array<f64>;
+    b: f64;
+    mean: Array<f64>;
+    std: Array<f64>;
+    theta: f64;
+}
+
+fn cal_sigmoid(z: f64) -> f64 {
+    var zz: f64 = z;
+    if zz > 30.0 { zz = 30.0; }
+    if zz < 0.0 - 30.0 { zz = 0.0 - 30.0; }
+    return 1.0 / (1.0 + exp(0.0 - zz));
+}
+
+fn cal_prob(cal: Calibrator, rec: CalRec) -> f64 {
+    let x: Array<f64> = cal_feats(rec);
+    var z: f64 = cal.b;
+    for j in 0..6 { z = z + cal.w[j] * ((x[j] - cal.mean[j]) / cal.std[j]); }
+    return cal_sigmoid(z);
+}
+
+// Fit on out-of-fold attempt records only. Fixed settings per the
+// design: lr 0.5, epochs 300, L2 1.0 on weights.
+fn cal_fit(recs: Array<CalRec>) -> Calibrator {
+    var xs: Array<Array<f64>> = [];
+    var ys: Array<i64> = [];
+    for i in 0..len(recs) {
+        if cal_attempt(recs[i]) { push(xs, cal_feats(recs[i])); push(ys, recs[i].final_ok); }
+    }
+    let n: i64 = len(ys);
+    ctrl_require(n > 0, "no attempt records to fit");
+    var mean: Array<f64> = [];
+    var std: Array<f64> = [];
+    for j in 0..6 {
+        var m: f64 = 0.0;
+        for i in 0..n { m = m + xs[i][j]; }
+        m = m / ctrl_f64i(n);
+        var v: f64 = 0.0;
+        for i in 0..n { let d: f64 = xs[i][j] - m; v = v + d * d; }
+        v = v / ctrl_f64i(n);
+        var sd: f64 = sqrt(v);
+        if sd < 0.000000001 { sd = 1.0; }
+        push(mean, m);
+        push(std, sd);
+    }
+    var w: Array<f64> = [];
+    for j in 0..6 { push(w, 0.0); }
+    var b: f64 = 0.0;
+    var ep: i64 = 0;
+    while ep < 300 {
+        var gw: Array<f64> = [];
+        for j in 0..6 { push(gw, 0.0); }
+        var gb: f64 = 0.0;
+        for i in 0..n {
+            var z: f64 = b;
+            for j in 0..6 { z = z + w[j] * ((xs[i][j] - mean[j]) / std[j]); }
+            let p: f64 = cal_sigmoid(z);
+            let g: f64 = p - ctrl_f64i(ys[i]);
+            gb = gb + g;
+            for j in 0..6 { gw[j] = gw[j] + g * ((xs[i][j] - mean[j]) / std[j]); }
+        }
+        let inv: f64 = 1.0 / ctrl_f64i(n);
+        b = b - 0.5 * gb * inv;
+        for j in 0..6 { w[j] = w[j] - 0.5 * (gw[j] * inv + 2.0 * 1.0 * w[j]); }
+        ep = ep + 1;
+    }
+    var cal: Calibrator = Calibrator { w: w, b: b, mean: mean, std: std, theta: 0.5 };
+    // Theta: largest grid value whose pool-OOF coverage >= 0.90.
+    var theta: f64 = 0.5;
+    var cand: f64 = 0.5;
+    while cand <= 0.951 {
+        var ans: i64 = 0;
+        var ans_ok: i64 = 0;
+        for i in 0..len(recs) {
+            if cal_attempt(recs[i]) && cal_prob(cal, recs[i]) >= cand {
+                ans = ans + 1;
+                ans_ok = ans_ok + recs[i].final_ok;
+            }
+        }
+        let covf: f64 = ctrl_f64i(ans) / ctrl_f64i(len(recs));
+        var prec: f64 = 0.0;
+        if ans > 0 { prec = ctrl_f64i(ans_ok) / ctrl_f64i(ans); }
+        print("THETA cand=" + str_f64(cand) + " oof-coverage=" + str_f64(covf)
+            + " oof-answered-precision=" + str_f64(prec) + "\n");
+        if covf >= 0.90 { theta = cand; }
+        cand = cand + 0.05;
+    }
+    cal.theta = theta;
+    print("THETA chosen=" + str_f64(theta) + "\n");
+    return cal;
+}
+
+fn cal_save(cal: Calibrator, path: string) {
+    var s: string = "CALIB1\nTHETA " + str_f64(cal.theta) + "\n";
+    s = s + "MEAN " + ctrl_csv_f64(cal.mean) + "\n";
+    s = s + "STD " + ctrl_csv_f64(cal.std) + "\n";
+    s = s + "W " + ctrl_csv_f64(cal.w) + "\n";
+    s = s + "B " + str_f64(cal.b) + "\n";
+    ctrl_require(write_file(path, s), "write calibrator");
+}
+
+fn cal_load(path: string) -> Calibrator {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    ctrl_require(len(lines) > 5 && lines[0] == "CALIB1", "calibrator magic");
+    var cal: Calibrator = Calibrator { w: [], b: 0.0, mean: [], std: [], theta: 0.5 };
+    cal.theta = to_f64(substring(lines[1], 6, len(lines[1]) - 6));
+    cal.mean = ctrl_parse_csv_f64(substring(lines[2], 5, len(lines[2]) - 5));
+    cal.std = ctrl_parse_csv_f64(substring(lines[3], 4, len(lines[3]) - 4));
+    cal.w = ctrl_parse_csv_f64(substring(lines[4], 2, len(lines[4]) - 2));
+    cal.b = to_f64(substring(lines[5], 2, len(lines[5]) - 2));
+    return cal;
+}
+
+// ---------- reliability curve ----------
+
+fn cal_curve(name: string, probs: Array<f64>, oks: Array<i64>) {
+    print("CURVE " + name + " n=" + str_i64(len(oks)) + "\n");
+    var b: i64 = 0;
+    while b < 10 {
+        let lo: f64 = ctrl_f64i(b) / 10.0;
+        var cnt: i64 = 0;
+        var mp: f64 = 0.0;
+        var ok: i64 = 0;
+        for i in 0..len(oks) {
+            if probs[i] >= lo && (b == 9 || probs[i] < lo + 0.1) {
+                cnt = cnt + 1;
+                mp = mp + probs[i];
+                ok = ok + oks[i];
+            }
+        }
+        var mps: string = "0";
+        var ems: string = "0";
+        if cnt > 0 {
+            mps = str_f64(mp / ctrl_f64i(cnt));
+            ems = str_f64(ctrl_f64i(ok) / ctrl_f64i(cnt));
+        }
+        print("BIN " + name + " bin=" + str_i64(b) + " n=" + str_i64(cnt)
+            + " mean_pred=" + mps + " empirical=" + ems + "\n");
+        b = b + 1;
+    }
+}
+
+// ---------- fit: pool cross-validation ----------
+
+fn cal_fold_heads(items: Array<CItem>, labels: Array<CLabel>, feats: CFeats,
+                  tr: Array<i64>, ytr_op: Array<i64>) -> CHeads {
+    let F: i64 = 3584;
+    let lam: f64 = 1.0;
+    let op_shell: CHead = ctrl_std_fit(feats.pf, tr, F);
+    let op_head: CHead = ctrl_lr_train(feats.pf, tr, ytr_op, F, 4, lam, 150, 0.5, op_shell.mean, op_shell.std);
+    // PLACE rows within the fold-train rows.
+    var pl_rows: Array<i64> = [];
+    var pl_y: Array<i64> = [];
+    for r in 0..len(tr) {
+        let i: i64 = tr[r];
+        if labels[i].op == 0 || labels[i].op == 1 || labels[i].op == 5 {
+            let parts: Array<string> = ctrl_split_byte(ctrl_meta(items[i]), 44);
+            push(pl_rows, i);
+            push(pl_y, ctrl_parse_i64(parts[1]));
+        }
+    }
+    var plx: Array<f64> = [];
+    for r in 0..len(pl_rows) { for j in 0..F { push(plx, feats.pf[pl_rows[r] * F + j]); } }
+    var pl_local: Array<i64> = [];
+    for i in 0..len(pl_y) { push(pl_local, i); }
+    let pl_shell: CHead = ctrl_std_fit(plx, pl_local, F);
+    let pl_head: CHead = ctrl_lr_train(plx, pl_local, pl_y, F, 2, lam, 150, 0.5, pl_shell.mean, pl_shell.std);
+    var heads: CHeads = CHeads { tau: 0.0, op: op_head, pl: pl_head,
+        n0t: op_head, n0o: op_head, n1t: op_head, n1o: op_head };
+    heads.n0t = ctrl_train_num(feats.s0, feats.span0val, tr, F, lam, 0);
+    heads.n0o = ctrl_train_num(feats.s0, feats.span0val, tr, F, lam, 1);
+    var rows1: Array<i64> = [];
+    for r in 0..len(tr) { if feats.has1[tr[r]] == 1 { push(rows1, tr[r]); } }
+    heads.n1t = ctrl_train_num(feats.s1, feats.span1val, rows1, F, lam, 0);
+    heads.n1o = ctrl_train_num(feats.s1, feats.span1val, rows1, F, lam, 1);
+    return heads;
+}
+
+fn cal_do_fit(items_path: string, dump_path: string, idx_path: string,
+              labels_path: string, out_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    let n: i64 = len(items);
+    var labels: Array<CLabel> = ctrl_load_labels(labels_path, n);
+    var feats: CFeats = ctrl_load_dump(dump_path, idx_path, n);
+    var yop: Array<i64> = [];
+    for i in 0..n {
+        let c: i64 = ctrl_op_class(labels[i].op);
+        ctrl_require(c >= 0, "pool label op outside trained classes at idx " + str_i64(i));
+        push(yop, c);
+    }
+    let folds: Array<i64> = ctrl_folds(n, 501001);
+    var recs: Array<CalRec> = [];
+    for i in 0..n { push(recs, CalRec { present: 0, p1: 0.0, margin: 0.0, entropy: 0.0,
+        place_conf: 0.0 - 1.0, num_conf: 0.0 - 1.0, span_match: 1, bindfail: 0,
+        exec_ok: 0, mark: "NO-CLAIM", op_pred: 12, op_ok: 0, bind_ok: 0,
+        final_ok: 0, covered: 1 }); }
+    var f: i64 = 0;
+    while f < 5 {
+        var tr: Array<i64> = [];
+        var ytr: Array<i64> = [];
+        var te: Array<i64> = [];
+        for i in 0..n {
+            if folds[i] == f { push(te, i); } else { push(tr, i); push(ytr, yop[i]); }
+        }
+        let heads: CHeads = cal_fold_heads(items, labels, feats, tr, ytr);
+        for r in 0..len(te) {
+            let i: i64 = te[r];
+            recs[i] = cal_predict_full(heads, feats, i, items[i], labels[i]);
+        }
+        print("FOLD done f=" + str_i64(f) + " test=" + str_i64(len(te)) + "\n");
+        f = f + 1;
+    }
+    var att: i64 = 0;
+    var att_ok: i64 = 0;
+    var p1s: Array<f64> = [];
+    var oks: Array<i64> = [];
+    for i in 0..n {
+        if cal_attempt(recs[i]) {
+            att = att + 1;
+            att_ok = att_ok + recs[i].final_ok;
+            push(p1s, recs[i].p1);
+            push(oks, recs[i].final_ok);
+        }
+    }
+    print("OOF attempts=" + str_i64(att) + "/" + str_i64(n)
+        + " attempt-final=" + str_i64(att_ok) + "\n");
+    cal_curve("pool-oof-p1", p1s, oks);
+    let cal: Calibrator = cal_fit(recs);
+    var cps: Array<f64> = [];
+    for i in 0..len(p1s) { push(cps, 0.0); }
+    var k: i64 = 0;
+    for i in 0..n {
+        if cal_attempt(recs[i]) { cps[k] = cal_prob(cal, recs[i]); k = k + 1; }
+    }
+    cal_curve("pool-oof-calibrated", cps, oks);
+    cal_save(cal, out_path);
+    print("CALIB saved " + out_path + " theta=" + str_f64(cal.theta) + "\n");
+}
+
+// ---------- eval: baseline vs calibrated on one sealed set ----------
+
+fn cal_do_eval(items_path: string, dump_path: string, idx_path: string,
+               labels_path: string, heads_path: string, calib_path: string,
+               setname: string, out_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    let n: i64 = len(items);
+    var labels: Array<CLabel> = ctrl_load_labels(labels_path, n);
+    var feats: CFeats = ctrl_load_dump(dump_path, idx_path, n);
+    let heads: CHeads = ctrl_load_heads(heads_path);
+    let cal: Calibrator = cal_load(calib_path);
+    var out: string = "";
+    // tallies: [0]=baseline [1]=calibrated
+    var corr_ab: Array<i64> = [0, 0];
+    var over_ab: Array<i64> = [0, 0];
+    var ans_fin: Array<i64> = [0, 0];
+    var ans_cov_fin: Array<i64> = [0, 0];
+    var ans_n: Array<i64> = [0, 0];
+    var prov: Array<i64> = [0, 0];
+    var contra: Array<i64> = [0, 0];
+    var cov_n: i64 = 0;
+    var unc_n: i64 = 0;
+    var base_final_all: i64 = 0;
+    var fam_names: Array<string> = [];
+    var fam_cov: Array<i64> = [];
+    var fam_unc: Array<i64> = [];
+    var fam_b_over: Array<i64> = [];
+    var fam_c_over: Array<i64> = [];
+    var fam_b_corr: Array<i64> = [];
+    var fam_c_corr: Array<i64> = [];
+    var fam_b_fin: Array<i64> = [];
+    var fam_c_fin: Array<i64> = [];
+    var cps: Array<f64> = [];
+    var p1s: Array<f64> = [];
+    var oks: Array<i64> = [];
+    for i in 0..n {
+        let lab: CLabel = labels[i];
+        let rec: CalRec = cal_predict_full(heads, feats, i, items[i], lab);
+        let covered: bool = ctrl_op_trained(lab.op);
+        if covered { cov_n = cov_n + 1; } else { unc_n = unc_n + 1; }
+        let att: bool = cal_attempt(rec);
+        var cp: f64 = 0.0;
+        if att { cp = cal_prob(cal, rec); }
+        // Baseline (Stage 1 tau rule, mirrored from ctrl_eval):
+        // abstain iff OP maxprob < tau, or binding fails.
+        var abst_b: bool = true;
+        if rec.present == 1 && rec.p1 >= heads.tau && rec.bindfail == 0 { abst_b = false; }
+        // Calibrated: hard rules, then theta.
+        var abst_c: bool = true;
+        if att && rec.mark != "CONTRADICTED" && cp >= cal.theta { abst_c = false; }
+        var answered: Array<bool> = [false, false];
+        if !abst_b && rec.exec_ok == 1 { answered[0] = true; }
+        if !abst_c { answered[1] = true; }
+        var sys_abst: Array<bool> = [abst_b, abst_c];
+        for s in 0..2 {
+            if sys_abst[s] {
+                if covered { over_ab[s] = over_ab[s] + 1; } else { corr_ab[s] = corr_ab[s] + 1; }
+            }
+            if !sys_abst[s] && answered[s] {
+                ans_n[s] = ans_n[s] + 1;
+                ans_fin[s] = ans_fin[s] + rec.final_ok;
+                if covered { ans_cov_fin[s] = ans_cov_fin[s] + rec.final_ok; }
+                if rec.mark == "PROVEN" { prov[s] = prov[s] + 1; }
+                if rec.mark == "CONTRADICTED" { contra[s] = contra[s] + 1; }
+            }
+        }
+        base_final_all = base_final_all + 0;
+        if att { push(cps, cp); push(p1s, rec.p1); push(oks, rec.final_ok); }
+        // family tallies
+        var fi: i64 = -1;
+        for k in 0..len(fam_names) { if fam_names[k] == items[i].structure { fi = k; } }
+        if fi < 0 {
+            push(fam_names, items[i].structure);
+            push(fam_cov, 0); push(fam_unc, 0);
+            push(fam_b_over, 0); push(fam_c_over, 0);
+            push(fam_b_corr, 0); push(fam_c_corr, 0);
+            push(fam_b_fin, 0); push(fam_c_fin, 0);
+            fi = len(fam_names) - 1;
+        }
+        if covered { fam_cov[fi] = fam_cov[fi] + 1; } else { fam_unc[fi] = fam_unc[fi] + 1; }
+        if abst_b { if covered { fam_b_over[fi] = fam_b_over[fi] + 1; } else { fam_b_corr[fi] = fam_b_corr[fi] + 1; } }
+        if abst_c { if covered { fam_c_over[fi] = fam_c_over[fi] + 1; } else { fam_c_corr[fi] = fam_c_corr[fi] + 1; } }
+        if answered[0] { fam_b_fin[fi] = fam_b_fin[fi] + rec.final_ok; }
+        if answered[1] { fam_c_fin[fi] = fam_c_fin[fi] + rec.final_ok; }
+        out = out + str_i64(i) + "\t" + items[i].structure + "\t" + ctrl_op_name(lab.op)
+            + "\t" + str_i64(rec.covered) + "\t" + str_f64(rec.p1) + "\t" + str_f64(cp)
+            + "\t" + str_i64(bool_to_i64(abst_b)) + "\t" + str_i64(bool_to_i64(abst_c))
+            + "\t" + str_i64(rec.final_ok) + "\t" + rec.mark + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write decision log");
+    for s in 0..2 {
+        var who: string = "baseline-tau";
+        if s == 1 { who = "calibrated"; }
+        var ca: f64 = 0.0;
+        if unc_n > 0 { ca = ctrl_f64i(corr_ab[s]) / ctrl_f64i(unc_n); }
+        var oa: f64 = 0.0;
+        if cov_n > 0 { oa = ctrl_f64i(over_ab[s]) / ctrl_f64i(cov_n); }
+        print("PAIR set=" + setname + " system=" + who
+            + " correct_abstain=" + str_i64(corr_ab[s]) + "/" + str_i64(unc_n) + "=" + str_f64(ca)
+            + " over_abstain=" + str_i64(over_ab[s]) + "/" + str_i64(cov_n) + "=" + str_f64(oa)
+            + " answered=" + str_i64(ans_n[s])
+            + " final=" + str_i64(ans_fin[s]) + "/" + str_i64(n)
+            + " covered_final=" + str_i64(ans_cov_fin[s]) + "/" + str_i64(cov_n)
+            + " proven=" + str_i64(prov[s]) + " contradicted=" + str_i64(contra[s]) + "\n");
+    }
+    for k in 0..len(fam_names) {
+        print("FAMILYPAIR set=" + setname + " family=" + fam_names[k]
+            + " covered=" + str_i64(fam_cov[k]) + " uncovered=" + str_i64(fam_unc[k])
+            + " base_over=" + str_i64(fam_b_over[k]) + " cal_over=" + str_i64(fam_c_over[k])
+            + " base_corr=" + str_i64(fam_b_corr[k]) + " cal_corr=" + str_i64(fam_c_corr[k])
+            + " base_final=" + str_i64(fam_b_fin[k]) + " cal_final=" + str_i64(fam_c_fin[k]) + "\n");
+    }
+    cal_curve(setname + "-p1", p1s, oks);
+    cal_curve(setname + "-calibrated", cps, oks);
+}
+
+fn bool_to_i64(b: bool) -> i64 { if b { return 1; } return 0; }
+
+fn main() {
+    let a: Array<string> = args();
+    ctrl_require(len(a) > 0, "usage: calibration <fit|eval> ...");
+    if a[0] == "fit" {
+        ctrl_require(len(a) == 6, "fit POOLITEMS POOLDUMP POOLIDX POOLLABELS CALIB.out");
+        cal_do_fit(a[1], a[2], a[3], a[4], a[5]);
+        return;
+    }
+    if a[0] == "eval" {
+        ctrl_require(len(a) == 9, "eval ITEMS DUMP IDX LABELS HEADS CALIB SETNAME OUT");
+        cal_do_eval(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        return;
+    }
+    ctrl_require(false, "unknown subcommand " + a[0]);
+}

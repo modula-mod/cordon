@@ -1,0 +1,437 @@
+// tools/calibration/calib_lib.cor — FROZEN COPY of the Stage 1 head
+// machinery from tools/controller/controller.cor at commit 55285ea
+// (dump loading, logistic-regression heads, heads IO, fold split,
+// NUM training, label loading). Copied verbatim by line range from
+// the committed file; Stage 1 tools are not modified. Provenance:
+// docs/v1/ABSTENTION-CALIBRATION.md section 8.
+
+fn ctrl_f64i(x: i64) -> f64 { return to_f64(str_i64(x)); }
+
+fn ctrl_require(ok: bool, what: string) {
+    if !ok { eprint("controller: " + what + "\n"); exit(2); }
+}
+
+struct CFeats {
+    n: i64;
+    pf: Array<f64>;
+    s0: Array<f64>;
+    s1: Array<f64>;
+    has1: Array<i64>;
+    present: Array<i64>;
+    span0val: Array<i64>;
+    span1val: Array<i64>;
+}
+
+fn ctrl_load_dump(dump_path: string, idx_path: string, nitems: i64) -> CFeats {
+    let F: i64 = 3584;
+    var pf: Array<f64> = [];
+    var s0: Array<f64> = [];
+    var s1: Array<f64> = [];
+    var has1: Array<i64> = [];
+    var present: Array<i64> = [];
+    var span0val: Array<i64> = [];
+    var span1val: Array<i64> = [];
+    for i in 0..(nitems * F) { push(pf, 0.0); push(s0, 0.0); push(s1, 0.0); }
+    for i in 0..nitems { push(has1, 0); push(present, 0); push(span0val, 0 - 1); push(span1val, 0 - 1); }
+    let content: string = read_file(dump_path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    for li in 0..len(lines) {
+        let line: string = lines[li];
+        if len(line) == 0 || ord_at(line, 0) == 35 { continue; }
+        var fld: Array<string> = ctrl_split_byte(line, 9);
+        if len(fld) != 5 { continue; }
+        let idx: i64 = ctrl_parse_i64(fld[0]);
+        if idx < 0 || idx >= nitems { continue; }
+        let slot: i64 = ctrl_parse_i64(fld[3]);
+        var vals: Array<string> = ctrl_split_byte(fld[4], 44);
+        if len(vals) != 512 { continue; }
+        for j in 0..512 {
+            let v: f64 = to_f64(vals[j]);
+            if fld[2] == "promptlast" { pf[idx * F + slot * 512 + j] = v; }
+            if fld[2] == "span0last" { s0[idx * F + slot * 512 + j] = v; }
+            if fld[2] == "span1last" { s1[idx * F + slot * 512 + j] = v; }
+        }
+        if fld[2] == "promptlast" { present[idx] = 1; }
+        if fld[2] == "span1last" { has1[idx] = 1; }
+    }
+    let icontent: string = read_file(idx_path);
+    var ilines: Array<string> = ctrl_split_byte(icontent, 10);
+    for li in 0..len(ilines) {
+        let line: string = ilines[li];
+        if len(line) == 0 || ord_at(line, 0) == 35 { continue; }
+        var fld: Array<string> = ctrl_split_byte(line, 9);
+        if len(fld) != 4 { continue; }
+        let idx: i64 = ctrl_parse_i64(fld[0]);
+        if idx < 0 || idx >= nitems { continue; }
+        span0val[idx] = ctrl_parse_i64(fld[2]);
+        span1val[idx] = ctrl_parse_i64(fld[3]);
+    }
+    var f: CFeats = CFeats { n: nitems, pf: pf, s0: s0, s1: s1, has1: has1,
+        present: present, span0val: span0val, span1val: span1val };
+    return f;
+}
+
+fn ctrl_row(feats: Array<f64>, i: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    for j in 0..3584 { push(out, feats[i * 3584 + j]); }
+    return out;
+}
+
+// ---------- logistic regression heads ----------
+
+struct CHead {
+    nc: i64;
+    w: Array<f64>;
+    b: Array<f64>;
+    mean: Array<f64>;
+    std: Array<f64>;
+}
+
+fn ctrl_std_fit(x: Array<f64>, rows: Array<i64>, F: i64) -> CHead {
+    // Returns a head shell carrying mean/std over the given rows.
+    var h: CHead = CHead { nc: 0, w: [], b: [], mean: [], std: [] };
+    let n: i64 = len(rows);
+    for j in 0..F {
+        var m: f64 = 0.0;
+        for r in 0..n { m = m + x[rows[r] * F + j]; }
+        m = m / ctrl_f64i(n);
+        var v: f64 = 0.0;
+        for r in 0..n { let d: f64 = x[rows[r] * F + j] - m; v = v + d * d; }
+        v = v / ctrl_f64i(n);
+        var sd: f64 = sqrt(v);
+        if sd < 0.000000001 { sd = 1.0; }
+        push(h.mean, m);
+        push(h.std, sd);
+    }
+    return h;
+}
+
+fn ctrl_lr_train(x: Array<f64>, rows: Array<i64>, y: Array<i64>, F: i64, C: i64,
+                 lambda: f64, epochs: i64, lr: f64, mean: Array<f64>, std: Array<f64>) -> CHead {
+    var h: CHead = CHead { nc: C, w: [], b: [], mean: mean, std: std };
+    for i in 0..(C * F) { push(h.w, 0.0); }
+    for c in 0..C { push(h.b, 0.0); }
+    let n: i64 = len(rows);
+    // Standardised copy of the training rows (flat, row-major).
+    var xs: Array<f64> = [];
+    for r in 0..n {
+        for j in 0..F { push(xs, (x[rows[r] * F + j] - mean[j]) / std[j]); }
+    }
+    var probs: Array<f64> = [];
+    for i in 0..(n * C) { push(probs, 0.0); }
+    var ep: i64 = 0;
+    while ep < epochs {
+        // Forward + accumulate gradients.
+        var gw: Array<f64> = [];
+        for i in 0..(C * F) { push(gw, 0.0); }
+        var gb: Array<f64> = [];
+        for c in 0..C { push(gb, 0.0); }
+        for r in 0..n {
+            var mx: f64 = 0.0 - 1.0e30;
+            for c in 0..C {
+                var z: f64 = h.b[c];
+                for j in 0..F { z = z + h.w[c * F + j] * xs[r * F + j]; }
+                probs[r * C + c] = z;
+                if z > mx { mx = z; }
+            }
+            var sum: f64 = 0.0;
+            for c in 0..C {
+                let e: f64 = exp(probs[r * C + c] - mx);
+                probs[r * C + c] = e;
+                sum = sum + e;
+            }
+            for c in 0..C {
+                let p: f64 = probs[r * C + c] / sum;
+                var g: f64 = p;
+                if y[r] == c { g = p - 1.0; }
+                gb[c] = gb[c] + g;
+                for j in 0..F { gw[c * F + j] = gw[c * F + j] + g * xs[r * F + j]; }
+            }
+        }
+        let inv: f64 = 1.0 / ctrl_f64i(n);
+        for c in 0..C {
+            h.b[c] = h.b[c] - lr * gb[c] * inv;
+            for j in 0..F {
+                h.w[c * F + j] = h.w[c * F + j] - lr * (gw[c * F + j] * inv + 2.0 * lambda * h.w[c * F + j]);
+            }
+        }
+        ep = ep + 1;
+    }
+    return h;
+}
+
+fn ctrl_head_probs(h: CHead, xrow: Array<f64>) -> Array<f64> {
+    let F: i64 = 3584;
+    var out: Array<f64> = [];
+    var mx: f64 = 0.0 - 1.0e30;
+    for c in 0..h.nc {
+        var z: f64 = h.b[c];
+        for j in 0..F { z = z + h.w[c * F + j] * ((xrow[j] - h.mean[j]) / h.std[j]); }
+        push(out, z);
+        if z > mx { mx = z; }
+    }
+    var sum: f64 = 0.0;
+    for c in 0..h.nc {
+        let e: f64 = exp(out[c] - mx);
+        out[c] = e;
+        sum = sum + e;
+    }
+    for c in 0..h.nc { out[c] = out[c] / sum; }
+    return out;
+}
+
+fn ctrl_argmax(v: Array<f64>) -> i64 {
+    var bi: i64 = 0;
+    for i in 1..len(v) { if v[i] > v[bi] { bi = i; } }
+    return bi;
+}
+
+fn ctrl_head_acc(h: CHead, x: Array<f64>, rows: Array<i64>, y: Array<i64>) -> f64 {
+    var ok: i64 = 0;
+    for r in 0..len(rows) {
+        let probs: Array<f64> = ctrl_head_probs(h, ctrl_row(x, rows[r]));
+        if ctrl_argmax(probs) == y[r] { ok = ok + 1; }
+    }
+    return ctrl_f64i(ok) / ctrl_f64i(len(rows));
+}
+
+// Deterministic fold assignment: hash-shuffle positions, fold = pos%5.
+fn ctrl_folds(n: i64, seed: i64) -> Array<i64> {
+    var keys: Array<i64> = [];
+    for i in 0..n {
+        var k: i64 = (i + 1) * 2654435761 + seed;
+        k = k - (k / 2147483648) * 2147483648;
+        if k < 0 { k = k + 2147483648; }
+        push(keys, k);
+    }
+    var order: Array<i64> = [];
+    for i in 0..n { push(order, i); }
+    // Insertion sort by key.
+    for i in 1..n {
+        var j: i64 = i;
+        while j > 0 && keys[order[j - 1]] > keys[order[j]] {
+            let t: i64 = order[j - 1];
+            order[j - 1] = order[j];
+            order[j] = t;
+            j = j - 1;
+        }
+    }
+    var fold: Array<i64> = [];
+    for i in 0..n { push(fold, 0); }
+    for p in 0..n { fold[order[p]] = p - (p / 5) * 5; }
+    return fold;
+}
+
+fn ctrl_cv_lambda(x: Array<f64>, y: Array<i64>, F: i64, C: i64, name: string) -> f64 {
+    let n: i64 = len(y);
+    var rows: Array<i64> = [];
+    for i in 0..n { push(rows, i); }
+    let folds: Array<i64> = ctrl_folds(n, 501001);
+    let grid: Array<f64> = [1.0, 3.0, 10.0, 30.0];
+    var best_lam: f64 = 30.0;
+    var best_acc: f64 = 0.0 - 1.0;
+    for gi in 0..len(grid) {
+        let lam: f64 = grid[gi];
+        var acc_sum: f64 = 0.0;
+        for f in 0..5 {
+            var tr: Array<i64> = [];
+            var te: Array<i64> = [];
+            var ytr: Array<i64> = [];
+            var yte: Array<i64> = [];
+            for i in 0..n {
+                if folds[i] == f { push(te, i); push(yte, y[i]); }
+                else { push(tr, i); push(ytr, y[i]); }
+            }
+            let shell: CHead = ctrl_std_fit(x, tr, F);
+            let h: CHead = ctrl_lr_train(x, tr, ytr, F, C, lam, 150, 0.5, shell.mean, shell.std);
+            acc_sum = acc_sum + ctrl_head_acc(h, x, te, yte);
+        }
+        let acc: f64 = acc_sum / 5.0;
+        print("CV " + name + " lambda=" + str_f64(lam) + " acc=" + str_f64(acc) + "\n");
+        if acc >= best_acc { best_acc = acc; best_lam = lam; }
+    }
+    print("CV " + name + " chosen lambda=" + str_f64(best_lam) + "\n");
+    return best_lam;
+}
+
+// Out-of-fold OP probabilities (for the tau rule), at a given lambda.
+fn ctrl_oof_maxprob(x: Array<f64>, y: Array<i64>, F: i64, C: i64, lam: f64) -> Array<f64> {
+    let n: i64 = len(y);
+    let folds: Array<i64> = ctrl_folds(n, 501001);
+    var out: Array<f64> = [];
+    for i in 0..n { push(out, 0.0); }
+    for f in 0..5 {
+        var tr: Array<i64> = [];
+        var ytr: Array<i64> = [];
+        for i in 0..n {
+            if folds[i] != f { push(tr, i); push(ytr, y[i]); }
+        }
+        let shell: CHead = ctrl_std_fit(x, tr, F);
+        let h: CHead = ctrl_lr_train(x, tr, ytr, F, C, lam, 150, 0.5, shell.mean, shell.std);
+        for i in 0..n {
+            if folds[i] == f {
+                let probs: Array<f64> = ctrl_head_probs(h, ctrl_row(x, i));
+                out[i] = probs[ctrl_argmax(probs)];
+            }
+        }
+    }
+    return out;
+}
+
+// ---------- labels ----------
+fn ctrl_args_eq(op: i64, p: CLabel, l: CLabel) -> bool {
+    if op == 7 { return p.phrase == l.phrase; }
+    if op == 6 || op == 8 { return p.a1 == l.a1; }
+    return p.a1 == l.a1 && p.a2 == l.a2;
+}
+
+fn ctrl_load_labels(path: string, n: i64) -> Array<CLabel> {
+    var out: Array<CLabel> = [];
+    for i in 0..n { push(out, CLabel { op: 12, a1: 0, a2: 0, phrase: "" }); }
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    for li in 0..len(lines) {
+        if len(lines[li]) == 0 { continue; }
+        var f: Array<string> = ctrl_split_byte(lines[li], 9);
+        if len(f) != 7 { continue; }
+        let idx: i64 = ctrl_parse_i64(f[0]);
+        if idx < 0 || idx >= n { continue; }
+        out[idx] = CLabel { op: ctrl_parse_i64(f[2]), a1: ctrl_parse_i64(f[3]),
+            a2: ctrl_parse_i64(f[4]), phrase: f[5] };
+    }
+    return out;
+}
+
+// ---------- ops harness (independent native references) ----------
+
+struct CHeads {
+    tau: f64;
+    op: CHead;
+    pl: CHead;
+    n0t: CHead;
+    n0o: CHead;
+    n1t: CHead;
+    n1o: CHead;
+}
+
+fn ctrl_csv_f64(v: Array<f64>) -> string {
+    var s: string = "";
+    for i in 0..len(v) {
+        if i > 0 { s = s + ","; }
+        s = s + str_f64(v[i]);
+    }
+    return s;
+}
+
+fn ctrl_head_text(name: string, h: CHead) -> string {
+    var s: string = "HEAD " + name + "\nNC " + str_i64(h.nc) + "\n";
+    s = s + "MEAN " + ctrl_csv_f64(h.mean) + "\n";
+    s = s + "STD " + ctrl_csv_f64(h.std) + "\n";
+    for c in 0..h.nc {
+        var row: Array<f64> = [];
+        for j in 0..3584 { push(row, h.w[c * 3584 + j]); }
+        s = s + "W " + ctrl_csv_f64(row) + "\n";
+    }
+    s = s + "B " + ctrl_csv_f64(h.b) + "\n";
+    return s;
+}
+
+fn ctrl_save_heads(h: CHeads, path: string) {
+    var s: string = "CTRLHEADS1\nTAU " + str_f64(h.tau) + "\n";
+    s = s + ctrl_head_text("OP", h.op);
+    s = s + ctrl_head_text("PLACE", h.pl);
+    s = s + ctrl_head_text("NUM0T", h.n0t);
+    s = s + ctrl_head_text("NUM0O", h.n0o);
+    s = s + ctrl_head_text("NUM1T", h.n1t);
+    s = s + ctrl_head_text("NUM1O", h.n1o);
+    ctrl_require(write_file(path, s), "write heads");
+}
+
+fn ctrl_parse_csv_f64(s: string) -> Array<f64> {
+    var parts: Array<string> = ctrl_split_byte(s, 44);
+    var out: Array<f64> = [];
+    for i in 0..len(parts) { push(out, to_f64(parts[i])); }
+    return out;
+}
+
+fn ctrl_load_heads(path: string) -> CHeads {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    ctrl_require(len(lines) > 2 && lines[0] == "CTRLHEADS1", "heads magic");
+    var tau: f64 = 0.5;
+    var heads: Array<CHead> = [];
+    var cur: i64 = 1;
+    if ctrl_contains(lines[1], "TAU ") { tau = to_f64(substring(lines[1], 4, len(lines[1]) - 4)); cur = 2; }
+    while cur < len(lines) {
+        if !ctrl_contains(lines[cur], "HEAD ") { cur = cur + 1; continue; }
+        cur = cur + 1;
+        var h: CHead = CHead { nc: 0, w: [], b: [], mean: [], std: [] };
+        // NC line
+        h.nc = ctrl_parse_i64(substring(lines[cur], 3, len(lines[cur]) - 3));
+        cur = cur + 1;
+        h.mean = ctrl_parse_csv_f64(substring(lines[cur], 5, len(lines[cur]) - 5));
+        cur = cur + 1;
+        h.std = ctrl_parse_csv_f64(substring(lines[cur], 4, len(lines[cur]) - 4));
+        cur = cur + 1;
+        for c in 0..h.nc {
+            var row: Array<f64> = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+            for j in 0..len(row) { push(h.w, row[j]); }
+            cur = cur + 1;
+        }
+        h.b = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+        cur = cur + 1;
+        push(heads, h);
+    }
+    ctrl_require(len(heads) == 6, "heads count");
+    return CHeads { tau: tau, op: heads[0], pl: heads[1], n0t: heads[2],
+        n0o: heads[3], n1t: heads[4], n1o: heads[5] };
+}
+
+// ---------- train ----------
+
+fn ctrl_op_class(op: i64) -> i64 {
+    if op == 0 { return 0; }
+    if op == 1 { return 1; }
+    if op == 3 { return 2; }
+    if op == 5 { return 3; }
+    return -1;
+}
+
+fn ctrl_class_op(c: i64) -> i64 {
+    if c == 0 { return 0; }
+    if c == 1 { return 1; }
+    if c == 2 { return 3; }
+    return 5;
+}
+
+fn ctrl_train_num(x: Array<f64>, vals: Array<i64>, rows: Array<i64>, F: i64, lam: f64, part: i64) -> CHead {
+    // part 0 = tens digit, 1 = ones digit of the span value.
+    var y: Array<i64> = [];
+    var xr: Array<f64> = [];
+    for r in 0..len(rows) {
+        let v: i64 = vals[rows[r]];
+        if v < 0 { continue; }
+        if part == 0 { push(y, v / 10 - ((v / 10) / 10) * 10); }
+        else { push(y, v - (v / 10) * 10); }
+        for j in 0..F { push(xr, x[rows[r] * F + j]); }
+    }
+    var local: Array<i64> = [];
+    for i in 0..len(y) { push(local, i); }
+    let shell: CHead = ctrl_std_fit(xr, local, F);
+    let h: CHead = ctrl_lr_train(xr, local, y, F, 10, lam, 150, 0.5, shell.mean, shell.std);
+    print("TRAINACC NUM part=" + str_i64(part) + " rows=" + str_i64(len(y))
+        + " acc=" + str_f64(ctrl_head_acc(h, xr, local, y)) + "\n");
+    return h;
+}
+
+// ---------- binder + learned prediction ----------
+
+fn ctrl_num_decode(heads: CHeads, slot: i64, feat: Array<f64>) -> i64 {
+    var ht: CHead = heads.n0t;
+    var ho: CHead = heads.n0o;
+    if slot == 1 { ht = heads.n1t; ho = heads.n1o; }
+    let t: i64 = ctrl_argmax(ctrl_head_probs(ht, feat));
+    let o: i64 = ctrl_argmax(ctrl_head_probs(ho, feat));
+    return t * 10 + o;
+}
+
