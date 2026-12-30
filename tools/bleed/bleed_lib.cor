@@ -1,0 +1,1847 @@
+// bleed_lib.cor — Cordon Bleed v1 claim checker, ported from
+// tools/bleed/bleed.py (Language Programme Phase B). All claim
+// classes, verdict strings, bundle construction and reproduction
+// logic are the Python's. The regexes are re-implemented as
+// byte-wise scanners with the same match semantics (leftmost,
+// non-overlapping; \w = [A-Za-z0-9_], \s = ASCII whitespace,
+// case-insensitive literals fold ASCII case — the estate texts are
+// ASCII; the two multi-byte literals, × in ARITH_RE and —/– in the
+// record dash pattern, are matched as exact UTF-8 byte sequences).
+// checked_at / bundle_id are time-derived: outputs are compared
+// with those two fields masked (the enumerated nondeterminism,
+// shared with the Python); bundle self-consistency (hash over the
+// bundle body) is verified exactly. Malformed-bundle reproduction
+// reports "bundle malformed: '<key>'" where Python formats its
+// KeyError the same way for missing keys.
+//
+// Build (with bleed.cor):
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor tools/pyjson.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/bleed/bleed_lib.cor tools/bleed/bleed.cor -o build/bleed
+
+fn bl_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 {
+            c = c + 32;
+        }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bl_is_word(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn bl_is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn bl_is_alpha(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn bl_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+fn bl_lower_at(s: string, i: i64) -> i64 {
+    let c: i64 = ord_at(s, i);
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+// match a literal at pos, ASCII case-insensitively; returns end or -1
+fn bl_lit_ci(s: string, pos: i64, lit: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(lit) {
+        if pos + i >= len(s) {
+            return -1;
+        }
+        if bl_lower_at(s, pos + i) != ord_at(lit, i) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return pos + len(lit);
+}
+
+// \s+ at pos; returns end or -1 when no whitespace
+fn bl_ws_plus(s: string, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len(s) && bl_is_space(ord_at(s, i)) {
+        i = i + 1;
+    }
+    if i == pos {
+        return -1;
+    }
+    return i;
+}
+
+// \s* at pos; returns end
+fn bl_ws_star(s: string, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len(s) && bl_is_space(ord_at(s, i)) {
+        i = i + 1;
+    }
+    return i;
+}
+
+// \w+ at pos; returns end or -1
+fn bl_word_plus(s: string, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len(s) && bl_is_word(ord_at(s, i)) {
+        i = i + 1;
+    }
+    if i == pos {
+        return -1;
+    }
+    return i;
+}
+
+// \d+ at pos; returns end or -1
+fn bl_digit_plus(s: string, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len(s) && bl_is_digit(ord_at(s, i)) {
+        i = i + 1;
+    }
+    if i == pos {
+        return -1;
+    }
+    return i;
+}
+
+fn bl_pad2(x: i64) -> string {
+    if x < 10 {
+        return "0" + str_i64(x);
+    }
+    return str_i64(x);
+}
+
+fn bl_pad4(x: i64) -> string {
+    var s: string = str_i64(x);
+    while len(s) < 4 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+// datetime.now(timezone.utc).isoformat(timespec="seconds")
+fn bl_utcnow() -> string {
+    let ms: i64 = now_ms();
+    let secs: i64 = ms / 1000;
+    let days: i64 = secs / 86400;
+    let sod: i64 = secs - days * 86400;
+    let hh: i64 = sod / 3600;
+    let mm: i64 = (sod - hh * 3600) / 60;
+    let ss: i64 = sod - hh * 3600 - mm * 60;
+    // civil from days (Howard Hinnant's algorithm)
+    let z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    var m: i64 = mp + 3;
+    if mp >= 10 {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+    return bl_pad4(y) + "-" + bl_pad2(m) + "-" + bl_pad2(d) + "T"
+        + bl_pad2(hh) + ":" + bl_pad2(mm) + ":" + bl_pad2(ss) + "+00:00";
+}
+
+// ------------------------------------------------------------------
+// claims
+
+fn bl_claim(text: string, cls: string, mark: string, state: string, checker: string, verdict: string, detail: string, extra: JVal) -> JVal {
+    var ev: JVal = pj_obj();
+    ev = pj_put(ev, "checker", pj_str(checker));
+    ev = pj_put(ev, "verdict", pj_str(verdict));
+    ev = pj_put(ev, "detail", pj_str(detail));
+    if extra.kind == 6 {
+        var i: i64 = 0;
+        while i < len(extra.keys) {
+            ev = pj_put(ev, extra.keys[i], extra.vals[i]);
+            i = i + 1;
+        }
+    }
+    var c: JVal = pj_obj();
+    c = pj_put(c, "text", pj_str(text));
+    c = pj_put(c, "class", pj_str(cls));
+    c = pj_put(c, "mark", pj_str(mark));
+    c = pj_put(c, "state", pj_str(state));
+    c = pj_put(c, "evidence", ev);
+    return c;
+}
+
+fn bl_bundle_hash(bundle: JVal) -> string {
+    var body: JVal = pj_obj();
+    var i: i64 = 0;
+    while i < len(bundle.keys) {
+        if bundle.keys[i] != "bundle_id" {
+            body = pj_put(body, bundle.keys[i], bundle.vals[i]);
+        }
+        i = i + 1;
+    }
+    return sha256(pj_dumps(body, 0, true, true));
+}
+
+fn bl_attach_bundle(c: JVal, artefacts: JVal) -> JVal {
+    var b: JVal = pj_obj();
+    b = pj_put(b, "bleed_version", pj_str("1.1.0"));
+    b = pj_put(b, "claim_text", json_get(c, "text"));
+    b = pj_put(b, "class", json_get(c, "class"));
+    b = pj_put(b, "checker", json_get(json_get(c, "evidence"), "checker"));
+    b = pj_put(b, "checker_version", pj_str("1.1.0"));
+    b = pj_put(b, "checked_at", pj_str(bl_utcnow()));
+    b = pj_put(b, "artefacts", artefacts);
+    b = pj_put(b, "bundle_id", pj_str(bl_bundle_hash(b)));
+    var cc: JVal = c;
+    return pj_put(cc, "bundle", b);
+}
+
+// ------------------------------------------------------------------
+// Pandora client (POST /v1/atom; any failure -> unavailable)
+
+struct BlPandora {
+    host: string,
+    port: i64,
+    prefix: string,
+}
+
+fn bl_pandora_new() -> BlPandora {
+    var base: string = getenv("BLEED_PANDORA_URL");
+    if base == "" {
+        base = "http://127.0.0.1:18773";
+    }
+    while len(base) > 0 && substring(base, len(base) - 1, 1) == "/" {
+        base = substring(base, 0, len(base) - 1);
+    }
+    // strip scheme
+    var rest: string = base;
+    let si: i64 = ag_index_of(base, "://", 0);
+    if si >= 0 {
+        rest = substring(base, si + 3, len(base) - si - 3);
+    }
+    var hostport: string = rest;
+    var prefix: string = "";
+    let sl: i64 = ag_index_of(rest, "/", 0);
+    if sl >= 0 {
+        hostport = substring(rest, 0, sl);
+        prefix = substring(rest, sl, len(rest) - sl);
+    }
+    var host: string = hostport;
+    var port: i64 = 80;
+    let co: i64 = ag_index_of(hostport, ":", 0);
+    if co >= 0 {
+        host = substring(hostport, 0, co);
+        let pv: AgInt = ag_py_int(substring(hostport, co + 1, len(hostport) - co - 1));
+        if pv.ok {
+            port = pv.val;
+        }
+    }
+    return BlPandora {host: host, port: port, prefix: prefix};
+}
+
+struct BlAtom {
+    ok: bool,
+    hits: JVal,
+}
+
+fn bl_dechunk(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        // chunk size line
+        var j: i64 = i;
+        while j < len(s) && substring(s, j, 2) != "\r\n" {
+            j = j + 1;
+        }
+        if j >= len(s) {
+            return out;
+        }
+        let size_txt: string = substring(s, i, j - i);
+        var size: i64 = 0;
+        var k: i64 = 0;
+        var any: bool = false;
+        while k < len(size_txt) {
+            let c: i64 = bl_lower_at(size_txt, k);
+            if bl_is_digit(c) {
+                size = size * 16 + (c - 48);
+                any = true;
+            } else {
+                if c >= 97 && c <= 102 {
+                    size = size * 16 + (c - 87);
+                    any = true;
+                } else {
+                    break;
+                }
+            }
+            k = k + 1;
+        }
+        if !any || size == 0 {
+            return out;
+        }
+        let start: i64 = j + 2;
+        if start + size > len(s) {
+            return out;
+        }
+        out = out + substring(s, start, size);
+        i = start + size + 2;
+    }
+    return out;
+}
+
+fn bl_atom(p: BlPandora, term: string) -> BlAtom {
+    var payload: JVal = pj_obj();
+    payload = pj_put(payload, "term", pj_str(term));
+    let body: string = pj_dumps(payload, -1, false, true);
+    let fd: i64 = net_connect(p.host, p.port);
+    if fd < 0 {
+        return BlAtom {ok: false, hits: pj_arr0()};
+    }
+    let req: string = "POST " + p.prefix + "/v1/atom HTTP/1.1\r\nHost: " + p.host + ":" + str_i64(p.port)
+        + "\r\nContent-Type: application/json\r\nContent-Length: " + str_i64(len(body))
+        + "\r\nConnection: close\r\n\r\n" + body;
+    let w: i64 = net_write(fd, req);
+    if w != len(req) {
+        net_close(fd);
+        return BlAtom {ok: false, hits: pj_arr0()};
+    }
+    let raw: string = net_read(fd, 4194304);
+    net_close(fd);
+    let at: i64 = ag_index_of(raw, "\r\n\r\n", 0);
+    if at < 0 {
+        return BlAtom {ok: false, hits: pj_arr0()};
+    }
+    let head: string = substring(raw, 0, at);
+    var resp_body: string = substring(raw, at + 4, len(raw) - at - 4);
+    // status line: HTTP/1.x NNN
+    let sp: i64 = ag_index_of(head, " ", 0);
+    if sp < 0 {
+        return BlAtom {ok: false, hits: pj_arr0()};
+    }
+    let code_txt: string = substring(head, sp + 1, 3);
+    let code: AgInt = ag_py_int(code_txt);
+    if !code.ok || code.val < 200 || code.val >= 300 {
+        return BlAtom {ok: false, hits: pj_arr0()};
+    }
+    if ag_index_of(bl_lower(head), "transfer-encoding: chunked", 0) >= 0 {
+        resp_body = bl_dechunk(resp_body);
+    }
+    let r: JResult = json_parse(resp_body);
+    if !r.ok || r.v.kind != 6 {
+        return BlAtom {ok: false, hits: pj_arr0()};
+    }
+    let hits: JVal = json_get(r.v, "hits");
+    if hits.kind != 5 {
+        return BlAtom {ok: true, hits: pj_arr0()};
+    }
+    return BlAtom {ok: true, hits: hits};
+}
+
+fn bl_hit_str(h: JVal, key: string) -> string {
+    let v: JVal = json_get(h, key);
+    if v.kind == 4 {
+        return v.raw;
+    }
+    return "";
+}
+
+// ------------------------------------------------------------------
+// arithmetic
+
+struct BlArith {
+    text: string,
+    a: i64,
+    op: string,
+    b: i64,
+    c: i64,
+}
+
+fn bl_extract_arithmetic(text: string) -> Array<BlArith> {
+    var out: Array<BlArith> = [];
+    var i: i64 = 0;
+    while i < len(text) {
+        let d1: i64 = bl_digit_plus(text, i);
+        if d1 < 0 {
+            i = i + 1;
+            continue;
+        }
+        var p: i64 = bl_ws_star(text, d1);
+        if p >= len(text) {
+            break;
+        }
+        var op: string = "";
+        var op_len: i64 = 0;
+        let oc: i64 = ord_at(text, p);
+        if oc == 43 || oc == 45 || oc == 42 || oc == 47 || oc == 120 {
+            op = substring(text, p, 1);
+            op_len = 1;
+        } else {
+            if oc == 195 && p + 1 < len(text) && ord_at(text, p + 1) == 151 {
+                op = "×";
+                op_len = 2;
+            }
+        }
+        if op_len == 0 {
+            i = i + 1;
+            continue;
+        }
+        let q: i64 = bl_ws_star(text, p + op_len);
+        let d2: i64 = bl_digit_plus(text, q);
+        if d2 < 0 {
+            i = i + 1;
+            continue;
+        }
+        var r: i64 = bl_ws_star(text, d2);
+        if r >= len(text) || ord_at(text, r) != 61 {
+            i = i + 1;
+            continue;
+        }
+        var t: i64 = bl_ws_star(text, r + 1);
+        var neg: bool = false;
+        if t < len(text) && ord_at(text, t) == 45 {
+            neg = true;
+            t = t + 1;
+        }
+        let d3: i64 = bl_digit_plus(text, t);
+        if d3 < 0 {
+            i = i + 1;
+            continue;
+        }
+        let av: AgInt = ag_py_int(substring(text, i, d1 - i));
+        let bv: AgInt = ag_py_int(substring(text, q, d2 - q));
+        var cv: AgInt = ag_py_int(substring(text, t, d3 - t));
+        var cval: i64 = cv.val;
+        if neg {
+            cval = 0 - cv.val;
+        }
+        push(out, BlArith {text: substring(text, i, d3 - i), a: av.val, op: op, b: bv.val, c: cval});
+        i = d3;
+    }
+    return out;
+}
+
+struct BlExec {
+    ok: bool,
+    has_val: bool,
+    val: i64,
+    note: string,
+}
+
+fn bl_execute(a: i64, op0: string, b: i64) -> BlExec {
+    var op: string = op0;
+    if op == "x" || op == "×" {
+        op = "*";
+    }
+    if op == "+" {
+        return BlExec {ok: true, has_val: true, val: a + b, note: str_i64(a) + " + " + str_i64(b) + " = " + str_i64(a + b)};
+    }
+    if op == "-" {
+        return BlExec {ok: true, has_val: true, val: a - b, note: str_i64(a) + " - " + str_i64(b) + " = " + str_i64(a - b)};
+    }
+    if op == "*" {
+        return BlExec {ok: true, has_val: true, val: a * b, note: str_i64(a) + " * " + str_i64(b) + " = " + str_i64(a * b)};
+    }
+    if op == "/" {
+        if b == 0 {
+            return BlExec {ok: false, has_val: false, val: 0, note: str_i64(a) + " / 0 is undefined"};
+        }
+        if ag_fmod(a, b) != 0 {
+            return BlExec {ok: false, has_val: true, val: ag_fdiv(a, b),
+                           note: str_i64(a) + " / " + str_i64(b) + " = " + str_i64(ag_fdiv(a, b)) + " remainder " + str_i64(ag_fmod(a, b))};
+        }
+        return BlExec {ok: true, has_val: true, val: ag_fdiv(a, b), note: str_i64(a) + " / " + str_i64(b) + " = " + str_i64(ag_fdiv(a, b))};
+    }
+    // Python raises ValueError for an unknown op (bundle artefacts
+    // only); surface as a non-ok execution with the op in the note
+    return BlExec {ok: false, has_val: false, val: 0, note: "unknown op " + op};
+}
+
+fn bl_check_arithmetic(text: string, a: i64, op0: string, b: i64, c: i64) -> JVal {
+    var op: string = op0;
+    if op == "x" || op == "×" {
+        op = "*";
+    }
+    let ex: BlExec = bl_execute(a, op, b);
+    var art: JVal = pj_obj();
+    art = pj_put(art, "a", pj_int(a));
+    art = pj_put(art, "op", pj_str(op));
+    art = pj_put(art, "b", pj_int(b));
+    art = pj_put(art, "claimed", pj_int(c));
+    if ex.has_val {
+        art = pj_put(art, "computed", pj_int(ex.val));
+    } else {
+        art = pj_put(art, "computed", jnull());
+    }
+    if ex.ok && ex.val == c {
+        return bl_attach_bundle(
+            bl_claim(text, "arithmetic", "PROVEN", "VERIFIED", "aki-exec", "confirmed", "execution: " + ex.note, jnull()),
+            art);
+    }
+    var detail: string = "";
+    if !ex.ok && !ex.has_val {
+        detail = "execution: " + ex.note + "; the claimed equality cannot hold";
+    } else {
+        detail = "execution: " + ex.note + ", not " + str_i64(c);
+    }
+    var extra: JVal = pj_obj();
+    if ex.has_val {
+        extra = pj_put(extra, "computed", pj_int(ex.val));
+    } else {
+        extra = pj_put(extra, "computed", jnull());
+    }
+    return bl_claim(text, "arithmetic", "CONTRADICTED", "CONTRADICTED", "aki-exec", "contradicted", detail, extra);
+}
+
+// ------------------------------------------------------------------
+// record bindings
+
+struct BlPairM {
+    ok: bool,
+    end: i64,
+    g1: string,
+    g2: string,
+}
+
+// (\w+)\s+uses\s+locker\s+(\w+)  (re.I)
+fn bl_uses_at(s: string, pos: i64) -> BlPairM {
+    let none: BlPairM = BlPairM {ok: false, end: 0, g1: "", g2: ""};
+    let w1: i64 = bl_word_plus(s, pos);
+    if w1 < 0 {
+        return none;
+    }
+    var p: i64 = bl_ws_plus(s, w1);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "uses");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "locker");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    let w2: i64 = bl_word_plus(s, p);
+    if w2 < 0 {
+        return none;
+    }
+    return BlPairM {ok: true, end: w2, g1: substring(s, pos, w1 - pos), g2: substring(s, p, w2 - p)};
+}
+
+// (\w+)'s\s+locker\s+is\s+(\w+)  (re.I)
+fn bl_locker_is_at(s: string, pos: i64) -> BlPairM {
+    let none: BlPairM = BlPairM {ok: false, end: 0, g1: "", g2: ""};
+    let w1: i64 = bl_word_plus(s, pos);
+    if w1 < 0 {
+        return none;
+    }
+    var p: i64 = w1;
+    if p + 1 >= len(s) || ord_at(s, p) != 39 {
+        return none;
+    }
+    let sc: i64 = ord_at(s, p + 1);
+    if sc != 115 && sc != 83 {
+        return none;
+    }
+    p = bl_ws_plus(s, p + 2);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "locker");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "is");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    let w2: i64 = bl_word_plus(s, p);
+    if w2 < 0 {
+        return none;
+    }
+    return BlPairM {ok: true, end: w2, g1: substring(s, pos, w1 - pos), g2: substring(s, p, w2 - p)};
+}
+
+// (\w+)\s*[—–-]\s*([A-Za-z]\w*)
+fn bl_dash_at(s: string, pos: i64) -> BlPairM {
+    let none: BlPairM = BlPairM {ok: false, end: 0, g1: "", g2: ""};
+    let w1: i64 = bl_word_plus(s, pos);
+    if w1 < 0 {
+        return none;
+    }
+    var p: i64 = bl_ws_star(s, w1);
+    if p >= len(s) {
+        return none;
+    }
+    let c: i64 = ord_at(s, p);
+    if c == 45 {
+        p = p + 1;
+    } else {
+        // em dash E2 80 94 / en dash E2 80 93
+        if c == 226 && p + 2 < len(s) && ord_at(s, p + 1) == 128 && (ord_at(s, p + 2) == 148 || ord_at(s, p + 2) == 147) {
+            p = p + 3;
+        } else {
+            return none;
+        }
+    }
+    p = bl_ws_star(s, p);
+    if p >= len(s) || !bl_is_alpha(ord_at(s, p)) {
+        return none;
+    }
+    let w2: i64 = bl_word_plus(s, p);
+    return BlPairM {ok: true, end: w2, g1: substring(s, pos, w1 - pos), g2: substring(s, p, w2 - p)};
+}
+
+// record\s+says\s+(\w+)\s+uses\s+locker\s+(\w+)  (re.I)
+fn bl_record_says_at(s: string, pos: i64) -> BlPairM {
+    let none: BlPairM = BlPairM {ok: false, end: 0, g1: "", g2: ""};
+    var p: i64 = bl_lit_ci(s, pos, "record");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "says");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    let w1: i64 = bl_word_plus(s, p);
+    if w1 < 0 {
+        return none;
+    }
+    let g1: string = substring(s, p, w1 - p);
+    p = bl_ws_plus(s, w1);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "uses");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "locker");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    let w2: i64 = bl_word_plus(s, p);
+    if w2 < 0 {
+        return none;
+    }
+    return BlPairM {ok: true, end: w2, g1: g1, g2: substring(s, p, w2 - p)};
+}
+
+struct BlBindings {
+    keys: Array<string>,
+    vals: Array<string>,
+}
+
+fn bl_bind_get(b: BlBindings, key: string) -> string {
+    var i: i64 = 0;
+    while i < len(b.keys) {
+        if b.keys[i] == key {
+            return b.vals[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn bl_bind_has(b: BlBindings, key: string) -> bool {
+    var i: i64 = 0;
+    while i < len(b.keys) {
+        if b.keys[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bl_bind_put(var b: BlBindings, ent: string, val: string) -> BlBindings {
+    let key: string = bl_lower(ent);
+    if key == "locker" || key == "the" || key == "record" {
+        return b;
+    }
+    if !bl_bind_has(b, key) {
+        push(b.keys, key);
+        push(b.vals, val);
+    }
+    return b;
+}
+
+fn bl_parse_record(record: string, has_record: bool) -> BlBindings {
+    var b: BlBindings = BlBindings {keys: [], vals: []};
+    if !has_record {
+        return b;
+    }
+    var i: i64 = 0;
+    while i < len(record) {
+        let m: BlPairM = bl_uses_at(record, i);
+        if m.ok {
+            b = bl_bind_put(b, m.g1, m.g2);
+            i = m.end;
+        } else {
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < len(record) {
+        let m: BlPairM = bl_locker_is_at(record, i);
+        if m.ok {
+            b = bl_bind_put(b, m.g1, m.g2);
+            i = m.end;
+        } else {
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < len(record) {
+        let m: BlPairM = bl_dash_at(record, i);
+        if m.ok {
+            b = bl_bind_put(b, m.g1, m.g2);
+            i = m.end;
+        } else {
+            i = i + 1;
+        }
+    }
+    return b;
+}
+
+fn bl_check_binding(text: string, entity: string, value: string, bindings: BlBindings, has_record: bool, record: string) -> JVal {
+    if !has_record {
+        return bl_claim(text, "record", "TESTING", "UNVERIFIED", "record-check", "no-record",
+                        "claim cites a record the checker was not given", jnull());
+    }
+    let key: string = bl_lower(entity);
+    if !bl_bind_has(bindings, key) {
+        return bl_claim(text, "record", "UNKNOWN", "UNKNOWN", "record-check", "entity-absent",
+                        "record contains no entry for " + entity + "; the estate has nothing to state — refuse, do not invent", jnull());
+    }
+    let actual: string = bl_bind_get(bindings, key);
+    if bl_lower(actual) == bl_lower(value) {
+        var extra: JVal = pj_obj();
+        extra = pj_put(extra, "record_value", pj_str(actual));
+        var art: JVal = pj_obj();
+        art = pj_put(art, "entity", pj_str(entity));
+        art = pj_put(art, "value", pj_str(actual));
+        art = pj_put(art, "record_sha256", pj_str(sha256(record)));
+        art = pj_put(art, "record_text", pj_str(record));
+        return bl_attach_bundle(
+            bl_claim(text, "record", "PROVEN", "VERIFIED", "record-check", "confirmed",
+                     "record states " + entity + " -> " + actual, extra),
+            art);
+    }
+    var extra2: JVal = pj_obj();
+    extra2 = pj_put(extra2, "record_value", pj_str(actual));
+    return bl_claim(text, "record", "CONTRADICTED", "CONTRADICTED", "record-check", "contradicted",
+                    "record states " + entity + " -> " + actual + ", not " + value, extra2);
+}
+
+fn bl_strip_ws(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && bl_is_space(ord_at(s, a)) {
+        a = a + 1;
+    }
+    while b > a && bl_is_space(ord_at(s, b - 1)) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+fn bl_strip_char(s: string, ch: i64) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && ord_at(s, a) == ch {
+        a = a + 1;
+    }
+    while b > a && ord_at(s, b - 1) == ch {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+fn bl_fullmatch_word(s: string) -> bool {
+    if len(s) == 0 {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < len(s) {
+        if !bl_is_word(ord_at(s, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// question_entity's three search patterns; returns "" for None
+fn bl_question_entity(question: string, has_q: bool, hint: string) -> string {
+    if hint != "" {
+        return hint;
+    }
+    if !has_q {
+        return "";
+    }
+    // does\s+(\w+)\s+use
+    var i: i64 = 0;
+    while i < len(question) {
+        var p: i64 = bl_lit_ci(question, i, "does");
+        if p >= 0 {
+            p = bl_ws_plus(question, p);
+            if p >= 0 {
+                let w: i64 = bl_word_plus(question, p);
+                if w >= 0 {
+                    let p2: i64 = bl_ws_plus(question, w);
+                    if p2 >= 0 && bl_lit_ci(question, p2, "use") >= 0 {
+                        return substring(question, p, w - p);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // (\w+)'s\s+locker
+    i = 0;
+    while i < len(question) {
+        let w: i64 = bl_word_plus(question, i);
+        if w >= 0 && w + 1 < len(question) && ord_at(question, w) == 39
+            && (ord_at(question, w + 1) == 115 || ord_at(question, w + 1) == 83) {
+            let p: i64 = bl_ws_plus(question, w + 2);
+            if p >= 0 && bl_lit_ci(question, p, "locker") >= 0 {
+                return substring(question, i, w - i);
+            }
+        }
+        i = i + 1;
+    }
+    // for\s+(\w+)\s*\?
+    i = 0;
+    while i < len(question) {
+        var p: i64 = bl_lit_ci(question, i, "for");
+        if p >= 0 {
+            p = bl_ws_plus(question, p);
+            if p >= 0 {
+                let w: i64 = bl_word_plus(question, p);
+                if w >= 0 {
+                    let p2: i64 = bl_ws_star(question, w);
+                    if p2 < len(question) && ord_at(question, p2) == 63 {
+                        return substring(question, p, w - p);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn bl_extract_record_claims(full_text: string, answer_text: string, question: string, has_q: bool, hint: string, has_record: bool, record: string) -> Array<JVal> {
+    var out: Array<JVal> = [];
+    let bindings: BlBindings = bl_parse_record(record, has_record);
+    var seen_e: Array<string> = [];
+    var seen_v: Array<string> = [];
+    var which: i64 = 0;
+    while which < 2 {
+        var i: i64 = 0;
+        while i < len(full_text) {
+            var m: BlPairM = BlPairM {ok: false, end: 0, g1: "", g2: ""};
+            if which == 0 {
+                m = bl_record_says_at(full_text, i);
+            } else {
+                m = bl_uses_at(full_text, i);
+            }
+            if m.ok {
+                let ke: string = bl_lower(m.g1);
+                let kv: string = bl_lower(m.g2);
+                var dup: bool = false;
+                var si: i64 = 0;
+                while si < len(seen_e) {
+                    if seen_e[si] == ke && seen_v[si] == kv {
+                        dup = true;
+                    }
+                    si = si + 1;
+                }
+                if !dup {
+                    push(seen_e, ke);
+                    push(seen_v, kv);
+                    push(out, bl_check_binding(substring(full_text, i, m.end - i), m.g1, m.g2, bindings, has_record, record));
+                }
+                i = m.end;
+            } else {
+                i = i + 1;
+            }
+        }
+        which = which + 1;
+    }
+    let bare: string = bl_strip_char(bl_strip_ws(answer_text), 46);
+    if bare != "" && bl_fullmatch_word(bare) && len(out) == 0 {
+        let ent: string = bl_question_entity(question, has_q, hint);
+        if ent != "" {
+            push(out, bl_check_binding(bare, ent, bare, bindings, has_record, record));
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------
+// definitional
+
+// symbol\s+for\s+(\w+)\s+is\s+(\w+)  (re.I)
+fn bl_symbol_at(s: string, pos: i64) -> BlPairM {
+    let none: BlPairM = BlPairM {ok: false, end: 0, g1: "", g2: ""};
+    var p: i64 = bl_lit_ci(s, pos, "symbol");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "for");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    let w1: i64 = bl_word_plus(s, p);
+    if w1 < 0 {
+        return none;
+    }
+    let g1: string = substring(s, p, w1 - p);
+    p = bl_ws_plus(s, w1);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "is");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    let w2: i64 = bl_word_plus(s, p);
+    if w2 < 0 {
+        return none;
+    }
+    return BlPairM {ok: true, end: w2, g1: g1, g2: substring(s, p, w2 - p)};
+}
+
+// Symbol\s+([A-Z][a-z]?)\b — case-sensitive "Symbol"; findall
+fn bl_stated_symbols(meanings: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(meanings) {
+        if substring(meanings, i, 6) == "Symbol" {
+            let p: i64 = bl_ws_plus(meanings, i + 6);
+            if p >= 0 && p < len(meanings) && ord_at(meanings, p) >= 65 && ord_at(meanings, p) <= 90 {
+                var end: i64 = p + 1;
+                var sym: string = substring(meanings, p, 1);
+                if end < len(meanings) && ord_at(meanings, end) >= 97 && ord_at(meanings, end) <= 122 {
+                    // try the two-letter form first: boundary after it?
+                    let after: i64 = end + 1;
+                    if after >= len(meanings) || !bl_is_word(ord_at(meanings, after)) {
+                        sym = substring(meanings, p, 2);
+                        end = after;
+                    }
+                }
+                if end >= len(meanings) || !bl_is_word(ord_at(meanings, end)) {
+                    push(out, sym);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bl_is_stopword(w: string) -> bool {
+    let sw: Array<string> = ["a", "an", "the", "of", "at", "in", "on", "and", "or", "is", "as", "by", "for", "to"];
+    var i: i64 = 0;
+    while i < len(sw) {
+        if sw[i] == w {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// re.findall(r"[a-z]+", s.lower()) minus stopwords
+fn bl_content_words(s: string) -> Array<string> {
+    let low: string = bl_lower(s);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(low) {
+        let c: i64 = ord_at(low, i);
+        if c >= 97 && c <= 122 {
+            var j: i64 = i;
+            while j < len(low) && ord_at(low, j) >= 97 && ord_at(low, j) <= 122 {
+                j = j + 1;
+            }
+            let w: string = substring(low, i, j - i);
+            if !bl_is_stopword(w) {
+                push(out, w);
+            }
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+struct BlSupport {
+    verdict: string,
+    stated: string,
+}
+
+fn bl_defn_support(meanings: string, has_pred: bool, predicate: string, has_symbol: bool, symbol: string) -> BlSupport {
+    if has_symbol {
+        let stated: Array<string> = bl_stated_symbols(meanings);
+        var i: i64 = 0;
+        var found: bool = false;
+        while i < len(stated) {
+            if stated[i] == symbol {
+                found = true;
+            }
+            i = i + 1;
+        }
+        if found {
+            return BlSupport {verdict: "confirmed", stated: symbol};
+        }
+        if len(stated) > 0 {
+            return BlSupport {verdict: "contradicted", stated: stated[0]};
+        }
+        return BlSupport {verdict: "unconfirmed", stated: ""};
+    }
+    let pred: string = bl_strip_ws(bl_lower(predicate));
+    let words: Array<string> = bl_content_words(predicate);
+    let low_m: string = bl_lower(meanings);
+    var phrase_hit: bool = false;
+    if pred != "" && ag_index_of(low_m, pred, 0) >= 0 {
+        phrase_hit = true;
+    }
+    var words_hit: bool = false;
+    if len(words) >= 2 {
+        words_hit = true;
+        var i: i64 = 0;
+        while i < len(words) {
+            if ag_index_of(low_m, words[i], 0) < 0 {
+                words_hit = false;
+            }
+            i = i + 1;
+        }
+    }
+    if phrase_hit || words_hit {
+        return BlSupport {verdict: "confirmed", stated: ""};
+    }
+    return BlSupport {verdict: "unconfirmed", stated: ""};
+}
+
+fn bl_check_definitional(p: BlPandora, text: string, term: string, has_pred: bool, predicate: string, has_symbol: bool, symbol: string) -> JVal {
+    let res: BlAtom = bl_atom(p, bl_lower(term));
+    if !res.ok {
+        return bl_claim(text, "definitional", "TESTING", "UNAVAILABLE", "pandora-atom", "checker-unavailable",
+                        "Pandora unreachable; claim falls back to TESTING, never PROVEN by default", jnull());
+    }
+    if len(res.hits.items) == 0 {
+        return bl_claim(text, "definitional", "UNKNOWN", "UNKNOWN", "pandora-atom", "term-absent",
+                        "no atom for '" + term + "' in the verified estate; a definition of it cannot be stated as knowledge", jnull());
+    }
+    var sources: Array<string> = [];
+    var meanings: string = "";
+    var atom_ids: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(res.hits.items) {
+        let h: JVal = res.hits.items[i];
+        let src: string = bl_hit_str(h, "source");
+        var dup: bool = false;
+        var si: i64 = 0;
+        while si < len(sources) {
+            if sources[si] == src {
+                dup = true;
+            }
+            si = si + 1;
+        }
+        if !dup {
+            push(sources, src);
+        }
+        if i > 0 {
+            meanings = meanings + " ";
+        }
+        meanings = meanings + bl_hit_str(h, "meaning");
+        let idv: JVal = json_get(h, "atom");
+        if idv.kind == 4 || idv.kind == 2 || idv.kind == 3 {
+            push(atom_ids, idv);
+        } else {
+            push(atom_ids, jnull());
+        }
+        i = i + 1;
+    }
+    // denied iff sources non-empty and all in DENIED_SOURCES
+    var all_denied: bool = len(sources) > 0;
+    var di: i64 = 0;
+    while di < len(sources) {
+        if sources[di] != "simple-english-wikipedia" && sources[di] != "simple-wikipedia" {
+            all_denied = false;
+        }
+        di = di + 1;
+    }
+    if all_denied {
+        // sorted(sources) in a Python list repr
+        var sorted: Array<string> = [];
+        var xi: i64 = 0;
+        while xi < len(sources) {
+            var pos: i64 = len(sorted);
+            var yi: i64 = 0;
+            while yi < len(sorted) {
+                if sources[xi] < sorted[yi] && pos == len(sorted) {
+                    pos = yi;
+                }
+                yi = yi + 1;
+            }
+            var ns: Array<string> = [];
+            var zi: i64 = 0;
+            while zi < len(sorted) {
+                if zi == pos {
+                    push(ns, sources[xi]);
+                }
+                push(ns, sorted[zi]);
+                zi = zi + 1;
+            }
+            if pos == len(sorted) {
+                push(ns, sources[xi]);
+            }
+            sorted = ns;
+            xi = xi + 1;
+        }
+        var sj: Array<JVal> = [];
+        var qi: i64 = 0;
+        while qi < len(sorted) {
+            push(sj, pj_str(sorted[qi]));
+            qi = qi + 1;
+        }
+        return bl_claim(text, "definitional", "DENIED", "DENIED", "pandora-atom", "source-denied",
+                        "only denied sources attest '" + term + "': " + pj_repr(pj_arr(sj)), jnull());
+    }
+    let sup: BlSupport = bl_defn_support(meanings, has_pred, predicate, has_symbol, symbol);
+    var atoms_extra: JVal = pj_obj();
+    atoms_extra = pj_put(atoms_extra, "atoms", pj_arr(atom_ids));
+    if sup.verdict == "confirmed" {
+        var detail: string = "";
+        if has_symbol {
+            detail = "atom states symbol " + symbol;
+        } else {
+            detail = "atom meaning supports '" + predicate + "'";
+        }
+        var art: JVal = pj_obj();
+        art = pj_put(art, "term", pj_str(term));
+        if has_symbol {
+            art = pj_put(art, "symbol", pj_str(symbol));
+        } else {
+            art = pj_put(art, "symbol", jnull());
+        }
+        if has_pred {
+            art = pj_put(art, "predicate", pj_str(predicate));
+        } else {
+            art = pj_put(art, "predicate", jnull());
+        }
+        var ah: Array<JVal> = [];
+        var hi: i64 = 0;
+        while hi < len(res.hits.items) {
+            var e: JVal = pj_obj();
+            let idv2: JVal = json_get(res.hits.items[hi], "atom");
+            if idv2.kind == 4 || idv2.kind == 2 || idv2.kind == 3 {
+                e = pj_put(e, "id", idv2);
+            } else {
+                e = pj_put(e, "id", jnull());
+            }
+            e = pj_put(e, "meaning_sha256", pj_str(sha256(bl_hit_str(res.hits.items[hi], "meaning"))));
+            push(ah, e);
+            hi = hi + 1;
+        }
+        art = pj_put(art, "atoms", pj_arr(ah));
+        return bl_attach_bundle(
+            bl_claim(text, "definitional", "PROVEN", "VERIFIED", "pandora-atom", "confirmed", detail, atoms_extra),
+            art);
+    }
+    if sup.verdict == "contradicted" {
+        var extra: JVal = pj_obj();
+        extra = pj_put(extra, "atoms", pj_arr(atom_ids));
+        extra = pj_put(extra, "stated_symbol", pj_str(sup.stated));
+        return bl_claim(text, "definitional", "CONTRADICTED", "CONTRADICTED", "pandora-atom", "contradicted",
+                        "atom states symbol " + sup.stated + " for '" + term + "', not " + symbol, extra);
+    }
+    var what: string = "";
+    if has_symbol {
+        what = "does not state symbol " + symbol;
+    } else {
+        what = "its meaning does not support '" + predicate + "'";
+    }
+    return bl_claim(text, "definitional", "TESTING", "UNVERIFIED", "pandora-atom", "unconfirmed",
+                    "estate has '" + term + "' but " + what, atoms_extra);
+}
+
+// re.split(r"(?<=[.!?])\s+", text)
+fn bl_split_sentences(text: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(text) {
+        let c: i64 = ord_at(text, i);
+        if c == 46 || c == 33 || c == 63 {
+            var j: i64 = i + 1;
+            while j < len(text) && bl_is_space(ord_at(text, j)) {
+                j = j + 1;
+            }
+            if j > i + 1 {
+                push(out, substring(text, start, i + 1 - start));
+                start = j;
+                i = j;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    push(out, substring(text, start, len(text) - start));
+    return out;
+}
+
+// IS_A_RE ^([A-Za-z][\w'-]*)\s+is\s+(?:a\s+|an\s+|the\s+)?(.+?)\.?$
+struct BlIsA {
+    ok: bool,
+    term: string,
+    pred: string,
+}
+
+fn bl_is_a(s: string) -> BlIsA {
+    let none: BlIsA = BlIsA {ok: false, term: "", pred: ""};
+    if len(s) == 0 || !bl_is_alpha(ord_at(s, 0)) {
+        return none;
+    }
+    var i: i64 = 1;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if bl_is_word(c) || c == 39 || c == 45 {
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    let term: string = substring(s, 0, i);
+    var p: i64 = bl_ws_plus(s, i);
+    if p < 0 {
+        return none;
+    }
+    p = bl_lit_ci(s, p, "is");
+    if p < 0 {
+        return none;
+    }
+    p = bl_ws_plus(s, p);
+    if p < 0 {
+        return none;
+    }
+    // optional article, Python alternation order a | an | the
+    var rest: i64 = p;
+    let a1: i64 = bl_lit_ci(s, p, "a");
+    var done_art: bool = false;
+    if a1 >= 0 {
+        let w: i64 = bl_ws_plus(s, a1);
+        if w >= 0 {
+            rest = w;
+            done_art = true;
+        }
+    }
+    if !done_art {
+        let a2: i64 = bl_lit_ci(s, p, "an");
+        if a2 >= 0 {
+            let w: i64 = bl_ws_plus(s, a2);
+            if w >= 0 {
+                rest = w;
+                done_art = true;
+            }
+        }
+    }
+    if !done_art {
+        let a3: i64 = bl_lit_ci(s, p, "the");
+        if a3 >= 0 {
+            let w: i64 = bl_ws_plus(s, a3);
+            if w >= 0 {
+                rest = w;
+            }
+        }
+    }
+    var pred: string = substring(s, rest, len(s) - rest);
+    if len(pred) > 0 && substring(pred, len(pred) - 1, 1) == "." {
+        pred = substring(pred, 0, len(pred) - 1);
+    }
+    if len(pred) == 0 {
+        return none;
+    }
+    return BlIsA {ok: true, term: term, pred: pred};
+}
+
+fn bl_extract_definitional(p: BlPandora, text: string) -> Array<JVal> {
+    var out: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(text) {
+        let m: BlPairM = bl_symbol_at(text, i);
+        if m.ok {
+            push(out, bl_check_definitional(p, substring(text, i, m.end - i), m.g1, false, "", true, m.g2));
+            i = m.end;
+        } else {
+            i = i + 1;
+        }
+    }
+    let sents: Array<string> = bl_split_sentences(text);
+    var si: i64 = 0;
+    while si < len(sents) {
+        let s: string = bl_strip_ws(sents[si]);
+        si = si + 1;
+        if s == "" {
+            continue;
+        }
+        let low: string = bl_lower(s);
+        if ag_index_of(low, "symbol", 0) >= 0 || ag_index_of(low, "locker", 0) >= 0 {
+            continue;
+        }
+        let ia: BlIsA = bl_is_a(s);
+        if !ia.ok {
+            continue;
+        }
+        if len(bl_extract_arithmetic(s)) > 0 {
+            continue;
+        }
+        let tl: string = bl_lower(ia.term);
+        if tl == "it" || tl == "this" || tl == "that" || tl == "there" || tl == "the" {
+            continue;
+        }
+        push(out, bl_check_definitional(p, s, ia.term, true, ia.pred, false, ""));
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------
+// driver
+
+fn bl_strip_tags(text: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        if substring(text, i, 2) == "<|" {
+            var j: i64 = i + 2;
+            while j < len(text) && ord_at(text, j) != 124 {
+                j = j + 1;
+            }
+            if j + 1 < len(text) && ord_at(text, j) == 124 && ord_at(text, j + 1) == 62 {
+                out = out + " ";
+                i = j + 2;
+                continue;
+            }
+        }
+        out = out + substring(text, i, 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bl_answer_segment(text: string) -> string {
+    let at: i64 = ag_index_of(text, "<|answer|>", 0);
+    if at >= 0 {
+        return substring(text, at + 10, len(text) - at - 10);
+    }
+    return text;
+}
+
+fn bl_mark_text(answer: string, claims: Array<JVal>) -> string {
+    // stable sort by -len(text): insertion sort on indices
+    var idx: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(claims) {
+        push(idx, i);
+        i = i + 1;
+    }
+    var a: i64 = 1;
+    while a < len(idx) {
+        let key_i: i64 = idx[a];
+        let key_len: i64 = len(json_get(claims[key_i], "text").raw);
+        var b: i64 = a - 1;
+        while b >= 0 && len(json_get(claims[idx[b]], "text").raw) < key_len {
+            idx[b + 1] = idx[b];
+            b = b - 1;
+        }
+        idx[b + 1] = key_i;
+        a = a + 1;
+    }
+    var out: string = answer;
+    var k: i64 = 0;
+    while k < len(idx) {
+        let c: JVal = claims[idx[k]];
+        let ctext: string = json_get(c, "text").raw;
+        let mark: string = json_get(c, "mark").raw;
+        let at: i64 = ag_index_of(out, ctext, 0);
+        if at >= 0 {
+            var tag: string = "[" + mark + "]";
+            if mark == "CONTRADICTED" {
+                tag = "[CONTRADICTED: " + json_get(json_get(c, "evidence"), "detail").raw + "]";
+            }
+            out = substring(out, 0, at) + ctext + " " + tag + substring(out, at + len(ctext), len(out) - at - len(ctext));
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn bl_build_result(has_answer: bool, answer: string, claims: Array<JVal>) -> JVal {
+    let marks_order: Array<string> = ["PROVEN", "TESTING", "CONTRADICTED", "UNKNOWN", "DENIED"];
+    var has_unknown: bool = false;
+    var has_contra: bool = false;
+    var has_denied: bool = false;
+    var all_proven: bool = len(claims) > 0;
+    var counts: JVal = pj_obj();
+    var mi: i64 = 0;
+    while mi < len(marks_order) {
+        var cnt: i64 = 0;
+        var ci: i64 = 0;
+        while ci < len(claims) {
+            if json_get(claims[ci], "mark").raw == marks_order[mi] {
+                cnt = cnt + 1;
+            }
+            ci = ci + 1;
+        }
+        if cnt > 0 {
+            counts = pj_put(counts, marks_order[mi], pj_int(cnt));
+        }
+        mi = mi + 1;
+    }
+    var ci2: i64 = 0;
+    while ci2 < len(claims) {
+        let mk: string = json_get(claims[ci2], "mark").raw;
+        if mk == "UNKNOWN" {
+            has_unknown = true;
+        }
+        if mk == "CONTRADICTED" {
+            has_contra = true;
+        }
+        if mk == "DENIED" {
+            has_denied = true;
+        }
+        if mk != "PROVEN" {
+            all_proven = false;
+        }
+        ci2 = ci2 + 1;
+    }
+    var verdict: string = "";
+    if has_unknown {
+        verdict = "REFUSE";
+    } else {
+        if has_contra {
+            verdict = "REFUTED";
+        } else {
+            if has_denied {
+                verdict = "STATED_WITH_FLAGS";
+            } else {
+                if all_proven {
+                    verdict = "CLEAN";
+                } else {
+                    if len(claims) > 0 {
+                        verdict = "STATED_WITH_FLAGS";
+                    } else {
+                        verdict = "NO_CHECKABLE_CLAIMS";
+                    }
+                }
+            }
+        }
+    }
+    var items: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(claims) {
+        push(items, claims[i]);
+        i = i + 1;
+    }
+    var r: JVal = pj_obj();
+    r = pj_put(r, "verdict", pj_str(verdict));
+    r = pj_put(r, "counts", counts);
+    r = pj_put(r, "claims", pj_arr(items));
+    if has_answer {
+        r = pj_put(r, "marked_answer", pj_str(bl_mark_text(answer, claims)));
+    }
+    return r;
+}
+
+fn bl_case_str(doc: JVal, key: string) -> string {
+    let v: JVal = json_get(doc, key);
+    if v.kind == 4 {
+        return v.raw;
+    }
+    return "";
+}
+
+fn bl_check_answer(p: BlPandora, doc: JVal) -> JVal {
+    let answer: string = bl_case_str(doc, "answer");
+    let has_record: bool = json_has(doc, "record") && json_get(doc, "record").kind == 4;
+    var record: string = "";
+    if has_record {
+        record = json_get(doc, "record").raw;
+    }
+    let has_q: bool = json_has(doc, "question") && json_get(doc, "question").kind == 4;
+    var question: string = "";
+    if has_q {
+        question = json_get(doc, "question").raw;
+    }
+    var hint: string = "";
+    if json_has(doc, "entity") && json_get(doc, "entity").kind == 4 {
+        hint = json_get(doc, "entity").raw;
+    }
+    let plain: string = bl_strip_tags(answer);
+    var claims: Array<JVal> = [];
+    let arith: Array<BlArith> = bl_extract_arithmetic(plain);
+    var i: i64 = 0;
+    while i < len(arith) {
+        push(claims, bl_check_arithmetic(arith[i].text, arith[i].a, arith[i].op, arith[i].b, arith[i].c));
+        i = i + 1;
+    }
+    let rec_claims: Array<JVal> = bl_extract_record_claims(plain, bl_strip_tags(bl_answer_segment(answer)), question, has_q, hint, has_record, record);
+    i = 0;
+    while i < len(rec_claims) {
+        push(claims, rec_claims[i]);
+        i = i + 1;
+    }
+    let def_claims: Array<JVal> = bl_extract_definitional(p, plain);
+    i = 0;
+    while i < len(def_claims) {
+        push(claims, def_claims[i]);
+        i = i + 1;
+    }
+    return bl_build_result(true, answer, claims);
+}
+
+fn bl_check_precheck(p: BlPandora, doc: JVal) -> JVal {
+    let has_record: bool = json_has(doc, "record") && json_get(doc, "record").kind == 4;
+    var record: string = "";
+    if has_record {
+        record = json_get(doc, "record").raw;
+    }
+    var claims: Array<JVal> = [];
+    let raws: JVal = json_get(doc, "claims");
+    if raws.kind == 5 {
+        var ri: i64 = 0;
+        while ri < len(raws.items) {
+            let raw: string = raws.items[ri].raw;
+            ri = ri + 1;
+            let plain: string = bl_strip_tags(raw);
+            var got: Array<JVal> = [];
+            let arith: Array<BlArith> = bl_extract_arithmetic(plain);
+            var i: i64 = 0;
+            while i < len(arith) {
+                push(got, bl_check_arithmetic(arith[i].text, arith[i].a, arith[i].op, arith[i].b, arith[i].c));
+                i = i + 1;
+            }
+            let rec_claims: Array<JVal> = bl_extract_record_claims(plain, "", "", false, "", has_record, record);
+            i = 0;
+            while i < len(rec_claims) {
+                push(got, rec_claims[i]);
+                i = i + 1;
+            }
+            let def_claims: Array<JVal> = bl_extract_definitional(p, plain);
+            i = 0;
+            while i < len(def_claims) {
+                push(got, def_claims[i]);
+                i = i + 1;
+            }
+            if len(got) == 0 {
+                push(got, bl_claim(raw, "unclassified", "TESTING", "UNVERIFIED", "none", "no-checker",
+                                   "outside the tractable claim classes; present but unproven by default", jnull()));
+            }
+            i = 0;
+            while i < len(got) {
+                push(claims, got[i]);
+                i = i + 1;
+            }
+        }
+    }
+    return bl_build_result(false, "", claims);
+}
+
+// ------------------------------------------------------------------
+// reproduce
+
+fn bl_collect_bundles(doc: JVal) -> Array<JVal> {
+    var out: Array<JVal> = [];
+    if doc.kind == 5 {
+        var i: i64 = 0;
+        while i < len(doc.items) {
+            let sub: Array<JVal> = bl_collect_bundles(doc.items[i]);
+            var j: i64 = 0;
+            while j < len(sub) {
+                push(out, sub[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    if doc.kind == 6 {
+        if json_has(doc, "bundle_id") {
+            push(out, doc);
+            return out;
+        }
+        let bs: JVal = json_get(doc, "bundles");
+        if bs.kind == 5 {
+            var i: i64 = 0;
+            while i < len(bs.items) {
+                let sub: Array<JVal> = bl_collect_bundles(bs.items[i]);
+                var j: i64 = 0;
+                while j < len(sub) {
+                    push(out, sub[j]);
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        }
+        let cs: JVal = json_get(doc, "claims");
+        if cs.kind == 5 {
+            var i: i64 = 0;
+            while i < len(cs.items) {
+                let c: JVal = cs.items[i];
+                if c.kind == 6 && json_has(c, "bundle") {
+                    push(out, json_get(c, "bundle"));
+                }
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+    return out;
+}
+
+fn bl_repro_result(bundle: JVal, status: string, detail: string) -> JVal {
+    var r: JVal = pj_obj();
+    let bid: JVal = json_get(bundle, "bundle_id");
+    if bid.kind == 4 || bid.kind == 2 || bid.kind == 3 {
+        r = pj_put(r, "bundle_id", bid);
+    } else {
+        r = pj_put(r, "bundle_id", jnull());
+    }
+    let ct: JVal = json_get(bundle, "claim_text");
+    if ct.kind == 4 {
+        r = pj_put(r, "claim", ct);
+    } else {
+        r = pj_put(r, "claim", jnull());
+    }
+    r = pj_put(r, "status", pj_str(status));
+    r = pj_put(r, "detail", pj_str(detail));
+    return r;
+}
+
+// artefact field access with the Python's KeyError surface for
+// missing keys ("bundle malformed: '<key>'")
+fn bl_art_has(art: JVal, key: string) -> bool {
+    return art.kind == 6 && json_has(art, key);
+}
+
+fn bl_reproduce_bundle(p: BlPandora, bundle: JVal) -> JVal {
+    let bid: JVal = json_get(bundle, "bundle_id");
+    if bid.kind != 4 || bl_bundle_hash(bundle) != bid.raw {
+        return bl_repro_result(bundle, "NOT_REPRODUCED",
+            "bundle hash mismatch — the preserved evidence has been altered since the mark was issued");
+    }
+    let art: JVal = json_get(bundle, "artefacts");
+    let cls: string = bl_case_str(bundle, "class");
+    if cls == "arithmetic" {
+        let need: Array<string> = ["a", "op", "b", "claimed", "computed"];
+        var ni: i64 = 0;
+        while ni < len(need) {
+            if !bl_art_has(art, need[ni]) {
+                return bl_repro_result(bundle, "NOT_REPRODUCED", "bundle malformed: '" + need[ni] + "'");
+            }
+            ni = ni + 1;
+        }
+        let a: i64 = json_get(art, "a").i;
+        let b: i64 = json_get(art, "b").i;
+        let op: string = json_get(art, "op").raw;
+        let claimed: i64 = json_get(art, "claimed").i;
+        let computed_v: JVal = json_get(art, "computed");
+        let ex: BlExec = bl_execute(a, op, b);
+        if ex.ok && computed_v.kind == 2 && ex.val == claimed && ex.val == computed_v.i {
+            return bl_repro_result(bundle, "REPRODUCED", "re-execution: " + ex.note);
+        }
+        return bl_repro_result(bundle, "NOT_REPRODUCED",
+            "re-execution diverges: " + ex.note + "; bundle claims " + str_i64(claimed));
+    }
+    if cls == "record" {
+        let need: Array<string> = ["record_text", "record_sha256", "entity", "value"];
+        var ni: i64 = 0;
+        while ni < len(need) {
+            if !bl_art_has(art, need[ni]) {
+                return bl_repro_result(bundle, "NOT_REPRODUCED", "bundle malformed: '" + need[ni] + "'");
+            }
+            ni = ni + 1;
+        }
+        let rtext: string = json_get(art, "record_text").raw;
+        if sha256(rtext) != json_get(art, "record_sha256").raw {
+            return bl_repro_result(bundle, "NOT_REPRODUCED",
+                "preserved record text does not match its recorded hash");
+        }
+        let bindings: BlBindings = bl_parse_record(rtext, true);
+        let entity: string = json_get(art, "entity").raw;
+        let value: string = json_get(art, "value").raw;
+        let key: string = bl_lower(entity);
+        if bl_bind_has(bindings, key) {
+            let actual: string = bl_bind_get(bindings, key);
+            if bl_lower(actual) == bl_lower(value) {
+                return bl_repro_result(bundle, "REPRODUCED",
+                    "re-derived from preserved record: " + entity + " -> " + actual);
+            }
+            return bl_repro_result(bundle, "NOT_REPRODUCED",
+                "re-derived binding is " + actual + ", bundle claims " + value);
+        }
+        return bl_repro_result(bundle, "NOT_REPRODUCED",
+            "re-derived binding is None, bundle claims " + value);
+    }
+    if cls == "definitional" {
+        let need: Array<string> = ["term", "atoms"];
+        var ni: i64 = 0;
+        while ni < len(need) {
+            if !bl_art_has(art, need[ni]) {
+                return bl_repro_result(bundle, "NOT_REPRODUCED", "bundle malformed: '" + need[ni] + "'");
+            }
+            ni = ni + 1;
+        }
+        let term: string = json_get(art, "term").raw;
+        let res: BlAtom = bl_atom(p, bl_lower(term));
+        if !res.ok {
+            return bl_repro_result(bundle, "NOT_REPRODUCED",
+                "checker unavailable at reproduction time; the PROVEN cannot be re-derived and does not stand on this evidence");
+        }
+        var meanings: string = "";
+        let atoms: JVal = json_get(art, "atoms");
+        var ai: i64 = 0;
+        var first: bool = true;
+        while ai < len(atoms.items) {
+            let a: JVal = atoms.items[ai];
+            ai = ai + 1;
+            let aid: JVal = json_get(a, "id");
+            var hit: JVal = jnull();
+            var hi: i64 = 0;
+            while hi < len(res.hits.items) {
+                let hid: JVal = json_get(res.hits.items[hi], "atom");
+                if (hid.kind == 4 && aid.kind == 4 && hid.raw == aid.raw)
+                    || (hid.kind == 2 && aid.kind == 2 && hid.i == aid.i) {
+                    hit = res.hits.items[hi];
+                }
+                hi = hi + 1;
+            }
+            var id_s: string = "";
+            if aid.kind == 4 {
+                id_s = aid.raw;
+            } else {
+                if aid.kind == 2 {
+                    id_s = str_i64(aid.i);
+                }
+            }
+            if hit.kind != 6 {
+                return bl_repro_result(bundle, "NOT_REPRODUCED",
+                    "atom " + id_s + " no longer in the estate");
+            }
+            if sha256(bl_hit_str(hit, "meaning")) != json_get(a, "meaning_sha256").raw {
+                return bl_repro_result(bundle, "NOT_REPRODUCED",
+                    "atom " + id_s + " meaning has changed since the mark was issued");
+            }
+            if !first {
+                meanings = meanings + " ";
+            }
+            first = false;
+            meanings = meanings + bl_hit_str(hit, "meaning");
+        }
+        let pred_v: JVal = json_get(art, "predicate");
+        let sym_v: JVal = json_get(art, "symbol");
+        let sup: BlSupport = bl_defn_support(meanings, pred_v.kind == 4, pred_v.raw, sym_v.kind == 4, sym_v.raw);
+        if sup.verdict == "confirmed" {
+            return bl_repro_result(bundle, "REPRODUCED",
+                "atoms re-fetched, hashes match, support re-derived");
+        }
+        return bl_repro_result(bundle, "NOT_REPRODUCED",
+            "support no longer derives: " + sup.verdict);
+    }
+    return bl_repro_result(bundle, "NOT_REPRODUCED", "no reproducer for class " + cls);
+}
+
+struct BlReproDoc {
+    summary: JVal,
+    code: i64,
+}
+
+fn bl_reproduce_doc(p: BlPandora, doc: JVal) -> BlReproDoc {
+    let bundles: Array<JVal> = bl_collect_bundles(doc);
+    var results: Array<JVal> = [];
+    var bad: i64 = 0;
+    var i: i64 = 0;
+    while i < len(bundles) {
+        let r: JVal = bl_reproduce_bundle(p, bundles[i]);
+        if json_get(r, "status").raw != "REPRODUCED" {
+            bad = bad + 1;
+        }
+        push(results, r);
+        i = i + 1;
+    }
+    var s: JVal = pj_obj();
+    s = pj_put(s, "bundles", pj_int(len(results)));
+    s = pj_put(s, "reproduced", pj_int(len(results) - bad));
+    s = pj_put(s, "not_reproduced", pj_int(bad));
+    s = pj_put(s, "results", pj_arr(results));
+    var code: i64 = 1;
+    if len(results) > 0 && bad == 0 {
+        code = 0;
+    }
+    return BlReproDoc {summary: s, code: code};
+}
