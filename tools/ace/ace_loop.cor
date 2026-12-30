@@ -1,0 +1,476 @@
+// ace_loop.cor — ACE loop driver, ported from
+// tools/ace/ace_loop.py (Language Programme Phase B). One
+// iteration: fresh probes -> probe head -> profile -> mix ->
+// contamination diff -> one bounded burst -> probe again ->
+// lineage decision under the Lineage Doctrine. All callees are
+// the built binaries (ace_gen / ace_profile / ace_diff /
+// ace-model) resolved through the same environment variables
+// the Python used. The state file is written in CPython
+// json.dumps(indent=1, sort_keys=True) form via
+// tools/pyjson.cor.
+//
+// Divergence class (Phase A pattern, bounded and stated):
+// subprocesses run through the shell with single-quoted
+// arguments (the Python used exec argv; identical on the
+// argument domain of this tool — paths and numbers), and the
+// OMP_NUM_THREADS / OMP_WAIT_POLICY defaults are applied with
+// shell :- semantics (unset-or-empty) where Python's setdefault
+// is unset-only. argparse text is the port's own (exit 2
+// preserved); a failed command aborts with the Python's
+// "command failed (<rc>): <cmd>" line and exit 1.
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor \
+//     tools/pyjson.cor tools/ace/ace_shape.cor \
+//     tools/ace/ace_genlib.cor tools/ace/ace_loop.cor \
+//     -o build/ace_loop
+
+fn al_env(name: string, dflt: string) -> string {
+    let v: string = getenv(name);
+    if len(v) == 0 {
+        return dflt;
+    }
+    return v;
+}
+
+fn al_bin() -> string { return al_env("ACE_BIN", "/root/cordon-ace/build/ace-model"); }
+fn al_diff_bin() -> string { return al_env("ACE_DIFF_BIN", "/root/cordon-ace/build/ace_diff"); }
+fn al_gen_bin() -> string { return al_env("ACE_GEN_BIN", "/root/cordon-ace/build/ace_gen"); }
+fn al_profile_bin() -> string { return al_env("ACE_PROFILE_BIN", "/root/cordon-ace/build/ace_profile"); }
+fn al_cwd() -> string { return al_env("ACE_CWD", "/workspace/cordon-one-v1"); }
+fn al_gate_dir() -> string { return al_env("ACE_GATE_DIR", "/root/cordon-diagnosis/runs/v2gate"); }
+fn al_cert_dir() -> string { return al_env("ACE_CERT_DIR", "/root/cordon-ace/tools/certification/forms"); }
+
+fn al_join(items: Array<string>, sep: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(items) {
+        if i > 0 {
+            out = out + sep;
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_shq(s: string) -> string {
+    var out: string = "'";
+    var i: i64 = 0;
+    while i < len(s) {
+        let ch: string = substring(s, i, 1);
+        if ch == "'" {
+            out = out + "'\"'\"'";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out + "'";
+}
+
+// Python str.rstrip() with no arguments (trailing whitespace)
+fn al_rstrip(s: string) -> string {
+    var e: i64 = len(s);
+    while e > 0 && ag_is_py_space(substring(s, e - 1, 1)) {
+        e = e - 1;
+    }
+    return substring(s, 0, e);
+}
+
+fn al_read_or_empty(path: string) -> string {
+    if file_exists(path) {
+        return read_file(path);
+    }
+    return "";
+}
+
+// run(): echo the command, run it capturing output, re-print
+// stdout (and stderr to stderr), abort on a non-zero exit
+fn al_run(cmd: Array<string>, cwd: string) {
+    print("+ " + al_join(cmd, " "));
+    let stamp: string = str_i64(now_ms());
+    let fo: string = "/tmp/ace_loop_" + stamp + ".out";
+    let fe: string = "/tmp/ace_loop_" + stamp + ".err";
+    let frc: string = "/tmp/ace_loop_" + stamp + ".rc";
+    var shell: string = "";
+    if len(cwd) > 0 {
+        shell = shell + "cd " + al_shq(cwd) + " && ";
+    }
+    shell = shell + "OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} OMP_WAIT_POLICY=${OMP_WAIT_POLICY:-PASSIVE}";
+    var i: i64 = 0;
+    while i < len(cmd) {
+        shell = shell + " " + al_shq(cmd[i]);
+        i = i + 1;
+    }
+    shell = shell + " > " + al_shq(fo) + " 2> " + al_shq(fe);
+    shell = shell + "; echo $? > " + al_shq(frc);
+    system(shell);
+    let out: string = al_read_or_empty(fo);
+    let err: string = al_read_or_empty(fe);
+    if len(out) > 0 {
+        print(al_rstrip(out));
+    }
+    if len(err) > 0 {
+        eprint(al_rstrip(err));
+    }
+    var rc: i64 = 0;
+    let rct: string = al_rstrip(al_read_or_empty(frc));
+    if len(rct) > 0 {
+        rc = to_i64(rct);
+    }
+    if rc != 0 {
+        eprint("command failed (" + str_i64(rc) + "): " + al_join(cmd, " "));
+        exit(1);
+    }
+}
+
+fn al_sha256_file(path: string) -> string {
+    return sha256(read_file(path));
+}
+
+fn al_manifest_sha(ckptdir: string) -> string {
+    return al_sha256_file(ckptdir + "/SHA256SUMS.txt");
+}
+
+fn al_cursor_step(ckptdir: string) -> i64 {
+    let text: string = read_file(ckptdir + "/cursor.txt");
+    let lines: Array<string> = as_split_char(text, 10);
+    if len(lines) < 2 {
+        eprint("error: cursor.txt has no step line in " + ckptdir);
+        exit(1);
+    }
+    let v: AgInt = ag_py_int(lines[1]);
+    if !v.ok {
+        eprint("error: bad cursor step in " + ckptdir);
+        exit(1);
+    }
+    return v.val;
+}
+
+fn al_load_state(workdir: string) -> JVal {
+    let p: string = workdir + "/ace_state.json";
+    let r: JResult = json_parse(read_file(p));
+    if !r.ok {
+        eprint("error: state file is not valid JSON: " + p);
+        exit(1);
+    }
+    return r.v;
+}
+
+fn al_save_state(workdir: string, st: JVal) {
+    if !write_file(workdir + "/ace_state.json", pj_dumps(st, 1, true, true)) {
+        eprint("error: could not write state");
+        exit(1);
+    }
+}
+
+fn al_arr_push(arr: JVal, val: JVal) -> JVal {
+    var items: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(arr.items) {
+        push(items, arr.items[i]);
+        i = i + 1;
+    }
+    push(items, val);
+    return pj_arr(items);
+}
+
+fn al_get_str(o: JVal, key: string) -> string {
+    let v: JVal = json_get(o, key);
+    if v.kind == 4 {
+        return v.raw;
+    }
+    return "";
+}
+
+struct AlAcc {
+    has: bool;
+    val: f64;
+}
+
+fn al_acc_of(fams: JVal, fam: string) -> AlAcc {
+    if !json_has(fams, fam) {
+        return AlAcc {has: false, val: 0.0};
+    }
+    let fo: JVal = json_get(fams, fam);
+    if !json_has(fo, "acc") {
+        return AlAcc {has: false, val: 0.0};
+    }
+    let av: JVal = json_get(fo, "acc");
+    if av.kind == 2 {
+        return AlAcc {has: true, val: av.i * 1.0};
+    }
+    if av.kind == 3 {
+        return AlAcc {has: true, val: to_f64(av.raw)};
+    }
+    return AlAcc {has: false, val: 0.0};
+}
+
+fn al_makedirs(path: string) {
+    system("mkdir -p " + al_shq(path));
+}
+
+// byte-order insertion sort (Python sorted() on these names)
+fn al_sorted(names0: Array<string>) -> Array<string> {
+    var names: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(names0) {
+        push(names, names0[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(names) {
+        let key: string = names[i];
+        var j: i64 = i - 1;
+        while j >= 0 && names[j] > key {
+            names[j + 1] = names[j];
+            j = j - 1;
+        }
+        names[j + 1] = key;
+        i = i + 1;
+    }
+    return names;
+}
+
+fn al_pad3(idx: i64) -> string {
+    var s: string = str_i64(idx);
+    while len(s) < 3 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+fn al_flag(a: Array<string>, name: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn al_flag_int(a: Array<string>, name: string, dflt: i64) -> i64 {
+    let s: string = al_flag(a, name, "");
+    if len(s) == 0 {
+        return dflt;
+    }
+    let v: AgInt = ag_py_int(s);
+    if !v.ok {
+        eprint("usage: ace_loop iterate [--steps N] [--lr X] [--mix-total N] [--per-level N] [--teacher PATH] --workdir DIR");
+        exit(2);
+    }
+    return v.val;
+}
+
+// profile_acc: run the profiler, load the profile JSON;
+// returns the profile (the plan path is derived by the caller)
+fn al_profile_acc(scores_tsv: string, workdir: string, tag: string) -> JVal {
+    let prof: string = workdir + "/profile-" + tag + ".json";
+    let plan: string = workdir + "/plan-" + tag + ".json";
+    al_run([al_profile_bin(), scores_tsv, "--out", prof, "--plan", plan], "");
+    let r: JResult = json_parse(read_file(prof));
+    if !r.ok {
+        eprint("error: profile is not valid JSON: " + prof);
+        exit(1);
+    }
+    return r.v;
+}
+
+fn cmd_init(a: Array<string>) {
+    let src: string = al_flag(a, "--src", "");
+    let workdir: string = al_flag(a, "--workdir", "");
+    if len(src) == 0 || len(workdir) == 0 {
+        eprint("usage: ace_loop init --src CKPTDIR --workdir DIR");
+        exit(2);
+    }
+    al_makedirs(workdir);
+    let man: string = al_manifest_sha(src);
+    var entry: JVal = pj_obj();
+    entry = pj_put(entry, "dir", pj_str(src));
+    entry = pj_put(entry, "manifest", pj_str(man));
+    entry = pj_put(entry, "parent", jnull());
+    entry = pj_put(entry, "note", pj_str("external verified checkpoint (ACE init)"));
+    var st: JVal = pj_obj();
+    st = pj_put(st, "lineage_head", pj_str(src));
+    st = pj_put(st, "lineage", pj_arr([entry]));
+    st = pj_put(st, "quarantine", pj_arr0());
+    st = pj_put(st, "iterations", pj_arr0());
+    al_save_state(workdir, st);
+    print("ACE init: head=" + src + " manifest=" + man);
+}
+
+fn cmd_iterate(a: Array<string>) {
+    let workdir: string = al_flag(a, "--workdir", "");
+    if len(workdir) == 0 {
+        eprint("usage: ace_loop iterate --workdir DIR [--steps N] [--lr X] [--mix-total N] [--per-level N] [--teacher PATH]");
+        exit(2);
+    }
+    let steps: i64 = al_flag_int(a, "--steps", 240);
+    let lr: string = al_flag(a, "--lr", "0.0001");
+    let mix_total: i64 = al_flag_int(a, "--mix-total", 512);
+    let per_level: i64 = al_flag_int(a, "--per-level", 6);
+    let teacher: string = al_flag(a, "--teacher", "");
+    var st: JVal = al_load_state(workdir);
+    let iterations: JVal = json_get(st, "iterations");
+    let idx: i64 = len(iterations.items) + 1;
+    let itdir: string = workdir + "/iter-" + al_pad3(idx);
+    al_makedirs(itdir);
+    let head: string = al_get_str(st, "lineage_head");
+    let base_step: i64 = al_cursor_step(head);
+    let seed_probe: i64 = 700000 + idx * 131;
+    let seed_mix: i64 = 800000 + idx * 137;
+    let probes: string = itdir + "/probes.tsv";
+    al_run([al_gen_bin(), "probe", "--per-level", str_i64(per_level),
+            "--seed", str_i64(seed_probe), "--out", probes], "");
+    let pre_scores: string = itdir + "/scores-pre.tsv";
+    al_run([al_bin(), "probe", head + "/model.cinf", probes, pre_scores], al_cwd());
+    let pre: JVal = al_profile_acc(pre_scores, itdir, "pre");
+    let plan: string = itdir + "/plan-pre.json";
+    let mix: string = itdir + "/mix.tsv";
+    al_run([al_gen_bin(), "mix", "--plan", plan, "--total", str_i64(mix_total),
+            "--seed", str_i64(seed_mix), "--out", mix, "--exclude", probes], "");
+    if len(teacher) > 0 {
+        let mt: string = read_file(mix);
+        let tt: string = read_file(teacher);
+        if !write_file(mix, mt + tt) {
+            eprint("error: could not append teacher items");
+            exit(1);
+        }
+        print("appended teacher items from " + teacher);
+    }
+    al_run([al_diff_bin(), "--gate-dir", al_gate_dir(), "--cert-dir", al_cert_dir(),
+            "--candidate", mix, "--also", probes], "");
+    let burst: string = itdir + "/burst";
+    al_run([al_bin(), "burst", head, mix, burst, str_i64(steps), lr,
+            str_i64(seed_mix), str_i64(base_step)], al_cwd());
+    let post_scores: string = itdir + "/scores-post.tsv";
+    al_run([al_bin(), "probe", burst + "/model.cinf", probes, post_scores], al_cwd());
+    let post: JVal = al_profile_acc(post_scores, itdir, "post");
+    // fam_table: sorted union of family names
+    let pre_fams: JVal = json_get(pre, "families");
+    let post_fams: JVal = json_get(post, "families");
+    var names: Array<string> = [];
+    var ki: i64 = 0;
+    while ki < len(pre_fams.keys) {
+        push(names, pre_fams.keys[ki]);
+        ki = ki + 1;
+    }
+    ki = 0;
+    while ki < len(post_fams.keys) {
+        if !ag_str_in(names, post_fams.keys[ki]) {
+            push(names, post_fams.keys[ki]);
+        }
+        ki = ki + 1;
+    }
+    names = al_sorted(names);
+    print("\nper-family movement (probe acc, same fresh probes):");
+    var regressed: Array<string> = [];
+    var tot_pre: f64 = 0.0;
+    var tot_post: f64 = 0.0;
+    var n_both: i64 = 0;
+    var table: JVal = pj_obj();
+    var ri: i64 = 0;
+    while ri < len(names) {
+        let fam: string = names[ri];
+        let av: AlAcc = al_acc_of(pre_fams, fam);
+        let bv: AlAcc = al_acc_of(post_fams, fam);
+        var a_txt: string = "  -  ";
+        var b_txt: string = "  -  ";
+        if av.has {
+            a_txt = py_fixed(av.val, 3);
+        }
+        if bv.has {
+            b_txt = py_fixed(bv.val, 3);
+        }
+        print("  " + py_pad_right(fam, 10) + " " + a_txt + " -> " + b_txt);
+        var pair: Array<JVal> = [];
+        if av.has {
+            push(pair, pj_float(av.val));
+        } else {
+            push(pair, jnull());
+        }
+        if bv.has {
+            push(pair, pj_float(bv.val));
+        } else {
+            push(pair, jnull());
+        }
+        table = pj_put(table, fam, pj_arr(pair));
+        if av.has && bv.has {
+            tot_pre = tot_pre + av.val;
+            tot_post = tot_post + bv.val;
+            n_both = n_both + 1;
+            if bv.val < av.val - 0.10 || (av.val >= 0.50 && bv.val < 0.50) {
+                push(regressed, fam + " " + py_fixed(av.val, 3) + "->" + py_fixed(bv.val, 3));
+            }
+        }
+        ri = ri + 1;
+    }
+    var n: i64 = n_both;
+    if n < 1 {
+        n = 1;
+    }
+    let overall_drop: f64 = (tot_pre - tot_post) / (n * 1.0);
+    var entry: JVal = pj_obj();
+    entry = pj_put(entry, "iter", pj_int(idx));
+    entry = pj_put(entry, "dir", pj_str(itdir));
+    entry = pj_put(entry, "head_before", pj_str(head));
+    entry = pj_put(entry, "steps", pj_int(steps));
+    entry = pj_put(entry, "lr", pj_str(lr));
+    entry = pj_put(entry, "table", table);
+    if len(regressed) > 0 || overall_drop > 0.05 {
+        var reason: string = "";
+        if len(regressed) > 0 {
+            reason = al_join(regressed, "; ");
+        } else {
+            reason = "overall drop " + py_fixed(overall_drop, 3);
+        }
+        let qdir: string = workdir + "/quarantine/iter-" + al_pad3(idx) + "-burst";
+        al_makedirs(workdir + "/quarantine");
+        let mvrc: i64 = system("mv " + al_shq(burst) + " " + al_shq(qdir));
+        if mvrc != 0 {
+            eprint("error: could not move burst to quarantine");
+            exit(1);
+        }
+        var qe: JVal = pj_obj();
+        qe = pj_put(qe, "dir", pj_str(qdir));
+        qe = pj_put(qe, "reason", pj_str(reason));
+        qe = pj_put(qe, "iter", pj_int(idx));
+        st = pj_put(st, "quarantine", al_arr_push(json_get(st, "quarantine"), qe));
+        entry = pj_put(entry, "verdict", pj_str("QUARANTINED: " + reason));
+        print("VERDICT: QUARANTINED — " + reason);
+    } else {
+        var le: JVal = pj_obj();
+        le = pj_put(le, "dir", pj_str(burst));
+        le = pj_put(le, "manifest", pj_str(al_manifest_sha(burst)));
+        le = pj_put(le, "parent", pj_str(al_manifest_sha(head)));
+        le = pj_put(le, "note", pj_str("ace iter " + str_i64(idx)));
+        st = pj_put(st, "lineage", al_arr_push(json_get(st, "lineage"), le));
+        st = pj_put(st, "lineage_head", pj_str(burst));
+        entry = pj_put(entry, "verdict", pj_str("ADVANCED"));
+        print("VERDICT: lineage ADVANCED to " + burst);
+    }
+    st = pj_put(st, "iterations", al_arr_push(json_get(st, "iterations"), entry));
+    al_save_state(workdir, st);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: ace_loop {init|iterate} ...");
+        exit(2);
+    }
+    if a[0] == "init" {
+        cmd_init(a);
+        return;
+    }
+    if a[0] == "iterate" {
+        cmd_iterate(a);
+        return;
+    }
+    eprint("usage: ace_loop {init|iterate} ...");
+    exit(2);
+}
