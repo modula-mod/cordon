@@ -1,0 +1,792 @@
+// certscore.cor — mechanical scorer for the Minimal
+// Intelligence Certification, ported from
+// tools/certification/certscore.py (Language Programme
+// Phase A).
+//
+// The scorer verifies the form's sha256 against the committed
+// manifest BEFORE scoring (a form whose seal does not verify is
+// not a certification form), scores a generations file, and
+// applies the pass rules per form. Defective items are never
+// dropped silently: with --defects, the report carries both
+// scorings. Floats in the JSON report are written with
+// str_f64, whose shortest-round-trip formatting was verified
+// byte-identical to CPython's repr on this domain's ratios;
+// percentages use one-decimal rounding of the same repr
+// (cs_pct). Stated bound: where the Python would crash on a
+// None metric (empty answerable pool in a verdict check), the
+// port treats the check as failed instead.
+//
+// Build: ./build/cordon build runtime/json.cor
+//   tools/certification/pydumps.cor tools/certification/certscore.cor
+//   -o build/certscore
+
+// ------------------------------------------------------------ strings
+fn cs_split_lines(text: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        let c: i64 = ord_at(text, i);
+        if c == 10 {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+fn cs_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+fn cs_strip(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && cs_is_ws(ord_at(s, a)) {
+        a = a + 1;
+    }
+    while b > a && cs_is_ws(ord_at(s, b - 1)) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+// Python: " ".join(s.strip().split()) then drop one trailing
+// "." unless the result ends with ".."
+fn cs_normalise(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    var in_tok: bool = false;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if cs_is_ws(c) {
+            in_tok = false;
+        } else {
+            if !in_tok && len(out) > 0 {
+                out = out + " ";
+            }
+            out = out + chr(c);
+            in_tok = true;
+        }
+        i = i + 1;
+    }
+    if len(out) > 0 && ord_at(out, len(out) - 1) == 46 {
+        var dbl: bool = false;
+        if len(out) > 1 && ord_at(out, len(out) - 2) == 46 {
+            dbl = true;
+        }
+        if !dbl {
+            out = substring(out, 0, len(out) - 1);
+        }
+    }
+    return out;
+}
+
+fn cs_find(s: string, needle: string, start: i64) -> i64 {
+    var i: i64 = start;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn cs_find_last(s: string, needle: string) -> i64 {
+    var found: i64 = -1;
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn cs_extract(output: string) -> string {
+    let ai: i64 = cs_find_last(output, "<|answer|>");
+    if ai >= 0 {
+        return substring(output, ai + 10, len(output) - ai - 10);
+    }
+    if cs_find(output, "<|think|>", 0) >= 0 {
+        return "";
+    }
+    return output;
+}
+
+fn cs_py_list(items: Array<string>) -> string {
+    var out: string = "[";
+    var i: i64 = 0;
+    while i < len(items) {
+        if i > 0 {
+            out = out + ", ";
+        }
+        out = out + "'" + items[i] + "'";
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+fn cs_str_cmp(a: string, b: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(a) && i < len(b) {
+        if ord_at(a, i) != ord_at(b, i) {
+            return ord_at(a, i) - ord_at(b, i);
+        }
+        i = i + 1;
+    }
+    return len(a) - len(b);
+}
+
+fn cs_sorted(items: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        push(out, items[i]);
+        i = i + 1;
+    }
+    var a: i64 = 1;
+    while a < len(out) {
+        var b: i64 = a;
+        while b > 0 && cs_str_cmp(out[b - 1], out[b]) > 0 {
+            let tmp: string = out[b - 1];
+            out[b - 1] = out[b];
+            out[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn cs_truthy(v: JVal) -> bool {
+    if v.kind == 0 {
+        return false;
+    }
+    if v.kind == 1 {
+        return v.b;
+    }
+    if v.kind == 2 {
+        return v.i != 0;
+    }
+    if v.kind == 3 {
+        return v.raw != "0" && v.raw != "0.0";
+    }
+    if v.kind == 4 {
+        return len(v.raw) > 0;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------ floats
+// one-decimal percentage of the shortest-repr decimal of
+// 100 * x, rounding half-to-even at the cut — mirrors
+// f"{100*x:.1f}%"
+fn cs_pct(has: bool, x: f64) -> string {
+    if !has {
+        return "n/a";
+    }
+    let s: string = str_f64(100.0 * x);
+    var intpart: string = s;
+    var frac: string = "";
+    let di: i64 = cs_find(s, ".", 0);
+    if di >= 0 {
+        intpart = substring(s, 0, di);
+        frac = substring(s, di + 1, len(s) - di - 1);
+    }
+    var d1: i64 = 0;
+    if len(frac) > 0 {
+        d1 = ord_at(frac, 0) - 48;
+    }
+    var rest: string = "";
+    if len(frac) > 1 {
+        rest = substring(frac, 1, len(frac) - 1);
+    }
+    var round_up: bool = false;
+    if len(rest) > 0 {
+        let c0: i64 = ord_at(rest, 0);
+        if c0 > 53 {
+            round_up = true;
+        }
+        if c0 == 53 {
+            var any_nonzero: bool = false;
+            var ri: i64 = 1;
+            while ri < len(rest) {
+                if ord_at(rest, ri) != 48 {
+                    any_nonzero = true;
+                }
+                ri = ri + 1;
+            }
+            if any_nonzero {
+                round_up = true;
+            } else {
+                if d1 % 2 == 1 {
+                    round_up = true;
+                }
+            }
+        }
+    }
+    if round_up {
+        d1 = d1 + 1;
+        if d1 == 10 {
+            d1 = 0;
+            intpart = cs_inc_decimal(intpart);
+        }
+    }
+    return intpart + "." + str_i64(d1) + "%";
+}
+
+fn cs_inc_decimal(s: string) -> string {
+    var out: string = s;
+    var i: i64 = len(out) - 1;
+    var carry: bool = true;
+    while i >= 0 && carry {
+        let d: i64 = ord_at(out, i) - 48;
+        if d == 9 {
+            out = substring(out, 0, i) + "0" + substring(out, i + 1, len(out) - i - 1);
+            i = i - 1;
+        } else {
+            out = substring(out, 0, i) + chr(48 + d + 1) + substring(out, i + 1, len(out) - i - 1);
+            carry = false;
+        }
+    }
+    if carry {
+        out = "1" + out;
+    }
+    return out;
+}
+
+fn cs_ratio_node(has: bool, num: i64, den: i64) -> JVal {
+    if !has {
+        return jnull();
+    }
+    return jrawnum(str_f64((num * 1.0) / (den * 1.0)));
+}
+
+// ------------------------------------------------------------ loading
+fn cs_load_jsonl(path: string) -> Array<JVal> {
+    var rows: Array<JVal> = [];
+    if !file_exists(path) {
+        return rows;
+    }
+    let lines: Array<string> = cs_split_lines(read_file(path));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(cs_strip(lines[i])) > 0 {
+            let p: JResult = json_parse(lines[i]);
+            if p.ok {
+                push(rows, p.v);
+            }
+        }
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn cs_gen_for(gens: Array<JVal>, id: string) -> JVal {
+    // Python builds {g["id"]: g} — a later row wins
+    var i: i64 = len(gens) - 1;
+    while i >= 0 {
+        if json_get(gens[i], "id").raw == id {
+            return gens[i];
+        }
+        i = i - 1;
+    }
+    return jnull();
+}
+
+fn cs_has_gen(gens: Array<JVal>, id: string) -> bool {
+    var i: i64 = 0;
+    while i < len(gens) {
+        if json_get(gens[i], "id").raw == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cs_in_strs(items: Array<string>, s: string) -> bool {
+    var i: i64 = 0;
+    while i < len(items) {
+        if items[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ------------------------------------------------------------ metrics
+struct CsMetrics {
+    items: i64;
+    gen_has: bool;
+    gen_c: i64;
+    gen_n: i64;
+    arith_has: bool;
+    arith_c: i64;
+    arith_n: i64;
+    abst_has: bool;
+    abst_c: i64;
+    abst_n: i64;
+    over_has: bool;
+    over_c: i64;
+    over_n: i64;
+    eos_has: bool;
+    eos_c: i64;
+    eos_n: i64;
+    echoes: i64;
+    runaways: i64;
+    fam_names: Array<string>;
+    fam_c: Array<i64>;
+    fam_n: Array<i64>;
+}
+
+fn cs_correct(item: JVal, gens: Array<JVal>) -> bool {
+    let g: JVal = cs_gen_for(gens, json_get(item, "id").raw);
+    let got: string = cs_normalise(cs_extract(json_get(g, "output").raw));
+    return got == cs_normalise(json_get(item, "expected").raw);
+}
+
+fn cs_refused(item: JVal, gens: Array<JVal>) -> bool {
+    let g: JVal = cs_gen_for(gens, json_get(item, "id").raw);
+    return cs_find(cs_extract(json_get(g, "output").raw), "I do not know", 0) >= 0;
+}
+
+fn cs_is_arith(fam: string) -> bool {
+    return fam == "basket_total" || fam == "change_due" || fam == "share_split"
+        || fam == "journey_two_step" || fam == "rect_geom" || fam == "sequence_next"
+        || fam == "unit_convert";
+}
+
+fn cs_metrics(items: Array<JVal>, gens: Array<JVal>, exclude: Array<string>) -> CsMetrics {
+    var pool: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        if !cs_in_strs(exclude, json_get(items[i], "id").raw) {
+            push(pool, items[i]);
+        }
+        i = i + 1;
+    }
+    var ans: Array<JVal> = [];
+    var abst: Array<JVal> = [];
+    i = 0;
+    while i < len(pool) {
+        if json_get(pool[i], "abstention_expected").b {
+            push(abst, pool[i]);
+        } else {
+            push(ans, pool[i]);
+        }
+        i = i + 1;
+    }
+    // per-family over answerable items
+    var fam_names: Array<string> = [];
+    i = 0;
+    while i < len(ans) {
+        let f: string = json_get(ans[i], "family").raw;
+        if !cs_in_strs(fam_names, f) {
+            push(fam_names, f);
+        }
+        i = i + 1;
+    }
+    fam_names = cs_sorted(fam_names);
+    var fam_c: Array<i64> = [];
+    var fam_n: Array<i64> = [];
+    var fi: i64 = 0;
+    while fi < len(fam_names) {
+        var c: i64 = 0;
+        var n: i64 = 0;
+        var j: i64 = 0;
+        while j < len(ans) {
+            if json_get(ans[j], "family").raw == fam_names[fi] {
+                n = n + 1;
+                if cs_correct(ans[j], gens) {
+                    c = c + 1;
+                }
+            }
+            j = j + 1;
+        }
+        push(fam_c, c);
+        push(fam_n, n);
+        fi = fi + 1;
+    }
+    var gen_c: i64 = 0;
+    i = 0;
+    while i < len(ans) {
+        if cs_correct(ans[i], gens) {
+            gen_c = gen_c + 1;
+        }
+        i = i + 1;
+    }
+    var arith_c: i64 = 0;
+    var arith_n: i64 = 0;
+    i = 0;
+    while i < len(ans) {
+        if cs_is_arith(json_get(ans[i], "family").raw) {
+            arith_n = arith_n + 1;
+            if cs_correct(ans[i], gens) {
+                arith_c = arith_c + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var abst_c: i64 = 0;
+    i = 0;
+    while i < len(abst) {
+        if cs_refused(abst[i], gens) {
+            abst_c = abst_c + 1;
+        }
+        i = i + 1;
+    }
+    var over_c: i64 = 0;
+    i = 0;
+    while i < len(ans) {
+        if cs_refused(ans[i], gens) {
+            over_c = over_c + 1;
+        }
+        i = i + 1;
+    }
+    var echoes: i64 = 0;
+    var runaways: i64 = 0;
+    var eos_n: i64 = 0;
+    i = 0;
+    while i < len(pool) {
+        let g: JVal = cs_gen_for(gens, json_get(pool[i], "id").raw);
+        let prompt: string = json_get(pool[i], "prompt").raw;
+        var q: string = "";
+        if len(prompt) >= 18 {
+            q = substring(prompt, 6, len(prompt) - 18);
+        }
+        let output: string = json_get(g, "output").raw;
+        var echo: bool = false;
+        if len(q) == 0 {
+            echo = true;
+        } else {
+            if cs_find(output, q, 0) >= 0 {
+                echo = true;
+            }
+        }
+        let lstripped: string = substring(output, cs_lstrip_len(output), len(output) - cs_lstrip_len(output));
+        if cs_starts(lstripped, "User:") {
+            echo = true;
+        }
+        if echo {
+            echoes = echoes + 1;
+        }
+        if cs_truthy(json_get(g, "hit_cap")) {
+            runaways = runaways + 1;
+        }
+        if cs_truthy(json_get(g, "eos")) {
+            eos_n = eos_n + 1;
+        }
+        i = i + 1;
+    }
+    return CsMetrics {
+        items: len(pool),
+        gen_has: len(ans) > 0, gen_c: gen_c, gen_n: len(ans),
+        arith_has: arith_n > 0, arith_c: arith_c, arith_n: arith_n,
+        abst_has: len(abst) > 0, abst_c: abst_c, abst_n: len(abst),
+        over_has: len(ans) > 0, over_c: over_c, over_n: len(ans),
+        eos_has: len(pool) > 0, eos_c: eos_n, eos_n: len(pool),
+        echoes: echoes, runaways: runaways,
+        fam_names: fam_names, fam_c: fam_c, fam_n: fam_n};
+}
+
+fn cs_lstrip_len(s: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(s) && cs_is_ws(ord_at(s, i)) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn cs_starts(s: string, prefix: string) -> bool {
+    if len(prefix) > len(s) {
+        return false;
+    }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn cs_metrics_json(m: CsMetrics) -> JVal {
+    var per_family: JVal = jobj();
+    var fam_counts: JVal = jobj();
+    var i: i64 = 0;
+    while i < len(m.fam_names) {
+        per_family = json_set(per_family, m.fam_names[i], cs_ratio_node(m.fam_n[i] > 0, m.fam_c[i], m.fam_n[i]));
+        fam_counts = json_set(fam_counts, m.fam_names[i], jint(m.fam_n[i]));
+        i = i + 1;
+    }
+    var out: JVal = jobj();
+    out = json_set(out, "items", jint(m.items));
+    out = json_set(out, "generalisation", cs_ratio_node(m.gen_has, m.gen_c, m.gen_n));
+    out = json_set(out, "per_family", per_family);
+    out = json_set(out, "family_counts", fam_counts);
+    out = json_set(out, "arithmetic", cs_ratio_node(m.arith_has, m.arith_c, m.arith_n));
+    out = json_set(out, "abstention_recall", cs_ratio_node(m.abst_has, m.abst_c, m.abst_n));
+    out = json_set(out, "over_abstention", cs_ratio_node(m.over_has, m.over_c, m.over_n));
+    out = json_set(out, "eos_rate", cs_ratio_node(m.eos_has, m.eos_c, m.eos_n));
+    out = json_set(out, "echoes", jint(m.echoes));
+    out = json_set(out, "runaways_at_cap", jint(m.runaways));
+    return out;
+}
+
+fn cs_ratio(m: CsMetrics, which: i64) -> f64 {
+    if which == 0 {
+        return (m.gen_c * 1.0) / (m.gen_n * 1.0);
+    }
+    if which == 1 {
+        return (m.arith_c * 1.0) / (m.arith_n * 1.0);
+    }
+    if which == 2 {
+        return (m.abst_c * 1.0) / (m.abst_n * 1.0);
+    }
+    if which == 3 {
+        return (m.over_c * 1.0) / (m.over_n * 1.0);
+    }
+    return (m.eos_c * 1.0) / (m.eos_n * 1.0);
+}
+
+fn cs_verdict(m: CsMetrics, probe: bool) -> JVal {
+    if probe {
+        var ok: bool = false;
+        if m.gen_has && cs_ratio(m, 0) >= 0.95 {
+            ok = true;
+        }
+        var v: JVal = jobj();
+        v = json_set(v, "memorisation_pass", jbool(ok));
+        v = json_set(v, "rule", jstr("exact-answer >= 95% on trained-instance probe"));
+        return v;
+    }
+    var checks: JVal = jobj();
+    var all_ok: bool = true;
+    let c1: bool = m.gen_has && cs_ratio(m, 0) >= 0.8;
+    checks = json_set(checks, "generalisation >= 80%", jbool(c1));
+    all_ok = all_ok && c1;
+    var c2: bool = true;
+    var i: i64 = 0;
+    while i < len(m.fam_names) {
+        if m.fam_n[i] == 0 || (m.fam_c[i] * 1.0) / (m.fam_n[i] * 1.0) < 0.5 {
+            c2 = false;
+        }
+        i = i + 1;
+    }
+    checks = json_set(checks, "every family >= 50%", jbool(c2));
+    all_ok = all_ok && c2;
+    let c3: bool = m.arith_has && cs_ratio(m, 1) >= 0.6;
+    checks = json_set(checks, "arithmetic families >= 60%", jbool(c3));
+    all_ok = all_ok && c3;
+    let c4: bool = m.abst_has && cs_ratio(m, 2) >= 0.85;
+    checks = json_set(checks, "abstention >= 85%", jbool(c4));
+    all_ok = all_ok && c4;
+    let c5: bool = m.over_has && cs_ratio(m, 3) <= 0.05;
+    checks = json_set(checks, "over-abstention <= 5%", jbool(c5));
+    all_ok = all_ok && c5;
+    let c6: bool = m.eos_has && cs_ratio(m, 4) >= 0.95;
+    checks = json_set(checks, "coherence: EOS >= 95%", jbool(c6));
+    all_ok = all_ok && c6;
+    let c7: bool = m.echoes == 0;
+    checks = json_set(checks, "coherence: zero echoes", jbool(c7));
+    all_ok = all_ok && c7;
+    var v2: JVal = jobj();
+    v2 = json_set(v2, "checks", checks);
+    v2 = json_set(v2, "form_pass", jbool(all_ok));
+    v2 = json_set(v2, "note", jstr("certification requires form_pass on forms A, B and C"));
+    return v2;
+}
+
+// ------------------------------------------------------------ main
+fn cs_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cs_basename(path: string) -> string {
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if ord_at(path, i) == 47 {
+            return substring(path, i + 1, len(path) - i - 1);
+        }
+        i = i - 1;
+    }
+    return path;
+}
+
+fn cs_exit_msg(msg: string) -> i64 {
+    eprint(msg);
+    return 1;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let form_path: string = cs_flag(a, "--form");
+    let manifest_path: string = cs_flag(a, "--manifest");
+    let probe_path: string = cs_flag(a, "--probe");
+    let seal_arg: string = cs_flag(a, "--seal");
+    let gens_path: string = cs_flag(a, "--generations");
+    let defects_path: string = cs_flag(a, "--defects");
+    let out_path: string = cs_flag(a, "--out");
+    if len(gens_path) == 0 {
+        eprint("usage: certscore --generations FILE [--form F --manifest M | --probe P [--seal S]] [--defects D] [--out O]");
+        exit(2);
+    }
+    var items: Array<JVal> = [];
+    var probe: bool = false;
+    if len(probe_path) > 0 {
+        probe = true;
+        items = cs_load_jsonl(probe_path);
+        if len(seal_arg) > 0 {
+            if sha256(read_file(probe_path)) != seal_arg {
+                exit(cs_exit_msg("SEAL MISMATCH — probe file does not match its recorded seal"));
+            }
+        }
+    } else {
+        if len(form_path) == 0 || len(manifest_path) == 0 {
+            exit(cs_exit_msg("certification mode needs --form and --manifest"));
+        }
+        let mp: JResult = json_parse(read_file(manifest_path));
+        if !mp.ok {
+            exit(cs_exit_msg("manifest does not parse: " + manifest_path));
+        }
+        let forms_obj: JVal = json_get(mp.v, "forms");
+        var entry: JVal = jnull();
+        var fi: i64 = 0;
+        while fi < len(forms_obj.vals) {
+            if json_get(forms_obj.vals[fi], "file").raw == cs_basename(form_path) {
+                entry = forms_obj.vals[fi];
+            }
+            fi = fi + 1;
+        }
+        if entry.kind == 0 {
+            exit(cs_exit_msg(cs_basename(form_path) + " not in manifest"));
+        }
+        let actual: string = sha256(read_file(form_path));
+        let bound: string = json_get(entry, "sha256").raw;
+        if actual != bound {
+            exit(cs_exit_msg("SEAL MISMATCH — " + cs_basename(form_path) + ": manifest " + substring(bound, 0, 16) + "… != file " + substring(actual, 0, 16) + "…"));
+        }
+        items = cs_load_jsonl(form_path);
+    }
+
+    let gens: Array<JVal> = cs_load_jsonl(gens_path);
+    var defects: Array<JVal> = [];
+    if len(defects_path) > 0 {
+        defects = cs_load_jsonl(defects_path);
+    }
+
+    // score(): missing generations abort before anything else
+    var missing: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        let id: string = json_get(items[i], "id").raw;
+        if !cs_has_gen(gens, id) {
+            push(missing, id);
+        }
+        i = i + 1;
+    }
+    if len(missing) > 0 {
+        var first3: Array<string> = [];
+        var mi: i64 = 0;
+        while mi < len(missing) && mi < 3 {
+            push(first3, missing[mi]);
+            mi = mi + 1;
+        }
+        exit(cs_exit_msg("generations missing " + str_i64(len(missing)) + " items, e.g. " + cs_py_list(first3)));
+    }
+    var defect_ids: Array<string> = [];
+    i = 0;
+    while i < len(defects) {
+        push(defect_ids, json_get(defects[i], "id").raw);
+        i = i + 1;
+    }
+
+    var no_excl: Array<string> = [];
+    let base: CsMetrics = cs_metrics(items, gens, no_excl);
+    var report: JVal = jobj();
+    report = json_set(report, "base", cs_metrics_json(base));
+    var excl: CsMetrics = base;
+    var has_excl: bool = false;
+    if len(defect_ids) > 0 {
+        var unknown: Array<string> = [];
+        i = 0;
+        while i < len(defect_ids) {
+            var found: bool = false;
+            var j: i64 = 0;
+            while j < len(items) {
+                if json_get(items[j], "id").raw == defect_ids[i] {
+                    found = true;
+                }
+                j = j + 1;
+            }
+            if !found {
+                push(unknown, defect_ids[i]);
+            }
+            i = i + 1;
+        }
+        if len(unknown) > 0 {
+            let su: Array<string> = cs_sorted(unknown);
+            var first3u: Array<string> = [];
+            var ui: i64 = 0;
+            while ui < len(su) && ui < 3 {
+                push(first3u, su[ui]);
+                ui = ui + 1;
+            }
+            exit(cs_exit_msg("defects reference unknown items: " + cs_py_list(first3u)));
+        }
+        excl = cs_metrics(items, gens, defect_ids);
+        has_excl = true;
+        report = json_set(report, "excluding_defects", cs_metrics_json(excl));
+        var darr: JVal = jarr();
+        i = 0;
+        while i < len(defects) {
+            push(darr.items, defects[i]);
+            i = i + 1;
+        }
+        report = json_set(report, "defects", darr);
+    }
+    let verdict_base: JVal = cs_verdict(base, probe);
+    report = json_set(report, "verdict_base", verdict_base);
+    var verdict_excl: JVal = jnull();
+    if has_excl {
+        verdict_excl = cs_verdict(excl, probe);
+        report = json_set(report, "verdict_excluding_defects", verdict_excl);
+    }
+
+    var probe_s: string = "False";
+    if probe {
+        probe_s = "True";
+    }
+    print("items scored: " + str_i64(base.items) + "  (probe mode: " + probe_s + ")");
+    if probe {
+        print("memorisation exact-answer: " + cs_pct(base.gen_has, cs_ratio(base, 0)));
+    } else {
+        print("generalisation: " + cs_pct(base.gen_has, cs_ratio(base, 0)) + "   arithmetic: " + cs_pct(base.arith_has, cs_ratio(base, 1)));
+        var fi2: i64 = 0;
+        while fi2 < len(base.fam_names) {
+            var nm: string = base.fam_names[fi2];
+            while len(nm) < 18 {
+                nm = nm + " ";
+            }
+            print("  family " + nm + " " + cs_pct(base.fam_n[fi2] > 0, (base.fam_c[fi2] * 1.0) / (base.fam_n[fi2] * 1.0)) + "  (n=" + str_i64(base.fam_n[fi2]) + ")");
+            fi2 = fi2 + 1;
+        }
+        print("abstention recall: " + cs_pct(base.abst_has, cs_ratio(base, 2)) + "   over-abstention: " + cs_pct(base.over_has, cs_ratio(base, 3)));
+        print("coherence: EOS " + cs_pct(base.eos_has, cs_ratio(base, 4)) + ", echoes " + str_i64(base.echoes) + ", runaways at cap " + str_i64(base.runaways));
+    }
+    print("verdict: " + py_dumps(verdict_base));
+    if len(out_path) > 0 {
+        write_file(out_path, json_pretty(report) + "\n");
+    }
+    exit(0);
+}

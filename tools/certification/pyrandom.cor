@@ -1,0 +1,264 @@
+// pyrandom.cor — a bit-exact reimplementation of the subset of
+// CPython's random.Random the certification generator uses:
+// MT19937 seeded exactly as CPython seeds an int (init_genrand +
+// init_by_array over the seed's 32-bit limbs), getrandbits,
+// _randbelow (rejection on getrandbits), randint, choice and
+// sample (both of CPython's branches: the pool method for small
+// populations, the selected-set method otherwise).
+//
+// Why: certgen's sealed forms are DEFINED by CPython's draw
+// sequence from the recorded seeds. The Cordon generator can only
+// reproduce (and later re-issue) those forms byte-for-byte if
+// every draw matches. The differential record is in
+// tools/certification/cert_diff_fixtures.md.
+//
+// Stated bounds: seeds are non-negative ints below 2^32 (the
+// certification seeds are 20261229 / 20270314 / 20270601);
+// _randbelow arguments fit in 32 bits (population sizes and
+// ranges in this domain always do). All state arithmetic is
+// mod 2^32, carried in i64 with explicit masks.
+
+struct PyRng {
+    mt: Array<i64>;
+    idx: i64;
+}
+
+fn pr_mask(x: i64) -> i64 {
+    return x & 4294967295;
+}
+
+fn pr_init_genrand(seed: i64) -> Array<i64> {
+    var mt: Array<i64> = [];
+    push(mt, pr_mask(seed));
+    var i: i64 = 1;
+    while i < 624 {
+        let prev: i64 = mt[i - 1];
+        let v: i64 = pr_mask(1812433253 * (prev ^ (prev >> 30)) + i);
+        push(mt, v);
+        i = i + 1;
+    }
+    return mt;
+}
+
+fn py_random_new(seed: i64) -> PyRng {
+    var mt: Array<i64> = pr_init_genrand(19650218);
+    // init_by_array with key = [seed] (seed < 2^32)
+    var i: i64 = 1;
+    var j: i64 = 0;
+    var k: i64 = 624;
+    while k > 0 {
+        let prev: i64 = mt[i - 1];
+        let mixed: i64 = pr_mask(mt[i] ^ pr_mask((prev ^ (prev >> 30)) * 1664525));
+        mt[i] = pr_mask(mixed + seed + j);
+        i = i + 1;
+        j = j + 1;
+        if i >= 624 {
+            mt[0] = mt[623];
+            i = 1;
+        }
+        if j >= 1 {
+            j = 0;
+        }
+        k = k - 1;
+    }
+    k = 623;
+    while k > 0 {
+        let prev2: i64 = mt[i - 1];
+        let mixed2: i64 = pr_mask(mt[i] ^ pr_mask((prev2 ^ (prev2 >> 30)) * 1566083941));
+        mt[i] = pr_mask(mixed2 - i);
+        i = i + 1;
+        if i >= 624 {
+            mt[0] = mt[623];
+            i = 1;
+        }
+        k = k - 1;
+    }
+    mt[0] = 2147483648;
+    return PyRng {mt: mt, idx: 624};
+}
+
+fn pr_twist(var r: PyRng) {
+    var i: i64 = 0;
+    while i < 624 {
+        let x: i64 = (r.mt[i] & 2147483648) | (r.mt[(i + 1) % 624] & 2147483647);
+        var xa: i64 = x >> 1;
+        if x % 2 != 0 {
+            xa = xa ^ 2567483615; // 0x9908B0DF
+        }
+        r.mt[i] = pr_mask(r.mt[(i + 397) % 624] ^ xa);
+        i = i + 1;
+    }
+    r.idx = 0;
+}
+
+fn pr_uint32(var r: PyRng) -> i64 {
+    if r.idx >= 624 {
+        pr_twist(r);
+    }
+    var y: i64 = r.mt[r.idx];
+    r.idx = r.idx + 1;
+    y = y ^ (y >> 11);
+    y = y ^ ((y << 7) & 2636928640); // 0x9D2C5680
+    y = y ^ ((y << 15) & 4022730752); // 0xEFC60000
+    y = y ^ (y >> 18);
+    return pr_mask(y);
+}
+
+// CPython getrandbits(k) for 0 <= k <= 32
+fn pr_getrandbits(var r: PyRng, k: i64) -> i64 {
+    if k == 0 {
+        return 0;
+    }
+    let w: i64 = pr_uint32(r);
+    if k == 32 {
+        return w;
+    }
+    return w >> (32 - k);
+}
+
+// CPython _randbelow_with_getrandbits
+fn pr_randbelow(var r: PyRng, n: i64) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    var k: i64 = 0;
+    var t: i64 = n;
+    while t > 0 {
+        k = k + 1;
+        t = t >> 1;
+    }
+    var v: i64 = pr_getrandbits(r, k);
+    while v >= n {
+        v = pr_getrandbits(r, k);
+    }
+    return v;
+}
+
+// CPython randint(a, b) == a + _randbelow(b - a + 1)
+fn pr_randint(var r: PyRng, a: i64, b: i64) -> i64 {
+    return a + pr_randbelow(r, b - a + 1);
+}
+
+// CPython choice(seq) == seq[_randbelow(len(seq))]
+fn pr_choice_i64(var r: PyRng, seq: Array<i64>) -> i64 {
+    return seq[pr_randbelow(r, len(seq))];
+}
+
+fn pr_choice_str(var r: PyRng, seq: Array<string>) -> string {
+    return seq[pr_randbelow(r, len(seq))];
+}
+
+// CPython sample(population, k) over string lists — both branches
+fn pr_sample_str(var r: PyRng, pop: Array<string>, k: i64) -> Array<string> {
+    let n: i64 = len(pop);
+    var setsize: i64 = 21;
+    if k > 5 {
+        // setsize += 4 ** ceil(log(k * 3, 4))
+        var p: i64 = 1;
+        var pow4: i64 = 4;
+        while pow4 < k * 3 {
+            pow4 = pow4 * 4;
+            p = p + 1;
+        }
+        var add: i64 = 1;
+        var e: i64 = 0;
+        while e < p {
+            add = add * 4;
+            e = e + 1;
+        }
+        setsize = setsize + add;
+    }
+    var result: Array<string> = [];
+    if n <= setsize {
+        var pool: Array<string> = [];
+        var i: i64 = 0;
+        while i < n {
+            push(pool, pop[i]);
+            i = i + 1;
+        }
+        var t: i64 = 0;
+        while t < k {
+            let j: i64 = pr_randbelow(r, n - t);
+            push(result, pool[j]);
+            pool[j] = pool[n - t - 1];
+            t = t + 1;
+        }
+        return result;
+    }
+    var selected: Array<i64> = [];
+    var t2: i64 = 0;
+    while t2 < k {
+        var j2: i64 = pr_randbelow(r, n);
+        var dup: bool = true;
+        while dup {
+            dup = false;
+            var s: i64 = 0;
+            while s < len(selected) {
+                if selected[s] == j2 {
+                    dup = true;
+                }
+                s = s + 1;
+            }
+            if dup {
+                j2 = pr_randbelow(r, n);
+            }
+        }
+        push(selected, j2);
+        push(result, pop[j2]);
+        t2 = t2 + 1;
+    }
+    return result;
+}
+
+// CPython sample over index ranges (for the probe: sample row
+// indices) — same two branches, returns indices
+fn pr_sample_idx(var r: PyRng, n: i64, k: i64) -> Array<i64> {
+    var setsize: i64 = 21;
+    if k > 5 {
+        var pow4: i64 = 4;
+        while pow4 < k * 3 {
+            pow4 = pow4 * 4;
+        }
+        setsize = setsize + pow4;
+    }
+    var result: Array<i64> = [];
+    if n <= setsize {
+        var pool: Array<i64> = [];
+        var i: i64 = 0;
+        while i < n {
+            push(pool, i);
+            i = i + 1;
+        }
+        var t: i64 = 0;
+        while t < k {
+            let j: i64 = pr_randbelow(r, n - t);
+            push(result, pool[j]);
+            pool[j] = pool[n - t - 1];
+            t = t + 1;
+        }
+        return result;
+    }
+    var selected: Array<i64> = [];
+    var t2: i64 = 0;
+    while t2 < k {
+        var j2: i64 = pr_randbelow(r, n);
+        var dup: bool = true;
+        while dup {
+            dup = false;
+            var s: i64 = 0;
+            while s < len(selected) {
+                if selected[s] == j2 {
+                    dup = true;
+                }
+                s = s + 1;
+            }
+            if dup {
+                j2 = pr_randbelow(r, n);
+            }
+        }
+        push(selected, j2);
+        push(result, j2);
+        t2 = t2 + 1;
+    }
+    return result;
+}
