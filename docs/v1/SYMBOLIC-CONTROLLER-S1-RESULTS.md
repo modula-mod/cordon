@@ -289,3 +289,31 @@ architecture around it. In order:
 Per the failure rule, Stage 1 stops here: checkpoint preserved
 (heads + base, hashes in §7), evidence in-tree and in the run
 directory, no speculative successor launched.
+
+## 11. Provenance addendum (added before final landing)
+
+An integrity review (Abstention Calibration engine, design §8)
+found that the tools as first committed (`55285ea`) carried
+gradient settings (lr 0.5, 150 epochs) under which the weights
+verifiably explode, while the artefacts had been produced with
+the corrected settings (lr 0.02; CV 400, final 1000, NUM 500
+epochs). The divergence was real at that commit. It was closed by
+commit `5c8ac39` — which carries the as-built settings at every
+training call site and documents the diagnosis in the tool header
+— before the results above were written. To land it clean, the
+agreement is now demonstrated, not asserted: the controller was
+rebuilt from the committed tree at `450be51` and the A2a selector
+retrained from the same pool dumps and labels; the resulting
+heads file is **byte-identical** to the artefact heads every
+number in this report rests on (sha256 `d66a495c…`, both copies).
+Committed code reproduces the artefacts exactly.
+
+Full suite on the final tree: **ALL 130 TESTS PASSED**, including
+ok 76 (compliance gate, ADR-004) — log
+`/root/cordon-diagnosis/runs/ctrl/logs/suite-final2.log`. (The
+first suite attempt stopped at test ~97 on the known
+`/tmp/cordon-*` stale-directory collision — `ld: cannot open
+output file /tmp/cordon-ckptguard: Is a directory` — an
+environmental defect of the suite, recorded at the 2026-12-30
+main integration; after clearing nine stale directories the
+re-run passed end-to-end.)
