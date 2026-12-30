@@ -1,0 +1,432 @@
+// run_eval.cor — Cordon Bleed evaluation runner, ported from
+// tools/bleed/run_eval.py (Language Programme Phase B). The checker
+// runs in-process (bleed_lib); the outage and reproduction phases
+// shell to the built bleed binary (BLEED_BIN, default
+// /root/cordon-ace/build/bleed) exactly where the Python shells to
+// bleed.py. Cases/results paths resolve against BLEED_DIR
+// (default ".") where the Python resolves against its own
+// directory. Results JSON is dumped with indent=2; the printed
+// summary is the Python's line for line. One bounded difference:
+// in the stdout listing of a claim-count error entry, Python's
+// repr shows the "got" list's tuples with parentheses where the
+// port's pj_repr shows JSON-style brackets (the results JSON is
+// identical; the listing line differs only in that punctuation,
+// and only when a count error exists).
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor tools/pyjson.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/bleed/bleed_lib.cor tools/bleed/run_eval.cor \
+//     -o build/run_eval
+
+fn re_shq(s: string) -> string {
+    var out: string = "'";
+    var i: i64 = 0;
+    while i < len(s) {
+        if substring(s, i, 1) == "'" {
+            out = out + "'\\''";
+        } else {
+            out = out + substring(s, i, 1);
+        }
+        i = i + 1;
+    }
+    return out + "'";
+}
+
+struct ReRun {
+    rc: i64,
+    out: string,
+}
+
+// run a pre-built shell command, capturing stdout; stderr discarded
+// (the Python captures it but never surfaces it on these paths)
+fn re_run(shell: string) -> ReRun {
+    system(shell + " > /tmp/re_run_out.txt 2> /tmp/re_run_err.txt; echo $? > /tmp/re_run_rc.txt");
+    var rc: i64 = 0;
+    if file_exists("/tmp/re_run_rc.txt") {
+        var t: string = read_file("/tmp/re_run_rc.txt");
+        var a: i64 = 0;
+        var b: i64 = len(t);
+        while a < b && (ord_at(t, a) == 32 || ord_at(t, a) == 10 || ord_at(t, a) == 13 || ord_at(t, a) == 9) {
+            a = a + 1;
+        }
+        while b > a && (ord_at(t, b - 1) == 32 || ord_at(t, b - 1) == 10 || ord_at(t, b - 1) == 13 || ord_at(t, b - 1) == 9) {
+            b = b - 1;
+        }
+        let v: AgInt = ag_py_int(substring(t, a, b - a));
+        if v.ok {
+            rc = v.val;
+        }
+    }
+    var out: string = "";
+    if file_exists("/tmp/re_run_out.txt") {
+        out = read_file("/tmp/re_run_out.txt");
+    }
+    return ReRun {rc: rc, out: out};
+}
+
+fn re_bleed_bin() -> string {
+    let b: string = getenv("BLEED_BIN");
+    if b != "" {
+        return b;
+    }
+    return "/root/cordon-ace/build/bleed";
+}
+
+fn re_dir() -> string {
+    let d: string = getenv("BLEED_DIR");
+    if d != "" {
+        return d;
+    }
+    return ".";
+}
+
+fn re_resolve(name: string) -> string {
+    if len(name) > 0 && substring(name, 0, 1) == "/" {
+        return name;
+    }
+    return re_dir() + "/" + name;
+}
+
+fn re_basename(path: string) -> string {
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if substring(path, i, 1) == "/" {
+            return substring(path, i + 1, len(path) - i - 1);
+        }
+        i = i - 1;
+    }
+    return path;
+}
+
+// deep copy via a dump/parse round-trip (exact for JSON values)
+fn re_deepcopy(v: JVal) -> JVal {
+    let r: JResult = json_parse(pj_dumps(v, 0, true, true));
+    if r.ok {
+        return r.v;
+    }
+    return v;
+}
+
+fn re_corrupt(bundle: JVal) -> JVal {
+    var b: JVal = re_deepcopy(bundle);
+    var art: JVal = json_get(b, "artefacts");
+    if json_has(art, "claimed") {
+        art = pj_put(art, "claimed", pj_int(json_get(art, "claimed").i + 1));
+    } else {
+        if json_has(art, "value") {
+            art = pj_put(art, "value", pj_str(json_get(art, "value").raw + "9"));
+        } else {
+            let sym: JVal = json_get(art, "symbol");
+            if sym.kind == 4 && sym.raw != "" {
+                art = pj_put(art, "symbol", pj_str(sym.raw + "x"));
+            } else {
+                if json_has(art, "predicate") {
+                    let pv: JVal = json_get(art, "predicate");
+                    var base: string = "";
+                    if pv.kind == 4 {
+                        base = pv.raw;
+                    }
+                    art = pj_put(art, "predicate", pj_str(base + " zorblax"));
+                }
+            }
+        }
+    }
+    return pj_put(b, "artefacts", art);
+}
+
+struct ReRepro {
+    rc: i64,
+    summary: JVal,
+}
+
+fn re_run_reproduce(doc: JVal) -> ReRepro {
+    let path: string = "/tmp/run_eval_repro.json";
+    if !write_file(path, pj_dumps(doc, -1, false, true)) {
+        eprint("error: could not write temp file");
+        exit(1);
+    }
+    let r: ReRun = re_run(re_shq(re_bleed_bin()) + " reproduce " + re_shq(path));
+    var summary: JVal = pj_obj();
+    if r.out != "" {
+        let parsed: JResult = json_parse(r.out);
+        if parsed.ok {
+            summary = parsed.v;
+        }
+    }
+    return ReRepro {rc: r.rc, summary: summary};
+}
+
+fn re_jget_i(v: JVal, key: string) -> i64 {
+    let x: JVal = json_get(v, key);
+    if x.kind == 2 {
+        return x.i;
+    }
+    return 0;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    var cases_name: string = "eval_cases.json";
+    var results_name: string = "eval_results.json";
+    if len(a) >= 1 {
+        cases_name = a[0];
+    }
+    if len(a) >= 2 {
+        results_name = a[1];
+    }
+    let cases_path: string = re_resolve(cases_name);
+    let results_path: string = re_resolve(results_name);
+    let parsed: JResult = json_parse(read_file(cases_path));
+    if !parsed.ok {
+        eprint("error: cases file is not valid JSON");
+        exit(1);
+    }
+    let spec: JVal = parsed.v;
+    let record: string = json_get(spec, "record").raw;
+    let p: BlPandora = bl_pandora_new();
+
+    var rows: Array<JVal> = [];
+    var false_proven: Array<JVal> = [];
+    var missed_proven: Array<JVal> = [];
+    var other_errors: Array<JVal> = [];
+    var per_class: JVal = pj_obj();
+    var total: i64 = 0;
+    var correct: i64 = 0;
+    var bundles: Array<JVal> = [];
+
+    let cases: JVal = json_get(spec, "cases");
+    var ci: i64 = 0;
+    while ci < len(cases.items) {
+        let kase: JVal = cases.items[ci];
+        ci = ci + 1;
+        let case_id: string = json_get(kase, "id").raw;
+        let raw_payload: JVal = json_get(kase, "case");
+        var payload: JVal = pj_obj();
+        var ki: i64 = 0;
+        while ki < len(raw_payload.keys) {
+            let v: JVal = raw_payload.vals[ki];
+            if v.kind == 4 && v.raw == "$RECORD" {
+                payload = pj_put(payload, raw_payload.keys[ki], pj_str(record));
+            } else {
+                payload = pj_put(payload, raw_payload.keys[ki], v);
+            }
+            ki = ki + 1;
+        }
+        var result: JVal = pj_obj();
+        if json_get(kase, "mode").raw == "precheck" {
+            result = bl_check_precheck(p, payload);
+        } else {
+            result = bl_check_answer(p, payload);
+        }
+        let got: JVal = json_get(result, "claims");
+        var gi: i64 = 0;
+        while gi < len(got.items) {
+            if json_has(got.items[gi], "bundle") {
+                push(bundles, json_get(got.items[gi], "bundle"));
+            }
+            gi = gi + 1;
+        }
+        let gold: JVal = json_get(kase, "gold");
+        if len(got.items) != len(gold.items) {
+            var e: JVal = pj_obj();
+            e = pj_put(e, "case", pj_str(case_id));
+            e = pj_put(e, "error", pj_str("claim count " + str_i64(len(got.items)) + " != gold " + str_i64(len(gold.items))));
+            var pairs: Array<JVal> = [];
+            var pi: i64 = 0;
+            while pi < len(got.items) {
+                var pair: Array<JVal> = [];
+                push(pair, json_get(got.items[pi], "text"));
+                push(pair, json_get(got.items[pi], "mark"));
+                push(pairs, pj_arr(pair));
+                pi = pi + 1;
+            }
+            e = pj_put(e, "got", pj_arr(pairs));
+            push(other_errors, e);
+        }
+        var ii: i64 = 0;
+        while ii < len(gold.items) {
+            total = total + 1;
+            let g: string = gold.items[ii].raw;
+            ii = ii + 1;
+            if ii - 1 >= len(got.items) {
+                continue;
+            }
+            let c: JVal = got.items[ii - 1];
+            let cls: string = json_get(c, "class").raw;
+            var pc: JVal = pj_obj();
+            if json_has(per_class, cls) {
+                pc = json_get(per_class, cls);
+            } else {
+                pc = pj_put(pc, "total", pj_int(0));
+                pc = pj_put(pc, "correct", pj_int(0));
+            }
+            pc = pj_put(pc, "total", pj_int(json_get(pc, "total").i + 1));
+            per_class = pj_put(per_class, cls, pc);
+            var entry: JVal = pj_obj();
+            entry = pj_put(entry, "case", pj_str(case_id));
+            entry = pj_put(entry, "claim", json_get(c, "text"));
+            entry = pj_put(entry, "class", pj_str(cls));
+            entry = pj_put(entry, "got", json_get(c, "mark"));
+            entry = pj_put(entry, "gold", pj_str(g));
+            entry = pj_put(entry, "evidence", json_get(c, "evidence"));
+            let mark: string = json_get(c, "mark").raw;
+            if mark == g {
+                correct = correct + 1;
+                var pc2: JVal = json_get(per_class, cls);
+                pc2 = pj_put(pc2, "correct", pj_int(json_get(pc2, "correct").i + 1));
+                per_class = pj_put(per_class, cls, pc2);
+            } else {
+                if mark == "PROVEN" {
+                    push(false_proven, entry);
+                } else {
+                    if g == "PROVEN" {
+                        push(missed_proven, entry);
+                    } else {
+                        push(other_errors, entry);
+                    }
+                }
+            }
+            push(rows, entry);
+        }
+    }
+
+    // checker-outage case (subprocess, dead Pandora, stdin)
+    var outage_payload: JVal = pj_obj();
+    outage_payload = pj_put(outage_payload, "answer", pj_str("Gold is a metallic element."));
+    if !write_file("/tmp/run_eval_outage.json", pj_dumps(outage_payload, -1, false, true)) {
+        eprint("error: could not write temp file");
+        exit(1);
+    }
+    let orun: ReRun = re_run("BLEED_PANDORA_URL='http://127.0.0.1:9' " + re_shq(re_bleed_bin()) + " check - < /tmp/run_eval_outage.json");
+    var outage_ok: bool = false;
+    if orun.out != "" {
+        let op: JResult = json_parse(orun.out);
+        if op.ok {
+            let claims: JVal = json_get(op.v, "claims");
+            if claims.kind == 5 && len(claims.items) > 0 {
+                outage_ok = true;
+                var oi: i64 = 0;
+                while oi < len(claims.items) {
+                    let c: JVal = claims.items[oi];
+                    if json_get(c, "mark").raw == "PROVEN" || json_get(c, "state").raw != "UNAVAILABLE" {
+                        outage_ok = false;
+                    }
+                    oi = oi + 1;
+                }
+            }
+        }
+    }
+
+    // reproduction phase
+    var repro: JVal = pj_obj();
+    repro = pj_put(repro, "bundles_checked", pj_int(len(bundles)));
+    repro = pj_put(repro, "reproduced", pj_int(0));
+    repro = pj_put(repro, "all_reproduced", jbool(false));
+    repro = pj_put(repro, "corrupt_stale_hash_caught", jbool(false));
+    repro = pj_put(repro, "corrupt_rehashed_caught", jbool(false));
+    repro = pj_put(repro, "detail", pj_arr0());
+    if len(bundles) > 0 {
+        var doc: JVal = pj_obj();
+        doc = pj_put(doc, "bundles", pj_arr(bundles));
+        let rr: ReRepro = re_run_reproduce(doc);
+        let reproduced: i64 = re_jget_i(rr.summary, "reproduced");
+        repro = pj_put(repro, "reproduced", pj_int(reproduced));
+        repro = pj_put(repro, "all_reproduced", jbool(rr.rc == 0 && reproduced == len(bundles)));
+        let det: JVal = json_get(rr.summary, "results");
+        if det.kind == 5 {
+            repro = pj_put(repro, "detail", det);
+        }
+        let bad: JVal = re_corrupt(bundles[0]);
+        var doc_a: JVal = pj_obj();
+        var arr_a: Array<JVal> = [];
+        push(arr_a, bad);
+        doc_a = pj_put(doc_a, "bundles", pj_arr(arr_a));
+        let ra: ReRepro = re_run_reproduce(doc_a);
+        repro = pj_put(repro, "corrupt_stale_hash_caught",
+                       jbool(ra.rc != 0 && re_jget_i(ra.summary, "not_reproduced") == 1));
+        var bad2: JVal = re_corrupt(bundles[0]);
+        bad2 = pj_put(bad2, "bundle_id", pj_str(bl_bundle_hash(bad2)));
+        var doc_b: JVal = pj_obj();
+        var arr_b: Array<JVal> = [];
+        push(arr_b, bad2);
+        doc_b = pj_put(doc_b, "bundles", pj_arr(arr_b));
+        let rb: ReRepro = re_run_reproduce(doc_b);
+        repro = pj_put(repro, "corrupt_rehashed_caught",
+                       jbool(rb.rc != 0 && re_jget_i(rb.summary, "not_reproduced") == 1));
+    }
+    let repro_ok: bool = json_get(repro, "all_reproduced").b
+        && json_get(repro, "corrupt_stale_hash_caught").b
+        && json_get(repro, "corrupt_rehashed_caught").b;
+
+    var summary: JVal = pj_obj();
+    summary = pj_put(summary, "cases_file", pj_str(re_basename(cases_path)));
+    summary = pj_put(summary, "claims_total", pj_int(total));
+    summary = pj_put(summary, "claims_correct", pj_int(correct));
+    if total > 0 {
+        summary = pj_put(summary, "marking_accuracy", pj_float(py_round_f64(correct * 1.0 / (total * 1.0), 4)));
+    } else {
+        summary = pj_put(summary, "marking_accuracy", jnull());
+    }
+    summary = pj_put(summary, "false_proven_count", pj_int(len(false_proven)));
+    summary = pj_put(summary, "false_proven", pj_arr(false_proven));
+    summary = pj_put(summary, "missed_proven_count", pj_int(len(missed_proven)));
+    summary = pj_put(summary, "missed_proven", pj_arr(missed_proven));
+    summary = pj_put(summary, "other_errors", pj_arr(other_errors));
+    summary = pj_put(summary, "per_class", per_class);
+    summary = pj_put(summary, "outage_case_ok", jbool(outage_ok));
+    summary = pj_put(summary, "reproduction", repro);
+    summary = pj_put(summary, "rows", pj_arr(rows));
+    if !write_file(results_path, pj_dumps(summary, 2, false, true)) {
+        eprint("error: could not write results");
+        exit(1);
+    }
+
+    print("FALSE-PROVEN (dangerous error): " + str_i64(len(false_proven)));
+    var fi: i64 = 0;
+    while fi < len(false_proven) {
+        let e: JVal = false_proven[fi];
+        print("  !! [" + json_get(e, "case").raw + "] '" + json_get(e, "claim").raw + "' marked PROVEN, gold " + json_get(e, "gold").raw);
+        fi = fi + 1;
+    }
+    var acc_s: string = "None";
+    if total > 0 {
+        acc_s = py_repr_f64(py_round_f64(correct * 1.0 / (total * 1.0), 4));
+    }
+    print("marking accuracy: " + str_i64(correct) + "/" + str_i64(total) + " (" + acc_s + ")");
+    print("missed PROVEN (conservative errors): " + str_i64(len(missed_proven)));
+    var mi2: i64 = 0;
+    while mi2 < len(missed_proven) {
+        let e: JVal = missed_proven[mi2];
+        print("  [" + json_get(e, "case").raw + "] '" + json_get(e, "claim").raw + "' marked " + json_get(e, "got").raw + ", gold PROVEN");
+        mi2 = mi2 + 1;
+    }
+    var oe_got: i64 = 0;
+    var oi2: i64 = 0;
+    while oi2 < len(other_errors) {
+        if json_has(other_errors[oi2], "got") {
+            oe_got = oe_got + 1;
+        }
+        oi2 = oi2 + 1;
+    }
+    print("other mismatches: " + str_i64(oe_got));
+    var oi3: i64 = 0;
+    while oi3 < len(other_errors) {
+        print("  " + pj_repr(other_errors[oi3]));
+        oi3 = oi3 + 1;
+    }
+    print("per class: " + pj_dumps(per_class, -1, false, true));
+    var outage_s: string = "FAILED";
+    if outage_ok {
+        outage_s = "OK";
+    }
+    print("outage case (checker down -> TESTING/UNAVAILABLE, never PROVEN): " + outage_s);
+    print("reproduction: " + str_i64(re_jget_i(repro, "reproduced")) + "/" + str_i64(len(bundles))
+        + " bundles reproduced; corrupted bundle caught (stale hash): " + pj_repr(json_get(repro, "corrupt_stale_hash_caught"))
+        + "; caught (rehashed): " + pj_repr(json_get(repro, "corrupt_rehashed_caught")));
+    if len(false_proven) == 0 && outage_ok && repro_ok {
+        exit(0);
+    }
+    exit(1);
+}
