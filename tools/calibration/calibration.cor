@@ -311,12 +311,37 @@ fn cal_curve(name: string, probs: Array<f64>, oks: Array<i64>) {
 
 // ---------- fit: pool cross-validation ----------
 
+// NUM head training: a copy of Stage 1's ctrl_train_num with the
+// AS-BUILT gradient settings of the working copy that produced
+// Stage 1's artefacts (lr 0.02, 500 epochs). The committed tip's
+// ctrl_train_num carries lr 0.5 / 150 epochs, which the working
+// copy's header records as having zeroed/exploded the weights —
+// divergence noted in docs/v1/ABSTENTION-CALIBRATION.md section 8.
+fn cal_train_num(x: Array<f64>, vals: Array<i64>, rows: Array<i64>, F: i64, lam: f64, part: i64) -> CHead {
+    var y: Array<i64> = [];
+    var xr: Array<f64> = [];
+    for r in 0..len(rows) {
+        let v: i64 = vals[rows[r]];
+        if v < 0 { continue; }
+        if part == 0 { push(y, v / 10 - ((v / 10) / 10) * 10); }
+        else { push(y, v - (v / 10) * 10); }
+        for j in 0..F { push(xr, x[rows[r] * F + j]); }
+    }
+    var local: Array<i64> = [];
+    for i in 0..len(y) { push(local, i); }
+    let shell: CHead = ctrl_std_fit(xr, local, F);
+    let h: CHead = ctrl_lr_train(xr, local, y, F, 10, lam, 500, 0.02, shell.mean, shell.std);
+    print("TRAINACC NUM part=" + str_i64(part) + " rows=" + str_i64(len(y))
+        + " acc=" + str_f64(ctrl_head_acc(h, xr, local, y)) + "\n");
+    return h;
+}
+
 fn cal_fold_heads(items: Array<CItem>, labels: Array<CLabel>, feats: CFeats,
                   tr: Array<i64>, ytr_op: Array<i64>) -> CHeads {
     let F: i64 = 3584;
     let lam: f64 = 1.0;
     let op_shell: CHead = ctrl_std_fit(feats.pf, tr, F);
-    let op_head: CHead = ctrl_lr_train(feats.pf, tr, ytr_op, F, 4, lam, 150, 0.5, op_shell.mean, op_shell.std);
+    let op_head: CHead = ctrl_lr_train(feats.pf, tr, ytr_op, F, 4, lam, 400, 0.02, op_shell.mean, op_shell.std);
     // PLACE rows within the fold-train rows.
     var pl_rows: Array<i64> = [];
     var pl_y: Array<i64> = [];
@@ -333,15 +358,15 @@ fn cal_fold_heads(items: Array<CItem>, labels: Array<CLabel>, feats: CFeats,
     var pl_local: Array<i64> = [];
     for i in 0..len(pl_y) { push(pl_local, i); }
     let pl_shell: CHead = ctrl_std_fit(plx, pl_local, F);
-    let pl_head: CHead = ctrl_lr_train(plx, pl_local, pl_y, F, 2, lam, 150, 0.5, pl_shell.mean, pl_shell.std);
+    let pl_head: CHead = ctrl_lr_train(plx, pl_local, pl_y, F, 2, lam, 400, 0.02, pl_shell.mean, pl_shell.std);
     var heads: CHeads = CHeads { tau: 0.0, op: op_head, pl: pl_head,
         n0t: op_head, n0o: op_head, n1t: op_head, n1o: op_head };
-    heads.n0t = ctrl_train_num(feats.s0, feats.span0val, tr, F, lam, 0);
-    heads.n0o = ctrl_train_num(feats.s0, feats.span0val, tr, F, lam, 1);
+    heads.n0t = cal_train_num(feats.s0, feats.span0val, tr, F, lam, 0);
+    heads.n0o = cal_train_num(feats.s0, feats.span0val, tr, F, lam, 1);
     var rows1: Array<i64> = [];
     for r in 0..len(tr) { if feats.has1[tr[r]] == 1 { push(rows1, tr[r]); } }
-    heads.n1t = ctrl_train_num(feats.s1, feats.span1val, rows1, F, lam, 0);
-    heads.n1o = ctrl_train_num(feats.s1, feats.span1val, rows1, F, lam, 1);
+    heads.n1t = cal_train_num(feats.s1, feats.span1val, rows1, F, lam, 0);
+    heads.n1o = cal_train_num(feats.s1, feats.span1val, rows1, F, lam, 1);
     return heads;
 }
 
@@ -524,6 +549,51 @@ fn cal_do_eval(items_path: string, dump_path: string, idx_path: string,
 
 fn bool_to_i64(b: bool) -> i64 { if b { return 1; } return 0; }
 
+// Debug: train one fold's heads, report per-head accuracy on the
+// fold-test items and the full predict_full outcome split.
+fn cal_do_foldtest(items_path: string, dump_path: string, idx_path: string,
+                   labels_path: string, fold_s: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    let n: i64 = len(items);
+    var labels: Array<CLabel> = ctrl_load_labels(labels_path, n);
+    var feats: CFeats = ctrl_load_dump(dump_path, idx_path, n);
+    var yop: Array<i64> = [];
+    for i in 0..n { push(yop, ctrl_op_class(labels[i].op)); }
+    let folds: Array<i64> = ctrl_folds(n, 501001);
+    let f: i64 = ctrl_parse_i64(fold_s);
+    var tr: Array<i64> = [];
+    var ytr: Array<i64> = [];
+    var te: Array<i64> = [];
+    for i in 0..n {
+        if folds[i] == f { push(te, i); } else { push(tr, i); push(ytr, yop[i]); }
+    }
+    let heads: CHeads = cal_fold_heads(items, labels, feats, tr, ytr);
+    var yte: Array<i64> = [];
+    for r in 0..len(te) { push(yte, yop[te[r]]); }
+    print("FOLDTEST op_acc=" + str_f64(ctrl_head_acc(heads.op, feats.pf, te, yte)) + "\n");
+    var op_ok: i64 = 0;
+    var bind_ok: i64 = 0;
+    var fin_ok: i64 = 0;
+    var att: i64 = 0;
+    var numok0: i64 = 0;
+    var numn0: i64 = 0;
+    for r in 0..len(te) {
+        let i: i64 = te[r];
+        let rec: CalRec = cal_predict_full(heads, feats, i, items[i], labels[i]);
+        op_ok = op_ok + rec.op_ok;
+        bind_ok = bind_ok + rec.bind_ok;
+        fin_ok = fin_ok + rec.final_ok;
+        if cal_attempt(rec) { att = att + 1; }
+        if feats.span0val[i] >= 0 {
+            numn0 = numn0 + 1;
+            if cal_num_decode(heads, 0, ctrl_row(feats.s0, i)).val == feats.span0val[i] { numok0 = numok0 + 1; }
+        }
+    }
+    print("FOLDTEST n=" + str_i64(len(te)) + " op_ok=" + str_i64(op_ok)
+        + " bind_ok=" + str_i64(bind_ok) + " final=" + str_i64(fin_ok)
+        + " attempts=" + str_i64(att) + " num0_acc=" + str_i64(numok0) + "/" + str_i64(numn0) + "\n");
+}
+
 fn main() {
     let a: Array<string> = args();
     ctrl_require(len(a) > 0, "usage: calibration <fit|eval> ...");
@@ -535,6 +605,11 @@ fn main() {
     if a[0] == "eval" {
         ctrl_require(len(a) == 9, "eval ITEMS DUMP IDX LABELS HEADS CALIB SETNAME OUT");
         cal_do_eval(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        return;
+    }
+    if a[0] == "foldtest" {
+        ctrl_require(len(a) == 6, "foldtest POOLITEMS POOLDUMP POOLIDX POOLLABELS FOLD");
+        cal_do_foldtest(a[1], a[2], a[3], a[4], a[5]);
         return;
     }
     ctrl_require(false, "unknown subcommand " + a[0]);

@@ -169,3 +169,23 @@ tools are not modified). Symbolic state, executor, labels and the
 Bleed claim-check are Stage 1's `tools/controller/ctrl_lib.cor`,
 used unmodified. All Cordon, in-tree; the compliance gate must
 pass on the final tree.
+
+**Divergence found while building (recorded, not chased).** The
+committed `55285ea` trainer carries gradient settings (lr 0.5,
+CV 150 / final 300 / NUM 150 epochs) under which training
+zeroes/explodes the weights — verified directly: fold NUM heads
+trained at those settings score 0.13 on their own training rows.
+Stage 1's artefacts (heads, dumps, results) were produced by the
+archphase *working copy* of `controller.cor`, whose header
+records the diagnosis and the as-built settings: **lr 0.02,
+CV 400, final OP/PLACE 1000, NUM 500 epochs**. The committed tip
+therefore does not reproduce Stage 1's training; the fix exists
+only as an uncommitted working-copy modification. This engine's
+fold training follows the as-built settings (OP/PLACE 400 epochs
+at lr 0.02, NUM 500 at lr 0.02, via `cal_train_num`), and its
+baseline (§2) uses Stage 1's saved heads — which is why the
+baseline reproduces Stage 1's recorded rows exactly while a
+from-committed-source retrain would not. Stage 1's own
+reconciliation of its working copy with the committed tip is
+Stage 1's business; it is flagged here because every later
+engine will meet the same divergence.
