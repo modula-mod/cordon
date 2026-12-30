@@ -954,7 +954,8 @@ fn is_builtin(n: string) -> bool {
         || n == "hw_threads"
         || n == "net_listen" || n == "net_accept" || n == "net_read" || n == "net_write" || n == "net_close"
         || n == "net_connect" || n == "net_listen_local"
-        || n == "net_listen_unix" || n == "net_connect_unix" || n == "net_peer_name" || n == "now_epoch_ms";
+        || n == "net_listen_unix" || n == "net_connect_unix" || n == "net_peer_name" || n == "now_epoch_ms"
+        || n == "zlib_compress" || n == "zlib_decompress";
 }
 
 fn is_numeric_t(t: string) -> bool {
@@ -1580,6 +1581,9 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "net_peer_name" {
                     return "string";
                 }
+                if callee.text == "zlib_compress" || callee.text == "zlib_decompress" {
+                    return "string";
+                }
                 if callee.text == "ftrunc" {
                     return "i64";
                 }
@@ -1640,6 +1644,9 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "net_peer_name" {
                     return "string";
                 }
+                if callee.text == "zlib_compress" || callee.text == "zlib_decompress" {
+                    return "string";
+                }
                 if callee.text == "net_read" {
                     return "string";
                 }
@@ -1697,6 +1704,7 @@ fn prelude_lines() -> Array<string> {
     push(lines, "#include <netdb.h>");
     push(lines, "#include <unistd.h>");
     push(lines, "#include <signal.h>");
+    push(lines, "#include <dlfcn.h>");
     push(lines, "using namespace std;");
     push(lines, "static vector<string> __cordon_args;");
     push(lines, "static string __cordon_exe;");
@@ -1930,6 +1938,47 @@ fn prelude_lines() -> Array<string> {
     push(lines, "    return string();");
     push(lines, "}");
     push(lines, "static long long cordon_net_close(long long fd) { if (fd < 0) return 0; return (long long)::close((int)fd); }");
+    push(lines, "static void* cordon_zlib_handle() {");
+    push(lines, "    static void* h = dlopen(\"libz.so.1\", RTLD_LAZY | RTLD_LOCAL);");
+    push(lines, "    if (!h) { h = dlopen(\"libz.so\", RTLD_LAZY | RTLD_LOCAL); }");
+    push(lines, "    return h;");
+    push(lines, "}");
+    push(lines, "typedef unsigned long (*cordon_z_bound_fn)(unsigned long);");
+    push(lines, "typedef int (*cordon_z_comp_fn)(unsigned char*, unsigned long*, const unsigned char*, unsigned long, int);");
+    push(lines, "typedef int (*cordon_z_unc_fn)(unsigned char*, unsigned long*, const unsigned char*, unsigned long*);");
+    push(lines, "static string cordon_zlib_compress(const string& data, long long level) {");
+    push(lines, "    void* h = cordon_zlib_handle();");
+    push(lines, "    if (!h) return string();");
+    push(lines, "    cordon_z_bound_fn bound_fn = (cordon_z_bound_fn)dlsym(h, \"compressBound\");");
+    push(lines, "    cordon_z_comp_fn comp_fn = (cordon_z_comp_fn)dlsym(h, \"compress2\");");
+    push(lines, "    if (!bound_fn || !comp_fn) return string();");
+    push(lines, "    unsigned long cap = bound_fn((unsigned long)data.size());");
+    push(lines, "    string out;");
+    push(lines, "    out.resize((size_t)cap);");
+    push(lines, "    unsigned long outlen = cap;");
+    push(lines, "    int rc = comp_fn((unsigned char*)out.data(), &outlen, (const unsigned char*)data.data(), (unsigned long)data.size(), (int)level);");
+    push(lines, "    if (rc != 0) return string();");
+    push(lines, "    out.resize((size_t)outlen);");
+    push(lines, "    return out;");
+    push(lines, "}");
+    push(lines, "static string cordon_zlib_decompress(const string& data) {");
+    push(lines, "    void* h = cordon_zlib_handle();");
+    push(lines, "    if (!h) return string();");
+    push(lines, "    cordon_z_unc_fn unc_fn = (cordon_z_unc_fn)dlsym(h, \"uncompress2\");");
+    push(lines, "    if (!unc_fn) return string();");
+    push(lines, "    unsigned long cap = (unsigned long)data.size() * 4 + 65536;");
+    push(lines, "    for (int tries = 0; tries < 24; tries++) {");
+    push(lines, "        string out;");
+    push(lines, "        out.resize((size_t)cap);");
+    push(lines, "        unsigned long outlen = cap;");
+    push(lines, "        unsigned long srclen = (unsigned long)data.size();");
+    push(lines, "        int rc = unc_fn((unsigned char*)out.data(), &outlen, (const unsigned char*)data.data(), &srclen);");
+    push(lines, "        if (rc == 0) { out.resize((size_t)outlen); return out; }");
+    push(lines, "        if (rc != -5) return string();");
+    push(lines, "        cap = cap * 2 + 65536;");
+    push(lines, "    }");
+    push(lines, "    return string();");
+    push(lines, "}");
     return lines;
 }
 
@@ -2135,7 +2184,7 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "len" {
                 return "i64";
             }
-            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" || n == "getenv" || n == "exe_path" || n == "net_peer_name" {
+            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" || n == "getenv" || n == "exe_path" || n == "net_peer_name" || n == "zlib_compress" || n == "zlib_decompress" {
                 return "string";
             }
             if n == "args" {
@@ -2535,6 +2584,8 @@ fn gen_call(cg: Cg, e: Node) -> string {
     if n == "net_listen_unix" { return "cordon_net_listen_unix(" + args[0] + ")"; }
     if n == "net_connect_unix" { return "cordon_net_connect_unix(" + args[0] + ")"; }
     if n == "net_peer_name" { return "cordon_net_peer_name(" + args[0] + ")"; }
+    if n == "zlib_compress" { return "cordon_zlib_compress(" + args[0] + ", " + args[1] + ")"; }
+    if n == "zlib_decompress" { return "cordon_zlib_decompress(" + args[0] + ")"; }
     if n == "ftrunc" {
         return "((long long)(" + args[0] + "))";
     }

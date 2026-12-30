@@ -476,6 +476,17 @@ ok "data library: JSON parse/canonical/pretty + Base64 (real Seal artefacts veri
 grep -q "NET_RUNTIME_PROOFS PASS" /tmp/cordon-net-runtime.log || { echo "FAIL - net runtime proofs incomplete"; cat /tmp/cordon-net-runtime.log; exit 1; }
 ok "runtime networking: Unix sockets (0600), peer identity and wall-clock epoch proofs"
 
+# Language Programme Phase D runtime feature: zlib compression
+# (the Pandora Compress pack toolchain stands on it). The
+# builtins call the same libz entry points CPython's zlib module
+# wraps; byte-identity is proven against recorded CPython
+# vectors, and the fixpoint above proves the compiler change
+# self-hosts.
+"$CORDON" build tests/zlib_runtime_proofs.cor -o /tmp/cordon-zlib-runtime-proofs > /dev/null || { echo "FAIL - zlib runtime proofs build"; exit 1; }
+/tmp/cordon-zlib-runtime-proofs > /tmp/cordon-zlib-runtime.log 2>&1 || { echo "FAIL - zlib runtime proofs"; cat /tmp/cordon-zlib-runtime.log; exit 1; }
+grep -q "ZLIB_RUNTIME_PROOFS PASS" /tmp/cordon-zlib-runtime.log || { echo "FAIL - zlib runtime proofs incomplete"; cat /tmp/cordon-zlib-runtime.log; exit 1; }
+ok "runtime compression: zlib compress/decompress byte-identical to CPython zlib (recorded vectors)"
+
 # Phase 0 enforcement (LANGUAGE-PROGRAMME.md): no NEW foreign files
 # beyond the enforcement baseline — the suite-level fence behind the
 # commit-time hook (tools/enforcement/hooks/pre-commit). Fires in
