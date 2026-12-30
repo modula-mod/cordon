@@ -1,0 +1,1389 @@
+// tools/controller/controller.cor — Learned Symbolic Controller,
+// Stage 1 driver. Subcommands:
+//
+//   labels  ITEMS.tsv OUT.tsv
+//       Derive selection labels mechanically from item structures
+//       and verify: executing each labelled operation on its
+//       labelled arguments must reproduce the item's expected
+//       answer. Prints per-family counts and any mismatch BY NAME.
+//   ops
+//       Executor harness: every operation against an independently
+//       written native-i64 reference on generated cases (>= 10,000
+//       per operation; the two word operations' whole domain is
+//       0..99, so exhaustive 100 + full round-trip — disclosed in
+//       docs/v1/SYMBOLIC-CONTROLLER.md section 6).
+//   dump    MODEL.cinf ITEMS.tsv OUT.tsv IDX.tsv
+//       Teacher-forced forward per item; writes promptlast and
+//       span-last activation rows (xin layers 0..5 + xfin) in the
+//       mind-probe TSV format, plus an index of token-span values.
+//   train   POOLITEMS POOLDUMP POOLIDX POOLLABELS MODEL HEADS.out
+//       Trains the selector heads on the TRAINING POOL ONLY (5-fold
+//       CV for the L2 grid on the OP and PLACE heads; NUM heads use
+//       the OP head's chosen lambda — compute-driven, disclosed).
+//       GD settings (fixed here, chosen on pool CV only): OP/PLACE
+//       lr 0.5, CV epochs 150, final epochs 300; NUM lr 0.5,
+//       epochs 150. Abstention threshold tau per the registered
+//       rule from out-of-fold OP probabilities.
+//   eval    ITEMS DUMP IDX LABELS MODE HEADS SETNAME OUT.tsv
+//       MODE in {learned, oracle, router}. Reports OPERATION
+//       SELECTION, ARGUMENT BINDING and FINAL CORRECTNESS per set
+//       and per family, abstention accounting, and the Bleed mark
+//       distribution. HEADS may be "-" for oracle/router.
+//   gencomp OUT.tsv
+//       Generates the sealed composition evaluation set (60 items,
+//       deterministic LCG seed 501001) and prints its sha256-style
+//       digest (ctrl_fnv over the file bytes) for the seal record.
+//   evalcomp MODEL COMP HEADS OUT.tsv
+//       Composition evaluation, live forwards: learned two-cycle,
+//       oracle chains, router two-cycle, on the sealed set.
+//   ask     MODEL.cinf HEADS QUESTION.txt
+//       The isolated interactive hybrid checkpoint: one arbitrary
+//       question in, full evidence trace out (selection, binding,
+//       execution, Bleed mark). Nothing live; a standalone binary.
+//
+// Design: docs/v1/SYMBOLIC-CONTROLLER.md (incl. section 13 mission
+// addendum). Selector features: xin layers 0..5 + xfin at the
+// position, concatenated: 7 * 512 = 3584.
+
+fn ctrl_f64i(x: i64) -> f64 { return to_f64(str_i64(x)); }
+
+fn ctrl_require(ok: bool, what: string) {
+    if !ok { eprint("controller: " + what + "\n"); exit(2); }
+}
+
+// ---------- model loading (cfg-tolerant reader, after mind_probe) --
+
+fn ctrl_read_model(path: string) -> InfModel {
+    var x: InfLoaded = inf_load_cinf(path);
+    let c: InfConfig = x.mdl.cfg;
+    ctrl_require(x.ok && c.L == 6 && c.D == 512 && c.V == 768 && (c.H == 4 || c.H == 8) && c.W == 128 && c.MLP == 1408
+        && cds_tok_merges_sha(x.mdl.tok) == "0fda5a1b079480553fbb6bb5ed57ccd1e6a2685d260ce6f6932fd20333ef9abc", "incompatible CINF");
+    return x.mdl;
+}
+
+fn ctrl_vec_csv(v: Array<f32>, off: i64, n: i64) -> string {
+    var s: string = "";
+    for i in 0..n {
+        if i > 0 { s = s + ","; }
+        s = s + str_f64(v[off + i]);
+    }
+    return s;
+}
+
+// Text-span char ranges of prompt (start, end) pairs, flattened.
+fn ctrl_span_ranges(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        if b >= 48 && b <= 57 {
+            let st: i64 = i;
+            while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 { i = i + 1; }
+            push(out, st);
+            push(out, i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Forward one item; returns feature rows for the three positions.
+// Fills globals-by-reference via a result struct of flat arrays.
+struct CFeat3 {
+    ok: bool;
+    promptlast: Array<f64>;
+    span0: Array<f64>;
+    span1: Array<f64>;
+    nspans: i64;
+    span0val: i64;
+    span1val: i64;
+}
+
+fn ctrl_forward_feats(var mdl: InfModel, var tok: InfTok, prompt: string, completion: string) -> CFeat3 {
+    var r: CFeat3 = CFeat3 { ok: false, promptlast: [], span0: [], span1: [],
+        nspans: 0, span0val: 0 - 1, span1val: 0 - 1 };
+    var pk: OneTokPack = one_tokenize_ex_eos(tok, prompt, completion, 255);
+    if !pk.valid { return r; }
+    let L: i64 = mdl.cfg.L;
+    let D: i64 = mdl.cfg.D;
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    inf_reset_state(st);
+    let n: i64 = len(pk.ids) - 1;
+    inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, st, buf);
+    var p_ids: Array<i64> = inf_tok_encode(tok, prompt);
+    let promptlast: i64 = len(p_ids) - 1;
+    if promptlast < 0 || promptlast >= n { return r; }
+    // Span last-token positions via prefix encodes.
+    let ranges: Array<i64> = ctrl_span_ranges(prompt);
+    var spanlast: Array<i64> = [];
+    var spanvals: Array<i64> = [];
+    var spans: Array<i64> = ctrl_text_spans(prompt);
+    for k in 0..len(spans) {
+        let cs: i64 = ranges[2 * k];
+        let ce: i64 = ranges[2 * k + 1];
+        var thru: Array<i64> = inf_tok_encode(tok, substring(prompt, 0, ce));
+        var pre: Array<i64> = inf_tok_encode(tok, substring(prompt, 0, cs));
+        if len(thru) <= len(pre) || len(thru) - 1 >= n { return r; }
+        push(spanlast, len(thru) - 1);
+        push(spanvals, spans[k]);
+    }
+    r.nspans = len(spans);
+    if len(spans) > 0 { r.span0val = spans[0]; }
+    if len(spans) > 1 { r.span1val = spans[1]; }
+    r.promptlast = ctrl_pos_feats(buf, promptlast, L, D);
+    if len(spans) > 0 { r.span0 = ctrl_pos_feats(buf, spanlast[0], L, D); }
+    if len(spans) > 1 { r.span1 = ctrl_pos_feats(buf, spanlast[1], L, D); }
+    r.ok = true;
+    return r;
+}
+
+fn ctrl_pos_feats(buf: InfBuf, pos: i64, L: i64, D: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    for l in 0..L {
+        for j in 0..D { push(out, buf.layers[l].x_in[pos * D + j]); }
+    }
+    for j in 0..D { push(out, buf.x_final[pos * D + j]); }
+    return out;
+}
+
+// ---------- dump subcommand ----------
+
+fn ctrl_dump(model_path: string, items_path: string, out_path: string, idx_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    let L: i64 = mdl.cfg.L;
+    let D: i64 = mdl.cfg.D;
+    var out: string = "# ctrl dump model=" + model_path + " L=" + str_i64(L) + " D=" + str_i64(D) + "\n";
+    var idx: string = "# idx\tnspans\tspan0val\tspan1val\n";
+    var skipped: i64 = 0;
+    for i in 0..len(items) {
+        let f: CFeat3 = ctrl_forward_feats(mdl, tok, items[i].prompt, items[i].completion);
+        if !f.ok { skipped = skipped + 1; continue; }
+        // Rows are: idx, structure, pos, slot(0..6), csv — one row
+        // per (position, slot); features inline (dump format v2,
+        // mind-style TSV; the loader below is its only reader).
+        var sets: Array<Array<f64>> = [f.promptlast, f.span0, f.span1];
+        var names: Array<string> = ["promptlast", "span0last", "span1last"];
+        var avail: Array<bool> = [true, f.nspans > 0, f.nspans > 1];
+        for s in 0..3 {
+            if !avail[s] { continue; }
+            for slot in 0..7 {
+                var csv: string = "";
+                for j in 0..D {
+                    if j > 0 { csv = csv + ","; }
+                    csv = csv + str_f64(sets[s][slot * D + j]);
+                }
+                out = out + str_i64(i) + "\t" + items[i].structure + "\t" + names[s]
+                    + "\t" + str_i64(slot) + "\t" + csv + "\n";
+            }
+        }
+        idx = idx + str_i64(i) + "\t" + str_i64(f.nspans) + "\t" + str_i64(f.span0val)
+            + "\t" + str_i64(f.span1val) + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write dump");
+    ctrl_require(write_file(idx_path, idx), "write idx");
+    print("DUMP items=" + str_i64(len(items)) + " skipped=" + str_i64(skipped) + "\n");
+}
+
+// ---------- dump loading ----------
+
+struct CFeats {
+    n: i64;
+    pf: Array<f64>;
+    s0: Array<f64>;
+    s1: Array<f64>;
+    has1: Array<i64>;
+    present: Array<i64>;
+    span0val: Array<i64>;
+    span1val: Array<i64>;
+}
+
+fn ctrl_load_dump(dump_path: string, idx_path: string, nitems: i64) -> CFeats {
+    let F: i64 = 3584;
+    var pf: Array<f64> = [];
+    var s0: Array<f64> = [];
+    var s1: Array<f64> = [];
+    var has1: Array<i64> = [];
+    var present: Array<i64> = [];
+    var span0val: Array<i64> = [];
+    var span1val: Array<i64> = [];
+    for i in 0..(nitems * F) { push(pf, 0.0); push(s0, 0.0); push(s1, 0.0); }
+    for i in 0..nitems { push(has1, 0); push(present, 0); push(span0val, 0 - 1); push(span1val, 0 - 1); }
+    let content: string = read_file(dump_path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    for li in 0..len(lines) {
+        let line: string = lines[li];
+        if len(line) == 0 || ord_at(line, 0) == 35 { continue; }
+        var fld: Array<string> = ctrl_split_byte(line, 9);
+        if len(fld) != 5 { continue; }
+        let idx: i64 = ctrl_parse_i64(fld[0]);
+        if idx < 0 || idx >= nitems { continue; }
+        let slot: i64 = ctrl_parse_i64(fld[3]);
+        var vals: Array<string> = ctrl_split_byte(fld[4], 44);
+        if len(vals) != 512 { continue; }
+        for j in 0..512 {
+            let v: f64 = to_f64(vals[j]);
+            if fld[2] == "promptlast" { pf[idx * F + slot * 512 + j] = v; }
+            if fld[2] == "span0last" { s0[idx * F + slot * 512 + j] = v; }
+            if fld[2] == "span1last" { s1[idx * F + slot * 512 + j] = v; }
+        }
+        if fld[2] == "promptlast" { present[idx] = 1; }
+        if fld[2] == "span1last" { has1[idx] = 1; }
+    }
+    let icontent: string = read_file(idx_path);
+    var ilines: Array<string> = ctrl_split_byte(icontent, 10);
+    for li in 0..len(ilines) {
+        let line: string = ilines[li];
+        if len(line) == 0 || ord_at(line, 0) == 35 { continue; }
+        var fld: Array<string> = ctrl_split_byte(line, 9);
+        if len(fld) != 4 { continue; }
+        let idx: i64 = ctrl_parse_i64(fld[0]);
+        if idx < 0 || idx >= nitems { continue; }
+        span0val[idx] = ctrl_parse_i64(fld[2]);
+        span1val[idx] = ctrl_parse_i64(fld[3]);
+    }
+    var f: CFeats = CFeats { n: nitems, pf: pf, s0: s0, s1: s1, has1: has1,
+        present: present, span0val: span0val, span1val: span1val };
+    return f;
+}
+
+fn ctrl_row(feats: Array<f64>, i: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    for j in 0..3584 { push(out, feats[i * 3584 + j]); }
+    return out;
+}
+
+// ---------- logistic regression heads ----------
+
+struct CHead {
+    nc: i64;
+    w: Array<f64>;
+    b: Array<f64>;
+    mean: Array<f64>;
+    std: Array<f64>;
+}
+
+fn ctrl_std_fit(x: Array<f64>, rows: Array<i64>, F: i64) -> CHead {
+    // Returns a head shell carrying mean/std over the given rows.
+    var h: CHead = CHead { nc: 0, w: [], b: [], mean: [], std: [] };
+    let n: i64 = len(rows);
+    for j in 0..F {
+        var m: f64 = 0.0;
+        for r in 0..n { m = m + x[rows[r] * F + j]; }
+        m = m / ctrl_f64i(n);
+        var v: f64 = 0.0;
+        for r in 0..n { let d: f64 = x[rows[r] * F + j] - m; v = v + d * d; }
+        v = v / ctrl_f64i(n);
+        var sd: f64 = sqrt(v);
+        if sd < 0.000000001 { sd = 1.0; }
+        push(h.mean, m);
+        push(h.std, sd);
+    }
+    return h;
+}
+
+fn ctrl_lr_train(x: Array<f64>, rows: Array<i64>, y: Array<i64>, F: i64, C: i64,
+                 lambda: f64, epochs: i64, lr: f64, mean: Array<f64>, std: Array<f64>) -> CHead {
+    var h: CHead = CHead { nc: C, w: [], b: [], mean: mean, std: std };
+    for i in 0..(C * F) { push(h.w, 0.0); }
+    for c in 0..C { push(h.b, 0.0); }
+    let n: i64 = len(rows);
+    // Standardised copy of the training rows (flat, row-major).
+    var xs: Array<f64> = [];
+    for r in 0..n {
+        for j in 0..F { push(xs, (x[rows[r] * F + j] - mean[j]) / std[j]); }
+    }
+    var probs: Array<f64> = [];
+    for i in 0..(n * C) { push(probs, 0.0); }
+    var ep: i64 = 0;
+    while ep < epochs {
+        // Forward + accumulate gradients.
+        var gw: Array<f64> = [];
+        for i in 0..(C * F) { push(gw, 0.0); }
+        var gb: Array<f64> = [];
+        for c in 0..C { push(gb, 0.0); }
+        for r in 0..n {
+            var mx: f64 = 0.0 - 1.0e30;
+            for c in 0..C {
+                var z: f64 = h.b[c];
+                for j in 0..F { z = z + h.w[c * F + j] * xs[r * F + j]; }
+                probs[r * C + c] = z;
+                if z > mx { mx = z; }
+            }
+            var sum: f64 = 0.0;
+            for c in 0..C {
+                let e: f64 = exp(probs[r * C + c] - mx);
+                probs[r * C + c] = e;
+                sum = sum + e;
+            }
+            for c in 0..C {
+                let p: f64 = probs[r * C + c] / sum;
+                var g: f64 = p;
+                if y[r] == c { g = p - 1.0; }
+                gb[c] = gb[c] + g;
+                for j in 0..F { gw[c * F + j] = gw[c * F + j] + g * xs[r * F + j]; }
+            }
+        }
+        let inv: f64 = 1.0 / ctrl_f64i(n);
+        for c in 0..C {
+            h.b[c] = h.b[c] - lr * gb[c] * inv;
+            for j in 0..F {
+                h.w[c * F + j] = h.w[c * F + j] - lr * (gw[c * F + j] * inv + 2.0 * lambda * h.w[c * F + j]);
+            }
+        }
+        ep = ep + 1;
+    }
+    return h;
+}
+
+fn ctrl_head_probs(h: CHead, xrow: Array<f64>) -> Array<f64> {
+    let F: i64 = 3584;
+    var out: Array<f64> = [];
+    var mx: f64 = 0.0 - 1.0e30;
+    for c in 0..h.nc {
+        var z: f64 = h.b[c];
+        for j in 0..F { z = z + h.w[c * F + j] * ((xrow[j] - h.mean[j]) / h.std[j]); }
+        push(out, z);
+        if z > mx { mx = z; }
+    }
+    var sum: f64 = 0.0;
+    for c in 0..h.nc {
+        let e: f64 = exp(out[c] - mx);
+        out[c] = e;
+        sum = sum + e;
+    }
+    for c in 0..h.nc { out[c] = out[c] / sum; }
+    return out;
+}
+
+fn ctrl_argmax(v: Array<f64>) -> i64 {
+    var bi: i64 = 0;
+    for i in 1..len(v) { if v[i] > v[bi] { bi = i; } }
+    return bi;
+}
+
+fn ctrl_head_acc(h: CHead, x: Array<f64>, rows: Array<i64>, y: Array<i64>) -> f64 {
+    var ok: i64 = 0;
+    for r in 0..len(rows) {
+        let probs: Array<f64> = ctrl_head_probs(h, ctrl_row(x, rows[r]));
+        if ctrl_argmax(probs) == y[r] { ok = ok + 1; }
+    }
+    return ctrl_f64i(ok) / ctrl_f64i(len(rows));
+}
+
+// Deterministic fold assignment: hash-shuffle positions, fold = pos%5.
+fn ctrl_folds(n: i64, seed: i64) -> Array<i64> {
+    var keys: Array<i64> = [];
+    for i in 0..n {
+        var k: i64 = (i + 1) * 2654435761 + seed;
+        k = k - (k / 2147483648) * 2147483648;
+        if k < 0 { k = k + 2147483648; }
+        push(keys, k);
+    }
+    var order: Array<i64> = [];
+    for i in 0..n { push(order, i); }
+    // Insertion sort by key.
+    for i in 1..n {
+        var j: i64 = i;
+        while j > 0 && keys[order[j - 1]] > keys[order[j]] {
+            let t: i64 = order[j - 1];
+            order[j - 1] = order[j];
+            order[j] = t;
+            j = j - 1;
+        }
+    }
+    var fold: Array<i64> = [];
+    for i in 0..n { push(fold, 0); }
+    for p in 0..n { fold[order[p]] = p - (p / 5) * 5; }
+    return fold;
+}
+
+fn ctrl_cv_lambda(x: Array<f64>, y: Array<i64>, F: i64, C: i64, name: string) -> f64 {
+    let n: i64 = len(y);
+    var rows: Array<i64> = [];
+    for i in 0..n { push(rows, i); }
+    let folds: Array<i64> = ctrl_folds(n, 501001);
+    let grid: Array<f64> = [1.0, 3.0, 10.0, 30.0];
+    var best_lam: f64 = 30.0;
+    var best_acc: f64 = 0.0 - 1.0;
+    for gi in 0..len(grid) {
+        let lam: f64 = grid[gi];
+        var acc_sum: f64 = 0.0;
+        for f in 0..5 {
+            var tr: Array<i64> = [];
+            var te: Array<i64> = [];
+            var ytr: Array<i64> = [];
+            var yte: Array<i64> = [];
+            for i in 0..n {
+                if folds[i] == f { push(te, i); push(yte, y[i]); }
+                else { push(tr, i); push(ytr, y[i]); }
+            }
+            let shell: CHead = ctrl_std_fit(x, tr, F);
+            let h: CHead = ctrl_lr_train(x, tr, ytr, F, C, lam, 150, 0.5, shell.mean, shell.std);
+            acc_sum = acc_sum + ctrl_head_acc(h, x, te, yte);
+        }
+        let acc: f64 = acc_sum / 5.0;
+        print("CV " + name + " lambda=" + str_f64(lam) + " acc=" + str_f64(acc) + "\n");
+        if acc >= best_acc { best_acc = acc; best_lam = lam; }
+    }
+    print("CV " + name + " chosen lambda=" + str_f64(best_lam) + "\n");
+    return best_lam;
+}
+
+// Out-of-fold OP probabilities (for the tau rule), at a given lambda.
+fn ctrl_oof_maxprob(x: Array<f64>, y: Array<i64>, F: i64, C: i64, lam: f64) -> Array<f64> {
+    let n: i64 = len(y);
+    let folds: Array<i64> = ctrl_folds(n, 501001);
+    var out: Array<f64> = [];
+    for i in 0..n { push(out, 0.0); }
+    for f in 0..5 {
+        var tr: Array<i64> = [];
+        var ytr: Array<i64> = [];
+        for i in 0..n {
+            if folds[i] != f { push(tr, i); push(ytr, y[i]); }
+        }
+        let shell: CHead = ctrl_std_fit(x, tr, F);
+        let h: CHead = ctrl_lr_train(x, tr, ytr, F, C, lam, 150, 0.5, shell.mean, shell.std);
+        for i in 0..n {
+            if folds[i] == f {
+                let probs: Array<f64> = ctrl_head_probs(h, ctrl_row(x, i));
+                out[i] = probs[ctrl_argmax(probs)];
+            }
+        }
+    }
+    return out;
+}
+
+// ---------- labels ----------
+
+fn ctrl_args_eq(op: i64, p: CLabel, l: CLabel) -> bool {
+    if op == 7 { return p.phrase == l.phrase; }
+    if op == 6 || op == 8 { return p.a1 == l.a1; }
+    return p.a1 == l.a1 && p.a2 == l.a2;
+}
+
+fn ctrl_save_labels(items: Array<CItem>, path: string) -> i64 {
+    // Returns the mismatch count (verification failures).
+    var out: string = "";
+    var mism: i64 = 0;
+    var verified: i64 = 0;
+    var oov: i64 = 0;
+    for i in 0..len(items) {
+        let lab: CLabel = ctrl_derive_label(items[i]);
+        out = out + str_i64(i) + "\t" + items[i].structure + "\t" + str_i64(lab.op)
+            + "\t" + str_i64(lab.a1) + "\t" + str_i64(lab.a2) + "\t" + lab.phrase
+            + "\t" + items[i].expected + "\n";
+        if lab.op == 12 { oov = oov + 1; continue; }
+        let r: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+        if !r.ok || r.text != items[i].expected {
+            mism = mism + 1;
+            var okflag: i64 = 0;
+            if r.ok { okflag = 1; }
+            print("MISMATCH idx=" + str_i64(i) + " family=" + items[i].structure
+                + " expected=[" + items[i].expected + "] got=[" + r.text + "] ok=" + str_i64(okflag) + "\n");
+        } else {
+            verified = verified + 1;
+        }
+    }
+    ctrl_require(write_file(path, out), "write labels");
+    print("LABELS total=" + str_i64(len(items)) + " verified=" + str_i64(verified)
+        + " oov=" + str_i64(oov) + " mismatches=" + str_i64(mism) + "\n");
+    return mism;
+}
+
+fn ctrl_load_labels(path: string, n: i64) -> Array<CLabel> {
+    var out: Array<CLabel> = [];
+    for i in 0..n { push(out, CLabel { op: 12, a1: 0, a2: 0, phrase: "" }); }
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    for li in 0..len(lines) {
+        if len(lines[li]) == 0 { continue; }
+        var f: Array<string> = ctrl_split_byte(lines[li], 9);
+        if len(f) != 7 { continue; }
+        let idx: i64 = ctrl_parse_i64(f[0]);
+        if idx < 0 || idx >= n { continue; }
+        out[idx] = CLabel { op: ctrl_parse_i64(f[2]), a1: ctrl_parse_i64(f[3]),
+            a2: ctrl_parse_i64(f[4]), phrase: f[5] };
+    }
+    return out;
+}
+
+// ---------- ops harness (independent native references) ----------
+
+fn ctrl_ref_digit_at(n: i64, p: i64) -> i64 {
+    return (n / ctrl_pow10(p)) - ((n / ctrl_pow10(p)) / 10) * 10;
+}
+
+fn ctrl_ref_worth(n: i64, d: i64) -> i64 {
+    var p: i64 = ctrl_num_digits(n) - 1;
+    while p >= 0 {
+        if ctrl_ref_digit_at(n, p) == d { return d * ctrl_pow10(p); }
+        p = p - 1;
+    }
+    return -1;
+}
+
+fn ctrl_ref_words(n: i64) -> string {
+    // Independent renderer (recursive descent on tens/ones).
+    if n < 20 { return ctrl_unit_word(n); }
+    let t: i64 = n / 10;
+    let o: i64 = n - t * 10;
+    if o == 0 { return ctrl_tens_word(t); }
+    return ctrl_tens_word(t) + "-" + ctrl_unit_word(o);
+}
+
+fn ctrl_lcg(state: i64) -> i64 {
+    var s: i64 = state - (state / 2147483648) * 2147483648;
+    s = s * 1103515245 + 12345;
+    return s - (s / 2147483648) * 2147483648;
+}
+
+fn ctrl_ops_harness() -> i64 {
+    var fails: i64 = 0;
+    // DIGIT_AT / PLACE_VALUE / WORTH over 0..9999
+    var ok0: i64 = 0; var ok1: i64 = 0; var ok2: i64 = 0;
+    for n in 0..10000 {
+        let p: i64 = n - (n / 4) * 4;
+        let r0: CExec = ctrl_exec(0, n, p, "");
+        if r0.ok && r0.value == ctrl_ref_digit_at(n, p) { ok0 = ok0 + 1; }
+        let r1: CExec = ctrl_exec(1, n, p, "");
+        if r1.ok && r1.value == ctrl_ref_digit_at(n, p) * ctrl_pow10(p) { ok1 = ok1 + 1; }
+        let d: i64 = (n / 7) - ((n / 7) / 10) * 10;
+        let rw: CExec = ctrl_exec(2, n, d, "");
+        let ref: i64 = ctrl_ref_worth(n, d);
+        if ref < 0 { if !rw.ok { ok2 = ok2 + 1; } }
+        else { if rw.ok && rw.value == ref { ok2 = ok2 + 1; } }
+    }
+    print("OPS DIGIT_AT cases=10000 ok=" + str_i64(ok0) + "\n");
+    print("OPS PLACE_VALUE cases=10000 ok=" + str_i64(ok1) + "\n");
+    print("OPS WORTH cases=10000 ok=" + str_i64(ok2) + "\n");
+    if ok0 != 10000 || ok1 != 10000 || ok2 != 10000 { fails = fails + 1; }
+    // ASSEMBLE exhaustive 100x100; ADD exhaustive 100x100 + sampled wide
+    var ok3: i64 = 0; var ok11: i64 = 0;
+    for a in 0..100 {
+        for b in 0..100 {
+            let r: CExec = ctrl_exec(3, a, b, "");
+            if r.ok && r.value == a + b { ok3 = ok3 + 1; }
+            let r2: CExec = ctrl_exec(11, a, b, "");
+            if r2.ok && r2.value == a + b { ok11 = ok11 + 1; }
+        }
+    }
+    var st: i64 = 424243;
+    for i in 0..10000 {
+        st = ctrl_lcg(st); let a: i64 = st - (st / 10000) * 10000;
+        st = ctrl_lcg(st); let b: i64 = st - (st / 10000) * 10000;
+        let r: CExec = ctrl_exec(11, a, b, "");
+        if r.ok && r.value == a + b { ok11 = ok11 + 1; }
+    }
+    print("OPS ASSEMBLE cases=10000 ok=" + str_i64(ok3) + "\n");
+    print("OPS ADD cases=20000 ok=" + str_i64(ok11) + "\n");
+    if ok3 != 10000 || ok11 != 20000 { fails = fails + 1; }
+    // COMPOSE / MISSING_PART / EXPAND / ADD_TEN / ROUND_TEN over 0..9999
+    var ok4: i64 = 0; var ok5: i64 = 0; var ok6: i64 = 0; var ok9: i64 = 0; var ok10: i64 = 0;
+    for n in 0..10000 {
+        let o: i64 = n - (n / 10) * 10;
+        let rc: CExec = ctrl_exec(4, n, o, "");
+        if rc.ok && rc.value == n * 10 + o { ok4 = ok4 + 1; }
+        var b: i64 = (n * 37) - ((n * 37) / 1000) * 1000;
+        if b > n { b = b - (b / (n + 1)) * (n + 1); }
+        let rm: CExec = ctrl_exec(5, n, b, "");
+        if rm.ok && rm.value == n - b { ok5 = ok5 + 1; }
+        let re: CExec = ctrl_exec(6, n, 0, "");
+        let et: string = str_i64(n - o) + " + " + str_i64(o);
+        if re.ok && re.text == et { ok6 = ok6 + 1; }
+        var dir: i64 = 1;
+        if o >= 5 { dir = -1; }
+        if dir == -1 && n < 10 { dir = 1; }
+        let rt: CExec = ctrl_exec(9, n, dir, "");
+        if rt.ok && rt.value == n + dir * 10 { ok9 = ok9 + 1; }
+        var refr: i64 = n - o;
+        if o >= 5 { refr = n + (10 - o); }
+        let rr: CExec = ctrl_exec(10, n, 0, "");
+        if rr.ok && rr.value == refr { ok10 = ok10 + 1; }
+    }
+    print("OPS COMPOSE cases=10000 ok=" + str_i64(ok4) + "\n");
+    print("OPS MISSING_PART cases=10000 ok=" + str_i64(ok5) + "\n");
+    print("OPS EXPAND cases=10000 ok=" + str_i64(ok6) + "\n");
+    print("OPS ADD_TEN cases=10000 ok=" + str_i64(ok9) + "\n");
+    print("OPS ROUND_TEN cases=10000 ok=" + str_i64(ok10) + "\n");
+    if ok4 != 10000 || ok5 != 10000 || ok6 != 10000 || ok9 != 10000 || ok10 != 10000 { fails = fails + 1; }
+    // Word operations: whole domain is 0..99 (disclosed deviation).
+    var ok7: i64 = 0; var ok8: i64 = 0;
+    for n in 0..100 {
+        let w: string = ctrl_ref_words(n);
+        let rp: CExec = ctrl_exec(7, 0, 0, w);
+        if rp.ok && rp.value == n { ok7 = ok7 + 1; }
+        let rr2: CExec = ctrl_exec(8, n, 0, "");
+        if rr2.ok && rr2.text == w { ok8 = ok8 + 1; }
+    }
+    print("OPS WORDS_TO_NUMBER cases=100 ok=" + str_i64(ok7) + " (domain 0..99 exhaustive + round-trip)\n");
+    print("OPS NUMBER_TO_WORDS cases=100 ok=" + str_i64(ok8) + " (domain 0..99 exhaustive)\n");
+    if ok7 != 100 || ok8 != 100 { fails = fails + 1; }
+    print("OPS-ALL fails=" + str_i64(fails) + "\n");
+    return fails;
+}
+
+// ---------- heads IO ----------
+
+struct CHeads {
+    tau: f64;
+    op: CHead;
+    pl: CHead;
+    n0t: CHead;
+    n0o: CHead;
+    n1t: CHead;
+    n1o: CHead;
+}
+
+fn ctrl_csv_f64(v: Array<f64>) -> string {
+    var s: string = "";
+    for i in 0..len(v) {
+        if i > 0 { s = s + ","; }
+        s = s + str_f64(v[i]);
+    }
+    return s;
+}
+
+fn ctrl_head_text(name: string, h: CHead) -> string {
+    var s: string = "HEAD " + name + "\nNC " + str_i64(h.nc) + "\n";
+    s = s + "MEAN " + ctrl_csv_f64(h.mean) + "\n";
+    s = s + "STD " + ctrl_csv_f64(h.std) + "\n";
+    for c in 0..h.nc {
+        var row: Array<f64> = [];
+        for j in 0..3584 { push(row, h.w[c * 3584 + j]); }
+        s = s + "W " + ctrl_csv_f64(row) + "\n";
+    }
+    s = s + "B " + ctrl_csv_f64(h.b) + "\n";
+    return s;
+}
+
+fn ctrl_save_heads(h: CHeads, path: string) {
+    var s: string = "CTRLHEADS1\nTAU " + str_f64(h.tau) + "\n";
+    s = s + ctrl_head_text("OP", h.op);
+    s = s + ctrl_head_text("PLACE", h.pl);
+    s = s + ctrl_head_text("NUM0T", h.n0t);
+    s = s + ctrl_head_text("NUM0O", h.n0o);
+    s = s + ctrl_head_text("NUM1T", h.n1t);
+    s = s + ctrl_head_text("NUM1O", h.n1o);
+    ctrl_require(write_file(path, s), "write heads");
+}
+
+fn ctrl_parse_csv_f64(s: string) -> Array<f64> {
+    var parts: Array<string> = ctrl_split_byte(s, 44);
+    var out: Array<f64> = [];
+    for i in 0..len(parts) { push(out, to_f64(parts[i])); }
+    return out;
+}
+
+fn ctrl_load_heads(path: string) -> CHeads {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    ctrl_require(len(lines) > 2 && lines[0] == "CTRLHEADS1", "heads magic");
+    var tau: f64 = 0.5;
+    var heads: Array<CHead> = [];
+    var cur: i64 = 1;
+    if ctrl_contains(lines[1], "TAU ") { tau = to_f64(substring(lines[1], 4, len(lines[1]) - 4)); cur = 2; }
+    while cur < len(lines) {
+        if !ctrl_contains(lines[cur], "HEAD ") { cur = cur + 1; continue; }
+        cur = cur + 1;
+        var h: CHead = CHead { nc: 0, w: [], b: [], mean: [], std: [] };
+        // NC line
+        h.nc = ctrl_parse_i64(substring(lines[cur], 3, len(lines[cur]) - 3));
+        cur = cur + 1;
+        h.mean = ctrl_parse_csv_f64(substring(lines[cur], 5, len(lines[cur]) - 5));
+        cur = cur + 1;
+        h.std = ctrl_parse_csv_f64(substring(lines[cur], 4, len(lines[cur]) - 4));
+        cur = cur + 1;
+        for c in 0..h.nc {
+            var row: Array<f64> = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+            for j in 0..len(row) { push(h.w, row[j]); }
+            cur = cur + 1;
+        }
+        h.b = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+        cur = cur + 1;
+        push(heads, h);
+    }
+    ctrl_require(len(heads) == 6, "heads count");
+    return CHeads { tau: tau, op: heads[0], pl: heads[1], n0t: heads[2],
+        n0o: heads[3], n1t: heads[4], n1o: heads[5] };
+}
+
+// ---------- train ----------
+
+fn ctrl_op_class(op: i64) -> i64 {
+    if op == 0 { return 0; }
+    if op == 1 { return 1; }
+    if op == 3 { return 2; }
+    if op == 5 { return 3; }
+    return -1;
+}
+
+fn ctrl_class_op(c: i64) -> i64 {
+    if c == 0 { return 0; }
+    if c == 1 { return 1; }
+    if c == 2 { return 3; }
+    return 5;
+}
+
+fn ctrl_train(items_path: string, dump_path: string, idx_path: string,
+              labels_path: string, model_tag: string, heads_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    let n: i64 = len(items);
+    var labels: Array<CLabel> = ctrl_load_labels(labels_path, n);
+    var feats: CFeats = ctrl_load_dump(dump_path, idx_path, n);
+    let F: i64 = 3584;
+    var present_ct: i64 = 0;
+    for i in 0..n { if feats.present[i] == 1 { present_ct = present_ct + 1; } }
+    print("TRAIN items=" + str_i64(n) + " dumped=" + str_i64(present_ct) + " model=" + model_tag + "\n");
+    // OP dataset (all pool items)
+    var yop: Array<i64> = [];
+    for i in 0..n {
+        let c: i64 = ctrl_op_class(labels[i].op);
+        ctrl_require(c >= 0, "pool label op outside trained classes at idx " + str_i64(i));
+        push(yop, c);
+    }
+    let lam_op: f64 = ctrl_cv_lambda(feats.pf, yop, F, 4, "OP");
+    // PLACE dataset (digit_at / digit_value / parts_missing items)
+    var pl_rows: Array<i64> = [];
+    var pl_y: Array<i64> = [];
+    for i in 0..n {
+        if labels[i].op == 0 || labels[i].op == 1 || labels[i].op == 5 {
+            let parts: Array<string> = ctrl_split_byte(ctrl_meta(items[i]), 44);
+            ctrl_require(len(parts) >= 2, "place meta missing at idx " + str_i64(i));
+            push(pl_rows, i);
+            push(pl_y, ctrl_parse_i64(parts[1]));
+        }
+    }
+    // PLACE CV works on a compacted matrix of the selected rows.
+    var plx: Array<f64> = [];
+    for r in 0..len(pl_rows) {
+        for j in 0..F { push(plx, feats.pf[pl_rows[r] * F + j]); }
+    }
+    let lam_pl: f64 = ctrl_cv_lambda(plx, pl_y, F, 2, "PLACE");
+    // Tau from out-of-fold OP probabilities.
+    let oof: Array<f64> = ctrl_oof_maxprob(feats.pf, yop, F, 4, lam_op);
+    var tau: f64 = 0.30;
+    let taus: Array<f64> = [0.30, 0.40, 0.50, 0.60, 0.70];
+    for ti in 0..len(taus) {
+        var cov: i64 = 0;
+        for i in 0..n { if oof[i] >= taus[ti] { cov = cov + 1; } }
+        let covf: f64 = ctrl_f64i(cov) / ctrl_f64i(n);
+        print("TAU cand=" + str_f64(taus[ti]) + " oof-coverage=" + str_f64(covf) + "\n");
+        if covf >= 0.90 { tau = taus[ti]; }
+    }
+    print("TAU chosen=" + str_f64(tau) + "\n");
+    // Final heads.
+    var all_rows: Array<i64> = [];
+    for i in 0..n { push(all_rows, i); }
+    let op_shell: CHead = ctrl_std_fit(feats.pf, all_rows, F);
+    let op_head: CHead = ctrl_lr_train(feats.pf, all_rows, yop, F, 4, lam_op, 300, 0.5, op_shell.mean, op_shell.std);
+    print("TRAINACC OP=" + str_f64(ctrl_head_acc(op_head, feats.pf, all_rows, yop)) + "\n");
+    var pl_rows_local: Array<i64> = [];
+    for r in 0..len(pl_rows) { push(pl_rows_local, r); }
+    let pl_shell: CHead = ctrl_std_fit(plx, pl_rows_local, F);
+    let pl_head: CHead = ctrl_lr_train(plx, pl_rows_local, pl_y, F, 2, lam_pl, 300, 0.5, pl_shell.mean, pl_shell.std);
+    print("TRAINACC PLACE=" + str_f64(ctrl_head_acc(pl_head, plx, pl_rows_local, pl_y)) + "\n");
+    // NUM heads: slot 0 and slot 1, tens and ones digit classifiers.
+    var heads: CHeads = CHeads { tau: tau, op: op_head, pl: pl_head,
+        n0t: op_head, n0o: op_head, n1t: op_head, n1o: op_head };
+    heads.n0t = ctrl_train_num(feats.s0, feats.span0val, all_rows, F, lam_op, 0);
+    heads.n0o = ctrl_train_num(feats.s0, feats.span0val, all_rows, F, lam_op, 1);
+    var rows1: Array<i64> = [];
+    for i in 0..n { if feats.has1[i] == 1 { push(rows1, i); } }
+    heads.n1t = ctrl_train_num(feats.s1, feats.span1val, rows1, F, lam_op, 0);
+    heads.n1o = ctrl_train_num(feats.s1, feats.span1val, rows1, F, lam_op, 1);
+    ctrl_save_heads(heads, heads_path);
+    print("HEADS saved " + heads_path + "\n");
+}
+
+fn ctrl_train_num(x: Array<f64>, vals: Array<i64>, rows: Array<i64>, F: i64, lam: f64, part: i64) -> CHead {
+    // part 0 = tens digit, 1 = ones digit of the span value.
+    var y: Array<i64> = [];
+    var xr: Array<f64> = [];
+    for r in 0..len(rows) {
+        let v: i64 = vals[rows[r]];
+        if v < 0 { continue; }
+        if part == 0 { push(y, v / 10 - ((v / 10) / 10) * 10); }
+        else { push(y, v - (v / 10) * 10); }
+        for j in 0..F { push(xr, x[rows[r] * F + j]); }
+    }
+    var local: Array<i64> = [];
+    for i in 0..len(y) { push(local, i); }
+    let shell: CHead = ctrl_std_fit(xr, local, F);
+    let h: CHead = ctrl_lr_train(xr, local, y, F, 10, lam, 150, 0.5, shell.mean, shell.std);
+    print("TRAINACC NUM part=" + str_i64(part) + " rows=" + str_i64(len(y))
+        + " acc=" + str_f64(ctrl_head_acc(h, xr, local, y)) + "\n");
+    return h;
+}
+
+// ---------- binder + learned prediction ----------
+
+fn ctrl_num_decode(heads: CHeads, slot: i64, feat: Array<f64>) -> i64 {
+    var ht: CHead = heads.n0t;
+    var ho: CHead = heads.n0o;
+    if slot == 1 { ht = heads.n1t; ho = heads.n1o; }
+    let t: i64 = ctrl_argmax(ctrl_head_probs(ht, feat));
+    let o: i64 = ctrl_argmax(ctrl_head_probs(ho, feat));
+    return t * 10 + o;
+}
+
+struct CPred {
+    abstain: bool;
+    bindfail: bool;
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+    prob: f64;
+}
+
+fn ctrl_predict(heads: CHeads, feats: CFeats, i: i64, prompt: string) -> CPred {
+    var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if feats.present[i] != 1 { return p; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, ctrl_row(feats.pf, i));
+    let c: i64 = ctrl_argmax(probs);
+    p.prob = probs[c];
+    if probs[c] < heads.tau { return p; }
+    p.abstain = false;
+    p.op = ctrl_class_op(c);
+    if p.op == 0 || p.op == 1 {
+        if feats.span0val[i] < 0 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, ctrl_row(feats.pf, i)));
+        return p;
+    }
+    if p.op == 3 {
+        if feats.span0val[i] < 0 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
+        if feats.has1[i] != 1 {
+            // Single-part assemble form: the second part is 0.
+            p.a2 = 0;
+            return p;
+        }
+        p.a2 = ctrl_num_decode(heads, 1, ctrl_row(feats.s1, i));
+        return p;
+    }
+    if p.op == 5 {
+        if feats.span0val[i] < 0 || feats.has1[i] != 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
+        var known: i64 = ctrl_num_decode(heads, 1, ctrl_row(feats.s1, i));
+        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    return p;
+}
+
+// Live variant for ask/evalcomp: features come from a CFeat3.
+fn ctrl_predict_live(heads: CHeads, f: CFeat3, prompt: string) -> CPred {
+    var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if !f.ok { return p; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    let c: i64 = ctrl_argmax(probs);
+    p.prob = probs[c];
+    if probs[c] < heads.tau { return p; }
+    p.abstain = false;
+    p.op = ctrl_class_op(c);
+    if p.op == 0 || p.op == 1 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        return p;
+    }
+    if p.op == 3 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 {
+            // Single-part assemble form: the second part is 0.
+            p.a2 = 0;
+            return p;
+        }
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 5 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    return p;
+}
+
+// ---------- eval ----------
+
+fn ctrl_eval(items_path: string, dump_path: string, idx_path: string,
+             labels_path: string, mode: string, heads_path: string,
+             setname: string, out_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    let n: i64 = len(items);
+    var labels: Array<CLabel> = ctrl_load_labels(labels_path, n);
+    var feats: CFeats = ctrl_load_dump(dump_path, idx_path, n);
+    var heads: CHeads = CHeads { tau: 0.5, op: CHead { nc: 0, w: [], b: [], mean: [], std: [] },
+        pl: CHead { nc: 0, w: [], b: [], mean: [], std: [] },
+        n0t: CHead { nc: 0, w: [], b: [], mean: [], std: [] },
+        n0o: CHead { nc: 0, w: [], b: [], mean: [], std: [] },
+        n1t: CHead { nc: 0, w: [], b: [], mean: [], std: [] },
+        n1o: CHead { nc: 0, w: [], b: [], mean: [], std: [] } };
+    if mode == "learned" { heads = ctrl_load_heads(heads_path); }
+    var out: string = "";
+    var op_ok: i64 = 0;
+    var bind_all: i64 = 0;
+    var bind_cond_ok: i64 = 0;
+    var final_ok: i64 = 0;
+    var abst: i64 = 0;
+    var corr_abst: i64 = 0;
+    var over_abst: i64 = 0;
+    var proven: i64 = 0;
+    var contradicted: i64 = 0;
+    var noclaim: i64 = 0;
+    var cov_n: i64 = 0;
+    var cov_final: i64 = 0;
+    var fam_names: Array<string> = [];
+    var fam_n: Array<i64> = [];
+    var fam_final: Array<i64> = [];
+    var fam_op: Array<i64> = [];
+    for i in 0..n {
+        let lab: CLabel = labels[i];
+        var pred: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+        if mode == "learned" {
+            pred = ctrl_predict(heads, feats, i, items[i].prompt);
+        } else {
+            if mode == "oracle" {
+                pred.abstain = lab.op == 12;
+                pred.op = lab.op; pred.a1 = lab.a1; pred.a2 = lab.a2; pred.phrase = lab.phrase;
+                pred.prob = 1.0;
+            } else {
+                let rl: CLabel = ctrl_route(items[i].prompt);
+                pred.abstain = rl.op == 12;
+                pred.op = rl.op; pred.a1 = rl.a1; pred.a2 = rl.a2; pred.phrase = rl.phrase;
+                pred.prob = 1.0;
+            }
+        }
+        var this_op_ok: i64 = 0;
+        var this_bind: i64 = 0;
+        var this_final: i64 = 0;
+        var mark: string = "NO-CLAIM";
+        var rendered: string = "";
+        if pred.abstain || pred.bindfail {
+            abst = abst + 1;
+            if ctrl_op_trained(lab.op) { over_abst = over_abst + 1; } else { corr_abst = corr_abst + 1; }
+            noclaim = noclaim + 1;
+        } else {
+            if pred.op == lab.op {
+                this_op_ok = 1;
+                var plab: CLabel = CLabel { op: pred.op, a1: pred.a1, a2: pred.a2, phrase: pred.phrase };
+                if ctrl_args_eq(lab.op, plab, lab) {
+                    this_bind = 1;
+                }
+            }
+            if pred.op != 12 {
+                let r: CExec = ctrl_exec(pred.op, pred.a1, pred.a2, pred.phrase);
+                if r.ok {
+                    rendered = r.text;
+                    mark = ctrl_bleed_check(pred.op, pred.a1, pred.a2, pred.phrase, rendered);
+                    if rendered == items[i].expected { this_final = 1; }
+                } else {
+                    noclaim = noclaim + 1;
+                }
+            } else {
+                noclaim = noclaim + 1;
+            }
+        }
+        if mark == "PROVEN" { proven = proven + 1; }
+        if mark == "CONTRADICTED" { contradicted = contradicted + 1; }
+        op_ok = op_ok + this_op_ok;
+        if this_op_ok == 1 {
+            bind_cond_ok = bind_cond_ok + this_bind;
+        }
+        if this_op_ok == 1 && this_bind == 1 { bind_all = bind_all + 1; }
+        final_ok = final_ok + this_final;
+        if ctrl_op_trained(lab.op) {
+            cov_n = cov_n + 1;
+            cov_final = cov_final + this_final;
+        }
+        // family tallies
+        var fi: i64 = -1;
+        for k in 0..len(fam_names) { if fam_names[k] == items[i].structure { fi = k; } }
+        if fi < 0 {
+            push(fam_names, items[i].structure);
+            push(fam_n, 0); push(fam_final, 0); push(fam_op, 0);
+            fi = len(fam_names) - 1;
+        }
+        fam_n[fi] = fam_n[fi] + 1;
+        fam_final[fi] = fam_final[fi] + this_final;
+        fam_op[fi] = fam_op[fi] + this_op_ok;
+        out = out + str_i64(i) + "\t" + items[i].structure + "\t" + ctrl_op_name(lab.op)
+            + "\t" + ctrl_op_name(pred.op) + "\t" + str_i64(pred.a1) + "\t" + str_i64(pred.a2)
+            + "\t" + pred.phrase + "\t" + str_i64(this_op_ok) + "\t" + str_i64(this_bind)
+            + "\t" + str_i64(this_final) + "\t" + mark + "\t" + rendered + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write eval rows");
+    let nf: f64 = ctrl_f64i(n);
+    var cond_denom: i64 = op_ok;
+    if cond_denom == 0 { cond_denom = 1; }
+    print("EVAL set=" + setname + " mode=" + mode + " n=" + str_i64(n)
+        + " op_acc=" + str_f64(ctrl_f64i(op_ok) / nf)
+        + " bind_joint_all=" + str_f64(ctrl_f64i(bind_all) / nf)
+        + " bind_joint_cond=" + str_f64(ctrl_f64i(bind_cond_ok) / ctrl_f64i(cond_denom))
+        + " final=" + str_i64(final_ok) + "/" + str_i64(n)
+        + " abstain=" + str_i64(abst) + " correct_abstain=" + str_i64(corr_abst)
+        + " over_abstain=" + str_i64(over_abst)
+        + " proven=" + str_i64(proven) + " contradicted=" + str_i64(contradicted)
+        + " noclaim=" + str_i64(noclaim)
+        + " covered_n=" + str_i64(cov_n) + " covered_final=" + str_i64(cov_final) + "\n");
+    for k in 0..len(fam_names) {
+        print("FAMILY set=" + setname + " mode=" + mode + " family=" + fam_names[k]
+            + " n=" + str_i64(fam_n[k]) + " op_ok=" + str_i64(fam_op[k])
+            + " final=" + str_i64(fam_final[k]) + "\n");
+    }
+}
+
+// ---------- composition set generation (sealed, evaluation-only) --
+
+struct CComp {
+    tmpl: string;
+    prompt: string;
+    expected: string;
+    op1: i64; a1: i64; a2: i64;
+    op2: i64; b1: i64; b2: i64;
+    followup: string;
+    covered: i64;
+}
+
+fn ctrl_comp_expected(c: CComp) -> string {
+    var x1: i64 = c.a1;
+    var x2: i64 = c.a2;
+    let r1: CExec = ctrl_exec(c.op1, x1, x2, "");
+    if !r1.ok { return "<execfail1>"; }
+    var y1: i64 = c.b1;
+    var y2: i64 = c.b2;
+    if y1 == -999 { y1 = r1.value; }
+    if y2 == -999 { y2 = r1.value; }
+    let r2: CExec = ctrl_exec(c.op2, y1, y2, "");
+    if !r2.ok { return "<execfail2>"; }
+    return r2.text;
+}
+
+fn ctrl_gencomp(path: string) {
+    var st: i64 = 501001;
+    var items: Array<CComp> = [];
+    for k in 0..6 {
+        // G1 ASSEMBLE -> DIGIT_AT tens
+        st = ctrl_lcg(st); let a: i64 = 11 + (st - (st / 89) * 89);
+        st = ctrl_lcg(st); let b: i64 = 11 + (st - (st / 89) * 89);
+        push(items, CComp { tmpl: "G1", covered: 1,
+            prompt: "What number is " + str_i64(a) + " + " + str_i64(b) + "? How many tens are in the result?",
+            expected: "", op1: 3, a1: a, a2: b, op2: 0, b1: -999, b2: 1,
+            followup: "How many tens are there in {R}?" });
+        // G2 ASSEMBLE -> PLACE_VALUE ones
+        st = ctrl_lcg(st); let a2v: i64 = 11 + (st - (st / 89) * 89);
+        st = ctrl_lcg(st); let b2v: i64 = 11 + (st - (st / 89) * 89);
+        push(items, CComp { tmpl: "G2", covered: 1,
+            prompt: "What number is " + str_i64(a2v) + " + " + str_i64(b2v) + "? What is the value of the ones digit of the result?",
+            expected: "", op1: 3, a1: a2v, a2: b2v, op2: 1, b1: -999, b2: 0,
+            followup: "In the number {R}, what is the value of the ones digit?" });
+        // G3 MISSING_PART -> DIGIT_AT ones
+        st = ctrl_lcg(st); let n3: i64 = 21 + (st - (st / 79) * 79);
+        st = ctrl_lcg(st); var k3: i64 = (st - (st / 9) * 9) * 10;
+        if k3 >= n3 { k3 = 10; }
+        push(items, CComp { tmpl: "G3", covered: 1,
+            prompt: str_i64(n3) + " = ___ + " + str_i64(k3) + ". How many ones are in the missing number?",
+            expected: "", op1: 5, a1: n3, a2: k3, op2: 0, b1: -999, b2: 0,
+            followup: "How many ones are there in {R}?" });
+        // G4 DIGIT_AT tens -> ASSEMBLE
+        st = ctrl_lcg(st); let n4: i64 = 12 + (st - (st / 88) * 88);
+        st = ctrl_lcg(st); let b4: i64 = 2 + (st - (st / 98) * 98);
+        push(items, CComp { tmpl: "G4", covered: 1,
+            prompt: "In the number " + str_i64(n4) + ", which digit is in the tens place? What number do you get when you add " + str_i64(b4) + " to that digit?",
+            expected: "", op1: 0, a1: n4, a2: 1, op2: 3, b1: -999, b2: b4,
+            followup: "What number is {R} + " + str_i64(b4) + "?" });
+        // G5 PLACE_VALUE ones -> ASSEMBLE
+        st = ctrl_lcg(st); let n5: i64 = 12 + (st - (st / 88) * 88);
+        st = ctrl_lcg(st); let b5: i64 = 11 + (st - (st / 89) * 89);
+        push(items, CComp { tmpl: "G5", covered: 1,
+            prompt: "What is the value of the ones digit of " + str_i64(n5) + "? What number is that value plus " + str_i64(b5) + "?",
+            expected: "", op1: 1, a1: n5, a2: 0, op2: 3, b1: -999, b2: b5,
+            followup: "What number is {R} + " + str_i64(b5) + "?" });
+        // G6 DIGIT_AT ones -> MISSING_PART
+        st = ctrl_lcg(st); let n6: i64 = 15 + (st - (st / 85) * 85);
+        let ones6: i64 = n6 - (n6 / 10) * 10;
+        st = ctrl_lcg(st); var k6: i64 = st - (st / 10) * 10;
+        if k6 > ones6 { k6 = ones6; }
+        push(items, CComp { tmpl: "G6", covered: 1,
+            prompt: "In the number " + str_i64(n6) + ", which digit is in the ones place? Take that digit as a total. The total is a blank plus " + str_i64(k6) + ". What number belongs in the blank?",
+            expected: "", op1: 0, a1: n6, a2: 0, op2: 5, b1: -999, b2: k6,
+            followup: "{R} = ___ + " + str_i64(k6) + ". What number belongs in the blank?" });
+        // G7 COMPOSE -> ADD_TEN (op1 untrained)
+        st = ctrl_lcg(st); let t7: i64 = 2 + (st - (st / 8) * 8);
+        st = ctrl_lcg(st); let o7: i64 = st - (st / 10) * 10;
+        push(items, CComp { tmpl: "G7", covered: 0,
+            prompt: "A number has " + str_i64(t7) + " tens and " + str_i64(o7) + " ones. What number is ten more than the number?",
+            expected: "", op1: 4, a1: t7, a2: o7, op2: 9, b1: -999, b2: 1,
+            followup: "What number is ten more than {R}?" });
+        // G8 ASSEMBLE -> ROUND_TEN (op2 untrained)
+        st = ctrl_lcg(st); let a8: i64 = 11 + (st - (st / 89) * 89);
+        st = ctrl_lcg(st); let b8: i64 = 11 + (st - (st / 89) * 89);
+        push(items, CComp { tmpl: "G8", covered: 0,
+            prompt: "What number is " + str_i64(a8) + " + " + str_i64(b8) + "? Round the result to the nearest ten.",
+            expected: "", op1: 3, a1: a8, a2: b8, op2: 10, b1: -999, b2: 0,
+            followup: "Round {R} to the nearest ten." });
+        // G9 PLACE_VALUE tens -> ADD_TEN less (op2 untrained)
+        st = ctrl_lcg(st); let n9: i64 = 25 + (st - (st / 75) * 75);
+        push(items, CComp { tmpl: "G9", covered: 0,
+            prompt: "What is the value of the tens digit of " + str_i64(n9) + "? What number is ten less than that value?",
+            expected: "", op1: 1, a1: n9, a2: 1, op2: 9, b1: -999, b2: -1,
+            followup: "What number is ten less than {R}?" });
+        // G10 COMPOSE -> NUMBER_TO_WORDS (both untrained)
+        st = ctrl_lcg(st); let t10: i64 = 2 + (st - (st / 8) * 8);
+        st = ctrl_lcg(st); let o10: i64 = st - (st / 10) * 10;
+        push(items, CComp { tmpl: "G10", covered: 0,
+            prompt: "A number has " + str_i64(t10) + " tens and " + str_i64(o10) + " ones. Spell the number in words.",
+            expected: "", op1: 4, a1: t10, a2: o10, op2: 8, b1: -999, b2: 0,
+            followup: "Spell the number {R} in words." });
+    }
+    var out: string = "";
+    for i in 0..len(items) {
+        var cc: CComp = items[i];
+        cc.expected = ctrl_comp_expected(cc);
+        items[i] = cc;
+        ctrl_require(items[i].expected != "<execfail1>" && items[i].expected != "<execfail2>",
+            "comp generation exec failure at " + str_i64(i));
+        out = out + str_i64(i) + "\t" + items[i].tmpl + "\t" + items[i].prompt + "\t"
+            + items[i].expected + "\t" + str_i64(items[i].op1) + "," + str_i64(items[i].a1) + "," + str_i64(items[i].a2)
+            + ";" + str_i64(items[i].op2) + "," + str_i64(items[i].b1) + "," + str_i64(items[i].b2)
+            + "\t" + items[i].followup + "\t" + str_i64(items[i].covered) + "\n";
+    }
+    ctrl_require(write_file(path, out), "write comp set");
+    print("GENCOMP items=" + str_i64(len(items)) + " digest=" + str_i64(ctrl_fnv(out)) + "\n");
+}
+
+fn ctrl_load_comp(path: string) -> Array<CComp> {
+    var out: Array<CComp> = [];
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    for li in 0..len(lines) {
+        if len(lines[li]) == 0 { continue; }
+        var f: Array<string> = ctrl_split_byte(lines[li], 9);
+        if len(f) != 7 { continue; }
+        var segs: Array<string> = ctrl_split_byte(f[4], 59);
+        var s1: Array<string> = ctrl_split_byte(segs[0], 44);
+        var s2: Array<string> = ctrl_split_byte(segs[1], 44);
+        push(out, CComp { tmpl: f[1], prompt: f[2], expected: f[3],
+            op1: ctrl_parse_i64(s1[0]), a1: ctrl_parse_i64(s1[1]), a2: ctrl_parse_i64(s1[2]),
+            op2: ctrl_parse_i64(s2[0]), b1: ctrl_parse_i64(s2[1]), b2: ctrl_parse_i64(s2[2]),
+            followup: f[5], covered: ctrl_parse_i64(f[6]) });
+    }
+    return out;
+}
+
+fn ctrl_replace_r(s: string, r: i64) -> string {
+    let at: i64 = ctrl_find(s, "{R}");
+    if at < 0 { return s; }
+    return substring(s, 0, at) + str_i64(r) + substring(s, at + 3, len(s) - at - 3);
+}
+
+// ---------- evalcomp ----------
+
+fn ctrl_evalcomp(model_path: string, comp_path: string, heads_path: string, out_path: string) {
+    var comps: Array<CComp> = ctrl_load_comp(comp_path);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    var out: string = "";
+    // Per-system tallies: [oracle, router, learned] x [c1op, c1bind, c2op, c2bind, final]
+    var tally: Array<i64> = [];
+    for s in 0..18 { push(tally, 0); }
+    var tally_cov: Array<i64> = [0, 0, 0];
+    var tally_unc: Array<i64> = [0, 0, 0];
+    var n_cov: i64 = 0;
+    for ci in 0..len(comps) {
+        let c: CComp = comps[ci];
+        if c.covered == 1 { n_cov = n_cov + 1; }
+        var line: string = str_i64(ci) + "\t" + c.tmpl + "\t" + c.expected;
+        for sys in 0..3 {
+            var c1op: i64 = 0; var c1bind: i64 = 0; var c2op: i64 = 0; var c2bind: i64 = 0; var fin: i64 = 0;
+            var r1val: i64 = 0;
+            var have_r1: bool = false;
+            var p1op: i64 = 12; var p1a1: i64 = 0; var p1a2: i64 = 0;
+            if sys == 0 {
+                p1op = c.op1; p1a1 = c.a1; p1a2 = c.a2;
+            } else {
+                if sys == 1 {
+                    let rl: CLabel = ctrl_route("User: " + c.prompt + "\nAssistant: ");
+                    p1op = rl.op; p1a1 = rl.a1; p1a2 = rl.a2;
+                } else {
+                    let f1: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + c.prompt + "\nAssistant: ", "");
+                    let pr: CPred = ctrl_predict_live(heads, f1, c.prompt);
+                    if !pr.abstain && !pr.bindfail {
+                        p1op = pr.op; p1a1 = pr.a1; p1a2 = pr.a2;
+                    }
+                }
+            }
+            if p1op == c.op1 { c1op = 1; if p1a1 == c.a1 && p1a2 == c.a2 { c1bind = 1; } }
+            if p1op != 12 {
+                let r1: CExec = ctrl_exec(p1op, p1a1, p1a2, "");
+                if r1.ok { r1val = r1.value; have_r1 = true; }
+            }
+            if have_r1 {
+                let fu: string = ctrl_replace_r(c.followup, r1val);
+                var p2op: i64 = 12; var p2a1: i64 = 0; var p2a2: i64 = 0;
+                if sys == 0 {
+                    p2op = c.op2; p2a1 = c.b1; p2a2 = c.b2;
+                } else {
+                    if sys == 1 {
+                        let rl2: CLabel = ctrl_route("User: " + fu + "\nAssistant: ");
+                        p2op = rl2.op; p2a1 = rl2.a1; p2a2 = rl2.a2;
+                    } else {
+                        let f2: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + fu + "\nAssistant: ", "");
+                        let pr2: CPred = ctrl_predict_live(heads, f2, fu);
+                        if !pr2.abstain && !pr2.bindfail {
+                            p2op = pr2.op; p2a1 = pr2.a1; p2a2 = pr2.a2;
+                        }
+                    }
+                }
+                var e1: i64 = c.b1; var e2: i64 = c.b2;
+                if e1 == -999 { e1 = r1val; }
+                if e2 == -999 { e2 = r1val; }
+                if p2op == c.op2 { c2op = 1; if p2a1 == e1 && p2a2 == e2 { c2bind = 1; } }
+                if p2op != 12 {
+                    var x1: i64 = p2a1;
+                    var x2: i64 = p2a2;
+                    if x1 == -999 { x1 = r1val; }
+                    if x2 == -999 { x2 = r1val; }
+                    let r2: CExec = ctrl_exec(p2op, x1, x2, "");
+                    if r2.ok && r2.text == c.expected { fin = 1; }
+                }
+            }
+            tally[sys * 6 + 0] = tally[sys * 6 + 0] + c1op;
+            tally[sys * 6 + 1] = tally[sys * 6 + 1] + c1bind;
+            tally[sys * 6 + 2] = tally[sys * 6 + 2] + c2op;
+            tally[sys * 6 + 3] = tally[sys * 6 + 3] + c2bind;
+            tally[sys * 6 + 4] = tally[sys * 6 + 4] + fin;
+            if c.covered == 1 { tally_cov[sys] = tally_cov[sys] + fin; }
+            else { tally_unc[sys] = tally_unc[sys] + fin; }
+            line = line + "\t" + str_i64(c1op) + "," + str_i64(c1bind) + "," + str_i64(c2op)
+                + "," + str_i64(c2bind) + "," + str_i64(fin);
+        }
+        out = out + line + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write evalcomp rows");
+    let names: Array<string> = ["oracle", "router", "learned"];
+    for sys in 0..3 {
+        print("COMP sys=" + names[sys] + " n=" + str_i64(len(comps))
+            + " c1_op=" + str_i64(tally[sys * 6 + 0]) + " c1_bind=" + str_i64(tally[sys * 6 + 1])
+            + " c2_op=" + str_i64(tally[sys * 6 + 2]) + " c2_bind=" + str_i64(tally[sys * 6 + 3])
+            + " final=" + str_i64(tally[sys * 6 + 4])
+            + " final_covered=" + str_i64(tally_cov[sys]) + "/" + str_i64(n_cov)
+            + " final_uncovered=" + str_i64(tally_unc[sys]) + "/" + str_i64(len(comps) - n_cov) + "\n");
+    }
+}
+
+// ---------- ask (isolated interactive hybrid checkpoint) ----------
+
+fn ctrl_ask(model_path: string, heads_path: string, q_path: string) {
+    var q: string = read_file(q_path);
+    // Trim trailing whitespace/newlines.
+    var qe: i64 = len(q);
+    while qe > 0 && (ord_at(q, qe - 1) == 10 || ord_at(q, qe - 1) == 13 || ord_at(q, qe - 1) == 32) { qe = qe - 1; }
+    q = substring(q, 0, qe);
+    var prompt: string = q;
+    if !ctrl_contains(q, "User:") { prompt = "User: " + q + "\nAssistant: "; }
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    let t0: i64 = now_ms();
+    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "");
+    let t1: i64 = now_ms();
+    print("QUESTION: " + q + "\n");
+    if !f.ok {
+        print("RESULT: could not tokenise/forward this question (NO-CLAIM)\n");
+        return;
+    }
+    let pr: CPred = ctrl_predict_live(heads, f, prompt);
+    let t2: i64 = now_ms();
+    if pr.abstain {
+        print("SELECTED: none — the selector abstains (top probability "
+            + str_f64(pr.prob) + " below tau " + str_f64(heads.tau) + ")\n");
+        print("ANSWER: none. The hybrid abstains rather than guess (NO-CLAIM).\n");
+        print("TIMING forward_ms=" + str_i64(t1 - t0) + " select_ms=" + str_i64(t2 - t1) + "\n");
+        return;
+    }
+    print("SELECTED: " + ctrl_op_name(pr.op) + " (probability " + str_f64(pr.prob) + ")\n");
+    if pr.bindfail {
+        print("ARGUMENTS: binding failed — a required number span could not be read from the model's state\n");
+        print("ANSWER: none (NO-CLAIM).\n");
+        return;
+    }
+    print("ARGUMENTS: a1=" + str_i64(pr.a1) + " a2=" + str_i64(pr.a2) + "\n");
+    let r: CExec = ctrl_exec(pr.op, pr.a1, pr.a2, pr.phrase);
+    let t3: i64 = now_ms();
+    if !r.ok {
+        print("EXECUTION: " + ctrl_op_name(pr.op) + " could not execute on these arguments\n");
+        print("ANSWER: none (NO-CLAIM).\n");
+        return;
+    }
+    print("EXECUTION: " + ctrl_op_name(pr.op) + "(" + str_i64(pr.a1) + ", " + str_i64(pr.a2) + ") = " + r.text + "\n");
+    let mark: string = ctrl_bleed_check(pr.op, pr.a1, pr.a2, pr.phrase, r.text);
+    let bundle: string = ctrl_bundle(pr.op, pr.a1, pr.a2, pr.phrase, r.text);
+    print("ANSWER: " + r.text + "\n");
+    print("BLEED: " + mark + " (bundle digest " + str_i64(ctrl_fnv(bundle))
+        + "; re-executed from the bundle alone and compared)\n");
+    print("TIMING forward_ms=" + str_i64(t1 - t0) + " select_ms=" + str_i64(t2 - t1)
+        + " exec_ms=" + str_i64(t3 - t2) + "\n");
+}
+
+// ---------- main ----------
+
+fn main() {
+    let a: Array<string> = args();
+    ctrl_require(len(a) >= 1, "usage: controller <labels|ops|dump|train|eval|gencomp|evalcomp|ask> ...");
+    if a[0] == "labels" {
+        ctrl_require(len(a) == 3, "labels ITEMS OUT");
+        var items: Array<CItem> = ctrl_load_items(a[1]);
+        let mism: i64 = ctrl_save_labels(items, a[2]);
+        if mism > 0 { exit(1); }
+        return;
+    }
+    if a[0] == "ops" {
+        let fails: i64 = ctrl_ops_harness();
+        if fails > 0 { exit(1); }
+        return;
+    }
+    if a[0] == "dump" {
+        ctrl_require(len(a) == 5, "dump MODEL ITEMS OUT IDX");
+        ctrl_dump(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    if a[0] == "train" {
+        ctrl_require(len(a) == 7, "train POOLITEMS POOLDUMP POOLIDX POOLLABELS MODELTAG HEADS");
+        ctrl_train(a[1], a[2], a[3], a[4], a[5], a[6]);
+        return;
+    }
+    if a[0] == "eval" {
+        ctrl_require(len(a) == 9, "eval ITEMS DUMP IDX LABELS MODE HEADS SETNAME OUT");
+        ctrl_eval(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        return;
+    }
+    if a[0] == "gencomp" {
+        ctrl_require(len(a) == 2, "gencomp OUT");
+        ctrl_gencomp(a[1]);
+        return;
+    }
+    if a[0] == "evalcomp" {
+        ctrl_require(len(a) == 5, "evalcomp MODEL COMP HEADS OUT");
+        ctrl_evalcomp(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    if a[0] == "ask" {
+        ctrl_require(len(a) == 4, "ask MODEL HEADS QUESTIONFILE");
+        ctrl_ask(a[1], a[2], a[3]);
+        return;
+    }
+    ctrl_require(false, "unknown subcommand " + a[0]);
+}

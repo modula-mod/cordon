@@ -1,0 +1,660 @@
+// tools/controller/ctrl_lib.cor — Learned Symbolic Controller, Stage 1:
+// pure logic library. Item loading, mechanical selection-label
+// derivation from item structures, the symbolic executor (digit-array
+// procedures; the AKI role), number-word tables, the deterministic
+// router comparator, and the Bleed claim-check (reproduction form).
+//
+// Companion design: docs/v1/SYMBOLIC-CONTROLLER.md. Everything here
+// is exact integer/string work — no floats, no model state.
+//
+// Operation codes (fixed; names in ctrl_op_name):
+//   0 DIGIT_AT        (a1 = N, a2 = place)
+//   1 PLACE_VALUE     (a1 = N, a2 = place)
+//   2 WORTH           (a1 = N, a2 = digit D)
+//   3 ASSEMBLE        (a1 = tens part, a2 = ones part)
+//   4 COMPOSE         (a1 = tens count, a2 = ones count)
+//   5 MISSING_PART    (a1 = N, a2 = known part)
+//   6 EXPAND          (a1 = N)
+//   7 WORDS_TO_NUMBER (phrase)
+//   8 NUMBER_TO_WORDS (a1 = N)
+//   9 ADD_TEN         (a1 = N, a2 = +1 more / -1 less)
+//  10 ROUND_TEN       (a1 = N)
+//  11 ADD             (a1 = A, a2 = B)
+//  12 OOV             (no operation; declared, never executed)
+
+struct CItem {
+    kind: string;
+    subtype: string;
+    structure: string;
+    prompt: string;
+    completion: string;
+    expected: string;
+    params: string;
+}
+
+struct CLabel {
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+}
+
+struct CExec {
+    ok: bool;
+    value: i64;
+    text: string;
+}
+
+fn ctrl_op_name(op: i64) -> string {
+    if op == 0 { return "DIGIT_AT"; }
+    if op == 1 { return "PLACE_VALUE"; }
+    if op == 2 { return "WORTH"; }
+    if op == 3 { return "ASSEMBLE"; }
+    if op == 4 { return "COMPOSE"; }
+    if op == 5 { return "MISSING_PART"; }
+    if op == 6 { return "EXPAND"; }
+    if op == 7 { return "WORDS_TO_NUMBER"; }
+    if op == 8 { return "NUMBER_TO_WORDS"; }
+    if op == 9 { return "ADD_TEN"; }
+    if op == 10 { return "ROUND_TEN"; }
+    if op == 11 { return "ADD"; }
+    return "OOV";
+}
+
+fn ctrl_op_trained(op: i64) -> bool {
+    // The four classes the training pool teaches (design section 3).
+    return op == 0 || op == 1 || op == 3 || op == 5;
+}
+
+// ---------- small helpers ----------
+
+fn ctrl_split_byte(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(s) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ctrl_unescape(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        var consumed: bool = false;
+        if b == 92 && i + 1 < len(s) {
+            let c: i64 = ord_at(s, i + 1);
+            if c == 110 { out = out + chr(10); i = i + 2; consumed = true; }
+            if !consumed && c == 116 { out = out + chr(9); i = i + 2; consumed = true; }
+            if !consumed && c == 92 { out = out + chr(92); i = i + 2; consumed = true; }
+        }
+        if !consumed { out = out + chr(b); i = i + 1; }
+    }
+    return out;
+}
+
+fn ctrl_find(s: string, sub: string) -> i64 {
+    var i: i64 = 0;
+    while i + len(sub) <= len(s) {
+        var ok: bool = true;
+        for j in 0..len(sub) {
+            if ord_at(s, i + j) != ord_at(sub, j) { ok = false; }
+        }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ctrl_contains(s: string, sub: string) -> bool {
+    return ctrl_find(s, sub) >= 0;
+}
+
+fn ctrl_parse_i64(s: string) -> i64 {
+    var i: i64 = 0;
+    var neg: bool = false;
+    if len(s) > 0 && ord_at(s, 0) == 45 { neg = true; i = 1; }
+    var v: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        if b < 48 || b > 57 { return 0 - 999999; }
+        v = v * 10 + (b - 48);
+        i = i + 1;
+    }
+    if neg { return 0 - v; }
+    return v;
+}
+
+fn ctrl_pow10(k: i64) -> i64 {
+    var v: i64 = 1;
+    var i: i64 = 0;
+    while i < k { v = v * 10; i = i + 1; }
+    return v;
+}
+
+// Values of the maximal digit runs in s, in order of appearance.
+fn ctrl_text_spans(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        if b >= 48 && b <= 57 {
+            var v: i64 = 0;
+            while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 {
+                v = v * 10 + (ord_at(s, i) - 48);
+                i = i + 1;
+            }
+            push(out, v);
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn ctrl_num_digits(n: i64) -> i64 {
+    if n < 10 { return 1; }
+    if n < 100 { return 2; }
+    if n < 1000 { return 3; }
+    return 4;
+}
+
+// ---------- items ----------
+
+fn ctrl_load_items(path: string) -> Array<CItem> {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    var out: Array<CItem> = [];
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = ctrl_split_byte(lines[i], 9);
+        if len(f) != 7 { continue; }
+        push(out, CItem { kind: ctrl_unescape(f[0]), subtype: ctrl_unescape(f[1]),
+            structure: ctrl_unescape(f[2]), prompt: ctrl_unescape(f[3]),
+            completion: ctrl_unescape(f[4]), expected: ctrl_unescape(f[5]),
+            params: ctrl_unescape(f[6]) });
+    }
+    return out;
+}
+
+// The metadata payload: after the first ':', up to ';' (or end).
+fn ctrl_meta(it: CItem) -> string {
+    let c: i64 = ctrl_find(it.params, ":");
+    if c < 0 { return ""; }
+    var e: i64 = c + 1;
+    while e < len(it.params) && ord_at(it.params, e) != 59 { e = e + 1; }
+    return substring(it.params, c + 1, e - c - 1);
+}
+
+// ---------- number words ----------
+
+fn ctrl_unit_word(i: i64) -> string {
+    let w: Array<string> = ["zero", "one", "two", "three", "four", "five",
+        "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+        "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen"];
+    if i < 0 || i > 19 { return ""; }
+    return w[i];
+}
+
+fn ctrl_tens_word(i: i64) -> string {
+    let w: Array<string> = ["", "", "twenty", "thirty", "forty", "fifty",
+        "sixty", "seventy", "eighty", "ninety"];
+    if i < 0 || i > 9 { return ""; }
+    return w[i];
+}
+
+fn ctrl_render_words(n: i64) -> string {
+    if n < 0 || n > 99 { return ""; }
+    if n < 20 { return ctrl_unit_word(n); }
+    let t: i64 = n / 10;
+    let o: i64 = n - t * 10;
+    if o == 0 { return ctrl_tens_word(t); }
+    return ctrl_tens_word(t) + "-" + ctrl_unit_word(o);
+}
+
+fn ctrl_word_value(tok: string) -> i64 {
+    // Returns the value of a unit word (0..19) or tens word (20..90 step
+    // 10); -1 if not a number word. Tens words return their full value.
+    for i in 0..20 {
+        if ctrl_unit_word(i) == tok { return i; }
+    }
+    for i in 2..10 {
+        if ctrl_tens_word(i) == tok { return i * 10; }
+    }
+    return -1;
+}
+
+fn ctrl_parse_words(phrase: string) -> i64 {
+    // Split on '-' and ' '.
+    var toks: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(phrase) {
+        if i == len(phrase) || ord_at(phrase, i) == 45 || ord_at(phrase, i) == 32 {
+            if len(cur) > 0 { push(toks, cur); }
+            cur = "";
+        } else {
+            cur = cur + chr(ord_at(phrase, i));
+        }
+        i = i + 1;
+    }
+    if len(toks) == 1 {
+        return ctrl_word_value(toks[0]);
+    }
+    if len(toks) == 2 {
+        let t: i64 = ctrl_word_value(toks[0]);
+        let u: i64 = ctrl_word_value(toks[1]);
+        if t >= 20 && u >= 0 && u < 10 { return t + u; }
+        return -1;
+    }
+    return -1;
+}
+
+// ---------- symbolic executor (digit arrays; the AKI role) ----------
+
+// Little-endian digit array of n (n >= 0). digits[0] is the ones digit.
+fn ctrl_digits(n: i64) -> Array<i64> {
+    var d: Array<i64> = [];
+    if n == 0 { push(d, 0); return d; }
+    var v: i64 = n;
+    while v > 0 {
+        push(d, v - (v / 10) * 10);
+        v = v / 10;
+    }
+    return d;
+}
+
+fn ctrl_from_digits(d: Array<i64>) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = len(d) - 1;
+    while i >= 0 {
+        v = v * 10 + d[i];
+        i = i - 1;
+    }
+    return v;
+}
+
+// Column addition with explicit carry, over digit arrays.
+fn ctrl_dig_add(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var carry: i64 = 0;
+    var n: i64 = len(a);
+    if len(b) > n { n = len(b); }
+    for i in 0..n {
+        var s: i64 = carry;
+        if i < len(a) { s = s + a[i]; }
+        if i < len(b) { s = s + b[i]; }
+        if s >= 10 { push(out, s - 10); carry = 1; } else { push(out, s); carry = 0; }
+    }
+    if carry > 0 { push(out, carry); }
+    return out;
+}
+
+// Column subtraction with explicit borrow; requires a >= b.
+fn ctrl_dig_sub(a: Array<i64>, b: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var borrow: i64 = 0;
+    for i in 0..len(a) {
+        var s: i64 = a[i] - borrow;
+        if i < len(b) { s = s - b[i]; }
+        if s < 0 { s = s + 10; borrow = 1; } else { borrow = 0; }
+        push(out, s);
+    }
+    // Trim leading zeros (keep at least one digit).
+    var m: i64 = len(out);
+    while m > 1 && out[m - 1] == 0 { m = m - 1; }
+    var res: Array<i64> = [];
+    for i in 0..m { push(res, out[i]); }
+    return res;
+}
+
+fn ctrl_exec(op: i64, a1: i64, a2: i64, phrase: string) -> CExec {
+    var r: CExec = CExec { ok: false, value: 0, text: "" };
+    if op == 0 { // DIGIT_AT
+        let d: Array<i64> = ctrl_digits(a1);
+        var v: i64 = 0;
+        if a2 >= 0 && a2 < len(d) { v = d[a2]; }
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 1 { // PLACE_VALUE
+        let d: Array<i64> = ctrl_digits(a1);
+        var v: i64 = 0;
+        if a2 >= 0 && a2 < len(d) { v = d[a2] * ctrl_pow10(a2); }
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 2 { // WORTH: most significant occurrence of digit a2 in a1
+        let d: Array<i64> = ctrl_digits(a1);
+        var p: i64 = -1;
+        var i: i64 = len(d) - 1;
+        while i >= 0 {
+            if d[i] == a2 && p < 0 { p = i; }
+            i = i - 1;
+        }
+        if p < 0 { return r; }
+        let v: i64 = a2 * ctrl_pow10(p);
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 3 { // ASSEMBLE: column-add the two parts
+        let v: i64 = ctrl_from_digits(ctrl_dig_add(ctrl_digits(a1), ctrl_digits(a2)));
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 4 { // COMPOSE: 10t + o by digit construction
+        var d: Array<i64> = ctrl_digits(a2);
+        // Shift ones-part up is wrong for o >= 10 in general; the
+        // material has o in 0..9, but construct honestly: value =
+        // digits(t) shifted one place, added to digits(o).
+        var td: Array<i64> = ctrl_digits(a1);
+        var shifted: Array<i64> = [0];
+        for i in 0..len(td) { push(shifted, td[i]); }
+        let v: i64 = ctrl_from_digits(ctrl_dig_add(shifted, d));
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 5 { // MISSING_PART
+        if a2 > a1 { return r; }
+        let v: i64 = ctrl_from_digits(ctrl_dig_sub(ctrl_digits(a1), ctrl_digits(a2)));
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 6 { // EXPAND
+        let tens: i64 = a1 - (a1 - (a1 / 10) * 10);
+        let ones: i64 = a1 - (a1 / 10) * 10;
+        r.ok = true; r.value = a1;
+        r.text = str_i64(tens) + " + " + str_i64(ones);
+        return r;
+    }
+    if op == 7 { // WORDS_TO_NUMBER
+        let v: i64 = ctrl_parse_words(phrase);
+        if v < 0 { return r; }
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 8 { // NUMBER_TO_WORDS
+        let t: string = ctrl_render_words(a1);
+        if len(t) == 0 { return r; }
+        r.ok = true; r.value = a1; r.text = t;
+        return r;
+    }
+    if op == 9 { // ADD_TEN
+        if a2 == 1 {
+            let v: i64 = ctrl_from_digits(ctrl_dig_add(ctrl_digits(a1), ctrl_digits(10)));
+            r.ok = true; r.value = v; r.text = str_i64(v);
+            return r;
+        }
+        if a2 == -1 {
+            if a1 < 10 { return r; }
+            let v: i64 = ctrl_from_digits(ctrl_dig_sub(ctrl_digits(a1), ctrl_digits(10)));
+            r.ok = true; r.value = v; r.text = str_i64(v);
+            return r;
+        }
+        return r;
+    }
+    if op == 10 { // ROUND_TEN (half up, digit-wise)
+        let d: Array<i64> = ctrl_digits(a1);
+        let ones: i64 = d[0];
+        var v: i64 = a1;
+        if ones >= 5 {
+            v = ctrl_from_digits(ctrl_dig_add(ctrl_digits(a1), ctrl_digits(10 - ones)));
+        } else {
+            if ones > 0 { v = ctrl_from_digits(ctrl_dig_sub(ctrl_digits(a1), ctrl_digits(ones))); }
+        }
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    if op == 11 { // ADD: column addition with explicit carry
+        let v: i64 = ctrl_from_digits(ctrl_dig_add(ctrl_digits(a1), ctrl_digits(a2)));
+        r.ok = true; r.value = v; r.text = str_i64(v);
+        return r;
+    }
+    return r; // OOV / unknown: not executable
+}
+
+// ---------- label derivation (mechanical, from item structures) ----------
+
+fn ctrl_derive_label(it: CItem) -> CLabel {
+    var lab: CLabel = CLabel { op: 12, a1: 0, a2: 0, phrase: "" };
+    let fam: string = it.structure;
+    let meta: string = ctrl_meta(it);
+    let parts: Array<string> = ctrl_split_byte(meta, 44);
+    let spans: Array<i64> = ctrl_text_spans(it.prompt);
+    if fam == "pv_l1_digit_at" || fam == "pv_l1_digit_value" {
+        if len(parts) < 2 { return lab; }
+        lab.a1 = ctrl_parse_i64(parts[0]);
+        lab.a2 = ctrl_parse_i64(parts[1]);
+        if fam == "pv_l1_digit_at" { lab.op = 0; } else { lab.op = 1; }
+        return lab;
+    }
+    if fam == "pv_l1_assemble" {
+        // Two-part form: ASSEMBLE(span0, span1). Single-part form
+        // ("What number is 30?", meta pv:N,asm): ASSEMBLE(N, 0).
+        if len(spans) == 1 { lab.op = 3; lab.a1 = spans[0]; lab.a2 = 0; return lab; }
+        if len(spans) < 2 { return lab; }
+        lab.op = 3; lab.a1 = spans[0]; lab.a2 = spans[1];
+        return lab;
+    }
+    if fam == "pv_l1_parts_missing" {
+        if len(parts) < 1 || len(spans) < 2 { return lab; }
+        let n: i64 = ctrl_parse_i64(parts[0]);
+        lab.op = 5; lab.a1 = n;
+        // known = the prompt span that is not N itself (first span is N)
+        lab.a2 = spans[1];
+        return lab;
+    }
+    if fam == "phr_worth" {
+        if len(parts) < 1 || len(spans) < 2 { return lab; }
+        lab.op = 2; lab.a1 = ctrl_parse_i64(parts[0]); lab.a2 = spans[1];
+        return lab;
+    }
+    if fam == "phr_words" {
+        let w: i64 = ctrl_find(it.prompt, "Write ");
+        let d: i64 = ctrl_find(it.prompt, " in digits");
+        if w < 0 || d < 0 || d <= w + 6 { return lab; }
+        lab.op = 7;
+        lab.phrase = substring(it.prompt, w + 6, d - (w + 6));
+        if len(parts) >= 1 { lab.a1 = ctrl_parse_i64(parts[0]); }
+        return lab;
+    }
+    if fam == "phr_howmany" {
+        if len(parts) < 1 { return lab; }
+        lab.op = 0; lab.a1 = ctrl_parse_i64(parts[0]);
+        if ctrl_contains(it.prompt, "How many tens") { lab.a2 = 1; } else { lab.a2 = 0; }
+        return lab;
+    }
+    if fam == "phr_compose" {
+        if len(spans) < 2 { return lab; }
+        lab.op = 4; lab.a1 = spans[0]; lab.a2 = spans[1];
+        return lab;
+    }
+    if fam == "phr_expand" {
+        if len(parts) < 1 { return lab; }
+        lab.op = 6; lab.a1 = ctrl_parse_i64(parts[0]);
+        return lab;
+    }
+    if fam == "ph2_first_digit" {
+        if len(parts) < 1 { return lab; }
+        let n: i64 = ctrl_parse_i64(parts[0]);
+        lab.op = 1; lab.a1 = n;
+        if ctrl_contains(it.prompt, "first digit") { lab.a2 = ctrl_num_digits(n) - 1; } else { lab.a2 = 0; }
+        return lab;
+    }
+    if fam == "ph2_left_over" {
+        if len(parts) < 1 || len(spans) < 2 { return lab; }
+        lab.op = 5; lab.a1 = ctrl_parse_i64(parts[0]); lab.a2 = spans[1] * 10;
+        return lab;
+    }
+    if fam == "ph2_ten_more" {
+        if len(parts) < 1 { return lab; }
+        lab.op = 9; lab.a1 = ctrl_parse_i64(parts[0]);
+        if ctrl_contains(it.prompt, "ten less") { lab.a2 = -1; } else { lab.a2 = 1; }
+        return lab;
+    }
+    if fam == "ph2_spell" {
+        if len(parts) < 1 { return lab; }
+        lab.op = 8; lab.a1 = ctrl_parse_i64(parts[0]);
+        return lab;
+    }
+    if fam == "ph2_round" {
+        if len(parts) < 1 { return lab; }
+        lab.op = 10; lab.a1 = ctrl_parse_i64(parts[0]);
+        return lab;
+    }
+    if fam == "ph2_trade" {
+        if len(parts) < 1 { return lab; }
+        lab.op = 0; lab.a1 = ctrl_parse_i64(parts[0]); lab.a2 = 1;
+        return lab;
+    }
+    if fam == "carry_l1_col" {
+        if len(parts) < 2 { return lab; }
+        lab.op = 11; lab.a1 = ctrl_parse_i64(parts[0]); lab.a2 = ctrl_parse_i64(parts[1]);
+        return lab;
+    }
+    return lab; // code families and anything unknown: OOV
+}
+
+// ---------- deterministic router (comparator; surface rules only) ----------
+
+fn ctrl_route(prompt: string) -> CLabel {
+    var lab: CLabel = CLabel { op: 12, a1: 0, a2: 0, phrase: "" };
+    let spans: Array<i64> = ctrl_text_spans(prompt);
+    var s0: i64 = 0 - 1;
+    var s1: i64 = 0 - 1;
+    if len(spans) > 0 { s0 = spans[0]; }
+    if len(spans) > 1 { s1 = spans[1]; }
+    if ctrl_contains(prompt, "Spell the number") {
+        if s0 >= 0 { lab.op = 8; lab.a1 = s0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, " in digits") {
+        let w: i64 = ctrl_find(prompt, "Write ");
+        let d: i64 = ctrl_find(prompt, " in digits");
+        if w >= 0 && d > w + 6 {
+            let ph: string = substring(prompt, w + 6, d - (w + 6));
+            if !ctrl_contains(ph, "0") && !ctrl_contains(ph, "1") && !ctrl_contains(ph, "2")
+                && !ctrl_contains(ph, "3") && !ctrl_contains(ph, "4") && !ctrl_contains(ph, "5")
+                && !ctrl_contains(ph, "6") && !ctrl_contains(ph, "7") && !ctrl_contains(ph, "8")
+                && !ctrl_contains(ph, "9") {
+                lab.op = 7; lab.phrase = ph;
+                return lab;
+            }
+        }
+    }
+    if ctrl_contains(prompt, "in expanded form") {
+        if s0 >= 0 { lab.op = 6; lab.a1 = s0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "A number has") {
+        if s0 >= 0 && s1 >= 0 { lab.op = 4; lab.a1 = s0; lab.a2 = s1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "how much is the") && ctrl_contains(prompt, "worth") {
+        if s0 >= 0 && s1 >= 0 { lab.op = 2; lab.a1 = s0; lab.a2 = s1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "ten more than") {
+        if s0 >= 0 { lab.op = 9; lab.a1 = s0; lab.a2 = 1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "ten less than") {
+        if s0 >= 0 { lab.op = 9; lab.a1 = s0; lab.a2 = -1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "nearest ten") {
+        if s0 >= 0 { lab.op = 10; lab.a1 = s0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "trade") && ctrl_contains(prompt, "groups of ten") {
+        if s0 >= 0 { lab.op = 0; lab.a1 = s0; lab.a2 = 1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "groups of ten") {
+        if s0 >= 0 && s1 >= 0 { lab.op = 5; lab.a1 = s0; lab.a2 = s1 * 10; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "How many tens") {
+        if s0 >= 0 { lab.op = 0; lab.a1 = s0; lab.a2 = 1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "How many ones") {
+        if s0 >= 0 { lab.op = 0; lab.a1 = s0; lab.a2 = 0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "Compute") {
+        if s0 >= 0 && s1 >= 0 { lab.op = 11; lab.a1 = s0; lab.a2 = s1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "value of the first digit") {
+        if s0 >= 0 { lab.op = 1; lab.a1 = s0; lab.a2 = ctrl_num_digits(s0) - 1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "value of the last digit") {
+        if s0 >= 0 { lab.op = 1; lab.a1 = s0; lab.a2 = 0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "value of the tens digit") {
+        if s0 >= 0 { lab.op = 1; lab.a1 = s0; lab.a2 = 1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "value of the ones digit") {
+        if s0 >= 0 { lab.op = 1; lab.a1 = s0; lab.a2 = 0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "which digit is in the tens place") {
+        if s0 >= 0 { lab.op = 0; lab.a1 = s0; lab.a2 = 1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "which digit is in the ones place") {
+        if s0 >= 0 { lab.op = 0; lab.a1 = s0; lab.a2 = 0; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "___") && ctrl_contains(prompt, "+") {
+        if s0 >= 0 && s1 >= 0 { lab.op = 5; lab.a1 = s0; lab.a2 = s1; }
+        return lab;
+    }
+    if ctrl_contains(prompt, "What number is") && len(spans) == 2 {
+        lab.op = 3; lab.a1 = s0; lab.a2 = s1;
+        return lab;
+    }
+    if ctrl_contains(prompt, "What number is") && len(spans) == 1 {
+        // Single-part assemble form.
+        lab.op = 3; lab.a1 = s0; lab.a2 = 0;
+        return lab;
+    }
+    return lab;
+}
+
+// ---------- Bleed claim-check (reproduction form) ----------
+
+fn ctrl_fnv(s: string) -> i64 {
+    // djb2 with pre-multiply reduction: deterministic, overflow-free.
+    var h: i64 = 5381;
+    for i in 0..len(s) {
+        h = (h - (h / 2147483648) * 2147483648) * 33 + ord_at(s, i);
+    }
+    return h;
+}
+
+fn ctrl_bundle(op: i64, a1: i64, a2: i64, phrase: string, text: string) -> string {
+    return ctrl_op_name(op) + "(" + str_i64(a1) + "," + str_i64(a2) + "," + phrase + ")=" + text
+        + "|checker=ctrl-aki-1";
+}
+
+// Returns "PROVEN" if the claim reproduces from its bundle alone,
+// "CONTRADICTED" if re-execution disagrees. The bundle is the only
+// input besides the claimed text: op, arguments, rendering.
+fn ctrl_bleed_check(op: i64, a1: i64, a2: i64, phrase: string, claimed: string) -> string {
+    let r: CExec = ctrl_exec(op, a1, a2, phrase);
+    if !r.ok { return "CONTRADICTED"; }
+    if r.text == claimed { return "PROVEN"; }
+    return "CONTRADICTED";
+}
