@@ -1,0 +1,239 @@
+// atomic_gen.cor — Atomic Competence programme generator CLI,
+// ported from tools/atomic/atomic_gen.py (Language Programme
+// Phase B). Subcommands pool / genset / verify with the
+// Python's outputs, exit codes and SystemExit messages.
+// Divergence class (Phase A pattern): argparse text is the
+// port's own (exit 2 preserved); SystemExit(string) becomes the
+// same string on stderr with exit 1; a params record without an
+// op tag aborts with exit 1 where Python raises ValueError.
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/atomic/pv_words.cor tools/atomic/atomic_lib.cor \
+//     tools/atomic/atomic_gen.cor -o build/atomic_gen
+
+fn agx_flag(a: Array<string>, name: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn agx_has(a: Array<string>, name: string) -> bool {
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn agx_pos(a: Array<string>, idx: i64) -> string {
+    // positional arguments after the subcommand, skipping flags
+    var seen: i64 = -1;
+    var i: i64 = 1;
+    while i < len(a) {
+        if a[i] == "--exclude" {
+            i = i + 2;
+        } else {
+            if ag_starts_with(a[i], "--") {
+                i = i + 1;
+            } else {
+                seen = seen + 1;
+                if seen == idx {
+                    return a[i];
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return "";
+}
+
+fn agx_int(s: string) -> i64 {
+    let v: AgInt = ag_py_int(s);
+    if !v.ok {
+        eprint("usage: atomic_gen {pool|genset} OP LEVEL N SEED OUT [--exclude F] [--gen-names] | verify FILE");
+        exit(2);
+    }
+    return v.val;
+}
+
+fn agx_build(op: string, level: i64, n: i64, seed: i64, names: Array<string>, exclude_keys: Array<string>) -> Array<AtItem> {
+    var rng: PyRng = py_random_new(seed);
+    var out: Array<AtItem> = [];
+    var seen: Array<string> = [];
+    var si: i64 = 0;
+    while si < len(exclude_keys) {
+        push(seen, exclude_keys[si]);
+        si = si + 1;
+    }
+    var guard: i64 = 0;
+    while len(out) < n {
+        guard = guard + 1;
+        if guard > n * 60 {
+            eprint("generation starved for " + op + " L" + str_i64(level));
+            exit(1);
+        }
+        let traced: bool = len(out) % 2 == 0;
+        let item: AtItem = at_gen(op, rng, level, traced, names);
+        let k: string = at_key_of(item);
+        if !ag_str_in(seen, k) {
+            let v: AtVer = at_verify_item(item);
+            if !v.ok {
+                eprint("VERIFIER REJECT " + op + " " + item.structure + ": " + v.why);
+                exit(1);
+            }
+            push(seen, k);
+            push(out, item);
+        }
+    }
+    return out;
+}
+
+fn agx_emit(items: Array<AtItem>, out_path: string) {
+    var text: string = "";
+    var i: i64 = 0;
+    while i < len(items) {
+        text = text + at_row(items[i]);
+        i = i + 1;
+    }
+    if !write_file(out_path, text) {
+        eprint("error: could not write " + out_path);
+        exit(1);
+    }
+    print("wrote " + str_i64(len(items)) + " items -> " + out_path);
+}
+
+fn agx_replace_all(s: string, needle: string, repl: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if i + len(needle) <= len(s) && substring(s, i, len(needle)) == needle {
+            out = out + repl;
+            i = i + len(needle);
+        } else {
+            out = out + substring(s, i, 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// the verify loader's naive unescape (replace order matters:
+// \n first, then \t, then \\ — NOT the state-machine unesc)
+fn agx_un(s: string) -> string {
+    var t: string = agx_replace_all(s, "\\n", "\n");
+    t = agx_replace_all(t, "\\t", "\t");
+    t = agx_replace_all(t, "\\\\", "\\");
+    return t;
+}
+
+fn agx_cmd_gen(a: Array<string>) {
+    let op: string = agx_pos(a, 0);
+    let level_s: string = agx_pos(a, 1);
+    let n_s: string = agx_pos(a, 2);
+    let seed_s: string = agx_pos(a, 3);
+    let out: string = agx_pos(a, 4);
+    if len(op) == 0 || len(level_s) == 0 || len(n_s) == 0 || len(seed_s) == 0 || len(out) == 0 {
+        eprint("usage: atomic_gen {pool|genset} OP LEVEL N SEED OUT [--exclude F] [--gen-names]");
+        exit(2);
+    }
+    if op != "pv" && op != "cmp" && op != "carry" && op != "borrow" && op != "muld" && op != "chain" {
+        eprint("error: unknown op " + op);
+        exit(1);
+    }
+    let level: i64 = agx_int(level_s);
+    var n: i64 = agx_int(n_s);
+    let seed: i64 = agx_int(seed_s);
+    // POOL_CAPS
+    if op == "pv" && level == 1 && n > 180 { n = 180; }
+    if op == "pv" && level == 2 && n > 800 { n = 800; }
+    if op == "muld" && level == 1 && n > 620 { n = 620; }
+    var exclude_keys: Array<string> = [];
+    let excl: string = agx_flag(a, "--exclude", "");
+    if len(excl) > 0 {
+        exclude_keys = at_load_keys(excl);
+    }
+    var names: Array<string> = at_train_names();
+    if agx_has(a, "--gen-names") {
+        names = at_gen_names();
+    }
+    let items: Array<AtItem> = agx_build(op, level, n, seed, names, exclude_keys);
+    agx_emit(items, out);
+}
+
+fn agx_cmd_verify(a: Array<string>) {
+    let path: string = agx_pos(a, 0);
+    if len(path) == 0 {
+        eprint("usage: atomic_gen verify FILE");
+        exit(2);
+    }
+    let text: string = read_file(path);
+    let lines: Array<string> = as_split_char(text, 10);
+    var bad: i64 = 0;
+    var n: i64 = 0;
+    var li: i64 = 0;
+    while li < len(lines) {
+        var line: string = lines[li];
+        if len(line) > 0 && substring(line, len(line) - 1, 1) == "\r" {
+            line = substring(line, 0, len(line) - 1);
+        }
+        if len(line) > 0 {
+            let flds: Array<string> = as_split_char(line, 9);
+            if len(flds) != 7 {
+                eprint("error: row shape");
+                exit(1);
+            }
+            let prompt: string = agx_un(flds[3]);
+            var question: string = "";
+            if len(prompt) >= 18 {
+                question = substring(prompt, 6, len(prompt) - 18);
+            }
+            let item: AtItem = AtItem {kind: agx_un(flds[0]), structure: agx_un(flds[2]),
+                                       question: question, completion: agx_un(flds[4]),
+                                       expected: agx_un(flds[5]), params: agx_un(flds[6])};
+            let v: AtVer = at_verify_item(item);
+            n = n + 1;
+            if !v.ok {
+                bad = bad + 1;
+                if bad <= 10 {
+                    print("VERIFY FAIL " + item.kind + " " + item.structure + ": " + v.why);
+                }
+            }
+        }
+        li = li + 1;
+    }
+    print("verified " + str_i64(n) + " items, " + str_i64(bad) + " failures");
+    var code: i64 = 0;
+    if bad > 0 {
+        code = 1;
+    }
+    exit(code);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        eprint("usage: atomic_gen {pool|genset|verify} ...");
+        exit(2);
+    }
+    if a[0] == "pool" || a[0] == "genset" {
+        agx_cmd_gen(a);
+        return;
+    }
+    if a[0] == "verify" {
+        agx_cmd_verify(a);
+        return;
+    }
+    eprint("usage: atomic_gen {pool|genset|verify} ...");
+    exit(2);
+}

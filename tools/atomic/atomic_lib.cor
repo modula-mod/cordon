@@ -1,0 +1,1239 @@
+// atomic_lib.cor — the Atomic Competence generator/verifier
+// machinery, ported from tools/atomic/atomic_gen.py (Language
+// Programme Phase B): digit helpers, the trace builders, the
+// six operation generators and the independent verifier.
+// Behaviour mirrors the Python on this domain, including its
+// reason strings and SystemExit messages (the differential
+// record is in atomic_gen_fixtures.md). Draws go through
+// tools/certification/pyrandom.cor, so pools and gate sets are
+// byte-identical from the same seed — the sealed sets under
+// runs/atomic re-derive exactly (see the fixtures doc).
+//
+// Build (atomic_gen):
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/atomic/atomic_lib.cor tools/atomic/atomic_gen.cor \
+//     -o build/atomic_gen
+
+struct AtItem {
+    kind: string;
+    structure: string;
+    question: string;
+    completion: string;
+    expected: string;
+    params: string;
+}
+
+struct AtTrace {
+    text: string;
+    ans: string;
+}
+
+struct AtDiv {
+    text: string;
+    q: i64;
+    r: i64;
+}
+
+fn at_places() -> Array<string> {
+    return ["ones", "tens", "hundreds", "thousands", "ten-thousands"];
+}
+
+fn at_train_names() -> Array<string> {
+    return ["Mina", "Oren", "Talia", "Bram", "Sana", "Ivo", "Lena",
+            "Marco", "Priya", "Tomas", "Nia", "Felix", "Anya", "Ravi",
+            "Elif", "Jonas"];
+}
+
+fn at_gen_names() -> Array<string> {
+    return ["Cleo", "Dario", "Mira", "Sten", "Aiko", "Rune", "Vera",
+            "Emil", "Hana", "Piotr", "Ines", "Kofi", "Lotte", "Silas"];
+}
+
+fn at_objects() -> Array<string> {
+    return ["marbles", "stickers", "pages", "bottles", "seats", "coins",
+            "cards", "steps"];
+}
+
+// digits of n, ones first
+fn at_digits(n: i64) -> Array<i64> {
+    let s: string = str_i64(n);
+    var out: Array<i64> = [];
+    var i: i64 = len(s) - 1;
+    while i >= 0 {
+        push(out, ord_at(s, i) - 48);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn at_dig(n: i64, i: i64) -> i64 {
+    let d: Array<i64> = at_digits(n);
+    if i < len(d) {
+        return d[i];
+    }
+    return 0;
+}
+
+fn at_ndig(n: i64) -> i64 {
+    return len(str_i64(n));
+}
+
+fn at_pow10(i0: i64) -> i64 {
+    var v: i64 = 1;
+    var i: i64 = i0;
+    while i > 0 {
+        v = v * 10;
+        i = i - 1;
+    }
+    return v;
+}
+
+// ------------------------------------------------------------------
+// trace builders
+// ------------------------------------------------------------------
+
+fn at_carry_trace(a: i64, b: i64) -> AtTrace {
+    var parts: Array<string> = [];
+    var carry: i64 = 0;
+    var top: i64 = at_ndig(a);
+    if at_ndig(b) > top {
+        top = at_ndig(b);
+    }
+    var i: i64 = 0;
+    while i < top || carry != 0 {
+        let da: i64 = at_dig(a, i);
+        let db: i64 = at_dig(b, i);
+        let s0: i64 = da + db;
+        let s: i64 = s0 + carry;
+        let w: i64 = s % 10;
+        let c: i64 = s / 10;
+        if carry != 0 {
+            push(parts, at_places()[i] + ": " + str_i64(da) + " + " + str_i64(db) + " = " + str_i64(s0)
+                + "; add the carry: " + str_i64(s0) + " + " + str_i64(carry) + " = " + str_i64(s)
+                + "; write " + str_i64(w) + ", carry " + str_i64(c) + ".");
+        } else {
+            push(parts, at_places()[i] + ": " + str_i64(da) + " + " + str_i64(db) + " = " + str_i64(s)
+                + "; write " + str_i64(w) + ", carry " + str_i64(c) + ".");
+        }
+        carry = c;
+        i = i + 1;
+    }
+    let r: i64 = a + b;
+    push(parts, "Sum: " + str_i64(r) + ".");
+    return AtTrace {text: ag_join_str(parts, " "), ans: str_i64(r)};
+}
+
+fn at_borrow_trace(a: i64, b: i64) -> AtTrace {
+    var d: Array<i64> = at_digits(a);
+    var top_d: i64 = at_ndig(a);
+    if at_ndig(b) > top_d {
+        top_d = at_ndig(b);
+    }
+    while len(d) < top_d {
+        push(d, 0);
+    }
+    var parts: Array<string> = [];
+    var top: i64 = at_ndig(a - b);
+    if top < 1 {
+        top = 1;
+    }
+    var i: i64 = 0;
+    while i < top {
+        let db: i64 = at_dig(b, i);
+        if d[i] >= db {
+            push(parts, at_places()[i] + ": " + str_i64(d[i]) + " - " + str_i64(db) + " = "
+                + str_i64(d[i] - db) + "; write " + str_i64(d[i] - db) + ".");
+        } else {
+            var j: i64 = i + 1;
+            while d[j] == 0 {
+                j = j + 1;
+            }
+            var chain: Array<string> = [];
+            push(chain, at_places()[i] + ": " + str_i64(d[i]) + " - " + str_i64(db)
+                + " cannot. Borrow from the " + at_places()[j] + ": " + str_i64(d[j])
+                + " becomes " + str_i64(d[j] - 1) + ".");
+            d[j] = d[j] - 1;
+            var k: i64 = j - 1;
+            while k > i {
+                push(chain, "The " + at_places()[k] + " becomes 10, lends 1, and keeps 9.");
+                d[k] = 9;
+                k = k - 1;
+            }
+            d[i] = d[i] + 10;
+            push(chain, "The " + at_places()[i] + " becomes " + str_i64(d[i]) + ". "
+                + at_places()[i] + ": " + str_i64(d[i]) + " - " + str_i64(db) + " = "
+                + str_i64(d[i] - db) + "; write " + str_i64(d[i] - db) + ".");
+            var ci: i64 = 0;
+            while ci < len(chain) {
+                push(parts, chain[ci]);
+                ci = ci + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let r: i64 = a - b;
+    push(parts, "Difference: " + str_i64(r) + ".");
+    return AtTrace {text: ag_join_str(parts, " "), ans: str_i64(r)};
+}
+
+fn at_muld_trace(a: i64, dd: i64) -> AtTrace {
+    var parts: Array<string> = [str_i64(a) + " * " + str_i64(dd) + " by parts."];
+    var total: i64 = 0;
+    var terms: Array<i64> = [];
+    let digs: Array<i64> = at_digits(a);
+    var i: i64 = 0;
+    while i < len(digs) {
+        let da: i64 = digs[i];
+        if da != 0 {
+            let p: i64 = da * at_pow10(i);
+            if i == 0 {
+                push(parts, at_places()[i] + " part: " + str_i64(da) + " * " + str_i64(dd)
+                    + " = " + str_i64(da * dd) + ".");
+            } else {
+                push(parts, at_places()[i] + " part: " + str_i64(da) + " * " + str_i64(dd)
+                    + " = " + str_i64(da * dd) + ", so " + str_i64(p) + " * " + str_i64(dd)
+                    + " = " + str_i64(p * dd) + ".");
+            }
+            total = total + p * dd;
+            push(terms, p * dd);
+        }
+        i = i + 1;
+    }
+    if len(terms) > 1 {
+        var run: i64 = terms[0];
+        var steps: Array<string> = [];
+        var ti: i64 = 1;
+        while ti < len(terms) {
+            push(steps, str_i64(run) + " + " + str_i64(terms[ti]) + " = " + str_i64(run + terms[ti]));
+            run = run + terms[ti];
+            ti = ti + 1;
+        }
+        push(parts, "Add the parts: " + ag_join_str(steps, "; ") + ".");
+    }
+    push(parts, "Product: " + str_i64(total) + ".");
+    return AtTrace {text: ag_join_str(parts, " "), ans: str_i64(total)};
+}
+
+fn at_mul2_trace(a: i64, b: i64) -> AtTrace {
+    let d1: i64 = b % 10;
+    let d2: i64 = b / 10;
+    let t1: AtTrace = at_muld_trace(a, d1);
+    var parts: Array<string> = ["First, " + t1.text];
+    let hi: i64 = a * (d2 * 10);
+    push(parts, "Then " + str_i64(a) + " * " + str_i64(d2 * 10) + ": " + str_i64(a) + " * "
+        + str_i64(d2) + " = " + str_i64(a * d2) + ", so " + str_i64(a) + " * " + str_i64(d2 * 10)
+        + " = " + str_i64(hi) + ".");
+    push(parts, "Add the parts: " + str_i64(a * d1) + " + " + str_i64(hi) + " = " + str_i64(a * b) + ".");
+    push(parts, "Product: " + str_i64(a * b) + ".");
+    return AtTrace {text: ag_join_str(parts, " "), ans: str_i64(a * b)};
+}
+
+fn at_cmp_trace(a: i64, b: i64) -> AtTrace {
+    if a == b {
+        return AtTrace {text: "Compare place by place: every digit of " + str_i64(a) + " matches "
+            + str_i64(b) + ", so they are the same.", ans: "same"};
+    }
+    var big: i64 = a;
+    var small: i64 = b;
+    if b > big {
+        big = b;
+        small = a;
+    }
+    if at_ndig(a) != at_ndig(b) {
+        let t: string = str_i64(a) + " has " + str_i64(at_ndig(a)) + " digits and " + str_i64(b)
+            + " has " + str_i64(at_ndig(b)) + " digits. More digits means larger, so "
+            + str_i64(big) + " is larger.";
+        return AtTrace {text: t, ans: str_i64(big)};
+    }
+    var notes: Array<string> = [];
+    var i: i64 = at_ndig(a) - 1;
+    while i >= 0 {
+        let da: i64 = at_dig(a, i);
+        let db: i64 = at_dig(b, i);
+        if da == db {
+            push(notes, "The " + at_places()[i] + " digits are equal (" + str_i64(da) + ").");
+            i = i - 1;
+        } else {
+            var mx: i64 = da;
+            if db > mx {
+                mx = db;
+            }
+            push(notes, "The " + at_places()[i] + " digits differ: " + str_i64(da) + " and "
+                + str_i64(db) + ". " + str_i64(mx) + " is larger, so " + str_i64(big) + " is larger.");
+            i = -1;
+            break;
+        }
+    }
+    return AtTrace {text: ag_join_str(notes, " "), ans: str_i64(big)};
+}
+
+fn at_div_trace(n: i64, d: i64) -> AtDiv {
+    var q_digits: Array<i64> = [];
+    var rem: i64 = 0;
+    var parts: Array<string> = [];
+    var started: bool = false;
+    var cur: i64 = 0;
+    var i: i64 = at_ndig(n) - 1;
+    while i >= 0 {
+        cur = rem * 10 + at_dig(n, i);
+        if !started && cur < d {
+            push(parts, "Take " + str_i64(cur) + ": " + str_i64(cur) + " < " + str_i64(d)
+                + ", so take another digit.");
+            rem = cur;
+            i = i - 1;
+        } else {
+            started = true;
+            let qd: i64 = cur / d;
+            let prod: i64 = qd * d;
+            let newrem: i64 = cur - prod;
+            push(parts, str_i64(d) + " into " + str_i64(cur) + " goes " + str_i64(qd) + ": "
+                + str_i64(qd) + " * " + str_i64(d) + " = " + str_i64(prod) + ", "
+                + str_i64(cur) + " - " + str_i64(prod) + " = " + str_i64(newrem) + ".");
+            push(q_digits, qd);
+            rem = newrem;
+            i = i - 1;
+        }
+    }
+    var q: i64 = 0;
+    if len(q_digits) > 0 {
+        var qs: string = "";
+        var qi: i64 = 0;
+        while qi < len(q_digits) {
+            qs = qs + str_i64(q_digits[qi]);
+            qi = qi + 1;
+        }
+        q = to_i64(qs);
+    }
+    push(parts, "Quotient " + str_i64(q) + ", remainder " + str_i64(rem) + ".");
+    return AtDiv {text: ag_join_str(parts, " "), q: q, r: rem};
+}
+
+// ------------------------------------------------------------------
+// item generators
+// ------------------------------------------------------------------
+
+fn at_wrap(think: string, ans: string) -> string {
+    return "<|think|>" + think + "<|answer|>" + ans;
+}
+
+fn at_it(kind: string, level: i64, sub: string, q: string, comp: string, exp: string, params: string) -> AtItem {
+    return AtItem {kind: kind, structure: kind + "_l" + str_i64(level) + "_" + sub,
+                   question: q, completion: comp, expected: exp, params: params};
+}
+
+fn at_gen_pv(var rng: PyRng, level: i64, traced: bool) -> AtItem {
+    var n: i64 = 0;
+    if level == 1 { n = pr_randint(rng, 10, 99); }
+    if level == 2 { n = pr_randint(rng, 100, 999); }
+    if level >= 3 { n = pr_randint(rng, 1000, 99999); }
+    var subs: Array<string> = ["digit_value", "digit_at", "parts_missing", "assemble"];
+    if level == 3 {
+        push(subs, "count_place");
+    }
+    let sub: string = pr_choice_str(rng, subs);
+    let i: i64 = pr_randbelow(rng, at_ndig(n));
+    let dv: i64 = at_dig(n, i);
+    if sub == "digit_value" {
+        let val: i64 = dv * at_pow10(i);
+        let q: string = "In the number " + str_i64(n) + ", what is the value of the "
+            + at_places()[i] + " digit?";
+        let think: string = "The " + at_places()[i] + " digit of " + str_i64(n) + " is "
+            + str_i64(dv) + ", and its value is " + str_i64(val) + ".";
+        var comp: string = str_i64(val);
+        if traced {
+            comp = at_wrap(think, str_i64(val));
+        }
+        return at_it("pv", level, sub, q, comp, str_i64(val),
+                     "pv:" + str_i64(n) + "," + str_i64(i));
+    }
+    if sub == "digit_at" {
+        let q2: string = "In the number " + str_i64(n) + ", which digit is in the "
+            + at_places()[i] + " place?";
+        let think2: string = "Reading " + str_i64(n) + " by places, the " + at_places()[i]
+            + " digit is " + str_i64(dv) + ".";
+        var comp2: string = str_i64(dv);
+        if traced {
+            comp2 = at_wrap(think2, str_i64(dv));
+        }
+        return at_it("pv", level, sub, q2, comp2, str_i64(dv),
+                     "pv:" + str_i64(n) + "," + str_i64(i));
+    }
+    if sub == "parts_missing" {
+        let val3: i64 = dv * at_pow10(i);
+        var disp: Array<string> = [];
+        var k: i64 = at_ndig(n) - 1;
+        while k >= 0 {
+            if k == i {
+                push(disp, "___");
+            } else {
+                push(disp, str_i64(at_dig(n, k) * at_pow10(k)));
+            }
+            k = k - 1;
+        }
+        let q3: string = str_i64(n) + " = " + ag_join_str(disp, " + ") + ". What number belongs in the blank?";
+        let think3: string = "The blank is the " + at_places()[i] + " part of " + str_i64(n)
+            + ", which is " + str_i64(val3) + ".";
+        var comp3: string = str_i64(val3);
+        if traced {
+            comp3 = at_wrap(think3, str_i64(val3));
+        }
+        return at_it("pv", level, sub, q3, comp3, str_i64(val3),
+                     "pv:" + str_i64(n) + "," + str_i64(i));
+    }
+    if sub == "count_place" {
+        let place: i64 = pr_choice_i64(rng, [1, 2]);
+        let val4: i64 = n / at_pow10(place);
+        let q4: string = "How many " + at_places()[place] + " are in " + str_i64(n) + "?";
+        var think4: string = "";
+        if n % at_pow10(place) == 0 {
+            think4 = str_i64(n) + " is exactly " + str_i64(val4) + " " + at_places()[place] + ".";
+        } else {
+            think4 = str_i64(n) + " is " + str_i64(val4) + " " + at_places()[place]
+                + " with " + str_i64(n % at_pow10(place)) + " left over.";
+        }
+        var comp4: string = str_i64(val4);
+        if traced {
+            comp4 = at_wrap(think4, str_i64(val4));
+        }
+        return at_it("pv", level, sub, q4, comp4, str_i64(val4),
+                     "pv:" + str_i64(n) + "," + str_i64(place));
+    }
+    // assemble
+    var parts5: Array<i64> = [];
+    var k5: i64 = at_ndig(n) - 1;
+    while k5 >= 0 {
+        if at_dig(n, k5) != 0 {
+            push(parts5, at_dig(n, k5) * at_pow10(k5));
+        }
+        k5 = k5 - 1;
+    }
+    var pstrs: Array<string> = [];
+    var pi: i64 = 0;
+    while pi < len(parts5) {
+        push(pstrs, str_i64(parts5[pi]));
+        pi = pi + 1;
+    }
+    let q5: string = "What number is " + ag_join_str(pstrs, " + ") + "?";
+    var steps5: Array<string> = [];
+    var run: i64 = parts5[0];
+    pi = 1;
+    while pi < len(parts5) {
+        push(steps5, str_i64(run) + " + " + str_i64(parts5[pi]) + " = " + str_i64(run + parts5[pi]));
+        run = run + parts5[pi];
+        pi = pi + 1;
+    }
+    var joined: string = "single part";
+    if len(steps5) > 0 {
+        joined = ag_join_str(steps5, "; ") + ".";
+    }
+    let think5: string = "Add the parts: " + joined + ". The number is " + str_i64(n) + ".";
+    var comp5: string = str_i64(n);
+    if traced {
+        comp5 = at_wrap(think5, str_i64(n));
+    }
+    return at_it("pv", level, sub, q5, comp5, str_i64(n), "pv:" + str_i64(n) + ",asm");
+}
+
+fn at_gen_cmp(var rng: PyRng, level: i64, traced: bool) -> AtItem {
+    var a: i64 = 0;
+    var b: i64 = 0;
+    if level == 1 {
+        a = pr_randint(rng, 10, 99);
+        b = pr_randint(rng, 10, 99);
+        while at_dig(a, 1) == at_dig(b, 1) || a == b {
+            b = pr_randint(rng, 10, 99);
+        }
+    }
+    if level == 2 {
+        a = pr_randint(rng, 100, 999);
+        b = pr_randint(rng, 100, 999);
+        while a == b {
+            b = pr_randint(rng, 100, 999);
+        }
+        if pr_random_f64(rng) < 0.15 {
+            b = a;
+        }
+    }
+    if level >= 3 {
+        a = pr_randint(rng, 1000, 99999);
+        b = pr_randint(rng, 1000, 99999);
+        while a == b {
+            b = pr_randint(rng, 1000, 99999);
+        }
+    }
+    var sub: string = "pair";
+    if level == 3 && pr_random_f64(rng) < 0.35 {
+        sub = "triple";
+        var c: i64 = pr_randint(rng, 1000, 99999);
+        while c == a || c == b {
+            c = pr_randint(rng, 1000, 99999);
+        }
+        var big: i64 = a;
+        if b > big { big = b; }
+        if c > big { big = c; }
+        let q: string = "Which is the largest of " + str_i64(a) + ", " + str_i64(b)
+            + " and " + str_i64(c) + "?";
+        let top: i64 = at_ndig(big) - 1;
+        var notes: Array<string> = [];
+        var i: i64 = top;
+        while i >= 0 {
+            let da: i64 = at_dig(a, i);
+            let db: i64 = at_dig(b, i);
+            let dc: i64 = at_dig(c, i);
+            if da == db && db == dc {
+                push(notes, "The " + at_places()[i] + " digits are all " + str_i64(da) + ".");
+                i = i - 1;
+            } else {
+                var mx: i64 = da;
+                if db > mx { mx = db; }
+                if dc > mx { mx = dc; }
+                push(notes, "The " + at_places()[i] + " digits are " + str_i64(da) + ", "
+                    + str_i64(db) + ", " + str_i64(dc) + ". The largest is " + str_i64(mx)
+                    + ", so " + str_i64(big) + " is the largest.");
+                i = -1;
+                break;
+            }
+        }
+        let think: string = ag_join_str(notes, " ");
+        var comp: string = str_i64(big);
+        if traced {
+            comp = at_wrap(think, str_i64(big));
+        }
+        return at_it("cmp", level, sub, q, comp, str_i64(big),
+                     "cmp:" + str_i64(a) + "," + str_i64(b) + "," + str_i64(c));
+    }
+    if a == b {
+        let te: AtTrace = at_cmp_trace(a, b);
+        let qe: string = "Are " + str_i64(a) + " and " + str_i64(b) + " the same number, or different?";
+        var compe: string = te.ans;
+        if traced {
+            compe = at_wrap(te.text, te.ans);
+        }
+        return at_it("cmp", level, "equal", qe, compe, te.ans,
+                     "cmp:" + str_i64(a) + "," + str_i64(b));
+    }
+    let ask_smaller: bool = pr_random_f64(rng) < 0.4;
+    let tr: AtTrace = at_cmp_trace(a, b);
+    if ask_smaller {
+        var small: i64 = a;
+        if b < small { small = b; }
+        var big2: i64 = a;
+        if b > big2 { big2 = b; }
+        var think2: string = tr.text;
+        let needle: string = "so " + str_i64(big2) + " is larger.";
+        let pos: i64 = ag_index_of(think2, needle, 0);
+        if pos >= 0 {
+            think2 = substring(think2, 0, pos) + "so " + str_i64(big2) + " is larger and "
+                + str_i64(small) + " is smaller." + substring(think2, pos + len(needle), len(think2) - pos - len(needle));
+        }
+        let q2: string = "Which is smaller, " + str_i64(a) + " or " + str_i64(b) + "?";
+        var comp2: string = str_i64(small);
+        if traced {
+            comp2 = at_wrap(think2, str_i64(small));
+        }
+        return at_it("cmp", level, sub, q2, comp2, str_i64(small),
+                     "cmp:" + str_i64(a) + "," + str_i64(b));
+    }
+    let q3: string = "Which is larger, " + str_i64(a) + " or " + str_i64(b) + "?";
+    var comp3: string = tr.ans;
+    if traced {
+        comp3 = at_wrap(tr.text, tr.ans);
+    }
+    return at_it("cmp", level, sub, q3, comp3, tr.ans,
+                 "cmp:" + str_i64(a) + "," + str_i64(b));
+}
+
+struct AtSkin {
+    nm: string;
+    obj: string;
+}
+
+fn at_skin(var rng: PyRng, names: Array<string>) -> AtSkin {
+    let nm: string = pr_choice_str(rng, names);
+    let obj: string = pr_choice_str(rng, at_objects());
+    return AtSkin {nm: nm, obj: obj};
+}
+
+fn at_gen_carry(var rng: PyRng, level: i64, traced: bool, names: Array<string>) -> AtItem {
+    var a: i64 = 0;
+    var b: i64 = 0;
+    if level == 1 {
+        var ok: bool = false;
+        while !ok {
+            a = pr_randint(rng, 11, 99);
+            b = pr_randint(rng, 11, 99);
+            var carries: i64 = 0;
+            var i: i64 = 0;
+            while i < 2 {
+                var cin: i64 = 0;
+                if i > 0 && at_dig(a, 0) + at_dig(b, 0) >= 10 {
+                    cin = 1;
+                }
+                if at_dig(a, i) + at_dig(b, i) + cin >= 10 {
+                    carries = carries + 1;
+                }
+                i = i + 1;
+            }
+            if carries <= 1 {
+                ok = true;
+            }
+        }
+    }
+    if level == 2 {
+        if pr_random_f64(rng) < 0.5 {
+            a = pr_randint(rng, 11, 99);
+            b = pr_randint(rng, 11, 99);
+        } else {
+            a = pr_randint(rng, 100, 999);
+            b = pr_randint(rng, 11, 99);
+        }
+    }
+    if level >= 3 {
+        a = pr_randint(rng, 100, 9999);
+        b = pr_randint(rng, 100, 999);
+        if pr_random_f64(rng) < 0.3 {
+            if pr_random_f64(rng) < 0.5 {
+                a = pr_randint(rng, 1, 9) * 100 + 99;
+            }
+            b = pr_randint(rng, 1, 99);
+        }
+    }
+    let tr: AtTrace = at_carry_trace(a, b);
+    var q: string = "Compute " + str_i64(a) + " + " + str_i64(b) + ".";
+    if level >= 2 && pr_random_f64(rng) < 0.35 {
+        let sk: AtSkin = at_skin(rng, names);
+        q = sk.nm + " has " + str_i64(a) + " " + sk.obj + ". " + sk.nm + " buys " + str_i64(b)
+            + " more " + sk.obj + ". How many " + sk.obj + " does " + sk.nm + " have now?";
+    }
+    var comp: string = tr.ans;
+    if traced {
+        comp = at_wrap(tr.text, tr.ans);
+    }
+    return at_it("carry", level, "col", q, comp, tr.ans,
+                 "carry:" + str_i64(a) + "," + str_i64(b));
+}
+
+fn at_gen_borrow(var rng: PyRng, level: i64, traced: bool, names: Array<string>) -> AtItem {
+    var a: i64 = 0;
+    var b: i64 = 0;
+    if level == 1 {
+        var ok: bool = false;
+        while !ok {
+            a = pr_randint(rng, 21, 99);
+            b = pr_randint(rng, 11, a - 1);
+            if at_dig(a, 0) < at_dig(b, 0) && at_dig(a, 1) > at_dig(b, 1) {
+                ok = true;
+            }
+        }
+    }
+    if level == 2 {
+        if pr_random_f64(rng) < 0.5 {
+            a = pr_randint(rng, 21, 99);
+            b = pr_randint(rng, 11, 98);
+        } else {
+            a = pr_randint(rng, 100, 999);
+            b = pr_randint(rng, 11, 99);
+        }
+        if b >= a {
+            let na: i64 = b + pr_randint(rng, 1, 50);
+            b = a;
+            a = na;
+        }
+    }
+    if level >= 3 {
+        if pr_random_f64(rng) < 0.45 {
+            a = pr_randint(rng, 2, 9) * 100 + pr_randint(rng, 0, 9);
+            b = pr_randint(rng, 101, a - 1);
+            while at_dig(a, 1) != 0 {
+                a = pr_randint(rng, 2, 9) * 100 + pr_randint(rng, 0, 9);
+                b = pr_randint(rng, 101, a - 1);
+            }
+        } else {
+            a = pr_randint(rng, 1000, 9999);
+            b = pr_randint(rng, 100, 999);
+            if b >= a {
+                let na2: i64 = b + pr_randint(rng, 1, 200);
+                b = a;
+                a = na2;
+            }
+        }
+    }
+    let tr: AtTrace = at_borrow_trace(a, b);
+    var q: string = "Compute " + str_i64(a) + " - " + str_i64(b) + ".";
+    if level >= 2 && pr_random_f64(rng) < 0.35 {
+        let sk: AtSkin = at_skin(rng, names);
+        q = sk.nm + " had " + str_i64(a) + " " + sk.obj + ". " + sk.nm + " gives " + str_i64(b)
+            + " " + sk.obj + " away. How many " + sk.obj + " are left?";
+    }
+    var comp: string = tr.ans;
+    if traced {
+        comp = at_wrap(tr.text, tr.ans);
+    }
+    return at_it("borrow", level, "col", q, comp, tr.ans,
+                 "borrow:" + str_i64(a) + "," + str_i64(b));
+}
+
+fn at_gen_muld(var rng: PyRng, level: i64, traced: bool, names: Array<string>) -> AtItem {
+    if level == 1 {
+        if pr_random_f64(rng) < 0.10 {
+            let a: i64 = pr_randint(rng, 2, 9);
+            let d: i64 = pr_randint(rng, 2, 9);
+            let think: string = str_i64(a) + " * " + str_i64(d) + " = " + str_i64(a * d) + ".";
+            var comp: string = str_i64(a * d);
+            if traced {
+                comp = at_wrap(think, str_i64(a * d));
+            }
+            return at_it("muld", level, "table",
+                         "Compute " + str_i64(a) + " * " + str_i64(d) + ".",
+                         comp, str_i64(a * d),
+                         "muld:" + str_i64(a) + "," + str_i64(d));
+        }
+        let a2: i64 = pr_randint(rng, 11, 99);
+        let d2: i64 = pr_randint(rng, 2, 9);
+        let tr2: AtTrace = at_muld_trace(a2, d2);
+        var comp2: string = tr2.ans;
+        if traced {
+            comp2 = at_wrap(tr2.text, tr2.ans);
+        }
+        return at_it("muld", level, "dist",
+                     "Compute " + str_i64(a2) + " * " + str_i64(d2) + ".",
+                     comp2, tr2.ans,
+                     "muld:" + str_i64(a2) + "," + str_i64(d2));
+    }
+    if level == 2 {
+        let a3: i64 = pr_randint(rng, 101, 999);
+        let d3: i64 = pr_randint(rng, 2, 9);
+        let tr3: AtTrace = at_muld_trace(a3, d3);
+        var q3: string = "Compute " + str_i64(a3) + " * " + str_i64(d3) + ".";
+        if pr_random_f64(rng) < 0.35 {
+            let sk: AtSkin = at_skin(rng, names);
+            q3 = "There are " + str_i64(d3) + " boxes with " + str_i64(a3) + " " + sk.obj
+                + " in each box. How many " + sk.obj + " are there in total?";
+        }
+        var comp3: string = tr3.ans;
+        if traced {
+            comp3 = at_wrap(tr3.text, tr3.ans);
+        }
+        return at_it("muld", level, "dist", q3, comp3, tr3.ans,
+                     "muld:" + str_i64(a3) + "," + str_i64(d3));
+    }
+    let a4: i64 = pr_randint(rng, 11, 99);
+    let b4: i64 = pr_randint(rng, 11, 99);
+    let tr4: AtTrace = at_mul2_trace(a4, b4);
+    var comp4: string = tr4.ans;
+    if traced {
+        comp4 = at_wrap(tr4.text, tr4.ans);
+    }
+    return at_it("muld", level, "partial",
+                 "Compute " + str_i64(a4) + " * " + str_i64(b4) + ".",
+                 comp4, tr4.ans,
+                 "muld:" + str_i64(a4) + "," + str_i64(b4));
+}
+
+fn at_gen_chain(var rng: PyRng, level: i64, traced: bool, names: Array<string>) -> AtItem {
+    if level == 1 {
+        let mode: string = pr_choice_str(rng, ["add_mul", "mul_sub", "sub_mul", "mul_add"]);
+        if mode == "add_mul" || mode == "sub_mul" {
+            var a: i64 = pr_randint(rng, 21, 99);
+            var b: i64 = pr_randint(rng, 21, 99);
+            if mode == "sub_mul" && b >= a {
+                let na: i64 = b + pr_randint(rng, 1, 40);
+                b = a;
+                a = na;
+            }
+            let d: i64 = pr_randint(rng, 2, 9);
+            var t1: AtTrace = at_carry_trace(a, b);
+            var mid: i64 = a + b;
+            var verb: string = "Add " + str_i64(a) + " and " + str_i64(b)
+                + ", then multiply the result by " + str_i64(d) + ".";
+            if mode == "sub_mul" {
+                t1 = at_borrow_trace(a, b);
+                mid = a - b;
+                verb = "Subtract " + str_i64(b) + " from " + str_i64(a)
+                    + ", then multiply the result by " + str_i64(d) + ".";
+            }
+            let t2: AtTrace = at_muld_trace(mid, d);
+            let think: string = t1.text + " Then multiply. " + t2.text;
+            var comp: string = t2.ans;
+            if traced {
+                comp = at_wrap(think, t2.ans);
+            }
+            return at_it("chain", level, mode, verb, comp, t2.ans,
+                         "chain:" + str_i64(a) + "," + str_i64(b) + "," + str_i64(d));
+        }
+        let a2: i64 = pr_randint(rng, 21, 99);
+        let d2: i64 = pr_randint(rng, 2, 9);
+        var c2: i64 = pr_randint(rng, 11, 99);
+        let t1b: AtTrace = at_muld_trace(a2, d2);
+        let mid2: i64 = a2 * d2;
+        if mode == "mul_sub" {
+            if c2 >= mid2 {
+                c2 = pr_randint(rng, 11, mid2 - 1);
+            }
+            let t2b: AtTrace = at_borrow_trace(mid2, c2);
+            let verb2: string = "Multiply " + str_i64(a2) + " by " + str_i64(d2)
+                + ", then subtract " + str_i64(c2) + " from the result.";
+            let think2: string = t1b.text + " Then continue. " + t2b.text;
+            var comp2: string = t2b.ans;
+            if traced {
+                comp2 = at_wrap(think2, t2b.ans);
+            }
+            return at_it("chain", level, mode, verb2, comp2, t2b.ans,
+                         "chain:" + str_i64(a2) + "," + str_i64(d2) + "," + str_i64(c2));
+        }
+        let t2c: AtTrace = at_carry_trace(mid2, c2);
+        let verb3: string = "Multiply " + str_i64(a2) + " by " + str_i64(d2)
+            + ", then add " + str_i64(c2) + " to the result.";
+        let think3: string = t1b.text + " Then continue. " + t2c.text;
+        var comp3: string = t2c.ans;
+        if traced {
+            comp3 = at_wrap(think3, t2c.ans);
+        }
+        return at_it("chain", level, mode, verb3, comp3, t2c.ans,
+                     "chain:" + str_i64(a2) + "," + str_i64(d2) + "," + str_i64(c2));
+    }
+    let d4: i64 = pr_randint(rng, 12, 90);
+    let quo: i64 = pr_randint(rng, 11, 999 / d4);
+    var rem_hi: i64 = d4 - 1;
+    if 999 - d4 * quo < rem_hi {
+        rem_hi = 999 - d4 * quo;
+    }
+    let rem: i64 = pr_randint(rng, 0, rem_hi);
+    let n4: i64 = d4 * quo + rem;
+    let dv: AtDiv = at_div_trace(n4, d4);
+    if pr_random_f64(rng) < 0.5 {
+        let qq: string = "Divide " + str_i64(n4) + " by " + str_i64(d4) + ". What is the remainder?";
+        var comp4: string = str_i64(dv.r);
+        if traced {
+            comp4 = at_wrap(dv.text, str_i64(dv.r));
+        }
+        return at_it("chain", level, "div_rem", qq, comp4, str_i64(dv.r),
+                     "div:" + str_i64(n4) + "," + str_i64(d4));
+    }
+    let qq2: string = "How many full groups of " + str_i64(d4) + " are in " + str_i64(n4) + "?";
+    var comp5: string = str_i64(dv.q);
+    if traced {
+        comp5 = at_wrap(dv.text, str_i64(dv.q));
+    }
+    return at_it("chain", level, "div_quo", qq2, comp5, str_i64(dv.q),
+                 "div:" + str_i64(n4) + "," + str_i64(d4));
+}
+
+fn at_gen(op: string, var rng: PyRng, level: i64, traced: bool, names: Array<string>) -> AtItem {
+    if op == "pv" { return at_gen_pv(rng, level, traced); }
+    if op == "cmp" { return at_gen_cmp(rng, level, traced); }
+    if op == "carry" { return at_gen_carry(rng, level, traced, names); }
+    if op == "borrow" { return at_gen_borrow(rng, level, traced, names); }
+    if op == "muld" { return at_gen_muld(rng, level, traced, names); }
+    return at_gen_chain(rng, level, traced, names);
+}
+
+// ------------------------------------------------------------------
+// independent verifier (mirrors atomic_gen.verify_item)
+// ------------------------------------------------------------------
+
+struct AtEq {
+    found: bool;
+    x: i64;
+    op: string;
+    y: i64;
+    z: i64;
+    start: i64;
+    end: i64;
+    text: string;
+}
+
+// (\d+) (\+|-|\*) (\d+) = (\d+) at position i — digits only,
+// no signed operands (the atomic EQ pattern, unlike ACE's)
+fn at_eq_at(s: string, i: i64) -> AtEq {
+    let none: AtEq = AtEq {found: false, x: 0, op: "", y: 0, z: 0, start: i, end: i, text: ""};
+    var j: i64 = i;
+    while ag_is_digit_at(s, j) {
+        j = j + 1;
+    }
+    if j == i {
+        return none;
+    }
+    let x: i64 = to_i64(substring(s, i, j - i));
+    if j + 2 >= len(s) {
+        return none;
+    }
+    if substring(s, j, 1) != " " || substring(s, j + 2, 1) != " " {
+        return none;
+    }
+    let op: string = substring(s, j + 1, 1);
+    if op != "+" && op != "-" && op != "*" {
+        return none;
+    }
+    var k: i64 = j + 3;
+    let ks: i64 = k;
+    while ag_is_digit_at(s, k) {
+        k = k + 1;
+    }
+    if k == ks {
+        return none;
+    }
+    let y: i64 = to_i64(substring(s, ks, k - ks));
+    if k + 2 >= len(s) {
+        return none;
+    }
+    if substring(s, k, 1) != " " || substring(s, k + 1, 1) != "=" || substring(s, k + 2, 1) != " " {
+        return none;
+    }
+    var m: i64 = k + 3;
+    let ms: i64 = m;
+    while ag_is_digit_at(s, m) {
+        m = m + 1;
+    }
+    if m == ms {
+        return none;
+    }
+    let z: i64 = to_i64(substring(s, ms, m - ms));
+    return AtEq {found: true, x: x, op: op, y: y, z: z, start: i, end: m,
+                 text: substring(s, i, m - i)};
+}
+
+fn at_eq_find(s: string, from0: i64) -> AtEq {
+    var i: i64 = from0;
+    while i < len(s) {
+        let m: AtEq = at_eq_at(s, i);
+        if m.found {
+            return m;
+        }
+        i = i + 1;
+    }
+    return AtEq {found: false, x: 0, op: "", y: 0, z: 0, start: len(s), end: len(s), text: ""};
+}
+
+// split a params body "op:rest" into [op, rest] (Python
+// body.split(":", 1) — a missing colon raises ValueError there;
+// callers treat that as the port's exit-1 divergence)
+fn at_split_op(body: string) -> Array<string> {
+    var i: i64 = 0;
+    while i < len(body) {
+        if substring(body, i, 1) == ":" {
+            return [substring(body, 0, i), substring(body, i + 1, len(body) - i - 1)];
+        }
+        i = i + 1;
+    }
+    let none: Array<string> = [];
+    return none;
+}
+
+fn at_to_ints(parts: Array<string>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(parts) {
+        let v: AgInt = ag_py_int(parts[i]);
+        if !v.ok {
+            eprint("error: invalid literal for int(): " + parts[i]);
+            exit(1);
+        }
+        push(out, v.val);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct AtVer {
+    ok: bool;
+    why: string;
+}
+
+fn at_verify_item(it: AtItem) -> AtVer {
+    let body: string = ag_head(it.params);
+    let orp: Array<string> = at_split_op(body);
+    if len(orp) < 2 {
+        eprint("error: params without an op tag: " + it.params);
+        exit(1);
+    }
+    let op: string = orp[0];
+    let v: Array<string> = as_split_char(orp[1], 44);
+    let exp: string = it.expected;
+    let comp: string = it.completion;
+    let structure: string = it.structure;
+    if op == "carry" {
+        let vi: Array<i64> = at_to_ints(v);
+        if exp != str_i64(vi[0] + vi[1]) {
+            return AtVer {ok: false, why: "carry closed-form"};
+        }
+    } else {
+        if op == "borrow" {
+            let vi2: Array<i64> = at_to_ints(v);
+            if vi2[0] < vi2[1] {
+                return AtVer {ok: false, why: "borrow negative"};
+            }
+            if exp != str_i64(vi2[0] - vi2[1]) {
+                return AtVer {ok: false, why: "borrow closed-form"};
+            }
+        } else {
+            if op == "muld" {
+                let vi3: Array<i64> = at_to_ints(v);
+                if exp != str_i64(vi3[0] * vi3[1]) {
+                    return AtVer {ok: false, why: "muld closed-form"};
+                }
+            } else {
+                if op == "pv" {
+                    let n: i64 = at_to_ints([v[0]])[0];
+                    if v[1] == "asm" {
+                        if exp != str_i64(n) {
+                            return AtVer {ok: false, why: "pv asm"};
+                        }
+                        // the question's parts must sum to n:
+                        // "What number is ([\d +]+)?"
+                        let pre: string = "What number is ";
+                        let at: i64 = ag_index_of(it.question, pre, 0);
+                        var parts_ok: bool = false;
+                        if at >= 0 {
+                            var j: i64 = at + len(pre);
+                            let cap_start: i64 = j;
+                            while j < len(it.question) {
+                                let ch: string = substring(it.question, j, 1);
+                                if ag_is_digit_at(it.question, j) || ch == " " || ch == "+" {
+                                    j = j + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if j > cap_start && j < len(it.question)
+                                && substring(it.question, j, 1) == "?" {
+                                let cap: string = substring(it.question, cap_start, j - cap_start);
+                                let toks: Array<string> = as_split_char(cap, 43);
+                                var sum: i64 = 0;
+                                var good: bool = true;
+                                var ti: i64 = 0;
+                                while ti < len(toks) {
+                                    // int() tolerates surrounding spaces
+                                    var tok: string = toks[ti];
+                                    let pv2: AgInt = ag_py_int(tok);
+                                    if !pv2.ok {
+                                        good = false;
+                                    } else {
+                                        sum = sum + pv2.val;
+                                    }
+                                    ti = ti + 1;
+                                }
+                                if good && sum == n {
+                                    parts_ok = true;
+                                }
+                            }
+                        }
+                        if !parts_ok {
+                            return AtVer {ok: false, why: "pv asm parts"};
+                        }
+                    } else {
+                        let ii: i64 = at_to_ints([v[1]])[0];
+                        let dv: i64 = at_dig(n, ii);
+                        if ag_index_of(structure, "digit_value", 0) >= 0
+                            || ag_index_of(structure, "parts_missing", 0) >= 0 {
+                            if exp != str_i64(dv * at_pow10(ii)) {
+                                return AtVer {ok: false, why: "pv value"};
+                            }
+                        } else {
+                            if ag_index_of(structure, "digit_at", 0) >= 0 {
+                                if exp != str_i64(dv) {
+                                    return AtVer {ok: false, why: "pv digit"};
+                                }
+                            } else {
+                                if ag_index_of(structure, "count_place", 0) >= 0 {
+                                    if exp != str_i64(n / at_pow10(ii)) {
+                                        return AtVer {ok: false, why: "pv count"};
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if op == "cmp" {
+                        let vals: Array<i64> = at_to_ints(v);
+                        if ag_index_of(structure, "equal", 0) >= 0 {
+                            if vals[0] != vals[1] || exp != "same" {
+                                return AtVer {ok: false, why: "cmp equal"};
+                            }
+                        } else {
+                            if len(vals) == 3 {
+                                var mx: i64 = vals[0];
+                                if vals[1] > mx { mx = vals[1]; }
+                                if vals[2] > mx { mx = vals[2]; }
+                                if exp != str_i64(mx) {
+                                    return AtVer {ok: false, why: "cmp triple"};
+                                }
+                            } else {
+                                var want: i64 = vals[0];
+                                if ag_index_of(it.question, "smaller", 0) >= 0 {
+                                    if vals[1] < want { want = vals[1]; }
+                                } else {
+                                    if vals[1] > want { want = vals[1]; }
+                                }
+                                if exp != str_i64(want) {
+                                    return AtVer {ok: false, why: "cmp pair"};
+                                }
+                            }
+                        }
+                    } else {
+                        if op == "chain" {
+                            let vi4: Array<i64> = at_to_ints(v);
+                            var want2: i64 = 0;
+                            var known: bool = true;
+                            if ag_index_of(structure, "add_mul", 0) >= 0 {
+                                want2 = (vi4[0] + vi4[1]) * vi4[2];
+                            } else {
+                                if ag_index_of(structure, "sub_mul", 0) >= 0 {
+                                    want2 = (vi4[0] - vi4[1]) * vi4[2];
+                                } else {
+                                    if ag_index_of(structure, "mul_sub", 0) >= 0 {
+                                        want2 = vi4[0] * vi4[1] - vi4[2];
+                                    } else {
+                                        if ag_index_of(structure, "mul_add", 0) >= 0 {
+                                            want2 = vi4[0] * vi4[1] + vi4[2];
+                                        } else {
+                                            known = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if !known {
+                                return AtVer {ok: false, why: "chain mode"};
+                            }
+                            if exp != str_i64(want2) {
+                                return AtVer {ok: false, why: "chain closed-form"};
+                            }
+                        } else {
+                            if op == "div" {
+                                let vi5: Array<i64> = at_to_ints(v);
+                                if ag_index_of(structure, "div_rem", 0) >= 0 {
+                                    if exp != str_i64(ag_fmod(vi5[0], vi5[1])) {
+                                        return AtVer {ok: false, why: "div rem"};
+                                    }
+                                } else {
+                                    if exp != str_i64(ag_fdiv(vi5[0], vi5[1])) {
+                                        return AtVer {ok: false, why: "div quo"};
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. audit every equation stated in the completion
+    var pos: i64 = 0;
+    while pos < len(comp) {
+        let m: AtEq = at_eq_find(comp, pos);
+        if !m.found {
+            break;
+        }
+        var got: i64 = 0;
+        if m.op == "+" { got = m.x + m.y; }
+        if m.op == "-" { got = m.x - m.y; }
+        if m.op == "*" { got = m.x * m.y; }
+        if got != m.z {
+            return AtVer {ok: false, why: "trace equation " + m.text};
+        }
+        pos = m.end;
+    }
+    // 3. written-digit assembly for column procedures
+    if (op == "carry" || op == "borrow") && ag_index_of(comp, "<|think|>", 0) >= 0 {
+        var writes: Array<string> = [];
+        var wp: i64 = 0;
+        while wp + 6 <= len(comp) {
+            if substring(comp, wp, 6) == "write " {
+                var j2: i64 = wp + 6;
+                let ds: i64 = j2;
+                while ag_is_digit_at(comp, j2) {
+                    j2 = j2 + 1;
+                }
+                if j2 > ds {
+                    push(writes, substring(comp, ds, j2 - ds));
+                    wp = j2;
+                } else {
+                    wp = wp + 1;
+                }
+            } else {
+                wp = wp + 1;
+            }
+        }
+        if len(writes) > 0 {
+            var assembled: string = "";
+            var wi: i64 = 0;
+            while wi < len(writes) {
+                assembled = assembled + writes[wi];
+                wi = wi + 1;
+            }
+            var rev: string = "";
+            var rj: i64 = len(assembled) - 1;
+            while rj >= 0 {
+                rev = rev + substring(assembled, rj, 1);
+                rj = rj - 1;
+            }
+            if rev != exp {
+                return AtVer {ok: false, why: "written digits " + rev + " != " + exp};
+            }
+        }
+    }
+    // 4. completion must end with the expected answer
+    let aat: i64 = ag_rfind(comp, "<|answer|>");
+    if aat >= 0 {
+        let tail: string = substring(comp, aat + 10, len(comp) - aat - 10);
+        if tail != exp {
+            return AtVer {ok: false, why: "answer tail"};
+        }
+    } else {
+        if comp != exp {
+            return AtVer {ok: false, why: "direct completion"};
+        }
+    }
+    // 5. length guard
+    if len(it.question) + len(comp) > 700 {
+        return AtVer {ok: false, why: "too long"};
+    }
+    return AtVer {ok: true, why: ""};
+}
+
+// ------------------------------------------------------------------
+// emission
+// ------------------------------------------------------------------
+
+fn at_esc(s: string) -> string {
+    return pv_esc(s);
+}
+
+fn at_row(it: AtItem) -> string {
+    return at_esc(it.kind) + "\t" + at_esc("atomic") + "\t" + at_esc(it.structure) + "\t"
+        + at_esc("User: " + it.question + "\nAssistant: ") + "\t"
+        + at_esc(it.completion) + "\t" + at_esc(it.expected) + "\t"
+        + at_esc(it.params + ";src=atomic_gen;ver=atomic-1.0.0") + "\n";
+}
+
+fn at_key_of(it: AtItem) -> string {
+    return it.kind + "\t" + ag_head(it.params);
+}
+
+// load_keys: (kind, params-head) pairs from a TSV file, read
+// with the Python's minimal unescape (params contain no escapes)
+fn at_load_keys(path: string) -> Array<string> {
+    var keys: Array<string> = [];
+    let text: string = read_file(path);
+    let lines: Array<string> = as_split_char(text, 10);
+    var li: i64 = 0;
+    while li < len(lines) {
+        var line: string = lines[li];
+        if len(line) > 0 && substring(line, len(line) - 1, 1) == "\r" {
+            line = substring(line, 0, len(line) - 1);
+        }
+        if len(line) > 0 {
+            let flds: Array<string> = as_split_char(line, 9);
+            let prm: string = flds[6];
+            let heads: Array<string> = as_split_char(prm, 59);
+            let k: string = flds[0] + "\t" + heads[0];
+            if !ag_str_in(keys, k) {
+                push(keys, k);
+            }
+        }
+        li = li + 1;
+    }
+    return keys;
+}
