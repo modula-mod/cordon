@@ -1,0 +1,380 @@
+// cert_diff.cor — certification-side structure diff, ported
+// from tools/release/cert_diff.py (Language Programme
+// Phase A). CERTIFICATION.md's mandatory pre-run gate: diff a
+// candidate's training material against the sealed certification
+// forms — structure collisions (exact tag, and family-level) and
+// shape collisions (the ace_diff signature, in
+// tools/ace/ace_shape.cor, shared with the ace_diff port).
+//
+// Exit 0 = clean, 1 = collision, 2 = usage/input error.
+//
+// Stated bounds vs the Python: the cert forms directory is
+// resolved from --cert-dir (default tools/certification/forms,
+// i.e. run from the repo root) where the Python resolves it
+// from its own file location; candidate directory scans go
+// through find(1) sorted by path, matching sorted(Path.rglob)
+// on this domain's names.
+//
+// Build: ./build/cordon build runtime/json.cor
+//   tools/ace/ace_shape.cor tools/release/cert_diff.cor
+//   -o build/cert_diff
+
+fn cd_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cd_flags(a: Array<string>, name: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            push(out, a[i + 1]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cd_str_cmp(a: string, b: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(a) && i < len(b) {
+        if ord_at(a, i) != ord_at(b, i) {
+            return ord_at(a, i) - ord_at(b, i);
+        }
+        i = i + 1;
+    }
+    return len(a) - len(b);
+}
+
+fn cd_sorted(items: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        push(out, items[i]);
+        i = i + 1;
+    }
+    var x: i64 = 1;
+    while x < len(out) {
+        var y: i64 = x;
+        while y > 0 && cd_str_cmp(out[y - 1], out[y]) > 0 {
+            let tmp: string = out[y - 1];
+            out[y - 1] = out[y];
+            out[y] = tmp;
+            y = y - 1;
+        }
+        x = x + 1;
+    }
+    return out;
+}
+
+// split on the first occurrence of sep (Python s.split(sep)[0])
+fn cd_head(s: string, sep: string) -> string {
+    var i: i64 = 0;
+    while i + len(sep) <= len(s) {
+        if substring(s, i, len(sep)) == sep {
+            return substring(s, 0, i);
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+struct CdCert {
+    form: string;
+    id: string;
+    family: string;
+    structure: string;
+    question: string;
+}
+
+fn cd_cert_items(cert_dir: string) -> Array<CdCert> {
+    var items: Array<CdCert> = [];
+    let forms: Array<string> = ["A", "B", "C"];
+    var fi: i64 = 0;
+    while fi < 3 {
+        let path: string = cert_dir + "/form-" + forms[fi] + ".jsonl";
+        if file_exists(path) {
+            let lines: Array<string> = as_split_char(read_file(path), 10);
+            var li: i64 = 0;
+            while li < len(lines) {
+                if len(as_strip(lines[li])) > 0 {
+                    let p: JResult = json_parse(lines[li]);
+                    if p.ok {
+                        var q: string = json_get(p.v, "prompt").raw;
+                        if len(q) >= 6 {
+                            q = substring(q, 6, len(q) - 6);
+                        } else {
+                            q = "";
+                        }
+                        if as_ends(q, "\nAssistant: ") {
+                            q = substring(q, 0, len(q) - 12);
+                        }
+                        var it: CdCert = CdCert {form: forms[fi], id: json_get(p.v, "id").raw,
+                            family: json_get(p.v, "family").raw, structure: json_get(p.v, "structure").raw,
+                            question: q};
+                        push(items, it);
+                    }
+                }
+                li = li + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    return items;
+}
+
+fn as_strip(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && as_is_ws(ord_at(s, a)) {
+        a = a + 1;
+    }
+    while b > a && as_is_ws(ord_at(s, b - 1)) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+struct CdCand {
+    items: Array<AceItem>;
+    bad: Array<string>;
+}
+
+fn cd_list_files(dir: string) -> Array<string> {
+    let tmp: string = "/tmp/cordon-cd-ls-" + substring(sha256(dir), 0, 12) + ".txt";
+    let rc: i64 = system("find \"" + dir + "\" -type f \\( -name \"*.tsv\" -o -name \"*.txt\" \\) > \"" + tmp + "\" 2>/dev/null");
+    var names: Array<string> = [];
+    if !file_exists(tmp) {
+        return names;
+    }
+    let lines: Array<string> = as_split_char(read_file(tmp), 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        if len(lines[i]) > 0 {
+            push(names, lines[i]);
+        }
+        i = i + 1;
+    }
+    return cd_sorted(names);
+}
+
+fn cd_candidate_items(dirs: Array<string>) -> CdCand {
+    var items: Array<AceItem> = [];
+    var bad: Array<string> = [];
+    var di: i64 = 0;
+    while di < len(dirs) {
+        let files: Array<string> = cd_list_files(dirs[di]);
+        var fi: i64 = 0;
+        while fi < len(files) {
+            let loaded: AsLoad = as_load_tsv(files[fi]);
+            if !loaded.ok {
+                push(bad, files[fi]);
+            } else {
+                var ii: i64 = 0;
+                while ii < len(loaded.items) {
+                    var it: AceItem = loaded.items[ii];
+                    it.source = files[fi];
+                    push(items, it);
+                    ii = ii + 1;
+                }
+            }
+            fi = fi + 1;
+        }
+        di = di + 1;
+    }
+    return CdCand {items: items, bad: bad};
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let cand_dirs: Array<string> = cd_flags(a, "--candidate-dir");
+    let structures_path: string = cd_flag(a, "--structures");
+    let genqual_dir: string = cd_flag(a, "--genqual-dir");
+    let cert_dir: string = cd_flag(a, "--cert-dir");
+    var cert_dir_use: string = "tools/certification/forms";
+    if len(cert_dir) > 0 {
+        cert_dir_use = cert_dir;
+    }
+    if len(cand_dirs) == 0 && len(structures_path) == 0 {
+        eprint("error: give --candidate-dir and/or --structures");
+        exit(2);
+    }
+
+    let cert: Array<CdCert> = cd_cert_items(cert_dir_use);
+    let cand_res: CdCand = cd_candidate_items(cand_dirs);
+    let cand: Array<AceItem> = cand_res.items;
+    let bad: Array<string> = cand_res.bad;
+
+    var extra_structures: Array<string> = [];
+    if len(structures_path) > 0 && file_exists(structures_path) {
+        let lines: Array<string> = as_split_char(read_file(structures_path), 10);
+        var li: i64 = 0;
+        while li < len(lines) {
+            let t: string = as_strip(lines[li]);
+            if len(t) > 0 && !as_in(extra_structures, t) {
+                push(extra_structures, t);
+            }
+            li = li + 1;
+        }
+    }
+
+    var genqual: Array<AceItem> = [];
+    if len(genqual_dir) > 0 {
+        var gdirs: Array<string> = [];
+        push(gdirs, genqual_dir);
+        let gres: CdCand = cd_candidate_items(gdirs);
+        genqual = gres.items;
+    }
+
+    // symmetric name harvest across both corpora
+    var all_q: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(cert) {
+        push(all_q, cert[i].question);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(cand) {
+        push(all_q, cand[i].question);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(genqual) {
+        push(all_q, genqual[i].question);
+        i = i + 1;
+    }
+    let names: Array<string> = as_harvest_names(all_q);
+
+    // cert structure tags -> indices of cert items; families; sigs
+    var cert_struct_tags: Array<string> = [];
+    var cert_families: Array<string> = [];
+    var cert_sigs: Array<string> = [];
+    i = 0;
+    while i < len(cert) {
+        if !as_in(cert_struct_tags, cert[i].structure) {
+            push(cert_struct_tags, cert[i].structure);
+        }
+        if !as_in(cert_families, cert[i].family) {
+            push(cert_families, cert[i].family);
+        }
+        let sg: string = as_signature(cert[i].question, names);
+        if !as_in(cert_sigs, sg) {
+            push(cert_sigs, sg);
+        }
+        i = i + 1;
+    }
+    var gq_sigs: Array<string> = [];
+    i = 0;
+    while i < len(genqual) {
+        let sg2: string = as_signature(genqual[i].question, names);
+        if !as_in(gq_sigs, sg2) {
+            push(gq_sigs, sg2);
+        }
+        i = i + 1;
+    }
+
+    var collisions: Array<string> = [];
+    var cand_struct: Array<string> = [];
+    i = 0;
+    while i < len(cand) {
+        if !as_in(cand_struct, cand[i].structure) {
+            push(cand_struct, cand[i].structure);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(extra_structures) {
+        if !as_in(cand_struct, extra_structures[i]) {
+            push(cand_struct, extra_structures[i]);
+        }
+        i = i + 1;
+    }
+    let sorted_struct: Array<string> = cd_sorted(cand_struct);
+    var si: i64 = 0;
+    while si < len(sorted_struct) {
+        let s: string = sorted_struct[si];
+        if as_in(cert_struct_tags, s) {
+            var cnt: i64 = 0;
+            var first_form: string = "";
+            var ci: i64 = 0;
+            while ci < len(cert) {
+                if cert[ci].structure == s {
+                    if cnt == 0 {
+                        first_form = cert[ci].form;
+                    }
+                    cnt = cnt + 1;
+                }
+                ci = ci + 1;
+            }
+            push(collisions, "STRUCTURE " + s + ": candidate structure id equals a sealed form tag (" + str_i64(cnt) + " items, form " + first_form + ")");
+        } else {
+            let fam: string = cd_head(cd_head(s, "."), "_l");
+            if as_in(cert_families, fam) {
+                push(collisions, "FAMILY " + s + ": candidate family '" + fam + "' shares a name with a cert family (structure ids differ — human review required before certification)");
+            }
+        }
+        si = si + 1;
+    }
+
+    i = 0;
+    while i < len(cand) {
+        let sig: string = as_signature(cand[i].question, names);
+        if as_in(cert_sigs, sig) {
+            var hi: i64 = 0;
+            var hit: CdCert = cert[0];
+            var found: bool = false;
+            while hi < len(cert) && !found {
+                if as_signature(cert[hi].question, names) == sig {
+                    hit = cert[hi];
+                    found = true;
+                }
+                hi = hi + 1;
+            }
+            push(collisions, "SHAPE candidate " + cand[i].structure + " (" + cand[i].source + ") == form " + hit.form + " item " + hit.id + " (" + hit.structure + ")");
+        } else {
+            if as_in(gq_sigs, sig) {
+                push(collisions, "SHAPE candidate " + cand[i].structure + " == genqual battery shape");
+            }
+        }
+        i = i + 1;
+    }
+
+    print("cert forms: " + str_i64(len(cert)) + " items, " + str_i64(len(cert_struct_tags)) + " structure tags, " + str_i64(len(cert_families)) + " families, " + str_i64(len(cert_sigs)) + " distinct shapes");
+    var cand_line: string = "candidate: " + str_i64(len(cand)) + " items, " + str_i64(len(cand_struct)) + " structure ids";
+    if len(genqual) > 0 {
+        cand_line = cand_line + ", genqual shapes " + str_i64(len(gq_sigs));
+    } else {
+        cand_line = cand_line + ", genqual not provided";
+    }
+    print(cand_line);
+    if len(bad) > 0 {
+        print("note: " + str_i64(len(bad)) + " candidate files were not house-format item TSVs and were skipped:");
+        var bi: i64 = 0;
+        while bi < len(bad) && bi < 10 {
+            print("  skipped: " + bad[bi]);
+            bi = bi + 1;
+        }
+    }
+    if len(collisions) > 0 {
+        print("");
+        print("COLLISIONS: " + str_i64(len(collisions)));
+        var ci2: i64 = 0;
+        while ci2 < len(collisions) && ci2 < 50 {
+            print("  " + collisions[ci2]);
+            ci2 = ci2 + 1;
+        }
+        print("");
+        print("VERDICT: FAIL — certification must not run; the affected form(s) are invalidated per CERTIFICATION.md and must be replaced + re-sealed.");
+        exit(1);
+    }
+    print("");
+    print("VERDICT: CLEAN — no structure or shape collision; certification may proceed.");
+    exit(0);
+}
