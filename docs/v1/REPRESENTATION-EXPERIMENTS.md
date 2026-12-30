@@ -1,6 +1,6 @@
 # Representation Experiments — design (Cordon Mind track, Workstream 2)
 
-Status: DESIGNED 2026-12-30; first run (R0 vs R1) in flight.
+Status: DESIGNED 2026-12-30. SUPERSEDED as the running protocol by docs/v1/REPRESENTATION-INVESTIGATION.md (2026-12-30), which merges this design with ATOMIC-COMPETENCE.md S5; results are recorded there.
 Governing rule (Andrei, 2026-12-29): if the atomic curriculum fails again
 under a reasonable budget, datasets stop changing and number
 representation / architecture is investigated. These experiments are that
