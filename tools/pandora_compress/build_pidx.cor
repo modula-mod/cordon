@@ -1,0 +1,592 @@
+// build_pidx.cor — paged-serving sidecar index builder
+// (Language Programme Phase D port of
+// tools/pandora_compress/build_pidx.py; the pack directory
+// layer is pack_lib.cor).
+//
+// Builds the .pidx for a PCAPX pack of the Pandora serving
+// files (atoms.txt, chunks.txt, chunkmeta.txt, index.txt,
+// sources.txt): per-file block start offsets, term -> block
+// locations from index.txt, concept -> blocks from atoms.txt,
+// atom link resolution, chunkmeta ordinal maps and counts.
+// Output is one compact JSON document in the Python's exact
+// key order, written to the output path.
+//
+// Usage: build_pidx <pack> <out.pidx>
+//
+// Stated equivalences and bounds:
+//   * Text handling is byte-wise. The Python decodes with
+//     surrogateescape and slices by character index; every
+//     delimiter it searches for is ASCII and every field
+//     before a delimiter is ASCII by the file formats'
+//     construction, so byte and character boundaries coincide
+//     on this data, and UTF-8 field content passes through
+//     unchanged (the JSON writer escapes per code point).
+//   * Python dict semantics (insert-or-overwrite, first-seen
+//     key order) are reproduced with parallel arrays.
+//   * The Python re-reads blocks per pass from the open pack;
+//     the port decompresses each file's blocks once and keeps
+//     them. Outputs are identical; memory profile is not.
+//   * Malformed input lines that would make the Python raise
+//     (missing delimiters, non-numeric ordinals) make the
+//     port exit 1 with a one-line message; stdout up to that
+//     point is identical, stderr text is not (programme rule).
+
+// --- small helpers -------------------------------------------------
+
+fn bp_find_from(s: string, sub: string, start: i64) -> i64 {
+    var i: i64 = start;
+    if i < 0 { i = 0; }
+    while i + len(sub) <= len(s) {
+        if substring(s, i, len(sub)) == sub { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn bp_starts(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+// Python slice s[a:b] with clamped bounds.
+fn bp_slice(s: string, a: i64, b: i64) -> string {
+    var lo: i64 = a;
+    var hi: i64 = b;
+    if lo < 0 { lo = 0; }
+    if hi > len(s) { hi = len(s); }
+    if hi <= lo { return ""; }
+    return substring(s, lo, hi - lo);
+}
+
+// Split into lines on \n, Python str.split("\n") semantics:
+// a trailing newline yields a final empty element.
+fn bp_split_lines(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == 10 {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    push(out, substring(s, start, len(s) - start));
+    return out;
+}
+
+fn bp_sort_i64(xs: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = xs;
+    var i: i64 = 1;
+    while i < len(out) {
+        let v: i64 = out[i];
+        var j: i64 = i - 1;
+        var moving: bool = true;
+        while j >= 0 && moving {
+            if out[j] > v {
+                out[j + 1] = out[j];
+                j = j - 1;
+            } else {
+                moving = false;
+            }
+        }
+        out[j + 1] = v;
+        i = i + 1;
+    }
+    return out;
+}
+
+// string -> i64 map, Python dict semantics
+struct BpMap {
+    keys: Array<string>;
+    vals: Array<i64>;
+}
+
+fn bp_map_new() -> BpMap {
+    let k: Array<string> = [];
+    let v: Array<i64> = [];
+    return BpMap { keys: k, vals: v };
+}
+
+fn bp_map_index(m: BpMap, key: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(m.keys) {
+        if m.keys[i] == key { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn bp_map_get(m: BpMap, key: string, dflt: i64) -> i64 {
+    let i: i64 = bp_map_index(m, key);
+    if i < 0 { return dflt; }
+    return m.vals[i];
+}
+
+fn bp_map_set(var m: BpMap, key: string, val: i64) -> BpMap {
+    let i: i64 = bp_map_index(m, key);
+    if i >= 0 {
+        m.vals[i] = val;
+        return m;
+    }
+    push(m.keys, key);
+    push(m.vals, val);
+    return m;
+}
+
+// string -> string map, Python dict semantics
+struct BpSMap {
+    keys: Array<string>;
+    vals: Array<string>;
+}
+
+fn bp_smap_new() -> BpSMap {
+    let k: Array<string> = [];
+    let v: Array<string> = [];
+    return BpSMap { keys: k, vals: v };
+}
+
+fn bp_smap_get(m: BpSMap, key: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i < len(m.keys) {
+        if m.keys[i] == key { return m.vals[i]; }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn bp_smap_set(var m: BpSMap, key: string, val: string) -> BpSMap {
+    var i: i64 = 0;
+    while i < len(m.keys) {
+        if m.keys[i] == key {
+            m.vals[i] = val;
+            return m;
+        }
+        i = i + 1;
+    }
+    push(m.keys, key);
+    push(m.vals, val);
+    return m;
+}
+
+// concept -> set of block idx (first-seen key order)
+struct BpCB {
+    keys: Array<string>;
+    sets: Array<Array<i64>>;
+}
+
+fn bp_cb_new() -> BpCB {
+    let k: Array<string> = [];
+    let s: Array<Array<i64>> = [];
+    return BpCB { keys: k, sets: s };
+}
+
+fn bp_cb_add(var cb: BpCB, cname: string, bi: i64) -> BpCB {
+    var i: i64 = 0;
+    while i < len(cb.keys) {
+        if cb.keys[i] == cname {
+            var j: i64 = 0;
+            var have: bool = false;
+            while j < len(cb.sets[i]) {
+                if cb.sets[i][j] == bi { have = true; }
+                j = j + 1;
+            }
+            if !have {
+                var grown: Array<i64> = cb.sets[i];
+                push(grown, bi);
+                cb.sets[i] = grown;
+            }
+            return cb;
+        }
+        i = i + 1;
+    }
+    var fresh: Array<i64> = [bi];
+    push(cb.keys, cname);
+    push(cb.sets, fresh);
+    return cb;
+}
+
+fn bp_fail(msg: string) {
+    eprint("build_pidx: " + msg);
+    exit(1);
+}
+
+// Decompress all blocks of one pack file (fatal on mismatch).
+fn bp_blocks_of(data: string, fe: PackFile) -> Array<string> {
+    var out: Array<string> = [];
+    var bi: i64 = 0;
+    while bi < len(fe.blocks) {
+        var okb: Array<bool> = [true];
+        let raw: string = pack_read_block(data, fe.blocks[bi], okb);
+        if !okb[0] { bp_fail("block hash mismatch in " + fe.name); }
+        push(out, raw);
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn bp_file(dir: PackDir, fidx: BpMap, name: string) -> PackFile {
+    let i: i64 = bp_map_get(fidx, name, 0 - 1);
+    if i < 0 { bp_fail("pack has no " + name); }
+    return dir.files[i];
+}
+
+// second |-field of a C| line: line.split("|", 3)[1]
+fn bp_ord_field(line: string) -> i64 {
+    let p1: i64 = bp_find_from(line, "|", 0);
+    let p2: i64 = bp_find_from(line, "|", p1 + 1);
+    if p1 < 0 || p2 < 0 { bp_fail("malformed chunkmeta line"); }
+    return to_i64(bp_slice(line, p1 + 1, p2));
+}
+
+// --- main ------------------------------------------------------------
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 2 { bp_fail("usage: build_pidx <pack> <out.pidx>"); }
+    let pack_path: string = a[0];
+    let out_path: string = a[1];
+    if !file_exists(pack_path) { bp_fail("cannot read " + pack_path); }
+    let data: string = read_file(pack_path);
+    var okf: Array<bool> = [true];
+    let dir: PackDir = pack_parse_dir(data, okf);
+    if !okf[0] { bp_fail("bad magic or directory in " + pack_path); }
+
+    var fidx: BpMap = bp_map_new();
+    var fi: i64 = 0;
+    while fi < len(dir.files) {
+        fidx = bp_map_set(fidx, dir.files[fi].name, fi);
+        fi = fi + 1;
+    }
+
+    // ---- atoms: pass 1 (concepts, ids, raw links) ----
+    let atoms_fe: PackFile = bp_file(dir, fidx, "atoms.txt");
+    let atoms_blocks: Array<string> = bp_blocks_of(data, atoms_fe);
+    var cb: BpCB = bp_cb_new();
+    var id_concept: BpSMap = bp_smap_new();
+    var lr_from: Array<string> = [];
+    var lr_to: Array<string> = [];
+    var n_atoms: i64 = 0;
+    var bi: i64 = 0;
+    while bi < len(atoms_blocks) {
+        let lines: Array<string> = bp_split_lines(atoms_blocks[bi]);
+        var li: i64 = 0;
+        while li < len(lines) {
+            let line: string = lines[li];
+            if bp_starts(line, "ATOM|") {
+                let pc: i64 = bp_find_from(line, "|concept=", 5);
+                let pp: i64 = bp_find_from(line, "|pos=", pc);
+                if pc < 0 || pp < 0 { bp_fail("malformed ATOM line"); }
+                let cname: string = bp_slice(line, pc + 9, pp);
+                let aid: string = bp_slice(line, 8, pc);
+                id_concept = bp_smap_set(id_concept, aid, cname);
+                cb = bp_cb_add(cb, cname, bi);
+                n_atoms = n_atoms + 1;
+            } else {
+                if bp_starts(line, "LINK|") {
+                    let pr: i64 = bp_find_from(line, "|rel=", 5);
+                    let pt: i64 = bp_find_from(line, "|to=", pr);
+                    if pr < 0 || pt < 0 { bp_fail("malformed LINK line"); }
+                    push(lr_from, bp_slice(line, 10, pr));
+                    push(lr_to, bp_slice(line, pt + 4, len(line)));
+                }
+            }
+            li = li + 1;
+        }
+        bi = bi + 1;
+    }
+    // ---- atoms: pass 2 (id -> ordinal) ----
+    var id_ord: BpMap = bp_map_new();
+    var ordc: i64 = 0;
+    bi = 0;
+    while bi < len(atoms_blocks) {
+        let lines2: Array<string> = bp_split_lines(atoms_blocks[bi]);
+        var li2: i64 = 0;
+        while li2 < len(lines2) {
+            let line2: string = lines2[li2];
+            if bp_starts(line2, "ATOM|") {
+                let pc2: i64 = bp_find_from(line2, "|concept=", 5);
+                if pc2 < 0 { bp_fail("malformed ATOM line"); }
+                id_ord = bp_map_set(id_ord, bp_slice(line2, 8, pc2), ordc);
+                ordc = ordc + 1;
+            }
+            li2 = li2 + 1;
+        }
+        bi = bi + 1;
+    }
+    // ---- links resolution ----
+    var lk_keys: Array<string> = [];
+    var lk_vals: Array<Array<string>> = [];
+    var n_links: i64 = 0;
+    var ri: i64 = 0;
+    while ri < len(lr_from) {
+        let frm: string = lr_from[ri];
+        let to: string = lr_to[ri];
+        let oi: i64 = bp_map_index(id_ord, frm);
+        if oi >= 0 {
+            var name: string = to;
+            if bp_starts(to, "term:") {
+                name = bp_slice(to, 5, len(to));
+            } else {
+                if bp_starts(to, "w1913:") {
+                    name = bp_smap_get(id_concept, to, "");
+                }
+            }
+            if name != "" {
+                let key: string = str_i64(id_ord.vals[oi]);
+                var ki: i64 = 0;
+                var kfound: bool = false;
+                while ki < len(lk_keys) {
+                    if lk_keys[ki] == key { kfound = true; }
+                    if !kfound { ki = ki + 1; }
+                    if kfound { ki = len(lk_keys); }
+                }
+                if kfound {
+                    var pos: i64 = 0;
+                    while lk_keys[pos] != key { pos = pos + 1; }
+                    var grown2: Array<string> = lk_vals[pos];
+                    push(grown2, name);
+                    lk_vals[pos] = grown2;
+                } else {
+                    var fresh2: Array<string> = [name];
+                    push(lk_keys, key);
+                    push(lk_vals, fresh2);
+                }
+                n_links = n_links + 1;
+            }
+        }
+        ri = ri + 1;
+    }
+    // ---- atoms block start ordinals ----
+    var abso: Array<i64> = [];
+    var cnt: i64 = 0;
+    bi = 0;
+    while bi < len(atoms_blocks) {
+        push(abso, cnt);
+        let lines3: Array<string> = bp_split_lines(atoms_blocks[bi]);
+        var li3: i64 = 0;
+        while li3 < len(lines3) {
+            if bp_starts(lines3[li3], "ATOM|") { cnt = cnt + 1; }
+            li3 = li3 + 1;
+        }
+        bi = bi + 1;
+    }
+    print("atoms done " + str_i64(n_atoms) + " " + str_i64(len(cb.keys)) + " " + str_i64(n_links));
+
+    // ---- index: term locations (byte lines) ----
+    let index_fe: PackFile = bp_file(dir, fidx, "index.txt");
+    let index_blocks: Array<string> = bp_blocks_of(data, index_fe);
+    var tl_keys: Array<string> = [];
+    var tl_vals: Array<Array<i64>> = [];
+    bi = 0;
+    while bi < len(index_blocks) {
+        let blines: Array<string> = bp_split_lines(index_blocks[bi]);
+        var pos: i64 = 0;
+        var li4: i64 = 0;
+        while li4 < len(blines) {
+            let bline: string = blines[li4];
+            if bp_starts(bline, "TERM|") {
+                let bar: i64 = bp_find_from(bline, "|", 5);
+                if bar < 0 { bp_fail("malformed TERM line"); }
+                let term: string = bp_slice(bline, 5, bar);
+                var loc: Array<i64> = [bi, pos, len(bline)];
+                var ti: i64 = 0;
+                var tfound: bool = false;
+                while ti < len(tl_keys) {
+                    if tl_keys[ti] == term { tfound = true; }
+                    if !tfound { ti = ti + 1; }
+                    if tfound { ti = len(tl_keys); }
+                }
+                if tfound {
+                    var tpos: i64 = 0;
+                    while tl_keys[tpos] != term { tpos = tpos + 1; }
+                    tl_vals[tpos] = loc;
+                } else {
+                    push(tl_keys, term);
+                    push(tl_vals, loc);
+                }
+            }
+            pos = pos + len(bline) + 1;
+            li4 = li4 + 1;
+        }
+        bi = bi + 1;
+    }
+    print("terms done " + str_i64(len(tl_keys)));
+
+    // ---- chunkmeta ----
+    let meta_fe: PackFile = bp_file(dir, fidx, "chunkmeta.txt");
+    let meta_blocks: Array<string> = bp_blocks_of(data, meta_fe);
+    var starts: Array<i64> = [];
+    var starts_has: Array<bool> = [];
+    var n_chunks: i64 = 0;
+    bi = 0;
+    while bi < len(meta_blocks) {
+        let mlines: Array<string> = bp_split_lines(meta_blocks[bi]);
+        var first: i64 = 0;
+        var has_first: bool = false;
+        var li5: i64 = 0;
+        while li5 < len(mlines) {
+            let mline: string = mlines[li5];
+            if bp_starts(mline, "C|") {
+                let o: i64 = bp_ord_field(mline);
+                if !has_first {
+                    first = o;
+                    has_first = true;
+                }
+                n_chunks = o + 1;
+            }
+            li5 = li5 + 1;
+        }
+        push(starts, first);
+        push(starts_has, has_first);
+        bi = bi + 1;
+    }
+    var moff: Array<i64> = [];
+    var mlen: Array<i64> = [];
+    var z: i64 = 0;
+    while z < n_chunks {
+        push(moff, 0);
+        push(mlen, 0);
+        z = z + 1;
+    }
+    bi = 0;
+    while bi < len(meta_blocks) {
+        let blines2: Array<string> = bp_split_lines(meta_blocks[bi]);
+        var pos2: i64 = 0;
+        var li6: i64 = 0;
+        while li6 < len(blines2) {
+            let bline2: string = blines2[li6];
+            if bp_starts(bline2, "C|") {
+                let o2: i64 = bp_ord_field(bline2);
+                moff[o2] = pos2;
+                mlen[o2] = len(bline2);
+            }
+            pos2 = pos2 + len(bline2) + 1;
+            li6 = li6 + 1;
+        }
+        bi = bi + 1;
+    }
+    print("chunks done " + str_i64(n_chunks));
+
+    // ---- sources count ----
+    let src_fe: PackFile = bp_file(dir, fidx, "sources.txt");
+    let src_blocks: Array<string> = bp_blocks_of(data, src_fe);
+    var n_sources: i64 = 0;
+    bi = 0;
+    while bi < len(src_blocks) {
+        let slines: Array<string> = bp_split_lines(src_blocks[bi]);
+        var li7: i64 = 0;
+        while li7 < len(slines) {
+            if bp_starts(slines[li7], "SRC|") { n_sources = n_sources + 1; }
+            li7 = li7 + 1;
+        }
+        bi = bi + 1;
+    }
+
+    // ---- assemble output in the Python's key order ----
+    var out: JVal = pj_obj();
+    out = pj_put(out, "format", pj_str("PANDORA-PIDX/1"));
+    out = pj_put(out, "pack_sha256", pj_str(sha256(data)));
+    var jfiles_obj: JVal = pj_obj();
+    fi = 0;
+    while fi < len(dir.files) {
+        let fe2: PackFile = dir.files[fi];
+        var jf: JVal = pj_obj();
+        jf = pj_put(jf, "size", pj_int(fe2.size));
+        jf = pj_put(jf, "sha256", pj_str(fe2.sha256));
+        var jstarts: Array<JVal> = [];
+        var bj: i64 = 0;
+        while bj < len(fe2.blocks) {
+            push(jstarts, pj_int(fe2.blocks[bj].raw_off));
+            bj = bj + 1;
+        }
+        jf = pj_put(jf, "block_starts", pj_arr(jstarts));
+        jf = pj_put(jf, "n_blocks", pj_int(len(fe2.blocks)));
+        jfiles_obj = pj_put(jfiles_obj, fe2.name, jf);
+        fi = fi + 1;
+    }
+    out = pj_put(out, "files", jfiles_obj);
+    var jcb: JVal = pj_obj();
+    var ci2: i64 = 0;
+    while ci2 < len(cb.keys) {
+        let sorted: Array<i64> = bp_sort_i64(cb.sets[ci2]);
+        var jset: Array<JVal> = [];
+        var si: i64 = 0;
+        while si < len(sorted) {
+            push(jset, pj_int(sorted[si]));
+            si = si + 1;
+        }
+        jcb = pj_put(jcb, cb.keys[ci2], pj_arr(jset));
+        ci2 = ci2 + 1;
+    }
+    out = pj_put(out, "concept_block", jcb);
+    var jabso: Array<JVal> = [];
+    var ai: i64 = 0;
+    while ai < len(abso) {
+        push(jabso, pj_int(abso[ai]));
+        ai = ai + 1;
+    }
+    out = pj_put(out, "atoms_block_start_ord", pj_arr(jabso));
+    var jlinks: JVal = pj_obj();
+    var ki2: i64 = 0;
+    while ki2 < len(lk_keys) {
+        var jnames: Array<JVal> = [];
+        var ni: i64 = 0;
+        while ni < len(lk_vals[ki2]) {
+            push(jnames, pj_str(lk_vals[ki2][ni]));
+            ni = ni + 1;
+        }
+        jlinks = pj_put(jlinks, lk_keys[ki2], pj_arr(jnames));
+        ki2 = ki2 + 1;
+    }
+    out = pj_put(out, "links", jlinks);
+    out = pj_put(out, "n_atoms", pj_int(n_atoms));
+    out = pj_put(out, "n_concepts", pj_int(len(cb.keys)));
+    out = pj_put(out, "n_links", pj_int(n_links));
+    var jtl: JVal = pj_obj();
+    var ti2: i64 = 0;
+    while ti2 < len(tl_keys) {
+        var jloc: Array<JVal> = [];
+        var vi: i64 = 0;
+        while vi < 3 {
+            push(jloc, pj_int(tl_vals[ti2][vi]));
+            vi = vi + 1;
+        }
+        jtl = pj_put(jtl, tl_keys[ti2], pj_arr(jloc));
+        ti2 = ti2 + 1;
+    }
+    out = pj_put(out, "term_loc", jtl);
+    out = pj_put(out, "n_terms", pj_int(len(tl_keys)));
+    var jstarts2: Array<JVal> = [];
+    var mi: i64 = 0;
+    while mi < len(starts) {
+        if starts_has[mi] {
+            push(jstarts2, pj_int(starts[mi]));
+        } else {
+            push(jstarts2, jnull());
+        }
+        mi = mi + 1;
+    }
+    out = pj_put(out, "meta_block_start_ord", pj_arr(jstarts2));
+    out = pj_put(out, "n_chunks", pj_int(n_chunks));
+    var jmoff: Array<JVal> = [];
+    var oi: i64 = 0;
+    while oi < len(moff) {
+        push(jmoff, pj_int(moff[oi]));
+        oi = oi + 1;
+    }
+    out = pj_put(out, "meta_line_off", pj_arr(jmoff));
+    var jmlen: Array<JVal> = [];
+    oi = 0;
+    while oi < len(mlen) {
+        push(jmlen, pj_int(mlen[oi]));
+        oi = oi + 1;
+    }
+    out = pj_put(out, "meta_line_len", pj_arr(jmlen));
+    out = pj_put(out, "n_sources", pj_int(n_sources));
+
+    let text: string = pj_dumps(out, 0, false, true);
+    let wok: bool = write_file(out_path, text);
+    if !wok { bp_fail("cannot write " + out_path); }
+    print("PIDX DONE " + out_path + " " + str_i64(len(text)));
+}
