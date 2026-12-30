@@ -1,0 +1,3318 @@
+// oasis_state.cor — Pandora Oasis: the living state layer
+// (offline machinery). Language Programme Phase D port of
+// tools/oasis_state.py. Components reference originals by
+// id; originals are read-only inputs, never written; this
+// tool writes only inside the Oasis root. Subcommands:
+// build | recon | cycle N | next | all. No arguments prints
+// the module documentation (the original's docstring,
+// verbatim).
+//
+// Bounded substitutions (recorded per programme rules):
+//   * Paths: the Python hardcodes DATA, ATOMS, DERIVED,
+//     LOG1, LOG2 and the OASIS root. The port takes them
+//     from PANDORA_OASIS_DATA / PANDORA_OASIS_ATOMS /
+//     PANDORA_OASIS_DERIVED / PANDORA_OASIS_LOG1 /
+//     PANDORA_OASIS_LOG2 / PANDORA_OASIS_ROOT, each
+//     defaulting to the Python's exact value, so fixtures
+//     run on scratch trees only. (The scheduled cycle runs
+//     the port with no overrides: identical paths.)
+//   * term_demand.json: the original's "cum" object
+//     iterates a Python set, so its key order varies from
+//     run to run of the ORIGINAL itself; byte-identity is
+//     impossible in principle. The port emits the same
+//     object in first-seen order; the fixture compares
+//     that one file as parsed JSON. Everything else is
+//     byte-identical.
+//   * recon chunk texts: the original decodes the chunks
+//     blob (errors="replace") and slices by CHARACTER
+//     against byte offsets; the port slices bytes.
+//     Identical on ASCII; may differ from the original
+//     where multibyte characters precede a chunk boundary
+//     (the original's own misalignment). Fixture is ASCII.
+//   * recon "agreed" tokens: the original sorts a set
+//     intersection by count, so ties follow per-run set
+//     iteration order (hash randomisation) — the port
+//     breaks ties by first encounter in the atom token
+//     stream, deterministically. Fixture data gives the
+//     shared tokens distinct excerpt counts.
+//   * base.tsv reload (cycle/next): values are re-parsed
+//     from the %.3f text the build wrote, as in the
+//     original; the port's decimal parser may differ from
+//     CPython's correctly-rounded float() by at most 1 ulp
+//     on such short decimals; every output passes through
+//     %.2f/%.3f formatting.
+//   * numbers_in: values are handled as i64/f64 pairs;
+//     integers beyond i64 range (not present in this
+//     corpus) would diverge.
+//   * Text handling is byte-wise with ASCII case folding;
+//     the patterns accept ASCII classes only, so results
+//     coincide on this data.
+//   * The original's _scan_postings helper and
+//     DEMAND_DECAY constant are dead code (never called);
+//     they are not ported. Observable behaviour is
+//     unaffected.
+//   * Malformed inputs that crash the original with a
+//     traceback and exit 1 (bad JSON in a data file, a
+//     missing chunkmeta source, a short SRC line) make
+//     the port print a one-line message and exit 1.
+//   * Directory listing (snapshot rotation) goes through
+//     ls via system(), as elsewhere in this tree; the
+//     listing is sorted before use, so order is immaterial.
+
+fn oa_data() -> string {
+    let e: string = getenv("PANDORA_OASIS_DATA");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-db/data";
+}
+
+fn oa_atoms_path() -> string {
+    let e: string = getenv("PANDORA_OASIS_ATOMS");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-db/staging/atoms.txt";
+}
+
+fn oa_derived_path() -> string {
+    let e: string = getenv("PANDORA_OASIS_DERIVED");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-db/derived/artefacts.jsonl";
+}
+
+fn oa_log1() -> string {
+    let e: string = getenv("PANDORA_OASIS_LOG1");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-db/logs/queries.jsonl";
+}
+
+fn oa_log2() -> string {
+    let e: string = getenv("PANDORA_OASIS_LOG2");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-public/logs/public-queries.jsonl";
+}
+
+fn oa_root() -> string {
+    let e: string = getenv("PANDORA_OASIS_ROOT");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-oasis";
+}
+
+fn oa_state() -> string { return oa_root() + "/state"; }
+fn oa_cycles() -> string { return oa_root() + "/cycles"; }
+
+fn oa_fail(msg: string) {
+    eprint("oasis_state: " + msg);
+    exit(1);
+}
+
+// salience weights (SAL) — as the original
+fn oa_w_atom_base() -> f64 { return 100.0; }
+fn oa_w_chunk_wsum() -> f64 { return 30.0; }
+fn oa_w_derived_base() -> f64 { return 50.0; }
+fn oa_w_derived_ref() -> f64 { return 40.0; }
+fn oa_w_corro() -> f64 { return 8.0; }
+fn oa_w_demand() -> f64 { return 12.0; }
+fn oa_w_contested() -> f64 { return 15.0; }
+fn oa_agg_threshold() -> i64 { return 25; }
+fn oa_propagation() -> f64 { return 0.15; }
+fn oa_demand_df_cap() -> i64 { return 20000; }
+fn oa_rare_link_df_max() -> i64 { return 12; }
+fn oa_corro_df_cap() -> i64 { return 4096; }
+fn oa_snapshot_keep() -> i64 { return 8; }
+
+// --- text primitives ---------------------------------------------------
+
+fn oa_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+fn oa_starts(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn oa_ends(s: string, suffix: string) -> bool {
+    if len(s) < len(suffix) { return false; }
+    return substring(s, len(s) - len(suffix), len(suffix)) == suffix;
+}
+
+fn oa_find_from(s: string, sub: string, start: i64) -> i64 {
+    var i: i64 = start;
+    if i < 0 { i = 0; }
+    while i + len(sub) <= len(s) {
+        if substring(s, i, len(sub)) == sub { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn oa_contains(s: string, sub: string) -> bool {
+    return oa_find_from(s, sub, 0) >= 0;
+}
+
+fn oa_str_in(xs: Array<string>, v: string) -> bool {
+    var i: i64 = 0;
+    while i < len(xs) {
+        if xs[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn oa_i64_in(xs: Array<i64>, v: i64) -> bool {
+    var i: i64 = 0;
+    while i < len(xs) {
+        if xs[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// file iteration lines (terminators stripped)
+fn oa_lines(content: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(content) {
+        if ord_at(content, i) == 10 {
+            push(out, substring(content, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < len(content) {
+        push(out, substring(content, start, len(content) - start));
+    }
+    return out;
+}
+
+fn oa_split_char(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == sep {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+// split with maxsplit (Python str.split(sep, maxsplit))
+fn oa_split_max(s: string, sep: i64, maxsplit: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    var splits: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == sep && splits < maxsplit {
+            push(out, cur);
+            cur = "";
+            splits = splits + 1;
+        } else {
+            cur = cur + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+fn oa_join(parts: Array<string>, sep: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = out + sep; }
+        out = out + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_read(path: string) -> string {
+    if !file_exists(path) { oa_fail("cannot read " + path); }
+    return read_file(path);
+}
+
+fn oa_write(path: string, content: string) {
+    let ok: bool = write_file(path, content);
+    if !ok { oa_fail("cannot write " + path); }
+}
+
+fn oa_mkdir(path: string) {
+    let rc: i64 = system("mkdir -p " + path);
+}
+
+fn oa_remove(path: string) {
+    let rc: i64 = system("rm -f " + path);
+}
+
+// parse a short decimal (as written by %.3f or a JSON
+// number's raw text) to f64
+fn oa_parse_f64(s: string) -> f64 {
+    var i: i64 = 0;
+    var neg: bool = false;
+    if i < len(s) && ord_at(s, i) == 45 {
+        neg = true;
+        i = i + 1;
+    }
+    var ip: i64 = 0;
+    while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 {
+        ip = ip * 10 + (ord_at(s, i) - 48);
+        i = i + 1;
+    }
+    var frac: i64 = 0;
+    var fscale: f64 = 1.0;
+    if i < len(s) && ord_at(s, i) == 46 {
+        i = i + 1;
+        while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 {
+            frac = frac * 10 + (ord_at(s, i) - 48);
+            fscale = fscale * 10.0;
+            i = i + 1;
+        }
+    }
+    var v: f64 = to_f64(str_i64(ip)) + to_f64(str_i64(frac)) / fscale;
+    if i < len(s) && (ord_at(s, i) == 101 || ord_at(s, i) == 69) {
+        i = i + 1;
+        var eneg: bool = false;
+        if i < len(s) && ord_at(s, i) == 45 {
+            eneg = true;
+            i = i + 1;
+        }
+        if i < len(s) && ord_at(s, i) == 43 { i = i + 1; }
+        var ev: i64 = 0;
+        while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 {
+            ev = ev * 10 + (ord_at(s, i) - 48);
+            i = i + 1;
+        }
+        var p: f64 = 1.0;
+        var k: i64 = 0;
+        while k < ev {
+            p = p * 10.0;
+            k = k + 1;
+        }
+        if eneg {
+            v = v / p;
+        } else {
+            v = v * p;
+        }
+    }
+    if neg { return 0.0 - v; }
+    return v;
+}
+
+fn oa_jint(v: JVal) -> i64 {
+    if v.kind == 2 { return v.i; }
+    if v.kind == 3 { return py_round_i64(oa_parse_f64(v.raw)); }
+    return 0;
+}
+
+fn oa_jnum(v: JVal) -> f64 {
+    if v.kind == 2 { return to_f64(str_i64(v.i)); }
+    if v.kind == 3 { return oa_parse_f64(v.raw); }
+    if v.kind == 1 {
+        if v.b { return 1.0; }
+        return 0.0;
+    }
+    return 0.0;
+}
+
+// --- ordered string->i64 map ------------------------------------------
+
+struct OaIMap {
+    keys: Array<string>;
+    vals: Array<i64>;
+}
+
+fn oa_imap_new() -> OaIMap {
+    return OaIMap { keys: [], vals: [] };
+}
+
+fn oa_imap_get(m: OaIMap, k: string, dflt: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len(m.keys) {
+        if m.keys[i] == k { return m.vals[i]; }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn oa_imap_has(m: OaIMap, k: string) -> bool {
+    return oa_imap_get(m, k, 0 - 1) != 0 - 1 || oa_imap_get(m, k, 0) == 0 && oa_imap_index(m, k) >= 0;
+}
+
+fn oa_imap_index(m: OaIMap, k: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(m.keys) {
+        if m.keys[i] == k { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn oa_imap_set(var m: OaIMap, k: string, v: i64) -> OaIMap {
+    let at: i64 = oa_imap_index(m, k);
+    if at >= 0 {
+        m.vals[at] = v;
+    } else {
+        push(m.keys, k);
+        push(m.vals, v);
+    }
+    return m;
+}
+
+fn oa_imap_add(var m: OaIMap, k: string, dv: i64) -> OaIMap {
+    return oa_imap_set(m, k, oa_imap_get(m, k, 0) + dv);
+}
+
+// --- tokenise / numbers -------------------------------------------------
+
+fn oa_stop_words() -> Array<string> {
+    let raw: string = "who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents file attached upload uploaded using search research look up quote cite references explain much many any available information regarding would like your also then more s again define meaning means called were be been by as or";
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(raw) {
+        if i == len(raw) || ord_at(raw, i) == 32 {
+            if len(cur) > 0 { push(out, cur); }
+            cur = "";
+        } else {
+            cur = cur + chr(ord_at(raw, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Mirror of pd_tokenise: lowercase [a-z0-9'] runs, len>=3, dedup
+fn oa_tokenise(q: string) -> Array<string> {
+    let s: string = oa_lower(q);
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(s) {
+        var c: i64 = 0 - 1;
+        if i < len(s) { c = ord_at(s, i); }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 39 {
+            cur = cur + chr(c);
+        } else {
+            if len(cur) >= 3 && !oa_str_in(out, cur) {
+                push(out, cur);
+            }
+            cur = "";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// NUM_RE = \d{1,3}(?:,\d{3})+(?:\.\d+)? | \d+\.\d+ | \d+
+// hand-coded with the regex engine's alternation and
+// backtracking outcome. Returns the formatted values
+// (str(int(fv)) if integral else repr(fv)).
+fn oa_numbers_in(text: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(text) {
+        var matched: bool = false;
+        var mend: i64 = 0;
+        let c0: i64 = ord_at(text, i);
+        if c0 >= 48 && c0 <= 57 {
+            // alt 1: \d{1,3} (?:,\d{3})+ (?:\.\d+)?
+            var ndig_max: i64 = 0;
+            while i + ndig_max < len(text) && ndig_max < 3
+                && ord_at(text, i + ndig_max) >= 48 && ord_at(text, i + ndig_max) <= 57 {
+                ndig_max = ndig_max + 1;
+            }
+            var dc: i64 = ndig_max;
+            var alt1_done: bool = false;
+            while dc >= 1 && !alt1_done {
+                var p: i64 = i + dc;
+                var groups: i64 = 0;
+                var scanning: bool = true;
+                while scanning {
+                    if p < len(text) && ord_at(text, p) == 44
+                        && p + 3 < len(text)
+                        && ord_at(text, p + 1) >= 48 && ord_at(text, p + 1) <= 57
+                        && ord_at(text, p + 2) >= 48 && ord_at(text, p + 2) <= 57
+                        && ord_at(text, p + 3) >= 48 && ord_at(text, p + 3) <= 57 {
+                        p = p + 4;
+                        groups = groups + 1;
+                    } else {
+                        scanning = false;
+                    }
+                }
+                if groups >= 1 {
+                    var q: i64 = p;
+                    if q < len(text) && ord_at(text, q) == 46
+                        && q + 1 < len(text)
+                        && ord_at(text, q + 1) >= 48 && ord_at(text, q + 1) <= 57 {
+                        q = q + 1;
+                        while q < len(text) && ord_at(text, q) >= 48 && ord_at(text, q) <= 57 {
+                            q = q + 1;
+                        }
+                    }
+                    matched = true;
+                    mend = q;
+                    alt1_done = true;
+                }
+                dc = dc - 1;
+            }
+            if !matched {
+                // alt 2: \d+\.\d+
+                var p2: i64 = i;
+                while p2 < len(text) && ord_at(text, p2) >= 48 && ord_at(text, p2) <= 57 {
+                    p2 = p2 + 1;
+                }
+                if p2 < len(text) && ord_at(text, p2) == 46
+                    && p2 + 1 < len(text)
+                    && ord_at(text, p2 + 1) >= 48 && ord_at(text, p2 + 1) <= 57 {
+                    var q2: i64 = p2 + 1;
+                    while q2 < len(text) && ord_at(text, q2) >= 48 && ord_at(text, q2) <= 57 {
+                        q2 = q2 + 1;
+                    }
+                    matched = true;
+                    mend = q2;
+                }
+            }
+            if !matched {
+                // alt 3: \d+
+                var p3: i64 = i;
+                while p3 < len(text) && ord_at(text, p3) >= 48 && ord_at(text, p3) <= 57 {
+                    p3 = p3 + 1;
+                }
+                matched = true;
+                mend = p3;
+            }
+        }
+        if matched {
+            let raw: string = substring(text, i, mend - i);
+            push(out, oa_format_number(raw));
+            i = mend;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn oa_format_number(raw0: string) -> string {
+    var raw: string = "";
+    var i: i64 = 0;
+    while i < len(raw0) {
+        if ord_at(raw0, i) != 44 {
+            raw = raw + chr(ord_at(raw0, i));
+        }
+        i = i + 1;
+    }
+    let fv: f64 = oa_parse_f64(raw);
+    // integral check on the digit text itself: any nonzero
+    // fractional digit makes it non-integral
+    var integral: bool = true;
+    let dot: i64 = oa_find_from(raw, ".", 0);
+    if dot >= 0 {
+        var j: i64 = dot + 1;
+        while j < len(raw) {
+            if ord_at(raw, j) != 48 { integral = false; }
+            j = j + 1;
+        }
+    }
+    if integral {
+        var ip: string = raw;
+        if dot >= 0 { ip = substring(raw, 0, dot); }
+        var v: i64 = 0;
+        var k: i64 = 0;
+        while k < len(ip) {
+            v = v * 10 + (ord_at(ip, k) - 48);
+            k = k + 1;
+        }
+        return str_i64(v);
+    }
+    return py_repr_f64(fv);
+}
+
+// primary term of a concept: longest token (first on ties);
+// "" stands for the original's None
+fn oa_primary_term(cname: string) -> string {
+    let toks: Array<string> = oa_tokenise(oa_replace_char(cname, 45, 32));
+    if len(toks) == 0 { return ""; }
+    var best: string = toks[0];
+    var i: i64 = 1;
+    while i < len(toks) {
+        if len(toks[i]) > len(best) { best = toks[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn oa_replace_char(s: string, from_c: i64, to_c: i64) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == from_c {
+            out = out + chr(to_c);
+        } else {
+            out = out + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- loaders -----------------------------------------------------------
+
+struct OaSources {
+    ids: Array<string>;
+    titles: Array<string>;
+    eras: Array<string>;
+}
+
+fn oa_load_sources() -> OaSources {
+    var res: OaSources = OaSources { ids: [], titles: [], eras: [] };
+    let lines: Array<string> = oa_lines(oa_read(oa_data() + "/sources.txt"));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if oa_starts(lines[i], "SRC|") {
+            let p: Array<string> = oa_split_char(lines[i], 124);
+            if len(p) < 5 { oa_fail("short SRC line in sources.txt"); }
+            push(res.ids, p[1]);
+            push(res.titles, p[2]);
+            push(res.eras, p[4]);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+fn oa_source_index(srcs: OaSources, id: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(srcs.ids) {
+        if srcs.ids[i] == id { return i; }
+        i = i + 1;
+    }
+    oa_fail("chunkmeta references unknown source " + id);
+    return 0 - 1;
+}
+
+// chunk ord -> source index, in chunkmeta file order
+fn oa_load_chunkmeta(srcs: OaSources) -> Array<i64> {
+    var out: Array<i64> = [];
+    let lines: Array<string> = oa_lines(oa_read(oa_data() + "/chunkmeta.txt"));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if oa_starts(lines[i], "C|") {
+            let p: Array<string> = oa_split_char(lines[i], 124);
+            if len(p) < 3 { oa_fail("short C| line in chunkmeta.txt"); }
+            push(out, oa_source_index(srcs, p[2]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+struct OaAtoms {
+    ids: Array<string>;
+    concepts: Array<string>;
+    poss: Array<string>;
+    meanings: Array<string>;
+    ckeys: Array<string>;              // concept names, first-seen order
+    crows: Array<Array<i64>>;          // atom rows per concept
+}
+
+fn oa_atoms_concept_rows(a: OaAtoms, cname: string) -> Array<i64> {
+    var i: i64 = 0;
+    while i < len(a.ckeys) {
+        if a.ckeys[i] == cname { return a.crows[i]; }
+        i = i + 1;
+    }
+    var empty: Array<i64> = [];
+    return empty;
+}
+
+fn oa_load_atoms() -> OaAtoms {
+    var res: OaAtoms = OaAtoms { ids: [], concepts: [], poss: [], meanings: [], ckeys: [], crows: [] };
+    let lines: Array<string> = oa_lines(oa_read(oa_atoms_path()));
+    var i: i64 = 0;
+    while i < len(lines) {
+        if oa_starts(lines[i], "ATOM|") {
+            let parts: Array<string> = oa_split_char(lines[i], 124);
+            var id: string = "";
+            var cname: string = "";
+            var pos: string = "";
+            var meaning: string = "";
+            var j: i64 = 1;
+            while j < len(parts) {
+                let eq: i64 = oa_find_from(parts[j], "=", 0);
+                if eq >= 0 {
+                    let k: string = substring(parts[j], 0, eq);
+                    let v: string = substring(parts[j], eq + 1, len(parts[j]) - eq - 1);
+                    if k == "id" { id = v; }
+                    if k == "concept" { cname = v; }
+                    if k == "pos" { pos = v; }
+                    if k == "meaning" { meaning = v; }
+                }
+                j = j + 1;
+            }
+            let row: i64 = len(res.ids);
+            push(res.ids, id);
+            push(res.concepts, cname);
+            push(res.poss, pos);
+            push(res.meanings, meaning);
+            var ci: i64 = 0 - 1;
+            var t: i64 = 0;
+            while t < len(res.ckeys) {
+                if res.ckeys[t] == cname { ci = t; }
+                t = t + 1;
+            }
+            if ci >= 0 {
+                var rows: Array<i64> = res.crows[ci];
+                push(rows, row);
+                res.crows[ci] = rows;
+            } else {
+                push(res.ckeys, cname);
+                push(res.crows, [row]);
+            }
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+struct OaLogs {
+    aq_ts: Array<f64>;
+    aq_q: Array<string>;
+    sq_ts: Array<f64>;
+    sq_q: Array<string>;
+}
+
+fn oa_sort_log(var ts: Array<f64>, var qs: Array<string>) -> i64 {
+    var i: i64 = 1;
+    while i < len(ts) {
+        let v: f64 = ts[i];
+        let w: string = qs[i];
+        var j: i64 = i - 1;
+        var moving: bool = true;
+        while j >= 0 && moving {
+            if ts[j] > v {
+                ts[j + 1] = ts[j];
+                qs[j + 1] = qs[j];
+                j = j - 1;
+            } else {
+                moving = false;
+            }
+        }
+        ts[j + 1] = v;
+        qs[j + 1] = w;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn oa_load_logs() -> OaLogs {
+    var res: OaLogs = OaLogs { aq_ts: [], aq_q: [], sq_ts: [], sq_q: [] };
+    if file_exists(oa_log1()) {
+        let lines: Array<string> = oa_lines(read_file(oa_log1()));
+        var i: i64 = 0;
+        while i < len(lines) {
+            let r: JResult = json_parse(lines[i]);
+            if r.ok {
+                if r.v.kind != 6 { oa_fail("non-object line in query log"); }
+                let ep: string = json_get(r.v, "ep").raw;
+                let ts: f64 = oa_jnum(json_get(r.v, "ts"));
+                let q: string = json_get(r.v, "q").raw;
+                if ep == "atom" {
+                    push(res.aq_ts, ts);
+                    push(res.aq_q, q);
+                } else {
+                    if ep == "search" {
+                        push(res.sq_ts, ts);
+                        push(res.sq_q, q);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if file_exists(oa_log2()) {
+        let lines2: Array<string> = oa_lines(read_file(oa_log2()));
+        var i2: i64 = 0;
+        while i2 < len(lines2) {
+            let r2: JResult = json_parse(lines2[i2]);
+            if r2.ok {
+                if r2.v.kind != 6 { oa_fail("non-object line in public query log"); }
+                let kind: string = json_get(r2.v, "kind").raw;
+                let ts2: f64 = oa_jnum(json_get(r2.v, "ts"));
+                let detail: string = json_get(r2.v, "detail").raw;
+                if kind == "search" {
+                    push(res.sq_ts, ts2);
+                    push(res.sq_q, detail);
+                } else {
+                    if kind == "atom" {
+                        push(res.aq_ts, ts2);
+                        push(res.aq_q, detail);
+                    }
+                }
+            }
+            i2 = i2 + 1;
+        }
+    }
+    let d1: i64 = oa_sort_log(res.aq_ts, res.aq_q);
+    let d2: i64 = oa_sort_log(res.sq_ts, res.sq_q);
+    return res;
+}
+
+// --- components ----------------------------------------------------------
+
+struct OaComps {
+    cid: Array<string>;
+    kind: Array<string>;
+    source: Array<string>;
+    era: Array<string>;
+    v: Array<Array<f64>>;   // per component: [base, dem1, dem2, dem3, corro]
+}
+
+fn oa_comps_index(c: OaComps, cid: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(c.cid) {
+        if c.cid[i] == cid { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn oa_comps_push(var c: OaComps, cid: string, kind: string, source: string, era: string,
+                 base: f64, d1: f64, d2: f64, d3: f64, corro: f64) -> OaComps {
+    push(c.cid, cid);
+    push(c.kind, kind);
+    push(c.source, source);
+    push(c.era, era);
+    push(c.v, [base, d1, d2, d3, corro]);
+    return c;
+}
+
+// --- write_state / graph salience ----------------------------------------
+
+fn oa_round_milli(x: f64) -> i64 {
+    return py_round_i64(x * 1000.0);
+}
+
+// returns positions (rank per component index)
+fn oa_write_state(comps: OaComps, salience: Array<f64>, contested: Array<i64>,
+                  cycle: i64, dyn: Array<f64>, has_dyn: bool, snapshot: string) -> Array<i64> {
+    let n: i64 = len(comps.cid);
+    // order: sorted by (-salience, cid)
+    var order: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(order, i);
+        i = i + 1;
+    }
+    var a: i64 = 1;
+    while a < n {
+        let v: i64 = order[a];
+        var b: i64 = a - 1;
+        var moving: bool = true;
+        while b >= 0 && moving {
+            let u: i64 = order[b];
+            var before: bool = false;
+            if salience[u] < salience[v] {
+                before = true;
+            } else {
+                if salience[u] == salience[v] && comps.cid[u] > comps.cid[v] {
+                    before = true;
+                }
+            }
+            if before {
+                order[b + 1] = order[b];
+                b = b - 1;
+            } else {
+                moving = false;
+            }
+        }
+        order[b + 1] = v;
+        a = a + 1;
+    }
+    var pos: Array<i64> = [];
+    i = 0;
+    while i < n {
+        push(pos, 0);
+        i = i + 1;
+    }
+    var rank: i64 = 0;
+    while rank < n {
+        pos[order[rank]] = rank + 1;
+        rank = rank + 1;
+    }
+    // link counts from links.tsv (both endpoints)
+    var nlinks: Array<i64> = [];
+    i = 0;
+    while i < n {
+        push(nlinks, 0);
+        i = i + 1;
+    }
+    let lp: string = oa_state() + "/links.tsv";
+    if file_exists(lp) {
+        let llines: Array<string> = oa_lines(read_file(lp));
+        var li: i64 = 0;
+        while li < len(llines) {
+            let p: Array<string> = oa_split_char(llines[li], 9);
+            if len(p) >= 2 {
+                let ia: i64 = oa_comps_index(comps, p[0]);
+                if ia >= 0 { nlinks[ia] = nlinks[ia] + 1; }
+                let ib: i64 = oa_comps_index(comps, p[1]);
+                if ib >= 0 { nlinks[ib] = nlinks[ib] + 1; }
+            }
+            li = li + 1;
+        }
+    }
+    var comp_text: string = "";
+    i = 0;
+    while i < n {
+        comp_text = comp_text + comps.cid[i] + "\t" + comps.kind[i] + "\t" + comps.source[i] + "\t"
+            + comps.era[i] + "\t" + py_fixed(salience[i], 3) + "\t" + str_i64(contested[i]) + "\t"
+            + str_i64(nlinks[i]) + "\t" + str_i64(pos[i]) + "\n";
+        i = i + 1;
+    }
+    oa_write(oa_state() + "/components.tsv", comp_text);
+    var cs: string = "";
+    var as_: string = "";
+    i = 0;
+    while i < n {
+        if comps.kind[i] == "chunk" {
+            let ord_s: string = oa_split_char(comps.cid[i], 58)[1];
+            cs = cs + ord_s + "\t" + str_i64(oa_round_milli(salience[i])) + "\n";
+        }
+        if comps.kind[i] == "atom" {
+            as_ = as_ + comps.cid[i] + "\t" + str_i64(oa_round_milli(salience[i])) + "\n";
+        }
+        i = i + 1;
+    }
+    oa_write(oa_state() + "/chunk_salience.tsv", cs);
+    oa_write(oa_state() + "/atom_salience.tsv", as_);
+    if has_dyn {
+        var cd: string = "";
+        var ad: string = "";
+        i = 0;
+        while i < n {
+            if comps.kind[i] == "chunk" {
+                let ord_s2: string = oa_split_char(comps.cid[i], 58)[1];
+                cd = cd + ord_s2 + "\t" + str_i64(oa_round_milli(dyn[i])) + "\n";
+            }
+            if comps.kind[i] == "atom" {
+                ad = ad + comps.cid[i] + "\t" + str_i64(oa_round_milli(dyn[i])) + "\n";
+            }
+            i = i + 1;
+        }
+        oa_write(oa_state() + "/chunk_dyn_salience.tsv", cd);
+        oa_write(oa_state() + "/atom_dyn_salience.tsv", ad);
+    }
+    if snapshot == "full" {
+        oa_write(oa_cycles() + "/components-" + str_i64(cycle) + ".tsv", comp_text);
+    }
+    if snapshot == "compact" {
+        var snap: string = "";
+        i = 0;
+        while i < n {
+            var d: f64 = 0.0;
+            if has_dyn { d = dyn[i]; }
+            snap = snap + comps.cid[i] + "\t" + str_i64(oa_round_milli(salience[i])) + "\t"
+                + str_i64(oa_round_milli(d)) + "\t" + str_i64(pos[i]) + "\n";
+            i = i + 1;
+        }
+        oa_write(oa_cycles() + "/state-" + str_i64(cycle) + ".tsv", snap);
+    }
+    return pos;
+}
+
+fn oa_load_base() -> OaComps {
+    var res: OaComps = OaComps { cid: [], kind: [], source: [], era: [], v: [] };
+    let lines: Array<string> = oa_lines(oa_read(oa_state() + "/base.tsv"));
+    var i: i64 = 0;
+    while i < len(lines) {
+        let p: Array<string> = oa_split_char(lines[i], 9);
+        var vals: Array<f64> = [0.0, 0.0, 0.0, 0.0, 0.0];
+        var j: i64 = 4;
+        while j < len(p) && j < 9 {
+            vals[j - 4] = oa_parse_f64(p[j]);
+            j = j + 1;
+        }
+        push(res.cid, p[0]);
+        push(res.kind, p[1]);
+        push(res.source, p[2]);
+        push(res.era, p[3]);
+        push(res.v, vals);
+        i = i + 1;
+    }
+    return res;
+}
+
+fn oa_load_prev_positions(cycle: i64) -> OaIMap {
+    var res: OaIMap = oa_imap_new();
+    let path: string = oa_cycles() + "/components-" + str_i64(cycle) + ".tsv";
+    if file_exists(path) {
+        let lines: Array<string> = oa_lines(read_file(path));
+        var i: i64 = 0;
+        while i < len(lines) {
+            let p: Array<string> = oa_split_char(lines[i], 9);
+            if len(p) >= 8 {
+                res = oa_imap_set(res, p[0], to_i64(p[7]));
+            }
+            i = i + 1;
+        }
+    }
+    return res;
+}
+
+// weighted link neighbours from links.tsv: parallel arrays of
+// (endpoint index pairs) are rebuilt per call site instead;
+// here: graph salience over a signal map (cid -> f64)
+fn oa_write_graph_salience(sig_keys: Array<string>, sig_vals: Array<f64>) -> i64 {
+    // neighbours in first-seen endpoint order
+    var nkeys: Array<string> = [];
+    var n_other: Array<Array<string>> = [];
+    var n_w: Array<Array<f64>> = [];
+    let lines: Array<string> = oa_lines(oa_read(oa_state() + "/links.tsv"));
+    var li: i64 = 0;
+    while li < len(lines) {
+        let p: Array<string> = oa_split_char(lines[li], 9);
+        if len(p) >= 4 {
+            let w: f64 = oa_parse_f64(p[3]);
+            // add (a -> b) and (b -> a)
+            var ends: Array<string> = [p[0], p[1]];
+            var oth: Array<string> = [p[1], p[0]];
+            var e: i64 = 0;
+            while e < 2 {
+                var at: i64 = 0 - 1;
+                var t: i64 = 0;
+                while t < len(nkeys) {
+                    if nkeys[t] == ends[e] { at = t; }
+                    t = t + 1;
+                }
+                if at >= 0 {
+                    var o1: Array<string> = n_other[at];
+                    push(o1, oth[e]);
+                    n_other[at] = o1;
+                    var w1: Array<f64> = n_w[at];
+                    push(w1, w);
+                    n_w[at] = w1;
+                } else {
+                    push(nkeys, ends[e]);
+                    push(n_other, [oth[e]]);
+                    push(n_w, [w]);
+                }
+                e = e + 1;
+            }
+        }
+        li = li + 1;
+    }
+    var out: string = "";
+    var n_written: i64 = 0;
+    var i: i64 = 0;
+    while i < len(nkeys) {
+        let cid: string = nkeys[i];
+        if oa_starts(cid, "chunk:") {
+            var tw: f64 = 0.0;
+            var j: i64 = 0;
+            while j < len(n_w[i]) {
+                tw = tw + n_w[i][j];
+                j = j + 1;
+            }
+            if tw > 0.0 {
+                var g: f64 = 0.0;
+                j = 0;
+                while j < len(n_other[i]) {
+                    var sv: f64 = 0.0;
+                    var si: i64 = 0;
+                    while si < len(sig_keys) {
+                        if sig_keys[si] == n_other[i][j] { sv = sig_vals[si]; }
+                        si = si + 1;
+                    }
+                    g = g + sv * n_w[i][j];
+                    j = j + 1;
+                }
+                g = g / tw;
+                if g > 0.0 {
+                    let ord_s: string = oa_split_char(cid, 58)[1];
+                    out = out + ord_s + "\t" + str_i64(oa_round_milli(g)) + "\n";
+                    n_written = n_written + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    oa_write(oa_state() + "/chunk_graph_salience.tsv", out);
+    return n_written;
+}
+
+// --- build ---------------------------------------------------------------
+
+fn oa_strip_ws(s: string) -> string {
+    var lo: i64 = 0;
+    while lo < len(s) && oa_is_ws(ord_at(s, lo)) { lo = lo + 1; }
+    var hi: i64 = len(s);
+    while hi > lo && oa_is_ws(ord_at(s, hi - 1)) { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+fn oa_file_size(path: string) -> i64 {
+    if !file_exists(path) { return 0; }
+    return len(read_file(path));
+}
+
+struct OaPairCounts {
+    ka: Array<i64>;
+    kb: Array<i64>;
+    cnt: Array<i64>;
+}
+
+fn oa_pairs_add(var pc: OaPairCounts, a: i64, b: i64) -> OaPairCounts {
+    var x: i64 = a;
+    var y: i64 = b;
+    if x > y {
+        let t: i64 = x;
+        x = y;
+        y = t;
+    }
+    var i: i64 = 0;
+    while i < len(pc.ka) {
+        if pc.ka[i] == x && pc.kb[i] == y {
+            pc.cnt[i] = pc.cnt[i] + 1;
+            return pc;
+        }
+        i = i + 1;
+    }
+    push(pc.ka, x);
+    push(pc.kb, y);
+    push(pc.cnt, 1);
+    return pc;
+}
+
+// sort parallel (sc, ord) pairs by (sc desc, ord desc)
+fn oa_sort_pairs_desc(var scs: Array<i64>, var ords: Array<i64>) -> i64 {
+    var i: i64 = 1;
+    while i < len(scs) {
+        let vs: i64 = scs[i];
+        let vo: i64 = ords[i];
+        var j: i64 = i - 1;
+        var moving: bool = true;
+        while j >= 0 && moving {
+            var before: bool = false;
+            if scs[j] < vs {
+                before = true;
+            } else {
+                if scs[j] == vs && ords[j] < vo { before = true; }
+            }
+            if before {
+                scs[j + 1] = scs[j];
+                ords[j + 1] = ords[j];
+                j = j - 1;
+            } else {
+                moving = false;
+            }
+        }
+        scs[j + 1] = vs;
+        ords[j + 1] = vo;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn oa_build() {
+    oa_mkdir(oa_state());
+    oa_mkdir(oa_cycles());
+    let srcs: OaSources = oa_load_sources();
+    let ch_src: Array<i64> = oa_load_chunkmeta(srcs);
+    let n_chunks: i64 = len(ch_src);
+    let atoms: OaAtoms = oa_load_atoms();
+    print("sources=" + str_i64(len(srcs.ids)) + " chunks=" + str_i64(n_chunks)
+        + " atoms=" + str_i64(len(atoms.ids)) + " concepts=" + str_i64(len(atoms.ckeys)));
+
+    // ---- demand model: per-tranche concept/term counts ----
+    let logs: OaLogs = oa_load_logs();
+    print("log atom queries=" + str_i64(len(logs.aq_q)) + " search queries=" + str_i64(len(logs.sq_q)));
+    var concept_tr: Array<OaIMap> = [oa_imap_new(), oa_imap_new(), oa_imap_new()];
+    var term_tr: Array<OaIMap> = [oa_imap_new(), oa_imap_new(), oa_imap_new()];
+    var qi: i64 = 0;
+    while qi < len(logs.aq_q) {
+        var k: i64 = 2;
+        if qi < len(logs.aq_q) / 3 {
+            k = 0;
+        } else {
+            if qi < (2 * len(logs.aq_q)) / 3 { k = 1; }
+        }
+        let ql: string = oa_lower(oa_strip_ws(logs.aq_q[qi]));
+        var cands: Array<string> = [ql, oa_replace_char(ql, 32, 45), oa_replace_char(ql, 45, 32)];
+        var ci: i64 = 0;
+        var hit: bool = false;
+        while ci < 3 && !hit {
+            if oa_str_in(atoms.ckeys, cands[ci]) {
+                var m: OaIMap = concept_tr[k];
+                m = oa_imap_add(m, cands[ci], 1);
+                concept_tr[k] = m;
+                hit = true;
+            }
+            ci = ci + 1;
+        }
+        qi = qi + 1;
+    }
+    qi = 0;
+    while qi < len(logs.sq_q) {
+        var k2: i64 = 2;
+        if qi < len(logs.sq_q) / 3 {
+            k2 = 0;
+        } else {
+            if qi < (2 * len(logs.sq_q)) / 3 { k2 = 1; }
+        }
+        let toks: Array<string> = oa_tokenise(logs.sq_q[qi]);
+        var ti: i64 = 0;
+        while ti < len(toks) {
+            var m2: OaIMap = term_tr[k2];
+            m2 = oa_imap_add(m2, toks[ti], 1);
+            term_tr[k2] = m2;
+            ti = ti + 1;
+        }
+        qi = qi + 1;
+    }
+    var demanded_terms: Array<string> = [];
+    var dk: i64 = 0;
+    while dk < 3 {
+        var di: i64 = 0;
+        while di < len(term_tr[dk].keys) {
+            if !oa_str_in(demanded_terms, term_tr[dk].keys[di]) {
+                push(demanded_terms, term_tr[dk].keys[di]);
+            }
+            di = di + 1;
+        }
+        dk = dk + 1;
+    }
+    // head terms: primary term -> [concepts]
+    var ht_keys: Array<string> = [];
+    var ht_concepts: Array<Array<string>> = [];
+    var hi: i64 = 0;
+    while hi < len(atoms.ckeys) {
+        let pt: string = oa_primary_term(atoms.ckeys[hi]);
+        if len(pt) > 0 {
+            var at: i64 = 0 - 1;
+            var t: i64 = 0;
+            while t < len(ht_keys) {
+                if ht_keys[t] == pt { at = t; }
+                t = t + 1;
+            }
+            if at >= 0 {
+                var lst: Array<string> = ht_concepts[at];
+                push(lst, atoms.ckeys[hi]);
+                ht_concepts[at] = lst;
+            } else {
+                push(ht_keys, pt);
+                push(ht_concepts, [atoms.ckeys[hi]]);
+            }
+        }
+        hi = hi + 1;
+    }
+
+    // ---- index pass A ----
+    var term_df: OaIMap = oa_imap_new();
+    var term_w: OaIMap = oa_imap_new();
+    var t1: Array<f64> = [];
+    var t2: Array<f64> = [];
+    var t3: Array<f64> = [];
+    var min_df: Array<i64> = [];
+    var rare_term: Array<string> = [];
+    var zi: i64 = 0;
+    while zi < n_chunks {
+        push(t1, 0.0);
+        push(t2, 0.0);
+        push(t3, 0.0);
+        push(min_df, 1073741824);
+        push(rare_term, "");
+        zi = zi + 1;
+    }
+    let index_lines: Array<string> = oa_lines(oa_read(oa_data() + "/index.txt"));
+    var li: i64 = 0;
+    while li < len(index_lines) {
+        let line: string = index_lines[li];
+        if oa_starts(line, "TERM|") {
+            let parts: Array<string> = oa_split_max(line, 124, 2);
+            if len(parts) >= 3 {
+                let term: string = parts[1];
+                let post: string = parts[2];
+                var df: i64 = 0;
+                if len(post) > 0 {
+                    df = 1;
+                    var ci2: i64 = 0;
+                    while ci2 < len(post) {
+                        if ord_at(post, ci2) == 44 { df = df + 1; }
+                        ci2 = ci2 + 1;
+                    }
+                }
+                if df > 0 {
+                    let w: i64 = py_round_i64(100.0 * ln(1.0 + to_f64(str_i64(n_chunks)) / to_f64(str_i64(df))));
+                    term_df = oa_imap_set(term_df, term, df);
+                    term_w = oa_imap_set(term_w, term, w);
+                    let wf: f64 = to_f64(str_i64(w));
+                    let pairs: Array<string> = oa_split_char(post, 44);
+                    var pi2: i64 = 0;
+                    while pi2 < len(pairs) {
+                        let o: i64 = to_i64(oa_split_char(pairs[pi2], 58)[0]);
+                        if wf > t1[o] {
+                            t3[o] = t2[o];
+                            t2[o] = t1[o];
+                            t1[o] = wf;
+                        } else {
+                            if wf > t2[o] {
+                                t3[o] = t2[o];
+                                t2[o] = wf;
+                            } else {
+                                if wf > t3[o] { t3[o] = wf; }
+                            }
+                        }
+                        if df < min_df[o] {
+                            min_df[o] = df;
+                            rare_term[o] = term;
+                        }
+                        pi2 = pi2 + 1;
+                    }
+                }
+            }
+        }
+        li = li + 1;
+    }
+    print("terms=" + str_i64(len(term_df.keys)) + " pass A done");
+    var rare_set: Array<string> = [];
+    zi = 0;
+    while zi < n_chunks {
+        if len(rare_term[zi]) > 0 && !oa_str_in(rare_set, rare_term[zi]) {
+            push(rare_set, rare_term[zi]);
+        }
+        zi = zi + 1;
+    }
+
+    // ---- index pass B ----
+    var needed: Array<string> = [];
+    zi = 0;
+    while zi < len(ht_keys) {
+        if !oa_str_in(needed, ht_keys[zi]) { push(needed, ht_keys[zi]); }
+        zi = zi + 1;
+    }
+    zi = 0;
+    while zi < len(demanded_terms) {
+        if !oa_str_in(needed, demanded_terms[zi]) { push(needed, demanded_terms[zi]); }
+        zi = zi + 1;
+    }
+    zi = 0;
+    while zi < len(rare_set) {
+        if !oa_str_in(needed, rare_set[zi]) { push(needed, rare_set[zi]); }
+        zi = zi + 1;
+    }
+    var ss_keys: Array<string> = [];
+    var ss_vals: Array<Array<i64>> = [];
+    var htop_keys: Array<string> = [];
+    var htop_sc: Array<Array<i64>> = [];
+    var htop_ord: Array<Array<i64>> = [];
+    var dp_keys: Array<string> = [];
+    var dp_w: Array<i64> = [];
+    var dp_ords: Array<Array<i64>> = [];
+    var dp_freqs: Array<Array<i64>> = [];
+    var pair_counts: OaPairCounts = OaPairCounts { ka: [], kb: [], cnt: [] };
+    li = 0;
+    while li < len(index_lines) {
+        let line2: string = index_lines[li];
+        if oa_starts(line2, "TERM|") {
+            let parts2: Array<string> = oa_split_max(line2, 124, 2);
+            if len(parts2) >= 3 {
+                let term2: string = parts2[1];
+                let df_gate: i64 = oa_imap_get(term_df, term2, 0);
+                let in_needed: bool = oa_str_in(needed, term2);
+                if in_needed || (df_gate >= 2 && df_gate <= oa_rare_link_df_max()) {
+                    let pairs2: Array<string> = oa_split_char(parts2[2], 44);
+                    var df2: i64 = oa_imap_get(term_df, term2, len(pairs2));
+                    let w2: i64 = oa_imap_get(term_w, term2, 0);
+                    if in_needed {
+                        // srcsets (first CORRO_DF_CAP postings)
+                        var ss_at: i64 = 0 - 1;
+                        var st: i64 = 0;
+                        while st < len(ss_keys) {
+                            if ss_keys[st] == term2 { ss_at = st; }
+                            st = st + 1;
+                        }
+                        var ss: Array<i64> = [];
+                        if ss_at >= 0 { ss = ss_vals[ss_at]; }
+                        var pi3: i64 = 0;
+                        while pi3 < len(pairs2) && pi3 < oa_corro_df_cap() {
+                            let oo: i64 = to_i64(oa_split_char(pairs2[pi3], 58)[0]);
+                            let sv: i64 = ch_src[oo];
+                            if !oa_i64_in(ss, sv) { push(ss, sv); }
+                            pi3 = pi3 + 1;
+                        }
+                        if ss_at >= 0 {
+                            ss_vals[ss_at] = ss;
+                        } else {
+                            push(ss_keys, term2);
+                            push(ss_vals, ss);
+                        }
+                        // head_top
+                        if oa_str_in(ht_keys, term2) {
+                            var scs: Array<i64> = [];
+                            var ords: Array<i64> = [];
+                            var pi4: i64 = 0;
+                            while pi4 < len(pairs2) {
+                                let pf: Array<string> = oa_split_char(pairs2[pi4], 58);
+                                push(scs, to_i64(pf[1]) * w2);
+                                push(ords, to_i64(pf[0]));
+                                pi4 = pi4 + 1;
+                            }
+                            let sd: i64 = oa_sort_pairs_desc(scs, ords);
+                            var scs5: Array<i64> = [];
+                            var ords5: Array<i64> = [];
+                            var pi5: i64 = 0;
+                            while pi5 < len(scs) && pi5 < 5 {
+                                push(scs5, scs[pi5]);
+                                push(ords5, ords[pi5]);
+                                pi5 = pi5 + 1;
+                            }
+                            push(htop_keys, term2);
+                            push(htop_sc, scs5);
+                            push(htop_ord, ords5);
+                        }
+                        // dem_post
+                        if oa_str_in(demanded_terms, term2) && df2 <= oa_demand_df_cap() {
+                            var o_arr: Array<i64> = [];
+                            var f_arr: Array<i64> = [];
+                            var pi6: i64 = 0;
+                            while pi6 < len(pairs2) {
+                                let pf2: Array<string> = oa_split_char(pairs2[pi6], 58);
+                                push(o_arr, to_i64(pf2[0]));
+                                push(f_arr, to_i64(pf2[1]));
+                                pi6 = pi6 + 1;
+                            }
+                            push(dp_keys, term2);
+                            push(dp_w, w2);
+                            push(dp_ords, o_arr);
+                            push(dp_freqs, f_arr);
+                        }
+                    }
+                    if df2 >= 2 && df2 <= oa_rare_link_df_max() {
+                        var ords_l: Array<i64> = [];
+                        var pi7: i64 = 0;
+                        while pi7 < len(pairs2) {
+                            push(ords_l, to_i64(oa_split_char(pairs2[pi7], 58)[0]));
+                            pi7 = pi7 + 1;
+                        }
+                        var ii: i64 = 0;
+                        while ii < len(ords_l) {
+                            var jj: i64 = ii + 1;
+                            while jj < len(ords_l) {
+                                pair_counts = oa_pairs_add(pair_counts, ords_l[ii], ords_l[jj]);
+                                jj = jj + 1;
+                            }
+                            ii = ii + 1;
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1;
+    }
+    print("pass B done: srcsets=" + str_i64(len(ss_keys)) + " dem_post=" + str_i64(len(dp_keys))
+        + " pairs=" + str_i64(len(pair_counts.ka)));
+
+    // ---- chunk demand per tranche (cumulative) ----
+    var cum_term: OaIMap = oa_imap_new();
+    var cd_ords: Array<i64> = [];
+    var cd_rows: Array<Array<f64>> = [];
+    var kk: i64 = 0;
+    while kk < 3 {
+        var ti2: i64 = 0;
+        while ti2 < len(term_tr[kk].keys) {
+            cum_term = oa_imap_add(cum_term, term_tr[kk].keys[ti2], term_tr[kk].vals[ti2]);
+            ti2 = ti2 + 1;
+        }
+        // acc: ord -> f64, fresh per tranche, cum_term order
+        var acc_ords: Array<i64> = [];
+        var acc_vals: Array<f64> = [];
+        var ci3: i64 = 0;
+        while ci3 < len(cum_term.keys) {
+            let t: string = cum_term.keys[ci3];
+            let tot: i64 = cum_term.vals[ci3];
+            var dp_at: i64 = 0 - 1;
+            var dt: i64 = 0;
+            while dt < len(dp_keys) {
+                if dp_keys[dt] == t { dp_at = dt; }
+                dt = dt + 1;
+            }
+            if dp_at >= 0 {
+                var pi8: i64 = 0;
+                while pi8 < len(dp_ords[dp_at]) {
+                    let o: i64 = dp_ords[dp_at][pi8];
+                    var fq: i64 = dp_freqs[dp_at][pi8];
+                    if fq > 2 { fq = 2; }
+                    let add: f64 = to_f64(str_i64(tot * fq * dp_w[dp_at])) / 100.0;
+                    var aat: i64 = 0 - 1;
+                    var at2: i64 = 0;
+                    while at2 < len(acc_ords) {
+                        if acc_ords[at2] == o { aat = at2; }
+                        at2 = at2 + 1;
+                    }
+                    if aat >= 0 {
+                        acc_vals[aat] = acc_vals[aat] + add;
+                    } else {
+                        push(acc_ords, o);
+                        push(acc_vals, add);
+                    }
+                    pi8 = pi8 + 1;
+                }
+            }
+            ci3 = ci3 + 1;
+        }
+        var ai: i64 = 0;
+        while ai < len(acc_ords) {
+            var rat: i64 = 0 - 1;
+            var rt: i64 = 0;
+            while rt < len(cd_ords) {
+                if cd_ords[rt] == acc_ords[ai] { rat = rt; }
+                rt = rt + 1;
+            }
+            if rat >= 0 {
+                var row: Array<f64> = cd_rows[rat];
+                row[kk] = acc_vals[ai];
+                cd_rows[rat] = row;
+            } else {
+                push(cd_ords, acc_ords[ai]);
+                var nrow: Array<f64> = [0.0, 0.0, 0.0];
+                nrow[kk] = acc_vals[ai];
+                push(cd_rows, nrow);
+            }
+            ai = ai + 1;
+        }
+        ai = 0;
+        while ai < len(cd_ords) {
+            var row2: Array<f64> = cd_rows[ai];
+            if row2[kk] == 0.0 && kk > 0 {
+                row2[kk] = row2[kk - 1];
+                cd_rows[ai] = row2;
+            }
+            ai = ai + 1;
+        }
+        kk = kk + 1;
+    }
+    // ---- concept demand per tranche (cumulative) ----
+    var cum_c: OaIMap = oa_imap_new();
+    var cdem_keys: Array<string> = [];
+    var cdem_rows: Array<Array<i64>> = [];
+    kk = 0;
+    while kk < 3 {
+        var ti3: i64 = 0;
+        while ti3 < len(concept_tr[kk].keys) {
+            cum_c = oa_imap_add(cum_c, concept_tr[kk].keys[ti3], concept_tr[kk].vals[ti3]);
+            ti3 = ti3 + 1;
+        }
+        var ci4: i64 = 0;
+        while ci4 < len(cum_c.keys) {
+            let c: string = cum_c.keys[ci4];
+            var rat2: i64 = 0 - 1;
+            var rt2: i64 = 0;
+            while rt2 < len(cdem_keys) {
+                if cdem_keys[rt2] == c { rat2 = rt2; }
+                rt2 = rt2 + 1;
+            }
+            if rat2 >= 0 {
+                var row3: Array<i64> = cdem_rows[rat2];
+                row3[kk] = cum_c.vals[ci4];
+                cdem_rows[rat2] = row3;
+            } else {
+                push(cdem_keys, c);
+                var nrow2: Array<i64> = [0, 0, 0];
+                nrow2[kk] = cum_c.vals[ci4];
+                push(cdem_rows, nrow2);
+            }
+            ci4 = ci4 + 1;
+        }
+        ci4 = 0;
+        while ci4 < len(cdem_keys) {
+            var row4: Array<i64> = cdem_rows[ci4];
+            if row4[kk] == 0 && kk > 0 {
+                row4[kk] = row4[kk - 1];
+                cdem_rows[ci4] = row4;
+            }
+            ci4 = ci4 + 1;
+        }
+        kk = kk + 1;
+    }
+    // concept demand gains its primary term's search demand
+    var cum_t2: OaIMap = oa_imap_new();
+    kk = 0;
+    while kk < 3 {
+        var ti4: i64 = 0;
+        while ti4 < len(term_tr[kk].keys) {
+            cum_t2 = oa_imap_add(cum_t2, term_tr[kk].keys[ti4], term_tr[kk].vals[ti4]);
+            ti4 = ti4 + 1;
+        }
+        var ci5: i64 = 0;
+        while ci5 < len(atoms.ckeys) {
+            let c2: string = atoms.ckeys[ci5];
+            let pt2: string = oa_primary_term(c2);
+            if len(pt2) > 0 && oa_imap_index(cum_t2, pt2) >= 0 {
+                let add2: i64 = oa_imap_get(cum_t2, pt2, 0);
+                var rat3: i64 = 0 - 1;
+                var rt3: i64 = 0;
+                while rt3 < len(cdem_keys) {
+                    if cdem_keys[rt3] == c2 { rat3 = rt3; }
+                    rt3 = rt3 + 1;
+                }
+                if rat3 >= 0 {
+                    var row5: Array<i64> = cdem_rows[rat3];
+                    row5[kk] = row5[kk] + add2;
+                    cdem_rows[rat3] = row5;
+                } else {
+                    push(cdem_keys, c2);
+                    var nrow3: Array<i64> = [0, 0, 0];
+                    nrow3[kk] = add2;
+                    push(cdem_rows, nrow3);
+                }
+            }
+            ci5 = ci5 + 1;
+        }
+        kk = kk + 1;
+    }
+
+    // ---- derived artefacts ----
+    var atom_ids: OaIMap = oa_imap_new();
+    var ai2: i64 = 0;
+    while ai2 < len(atoms.ids) {
+        atom_ids = oa_imap_set(atom_ids, atoms.ids[ai2], ai2);
+        ai2 = ai2 + 1;
+    }
+    var dv_ids: Array<string> = [];
+    var dv_sources: Array<string> = [];
+    var dv_eras: Array<string> = [];
+    var dv_targets: Array<string> = [];
+    var dv_has_target: Array<i64> = [];
+    let dlines: Array<string> = oa_lines(oa_read(oa_derived_path()));
+        var di: i64 = 0;
+        while di < len(dlines) {
+            let stripped: string = oa_strip_ws(dlines[di]);
+            if len(stripped) > 0 {
+                let r: JResult = json_parse(stripped);
+                if !r.ok || r.v.kind != 6 { oa_fail("bad derived artefact line"); }
+                let ref: string = json_get(r.v, "ref").raw;
+                var target: string = "";
+                var has_t: i64 = 0;
+                if oa_imap_index(atom_ids, ref) >= 0 {
+                    target = ref;
+                    has_t = 1;
+                } else {
+                    let colon: i64 = oa_find_from(ref, ":", 0);
+                    if colon >= 0 {
+                        let s_id: string = substring(ref, 0, colon);
+                        let num: string = substring(ref, colon + 1, len(ref) - colon - 1);
+                        var isdig: bool = len(num) > 0;
+                        var ni: i64 = 0;
+                        while ni < len(num) {
+                            let nc: i64 = ord_at(num, ni);
+                            if nc < 48 || nc > 57 { isdig = false; }
+                            ni = ni + 1;
+                        }
+                        var s_at: i64 = 0 - 1;
+                        var st2: i64 = 0;
+                        while st2 < len(srcs.ids) {
+                            if srcs.ids[st2] == s_id { s_at = st2; }
+                            st2 = st2 + 1;
+                        }
+                        if s_at >= 0 && isdig {
+                            let o: i64 = to_i64(num);
+                            if o >= 0 && o < n_chunks && srcs.ids[ch_src[o]] == s_id {
+                                target = "chunk:" + str_i64(o);
+                                has_t = 1;
+                            }
+                        }
+                    }
+                }
+                push(dv_ids, json_get(r.v, "id").raw);
+                push(dv_sources, json_get(r.v, "source").raw);
+                push(dv_eras, json_get(r.v, "era").raw);
+                push(dv_targets, target);
+                push(dv_has_target, has_t);
+            }
+            di = di + 1;
+        }
+    var n_resolved: i64 = 0;
+    ai2 = 0;
+    while ai2 < len(dv_has_target) {
+        n_resolved = n_resolved + dv_has_target[ai2];
+        ai2 = ai2 + 1;
+    }
+    print("derived=" + str_i64(len(dv_ids)) + " resolved=" + str_i64(n_resolved));
+
+    // ---- components ----
+    var comps: OaComps = OaComps { cid: [], kind: [], source: [], era: [], v: [] };
+    ai2 = 0;
+    while ai2 < len(atoms.ids) {
+        let c3: string = atoms.concepts[ai2];
+        let pt3: string = oa_primary_term(c3);
+        var corro_n: i64 = 0;
+        if len(pt3) > 0 {
+            var sat: i64 = 0 - 1;
+            var st3: i64 = 0;
+            while st3 < len(ss_keys) {
+                if ss_keys[st3] == pt3 { sat = st3; }
+                st3 = st3 + 1;
+            }
+            if sat >= 0 { corro_n = len(ss_vals[sat]); }
+        }
+        let corro_v: f64 = oa_w_corro() * ln(1.0 + to_f64(str_i64(corro_n)));
+        var dem: Array<i64> = [0, 0, 0];
+        var dat: i64 = 0 - 1;
+        var dt2: i64 = 0;
+        while dt2 < len(cdem_keys) {
+            if cdem_keys[dt2] == c3 { dat = dt2; }
+            dt2 = dt2 + 1;
+        }
+        if dat >= 0 { dem = cdem_rows[dat]; }
+        comps = oa_comps_push(comps, atoms.ids[ai2], "atom", "websters-1913", "1913",
+            oa_w_atom_base() + corro_v,
+            to_f64(str_i64(dem[0])), to_f64(str_i64(dem[1])), to_f64(str_i64(dem[2])), corro_v);
+        ai2 = ai2 + 1;
+    }
+    var oi: i64 = 0;
+    while oi < n_chunks {
+        var corro_n2: i64 = 0;
+        if len(rare_term[oi]) > 0 {
+            var sat2: i64 = 0 - 1;
+            var st4: i64 = 0;
+            while st4 < len(ss_keys) {
+                if ss_keys[st4] == rare_term[oi] { sat2 = st4; }
+                st4 = st4 + 1;
+            }
+            if sat2 >= 0 { corro_n2 = len(ss_vals[sat2]); }
+        }
+        let corro_v2: f64 = oa_w_corro() * ln(1.0 + to_f64(str_i64(corro_n2)));
+        let base2: f64 = (t1[oi] + t2[oi] + t3[oi]) / oa_w_chunk_wsum() + corro_v2;
+        var dem2: Array<f64> = [0.0, 0.0, 0.0];
+        var dat2: i64 = 0 - 1;
+        var dt3: i64 = 0;
+        while dt3 < len(cd_ords) {
+            if cd_ords[dt3] == oi { dat2 = dt3; }
+            dt3 = dt3 + 1;
+        }
+        if dat2 >= 0 { dem2 = cd_rows[dat2]; }
+        comps = oa_comps_push(comps, "chunk:" + str_i64(oi), "chunk",
+            srcs.ids[ch_src[oi]], srcs.eras[ch_src[oi]],
+            base2, dem2[0], dem2[1], dem2[2], corro_v2);
+        oi = oi + 1;
+    }
+    ai2 = 0;
+    while ai2 < len(dv_ids) {
+        var base3: f64 = oa_w_derived_base();
+        if dv_has_target[ai2] == 1 { base3 = base3 + oa_w_derived_ref(); }
+        comps = oa_comps_push(comps, dv_ids[ai2], "derived", dv_sources[ai2], dv_eras[ai2],
+            base3, 0.0, 0.0, 0.0, 0.0);
+        ai2 = ai2 + 1;
+    }
+
+    // ---- links ----
+    var lk_from: Array<string> = [];
+    var lk_to: Array<string> = [];
+    var lk_kind: Array<string> = [];
+    var lk_w: Array<f64> = [];
+    var ci6: i64 = 0;
+    while ci6 < len(atoms.ckeys) {
+        let c4: string = atoms.ckeys[ci6];
+        let pt4: string = oa_primary_term(c4);
+        if len(pt4) > 0 {
+            var hat: i64 = 0 - 1;
+            var ht2: i64 = 0;
+            while ht2 < len(htop_keys) {
+                if htop_keys[ht2] == pt4 { hat = ht2; }
+                ht2 = ht2 + 1;
+            }
+            if hat >= 0 {
+                let rows: Array<i64> = atoms.crows[ci6];
+                let rep: string = atoms.ids[rows[0]];
+                var li2: i64 = 0;
+                while li2 < len(htop_sc[hat]) {
+                    var wgt: i64 = htop_sc[hat][li2] / 50;
+                    if wgt > 100 { wgt = 100; }
+                    push(lk_from, rep);
+                    push(lk_to, "chunk:" + str_i64(htop_ord[hat][li2]));
+                    push(lk_kind, "discusses");
+                    push(lk_w, to_f64(str_i64(wgt)));
+                    li2 = li2 + 1;
+                }
+            }
+        }
+        ci6 = ci6 + 1;
+    }
+    ai2 = 0;
+    while ai2 < len(dv_ids) {
+        if dv_has_target[ai2] == 1 {
+            push(lk_from, dv_ids[ai2]);
+            push(lk_to, dv_targets[ai2]);
+            push(lk_kind, "derived-from");
+            push(lk_w, oa_w_derived_ref() + 20.0);
+        }
+        ai2 = ai2 + 1;
+    }
+    // shares-rare-term via per-chunk top-6 pair lists
+    var pc_keys: Array<i64> = [];
+    var pc_cnt: Array<Array<i64>> = [];
+    var pc_oth: Array<Array<i64>> = [];
+    var pi9: i64 = 0;
+    while pi9 < len(pair_counts.ka) {
+        var ends: Array<i64> = [pair_counts.ka[pi9], pair_counts.kb[pi9]];
+        var ei: i64 = 0;
+        while ei < 2 {
+            let me: i64 = ends[ei];
+            let other: i64 = ends[1 - ei];
+            var pat: i64 = 0 - 1;
+            var pt5: i64 = 0;
+            while pt5 < len(pc_keys) {
+                if pc_keys[pt5] == me { pat = pt5; }
+                pt5 = pt5 + 1;
+            }
+            if pat >= 0 {
+                var cl: Array<i64> = pc_cnt[pat];
+                push(cl, pair_counts.cnt[pi9]);
+                pc_cnt[pat] = cl;
+                var ol: Array<i64> = pc_oth[pat];
+                push(ol, other);
+                pc_oth[pat] = ol;
+            } else {
+                push(pc_keys, me);
+                push(pc_cnt, [pair_counts.cnt[pi9]]);
+                push(pc_oth, [other]);
+            }
+            ei = ei + 1;
+        }
+        pi9 = pi9 + 1;
+    }
+    var pci: i64 = 0;
+    while pci < len(pc_keys) {
+        var cl2: Array<i64> = pc_cnt[pci];
+        var ol2: Array<i64> = pc_oth[pci];
+        let sd2: i64 = oa_sort_pairs_desc(cl2, ol2);
+        var li3: i64 = 0;
+        while li3 < len(cl2) && li3 < 6 {
+            if pc_keys[pci] < ol2[li3] {
+                var wgt2: i64 = 10 * cl2[li3];
+                if wgt2 > 80 { wgt2 = 80; }
+                push(lk_from, "chunk:" + str_i64(pc_keys[pci]));
+                push(lk_to, "chunk:" + str_i64(ol2[li3]));
+                push(lk_kind, "shares-rare-term");
+                push(lk_w, to_f64(str_i64(wgt2)));
+            }
+            li3 = li3 + 1;
+        }
+        pci = pci + 1;
+    }
+    print("links=" + str_i64(len(lk_from)));
+
+    // ---- state files ----
+    var base_text: string = "";
+    var bi: i64 = 0;
+    while bi < len(comps.cid) {
+        base_text = base_text + comps.cid[bi] + "\t" + comps.kind[bi] + "\t" + comps.source[bi] + "\t" + comps.era[bi];
+        var vj: i64 = 0;
+        while vj < 5 {
+            base_text = base_text + "\t" + py_fixed(comps.v[bi][vj], 3);
+            vj = vj + 1;
+        }
+        base_text = base_text + "\n";
+        bi = bi + 1;
+    }
+    oa_write(oa_state() + "/base.tsv", base_text);
+    var links_text: string = "";
+    bi = 0;
+    while bi < len(lk_from) {
+        links_text = links_text + lk_from[bi] + "\t" + lk_to[bi] + "\t" + lk_kind[bi] + "\t" + py_fixed(lk_w[bi], 1) + "\n";
+        bi = bi + 1;
+    }
+    oa_write(oa_state() + "/links.tsv", links_text);
+    // term_demand.json (the "cum" key order is the recorded
+    // bounded substitution: first-seen here)
+    var td: JVal = pj_obj();
+    var cp: JVal = pj_obj();
+    bi = 0;
+    while bi < len(atoms.ckeys) {
+        let pt5: string = oa_primary_term(atoms.ckeys[bi]);
+        if len(pt5) > 0 {
+            cp = pj_put(cp, atoms.ckeys[bi], pj_str(pt5));
+        } else {
+            var nullv: JVal = json_parse("null").v;
+            cp = pj_put(cp, atoms.ckeys[bi], nullv);
+        }
+        bi = bi + 1;
+    }
+    td = pj_put(td, "concept_primary", cp);
+    var cum_obj: JVal = pj_obj();
+    bi = 0;
+    while bi < len(demanded_terms) {
+        var arr: Array<JVal> = [];
+        var run: i64 = 0;
+        var kk2: i64 = 0;
+        while kk2 < 3 {
+            run = run + oa_imap_get(term_tr[kk2], demanded_terms[bi], 0);
+            push(arr, pj_int(run));
+            kk2 = kk2 + 1;
+        }
+        cum_obj = pj_put(cum_obj, demanded_terms[bi], pj_arr(arr));
+        bi = bi + 1;
+    }
+    td = pj_put(td, "cum", cum_obj);
+    oa_write(oa_state() + "/term_demand.json", pj_dumps(td, -1, false, true));
+    var dp_text: string = "";
+    bi = 0;
+    while bi < len(dp_keys) {
+        var post_s: string = "";
+        var pj2: i64 = 0;
+        while pj2 < len(dp_ords[bi]) {
+            if pj2 > 0 { post_s = post_s + ","; }
+            post_s = post_s + str_i64(dp_ords[bi][pj2]) + ":" + str_i64(dp_freqs[bi][pj2]);
+            pj2 = pj2 + 1;
+        }
+        dp_text = dp_text + dp_keys[bi] + "\t" + str_i64(dp_w[bi]) + "\t" + post_s + "\n";
+        bi = bi + 1;
+    }
+    oa_write(oa_state() + "/dem_post.tsv", dp_text);
+    var dst: JVal = pj_obj();
+    dst = pj_put(dst, "cycle", pj_int(3));
+    var cdem_obj: JVal = pj_obj();
+    bi = 0;
+    while bi < len(cdem_keys) {
+        if cdem_rows[bi][2] > 0 {
+            cdem_obj = pj_put(cdem_obj, cdem_keys[bi], pj_float(to_f64(str_i64(cdem_rows[bi][2]))));
+        }
+        bi = bi + 1;
+    }
+    dst = pj_put(dst, "concept_dem", cdem_obj);
+    var chdem_obj: JVal = pj_obj();
+    bi = 0;
+    while bi < len(cd_ords) {
+        if cd_rows[bi][2] > 0.0 {
+            chdem_obj = pj_put(chdem_obj, str_i64(cd_ords[bi]), pj_float(cd_rows[bi][2]));
+        }
+        bi = bi + 1;
+    }
+    dst = pj_put(dst, "chunk_dem", chdem_obj);
+    var off_obj: JVal = pj_obj();
+    off_obj = pj_put(off_obj, oa_log1(), pj_int(oa_file_size(oa_log1())));
+    off_obj = pj_put(off_obj, oa_log2(), pj_int(oa_file_size(oa_log2())));
+    dst = pj_put(dst, "log_offsets", off_obj);
+    oa_write(oa_state() + "/demand_state.json", pj_dumps(dst, -1, false, true));
+    var man: JVal = pj_obj();
+    man = pj_put(man, "oasis", pj_str("v1"));
+    var inp: JVal = pj_obj();
+    inp = pj_put(inp, "sources", pj_int(len(srcs.ids)));
+    inp = pj_put(inp, "chunks", pj_int(n_chunks));
+    inp = pj_put(inp, "atoms", pj_int(len(atoms.ids)));
+    inp = pj_put(inp, "concepts", pj_int(len(atoms.ckeys)));
+    inp = pj_put(inp, "derived", pj_int(len(dv_ids)));
+    inp = pj_put(inp, "components", pj_int(len(comps.cid)));
+    inp = pj_put(inp, "links", pj_int(len(lk_from)));
+    inp = pj_put(inp, "log_atom_queries", pj_int(len(logs.aq_q)));
+    inp = pj_put(inp, "log_search_queries", pj_int(len(logs.sq_q)));
+    man = pj_put(man, "inputs", inp);
+    var wts: JVal = pj_obj();
+    wts = pj_put(wts, "atom_base", pj_float(oa_w_atom_base()));
+    wts = pj_put(wts, "corro", pj_float(oa_w_corro()));
+    wts = pj_put(wts, "demand", pj_float(oa_w_demand()));
+    wts = pj_put(wts, "contested", pj_float(oa_w_contested()));
+    wts = pj_put(wts, "propagation", pj_float(oa_propagation()));
+    wts = pj_put(wts, "chunk_wsum_div", pj_float(oa_w_chunk_wsum()));
+    man = pj_put(man, "weights", wts);
+    man = pj_put(man, "note", pj_str("Originals referenced by id; input hashes in INPUT-HASHES-BEFORE.txt. Oasis writes only under /srv/pandora-oasis/."));
+    oa_write(oa_state() + "/oasis_manifest.json", pj_dumps(man, 1, false, true));
+    var sal0: Array<f64> = [];
+    var con0: Array<i64> = [];
+    var dyn0: Array<f64> = [];
+    bi = 0;
+    while bi < len(comps.cid) {
+        push(sal0, comps.v[bi][0]);
+        push(con0, 0);
+        push(dyn0, comps.v[bi][4]);
+        bi = bi + 1;
+    }
+    let pos0: Array<i64> = oa_write_state(comps, sal0, con0, 0, dyn0, true, "full");
+    var sig_keys: Array<string> = [];
+    var sig_vals: Array<f64> = [];
+    bi = 0;
+    while bi < len(comps.cid) {
+        if comps.v[bi][3] > 0.0 {
+            push(sig_keys, comps.cid[bi]);
+            push(sig_vals, oa_w_demand() * ln(1.0 + comps.v[bi][3]));
+        }
+        bi = bi + 1;
+    }
+    let ng: i64 = oa_write_graph_salience(sig_keys, sig_vals);
+    print("graph salience written for " + str_i64(ng) + " chunks");
+    print("components=" + str_i64(len(comps.cid)) + " build done (cycle 0 written)");
+}
+
+// --- recon ---------------------------------------------------------------
+
+fn oa_sort_strings(var xs: Array<string>) -> Array<string> {
+    var i: i64 = 1;
+    while i < len(xs) {
+        let v: string = xs[i];
+        var j: i64 = i - 1;
+        var moving: bool = true;
+        while j >= 0 && moving {
+            if xs[j] > v {
+                xs[j + 1] = xs[j];
+                j = j - 1;
+            } else {
+                moving = false;
+            }
+        }
+        xs[j + 1] = v;
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn oa_set_add(var xs: Array<string>, v: string) -> Array<string> {
+    if !oa_str_in(xs, v) { push(xs, v); }
+    return xs;
+}
+
+fn oa_collapse_ws(s: string) -> string {
+    var out: string = "";
+    var cur: string = "";
+    var i: i64 = 0;
+    var parts: Array<string> = [];
+    while i <= len(s) {
+        var c: i64 = 0 - 1;
+        if i < len(s) { c = ord_at(s, i); }
+        if c >= 0 && !oa_is_ws(c) {
+            cur = cur + chr(c);
+        } else {
+            if len(cur) > 0 {
+                push(parts, cur);
+                cur = "";
+            }
+        }
+        i = i + 1;
+    }
+    return oa_join(parts, " ");
+}
+
+fn oa_recon() {
+    let srcs: OaSources = oa_load_sources();
+    let ch_src: Array<i64> = oa_load_chunkmeta(srcs);
+    let atoms: OaAtoms = oa_load_atoms();
+    // atom number sets per concept + first numbered excerpt
+    var an_keys: Array<string> = [];
+    var an_nums: Array<Array<string>> = [];
+    var an_exid: Array<string> = [];
+    var an_excerpt: Array<string> = [];
+    var ci: i64 = 0;
+    while ci < len(atoms.ckeys) {
+        let c: string = atoms.ckeys[ci];
+        var nums: Array<string> = [];
+        var exid: string = "";
+        var excerpt: string = "";
+        var have_ex: bool = false;
+        let rows: Array<i64> = atoms.crows[ci];
+        var ri: i64 = 0;
+        while ri < len(rows) {
+            let ns: Array<string> = oa_numbers_in(atoms.meanings[rows[ri]]);
+            if len(ns) > 0 && !have_ex {
+                exid = atoms.ids[rows[ri]];
+                var m: string = atoms.meanings[rows[ri]];
+                if len(m) > 240 { m = substring(m, 0, 240); }
+                excerpt = m;
+                have_ex = true;
+            }
+            var ni: i64 = 0;
+            while ni < len(ns) {
+                nums = oa_set_add(nums, ns[ni]);
+                ni = ni + 1;
+            }
+            ri = ri + 1;
+        }
+        if len(nums) > 0 {
+            push(an_keys, c);
+            push(an_nums, nums);
+            push(an_exid, exid);
+            push(an_excerpt, excerpt);
+        }
+        ci = ci + 1;
+    }
+    // candidate terms: primary term -> [concepts]
+    var ct_keys: Array<string> = [];
+    var ct_concepts: Array<Array<string>> = [];
+    ci = 0;
+    while ci < len(an_keys) {
+        let pt: string = oa_primary_term(an_keys[ci]);
+        if len(pt) > 0 {
+            var at: i64 = 0 - 1;
+            var t: i64 = 0;
+            while t < len(ct_keys) {
+                if ct_keys[t] == pt { at = t; }
+                t = t + 1;
+            }
+            if at >= 0 {
+                var lst: Array<string> = ct_concepts[at];
+                push(lst, an_keys[ci]);
+                ct_concepts[at] = lst;
+            } else {
+                push(ct_keys, pt);
+                push(ct_concepts, [an_keys[ci]]);
+            }
+        }
+        ci = ci + 1;
+    }
+    print("recon: concepts with numeric claims=" + str_i64(len(an_keys))
+        + " candidate terms=" + str_i64(len(ct_keys)));
+    // index scan for candidate terms (df <= 3000 by pair count)
+    var cc_concepts: Array<string> = [];
+    var cc_srcs: Array<Array<i64>> = [];
+    var cc_ords: Array<Array<Array<i64>>> = [];
+    var cc_freqs: Array<Array<Array<i64>>> = [];
+    var needed_chunks: Array<i64> = [];
+    let index_lines: Array<string> = oa_lines(oa_read(oa_data() + "/index.txt"));
+    var li: i64 = 0;
+    while li < len(index_lines) {
+        let line: string = index_lines[li];
+        if oa_starts(line, "TERM|") {
+            let parts: Array<string> = oa_split_max(line, 124, 2);
+            if len(parts) >= 3 {
+                let term: string = parts[1];
+                var ct_at: i64 = 0 - 1;
+                var t2: i64 = 0;
+                while t2 < len(ct_keys) {
+                    if ct_keys[t2] == term { ct_at = t2; }
+                    t2 = t2 + 1;
+                }
+                if ct_at >= 0 {
+                    let pairs: Array<string> = oa_split_char(parts[2], 44);
+                    if len(pairs) <= 3000 {
+                        var pi: i64 = 0;
+                        while pi < len(pairs) {
+                            let pf: Array<string> = oa_split_char(pairs[pi], 58);
+                            let o: i64 = to_i64(pf[0]);
+                            let fq: i64 = to_i64(pf[1]);
+                            if !oa_i64_in(needed_chunks, o) { push(needed_chunks, o); }
+                            var cj: i64 = 0;
+                            while cj < len(ct_concepts[ct_at]) {
+                                let c: string = ct_concepts[ct_at][cj];
+                                // locate (concept, source) bucket
+                                var bat: i64 = 0 - 1;
+                                var bt: i64 = 0;
+                                while bt < len(cc_concepts) {
+                                    if cc_concepts[bt] == c { bat = bt; }
+                                    bt = bt + 1;
+                                }
+                                if bat < 0 {
+                                    push(cc_concepts, c);
+                                    var esrc: Array<i64> = [];
+                                    var eord: Array<Array<i64>> = [];
+                                    var efrq: Array<Array<i64>> = [];
+                                    push(cc_srcs, esrc);
+                                    push(cc_ords, eord);
+                                    push(cc_freqs, efrq);
+                                    bat = len(cc_concepts) - 1;
+                                }
+                                let s_idx: i64 = ch_src[o];
+                                var sat: i64 = 0 - 1;
+                                var st: i64 = 0;
+                                var srcs_arr: Array<i64> = cc_srcs[bat];
+                                while st < len(srcs_arr) {
+                                    if srcs_arr[st] == s_idx { sat = st; }
+                                    st = st + 1;
+                                }
+                                if sat >= 0 {
+                                    var ol: Array<i64> = cc_ords[bat][sat];
+                                    push(ol, o);
+                                    cc_ords[bat][sat] = ol;
+                                    var fl: Array<i64> = cc_freqs[bat][sat];
+                                    push(fl, fq);
+                                    cc_freqs[bat][sat] = fl;
+                                } else {
+                                    var nsrcs: Array<i64> = cc_srcs[bat];
+                                    push(nsrcs, s_idx);
+                                    cc_srcs[bat] = nsrcs;
+                                    var nords: Array<Array<i64>> = cc_ords[bat];
+                                    push(nords, [o]);
+                                    cc_ords[bat] = nords;
+                                    var nfreqs: Array<Array<i64>> = cc_freqs[bat];
+                                    push(nfreqs, [fq]);
+                                    cc_freqs[bat] = nfreqs;
+                                }
+                                cj = cj + 1;
+                            }
+                            pi = pi + 1;
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1;
+    }
+    print("recon: candidate chunks=" + str_i64(len(needed_chunks)));
+    // chunk byte offsets for needed chunks
+    var mo: Array<i64> = [];
+    var m_off: Array<i64> = [];
+    var m_len: Array<i64> = [];
+    let meta_lines: Array<string> = oa_lines(oa_read(oa_data() + "/chunkmeta.txt"));
+    li = 0;
+    while li < len(meta_lines) {
+        if oa_starts(meta_lines[li], "C|") {
+            let p: Array<string> = oa_split_char(meta_lines[li], 124);
+            if len(p) >= 6 {
+                let o: i64 = to_i64(p[1]);
+                if oa_i64_in(needed_chunks, o) {
+                    push(mo, o);
+                    push(m_off, to_i64(p[4]));
+                    push(m_len, to_i64(p[5]));
+                }
+            }
+        }
+        li = li + 1;
+    }
+    let blob: string = oa_read(oa_data() + "/chunks.txt");
+    // records (parallel arrays)
+    var r_concept: Array<string> = [];
+    var r_atom_id: Array<string> = [];
+    var r_atom_numbers: Array<Array<string>> = [];
+    var r_atom_excerpt: Array<string> = [];
+    var r_other_source: Array<string> = [];
+    var r_other_era: Array<string> = [];
+    var r_other_chunks: Array<Array<i64>> = [];
+    var r_other_numbers: Array<Array<string>> = [];
+    var r_other_excerpts: Array<Array<string>> = [];
+    var r_agreed: Array<Array<string>> = [];
+    var r_evidence: Array<i64> = [];
+    var n_concepts_with_evidence: i64 = 0;
+    let stops: Array<string> = oa_stop_words();
+    var bi: i64 = 0;
+    while bi < len(cc_concepts) {
+        let c: string = cc_concepts[bi];
+        let pt: string = oa_primary_term(c);
+        if len(pt) > 0 {
+            var an_at: i64 = 0 - 1;
+            var at3: i64 = 0;
+            while at3 < len(an_keys) {
+                if an_keys[at3] == c { an_at = at3; }
+                at3 = at3 + 1;
+            }
+            let a_nums: Array<string> = an_nums[an_at];
+            var recs_here: i64 = 0;
+            var si: i64 = 0;
+            while si < len(cc_srcs[bi]) {
+                let s_idx: i64 = cc_srcs[bi][si];
+                var ev_ords: Array<i64> = [];
+                var ev_nums: Array<Array<string>> = [];
+                var ev_excerpts: Array<string> = [];
+                var oi: i64 = 0;
+                while oi < len(cc_ords[bi][si]) {
+                    let o: i64 = cc_ords[bi][si][oi];
+                    // chunk text via byte offsets
+                    var txt: string = "";
+                    var mat: i64 = 0 - 1;
+                    var mt: i64 = 0;
+                    while mt < len(mo) {
+                        if mo[mt] == o { mat = mt; }
+                        mt = mt + 1;
+                    }
+                    if mat >= 0 {
+                        txt = substring(blob, m_off[mat], m_len[mat]);
+                    }
+                    let low: string = oa_lower(txt);
+                    var win_nums: Array<string> = [];
+                    var excerpt: string = "";
+                    var start: i64 = 0;
+                    var searching: bool = true;
+                    while searching {
+                        let at: i64 = oa_find_from(low, pt, start);
+                        if at < 0 {
+                            searching = false;
+                        } else {
+                            var w0: i64 = at - 240;
+                            if w0 < 0 { w0 = 0; }
+                            var w1: i64 = at + len(pt) + 240;
+                            if w1 > len(txt) { w1 = len(txt); }
+                            let win: string = substring(txt, w0, w1 - w0);
+                            let ns: Array<string> = oa_numbers_in(win);
+                            if len(ns) > 0 {
+                                var wi: i64 = 0;
+                                while wi < len(ns) {
+                                    win_nums = oa_set_add(win_nums, ns[wi]);
+                                    wi = wi + 1;
+                                }
+                                if len(excerpt) == 0 {
+                                    var ex: string = oa_collapse_ws(win);
+                                    if len(ex) > 300 { ex = substring(ex, 0, 300); }
+                                    excerpt = ex;
+                                }
+                            }
+                            start = at + len(pt);
+                        }
+                    }
+                    if len(win_nums) > 0 {
+                        var disjoint: bool = true;
+                        var wi2: i64 = 0;
+                        while wi2 < len(win_nums) {
+                            if oa_str_in(a_nums, win_nums[wi2]) { disjoint = false; }
+                            wi2 = wi2 + 1;
+                        }
+                        if disjoint {
+                            push(ev_ords, o);
+                            push(ev_nums, oa_sort_strings(win_nums));
+                            push(ev_excerpts, excerpt);
+                        }
+                    }
+                    oi = oi + 1;
+                }
+                if len(ev_ords) > 0 {
+                    recs_here = recs_here + 1;
+                    // stable sort by -len(numbers); keep first 2
+                    var ei: i64 = 1;
+                    while ei < len(ev_ords) {
+                        let vo: i64 = ev_ords[ei];
+                        let vn: Array<string> = ev_nums[ei];
+                        let ve: string = ev_excerpts[ei];
+                        var ej: i64 = ei - 1;
+                        var moving2: bool = true;
+                        while ej >= 0 && moving2 {
+                            if len(ev_nums[ej]) < len(vn) {
+                                ev_ords[ej + 1] = ev_ords[ej];
+                                ev_nums[ej + 1] = ev_nums[ej];
+                                ev_excerpts[ej + 1] = ev_excerpts[ej];
+                                ej = ej - 1;
+                            } else {
+                                moving2 = false;
+                            }
+                        }
+                        ev_ords[ej + 1] = vo;
+                        ev_nums[ej + 1] = vn;
+                        ev_excerpts[ej + 1] = ve;
+                        ei = ei + 1;
+                    }
+                    var keep: i64 = len(ev_ords);
+                    if keep > 2 { keep = 2; }
+                    var other_nums: Array<string> = [];
+                    var ki: i64 = 0;
+                    while ki < keep {
+                        var wi3: i64 = 0;
+                        while wi3 < len(ev_nums[ki]) {
+                            other_nums = oa_set_add(other_nums, ev_nums[ki][wi3]);
+                            wi3 = wi3 + 1;
+                        }
+                        ki = ki + 1;
+                    }
+                    other_nums = oa_sort_strings(other_nums);
+                    // agreed tokens
+                    var a_toks: Array<string> = [];
+                    var a_counts: Array<i64> = [];
+                    let arows: Array<i64> = oa_atoms_concept_rows(atoms, c);
+                    var ari: i64 = 0;
+                    while ari < len(arows) {
+                        let tt: Array<string> = oa_tokenise(atoms.meanings[arows[ari]]);
+                        var tti: i64 = 0;
+                        while tti < len(tt) {
+                            if !oa_str_in(stops, tt[tti]) && tt[tti] != pt {
+                                var tat: i64 = 0 - 1;
+                                var tt2: i64 = 0;
+                                while tt2 < len(a_toks) {
+                                    if a_toks[tt2] == tt[tti] { tat = tt2; }
+                                    tt2 = tt2 + 1;
+                                }
+                                if tat >= 0 {
+                                    a_counts[tat] = a_counts[tat] + 1;
+                                } else {
+                                    push(a_toks, tt[tti]);
+                                    push(a_counts, 1);
+                                }
+                            }
+                            tti = tti + 1;
+                        }
+                        ari = ari + 1;
+                    }
+                    var e_toks: Array<string> = [];
+                    var e_counts: Array<i64> = [];
+                    ki = 0;
+                    while ki < keep {
+                        let tt3: Array<string> = oa_tokenise(ev_excerpts[ki]);
+                        var tti2: i64 = 0;
+                        while tti2 < len(tt3) {
+                            if !oa_str_in(stops, tt3[tti2]) && tt3[tti2] != pt {
+                                var eat: i64 = 0 - 1;
+                                var et2: i64 = 0;
+                                while et2 < len(e_toks) {
+                                    if e_toks[et2] == tt3[tti2] { eat = et2; }
+                                    et2 = et2 + 1;
+                                }
+                                if eat >= 0 {
+                                    e_counts[eat] = e_counts[eat] + 1;
+                                } else {
+                                    push(e_toks, tt3[tti2]);
+                                    push(e_counts, 1);
+                                }
+                            }
+                            tti2 = tti2 + 1;
+                        }
+                        ki = ki + 1;
+                    }
+                    // shared: in both, ordered by -e_count
+                    // (ties: atom-stream first-seen — recorded
+                    // substitution for the original's set order)
+                    var shared: Array<string> = [];
+                    var shared_ec: Array<i64> = [];
+                    var shi: i64 = 0;
+                    while shi < len(a_toks) {
+                        var eat2: i64 = 0 - 1;
+                        var et3: i64 = 0;
+                        while et3 < len(e_toks) {
+                            if e_toks[et3] == a_toks[shi] { eat2 = et3; }
+                            et3 = et3 + 1;
+                        }
+                        if eat2 >= 0 {
+                            push(shared, a_toks[shi]);
+                            push(shared_ec, e_counts[eat2]);
+                        }
+                        shi = shi + 1;
+                    }
+                    var s_i: i64 = 1;
+                    while s_i < len(shared) {
+                        let sv: string = shared[s_i];
+                        let sc: i64 = shared_ec[s_i];
+                        var s_j: i64 = s_i - 1;
+                        var moving3: bool = true;
+                        while s_j >= 0 && moving3 {
+                            if shared_ec[s_j] < sc {
+                                shared[s_j + 1] = shared[s_j];
+                                shared_ec[s_j + 1] = shared_ec[s_j];
+                                s_j = s_j - 1;
+                            } else {
+                                moving3 = false;
+                            }
+                        }
+                        shared[s_j + 1] = sv;
+                        shared_ec[s_j + 1] = sc;
+                        s_i = s_i + 1;
+                    }
+                    var agreed: Array<string> = [];
+                    var agi: i64 = 0;
+                    while agi < len(shared) && agi < 5 {
+                        push(agreed, shared[agi]);
+                        agi = agi + 1;
+                    }
+                    var kept_chunks: Array<i64> = [];
+                    var kept_excerpts: Array<string> = [];
+                    ki = 0;
+                    while ki < keep {
+                        push(kept_chunks, ev_ords[ki]);
+                        push(kept_excerpts, ev_excerpts[ki]);
+                        ki = ki + 1;
+                    }
+                    push(r_concept, c);
+                    push(r_atom_id, an_exid[an_at]);
+                    push(r_atom_numbers, oa_sort_strings(a_nums));
+                    push(r_atom_excerpt, an_excerpt[an_at]);
+                    push(r_other_source, srcs.ids[s_idx]);
+                    push(r_other_era, srcs.eras[s_idx]);
+                    push(r_other_chunks, kept_chunks);
+                    push(r_other_numbers, other_nums);
+                    push(r_other_excerpts, kept_excerpts);
+                    push(r_agreed, agreed);
+                    push(r_evidence, len(cc_ords[bi][si]));
+                }
+                si = si + 1;
+            }
+            if recs_here > 0 { n_concepts_with_evidence = n_concepts_with_evidence + 1; }
+        }
+        bi = bi + 1;
+    }
+    // sort records by (-evidence_chunks, concept), stable
+    var rord: Array<i64> = [];
+    var ri2: i64 = 0;
+    while ri2 < len(r_concept) {
+        push(rord, ri2);
+        ri2 = ri2 + 1;
+    }
+    var ra: i64 = 1;
+    while ra < len(rord) {
+        let v: i64 = rord[ra];
+        var rb: i64 = ra - 1;
+        var moving4: bool = true;
+        while rb >= 0 && moving4 {
+            let u: i64 = rord[rb];
+            var before2: bool = false;
+            if r_evidence[u] < r_evidence[v] {
+                before2 = true;
+            } else {
+                if r_evidence[u] == r_evidence[v] && r_concept[u] > r_concept[v] {
+                    before2 = true;
+                }
+            }
+            if before2 {
+                rord[rb + 1] = rord[rb];
+                rb = rb - 1;
+            } else {
+                moving4 = false;
+            }
+        }
+        rord[rb + 1] = v;
+        ra = ra + 1;
+    }
+    let total_candidates: i64 = len(r_concept);
+    var n_keep: i64 = total_candidates;
+    if n_keep > 300 { n_keep = 300; }
+    // write reconciliations + collect by_concept / pairs
+    var rec_text: string = "";
+    var bc_keys: Array<string> = [];
+    var bc_vals: Array<Array<string>> = [];
+    var pairs_set: Array<string> = [];
+    var wi4: i64 = 0;
+    while wi4 < n_keep {
+        let ri3: i64 = rord[wi4];
+        var rec: JVal = pj_obj();
+        rec = pj_put(rec, "concept", pj_str(r_concept[ri3]));
+        rec = pj_put(rec, "state", pj_str("UNVERIFIED"));
+        var atom_o: JVal = pj_obj();
+        atom_o = pj_put(atom_o, "id", pj_str(r_atom_id[ri3]));
+        atom_o = pj_put(atom_o, "source", pj_str("websters-1913"));
+        atom_o = pj_put(atom_o, "era", pj_str("1913"));
+        var an_arr: Array<JVal> = [];
+        var ani: i64 = 0;
+        while ani < len(r_atom_numbers[ri3]) {
+            push(an_arr, pj_str(r_atom_numbers[ri3][ani]));
+            ani = ani + 1;
+        }
+        atom_o = pj_put(atom_o, "numbers", pj_arr(an_arr));
+        atom_o = pj_put(atom_o, "excerpt", pj_str(r_atom_excerpt[ri3]));
+        rec = pj_put(rec, "atom", atom_o);
+        var oth_o: JVal = pj_obj();
+        oth_o = pj_put(oth_o, "source", pj_str(r_other_source[ri3]));
+        oth_o = pj_put(oth_o, "era", pj_str(r_other_era[ri3]));
+        var ch_arr: Array<JVal> = [];
+        var chi: i64 = 0;
+        while chi < len(r_other_chunks[ri3]) {
+            push(ch_arr, pj_int(r_other_chunks[ri3][chi]));
+            chi = chi + 1;
+        }
+        oth_o = pj_put(oth_o, "chunks", pj_arr(ch_arr));
+        var on_arr: Array<JVal> = [];
+        var oni: i64 = 0;
+        while oni < len(r_other_numbers[ri3]) {
+            push(on_arr, pj_str(r_other_numbers[ri3][oni]));
+            oni = oni + 1;
+        }
+        oth_o = pj_put(oth_o, "numbers", pj_arr(on_arr));
+        var oe_arr: Array<JVal> = [];
+        var oei: i64 = 0;
+        while oei < len(r_other_excerpts[ri3]) {
+            push(oe_arr, pj_str(r_other_excerpts[ri3][oei]));
+            oei = oei + 1;
+        }
+        oth_o = pj_put(oth_o, "excerpts", pj_arr(oe_arr));
+        rec = pj_put(rec, "other", oth_o);
+        var ag_arr: Array<JVal> = [];
+        var agi2: i64 = 0;
+        while agi2 < len(r_agreed[ri3]) {
+            push(ag_arr, pj_str(r_agreed[ri3][agi2]));
+            agi2 = agi2 + 1;
+        }
+        rec = pj_put(rec, "agreed", pj_arr(ag_arr));
+        var con_o: JVal = pj_obj();
+        con_o = pj_put(con_o, "atom_numbers", pj_arr(an_arr));
+        con_o = pj_put(con_o, "other_numbers", pj_arr(on_arr));
+        rec = pj_put(rec, "contested", con_o);
+        rec = pj_put(rec, "evidence_chunks", pj_int(r_evidence[ri3]));
+        rec_text = rec_text + pj_dumps(rec, -1, false, false) + "\n";
+        // by_concept / pairs
+        var bat2: i64 = 0 - 1;
+        var bt3: i64 = 0;
+        while bt3 < len(bc_keys) {
+            if bc_keys[bt3] == r_concept[ri3] { bat2 = bt3; }
+            bt3 = bt3 + 1;
+        }
+        if bat2 >= 0 {
+            var bv: Array<string> = bc_vals[bat2];
+            if !oa_str_in(bv, r_other_source[ri3]) {
+                push(bv, r_other_source[ri3]);
+                bc_vals[bat2] = bv;
+            }
+        } else {
+            push(bc_keys, r_concept[ri3]);
+            push(bc_vals, [r_other_source[ri3]]);
+        }
+        if !oa_str_in(pairs_set, r_atom_id[ri3]) { push(pairs_set, r_atom_id[ri3]); }
+        chi = 0;
+        while chi < len(r_other_chunks[ri3]) {
+            let pk: string = "chunk:" + str_i64(r_other_chunks[ri3][chi]);
+            if !oa_str_in(pairs_set, pk) { push(pairs_set, pk); }
+            chi = chi + 1;
+        }
+        wi4 = wi4 + 1;
+    }
+    oa_write(oa_state() + "/reconciliations.jsonl", rec_text);
+    var bc_sorted: Array<string> = oa_sort_strings(bc_keys);
+    var cr_text: string = "";
+    var bci: i64 = 0;
+    while bci < len(bc_sorted) {
+        var bat3: i64 = 0 - 1;
+        var bt4: i64 = 0;
+        while bt4 < len(bc_keys) {
+            if bc_keys[bt4] == bc_sorted[bci] { bat3 = bt4; }
+            bt4 = bt4 + 1;
+        }
+        cr_text = cr_text + bc_sorted[bci] + "\t" + oa_join(oa_sort_strings(bc_vals[bat3]), ",") + "\n";
+        bci = bci + 1;
+    }
+    oa_write(oa_state() + "/concept_recon.tsv", cr_text);
+    var pairs_sorted: Array<string> = oa_sort_strings(pairs_set);
+    var rp_text: string = "";
+    var psi: i64 = 0;
+    while psi < len(pairs_sorted) {
+        rp_text = rp_text + pairs_sorted[psi] + "\n";
+        psi = psi + 1;
+    }
+    oa_write(oa_state() + "/recon_pairs.tsv", rp_text);
+    if total_candidates > 0 {
+        var step: i64 = n_keep / 20;
+        if step < 1 { step = 1; }
+        var sample_text: string = "";
+        let rec_lines: Array<string> = oa_lines(rec_text);
+        var sidx: i64 = 0;
+        var taken: i64 = 0;
+        while sidx < len(rec_lines) && taken < 20 {
+            sample_text = sample_text + rec_lines[sidx] + "\n";
+            taken = taken + 1;
+            sidx = sidx + step;
+        }
+        oa_write(oa_root() + "/recon-sample20.jsonl", sample_text);
+    }
+    print("recon: candidate records=" + str_i64(total_candidates)
+        + " concepts_with_evidence=" + str_i64(n_concepts_with_evidence)
+        + " written=" + str_i64(n_keep) + " pairs=" + str_i64(len(pairs_sorted)));
+}
+
+// --- propagation (shared by cycle and cycle_next) ------------------------
+
+struct OaSD {
+    sal: Array<f64>;
+    dyn: Array<f64>;
+}
+
+fn oa_propagate(comps: OaComps, sal: Array<f64>, dyn: Array<f64>) -> OaSD {
+    var nkeys: Array<string> = [];
+    var nvals: Array<Array<string>> = [];
+    let lp: string = oa_state() + "/links.tsv";
+    let lines: Array<string> = oa_lines(oa_read(lp));
+    var li: i64 = 0;
+    while li < len(lines) {
+        let p: Array<string> = oa_split_char(lines[li], 9);
+        if len(p) >= 2 {
+            if oa_comps_index(comps, p[0]) >= 0 && oa_comps_index(comps, p[1]) >= 0 {
+                var ends: Array<string> = [p[0], p[1]];
+                var oth: Array<string> = [p[1], p[0]];
+                var e: i64 = 0;
+                while e < 2 {
+                    var at: i64 = 0 - 1;
+                    var t: i64 = 0;
+                    while t < len(nkeys) {
+                        if nkeys[t] == ends[e] { at = t; }
+                        t = t + 1;
+                    }
+                    if at >= 0 {
+                        var lst: Array<string> = nvals[at];
+                        push(lst, oth[e]);
+                        nvals[at] = lst;
+                    } else {
+                        push(nkeys, ends[e]);
+                        push(nvals, [oth[e]]);
+                    }
+                    e = e + 1;
+                }
+            }
+        }
+        li = li + 1;
+    }
+    var out_sal: Array<f64> = [];
+    var out_dyn: Array<f64> = [];
+    var i: i64 = 0;
+    while i < len(sal) {
+        push(out_sal, sal[i]);
+        push(out_dyn, dyn[i]);
+        i = i + 1;
+    }
+    var ni: i64 = 0;
+    while ni < len(nkeys) {
+        let idx: i64 = oa_comps_index(comps, nkeys[ni]);
+        var mean: f64 = 0.0;
+        var dmean: f64 = 0.0;
+        var j: i64 = 0;
+        while j < len(nvals[ni]) {
+            let oi: i64 = oa_comps_index(comps, nvals[ni][j]);
+            mean = mean + sal[oi];
+            dmean = dmean + dyn[oi];
+            j = j + 1;
+        }
+        mean = mean / to_f64(str_i64(len(nvals[ni])));
+        dmean = dmean / to_f64(str_i64(len(nvals[ni])));
+        out_sal[idx] = sal[idx] + oa_propagation() * (mean - sal[idx]);
+        out_dyn[idx] = dyn[idx] + oa_propagation() * (dmean - dyn[idx]);
+        ni = ni + 1;
+    }
+    return OaSD { sal: out_sal, dyn: out_dyn };
+}
+
+// --- cycle -----------------------------------------------------------------
+
+fn oa_cycle(n: i64) {
+    let comps: OaComps = oa_load_base();
+    let n_comps: i64 = len(comps.cid);
+    var sal: Array<f64> = [];
+    var i: i64 = 0;
+    while i < n_comps {
+        let dem: f64 = comps.v[i][n];
+        var s: f64 = comps.v[i][0];
+        if dem > 0.0 { s = s + oa_w_demand() * ln(1.0 + dem); }
+        push(sal, s);
+        i = i + 1;
+    }
+    var contested: Array<i64> = [];
+    i = 0;
+    while i < n_comps {
+        push(contested, 0);
+        i = i + 1;
+    }
+    let rp: string = oa_state() + "/recon_pairs.tsv";
+    if n >= 2 && file_exists(rp) {
+        let rlines: Array<string> = oa_lines(read_file(rp));
+        var li: i64 = 0;
+        while li < len(rlines) {
+            let cid: string = oa_strip_ws(rlines[li]);
+            let at: i64 = oa_comps_index(comps, cid);
+            if at >= 0 {
+                contested[at] = 1;
+                sal[at] = sal[at] + oa_w_contested();
+            }
+            li = li + 1;
+        }
+    }
+    var dyn: Array<f64> = [];
+    i = 0;
+    while i < n_comps {
+        let dem2: f64 = comps.v[i][n];
+        var d: f64 = comps.v[i][4];
+        if dem2 > 0.0 { d = d + oa_w_demand() * ln(1.0 + dem2); }
+        if contested[i] == 1 { d = d + oa_w_contested(); }
+        push(dyn, d);
+        i = i + 1;
+    }
+    let prop: OaSD = oa_propagate(comps, sal, dyn);
+    sal = prop.sal;
+    dyn = prop.dyn;
+    let prev: OaIMap = oa_load_prev_positions(n - 1);
+    let pos: Array<i64> = oa_write_state(comps, sal, contested, n, dyn, true, "full");
+    var moved: i64 = 0;
+    var big: i64 = 0;
+    var g_d: Array<i64> = [];
+    var g_cid: Array<string> = [];
+    var g_old: Array<i64> = [];
+    var g_new: Array<i64> = [];
+    var g_sal: Array<f64> = [];
+    i = 0;
+    while i < n_comps {
+        let old_at: i64 = oa_imap_index(prev, comps.cid[i]);
+        if old_at >= 0 {
+            let old: i64 = prev.vals[old_at];
+            let d: i64 = old - pos[i];
+            if d != 0 { moved = moved + 1; }
+            if d > 1000 || d < 0 - 1000 { big = big + 1; }
+            push(g_d, d);
+            push(g_cid, comps.cid[i]);
+            push(g_old, old);
+            push(g_new, pos[i]);
+            push(g_sal, sal[i]);
+        }
+        i = i + 1;
+    }
+    // gainers sorted reverse-lexicographic on (d, cid, old, new, sal)
+    var gi: i64 = 1;
+    while gi < len(g_d) {
+        let vd: i64 = g_d[gi];
+        let vc: string = g_cid[gi];
+        let vo: i64 = g_old[gi];
+        let vn: i64 = g_new[gi];
+        let vs: f64 = g_sal[gi];
+        var gj: i64 = gi - 1;
+        var moving: bool = true;
+        while gj >= 0 && moving {
+            // existing element smaller than v -> shift
+            var smaller: bool = false;
+            if g_d[gj] < vd {
+                smaller = true;
+            } else {
+                if g_d[gj] == vd {
+                    if g_cid[gj] < vc {
+                        smaller = true;
+                    } else {
+                        if g_cid[gj] == vc {
+                            if g_old[gj] < vo {
+                                smaller = true;
+                            } else {
+                                if g_old[gj] == vo {
+                                    if g_new[gj] < vn {
+                                        smaller = true;
+                                    } else {
+                                        if g_new[gj] == vn && g_sal[gj] < vs {
+                                            smaller = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if smaller {
+                g_d[gj + 1] = g_d[gj];
+                g_cid[gj + 1] = g_cid[gj];
+                g_old[gj + 1] = g_old[gj];
+                g_new[gj + 1] = g_new[gj];
+                g_sal[gj + 1] = g_sal[gj];
+                gj = gj - 1;
+            } else {
+                moving = false;
+            }
+        }
+        g_d[gj + 1] = vd;
+        g_cid[gj + 1] = vc;
+        g_old[gj + 1] = vo;
+        g_new[gj + 1] = vn;
+        g_sal[gj + 1] = vs;
+        gi = gi + 1;
+    }
+    var s_sorted: Array<f64> = sal;
+    var si: i64 = 1;
+    while si < len(s_sorted) {
+        let v: f64 = s_sorted[si];
+        var sj: i64 = si - 1;
+        var moving2: bool = true;
+        while sj >= 0 && moving2 {
+            if s_sorted[sj] > v {
+                s_sorted[sj + 1] = s_sorted[sj];
+                sj = sj - 1;
+            } else {
+                moving2 = false;
+            }
+        }
+        s_sorted[sj + 1] = v;
+        si = si + 1;
+    }
+    let m: i64 = len(s_sorted);
+    var log_text: string = "OASIS CYCLE " + str_i64(n) + "\n";
+    var ca: string = "no";
+    if n >= 2 && file_exists(rp) { ca = "yes"; }
+    log_text = log_text + "demand_tranches_absorbed=" + str_i64(n) + " contested_active=" + ca + "\n";
+    log_text = log_text + "components=" + str_i64(n_comps) + " moved=" + str_i64(moved)
+        + " moved_gt1000=" + str_i64(big) + "\n";
+    let p95_idx: i64 = oa_f64_to_i64(to_f64(str_i64(m)) * 0.95);
+    log_text = log_text + "salience min=" + py_fixed(s_sorted[0], 2)
+        + " p50=" + py_fixed(s_sorted[m / 2], 2)
+        + " p95=" + py_fixed(s_sorted[p95_idx], 2)
+        + " max=" + py_fixed(s_sorted[m - 1], 2) + "\n";
+    log_text = log_text + "top position gainers (old -> new):\n";
+    var ti: i64 = 0;
+    while ti < len(g_d) && ti < 10 {
+        log_text = log_text + "  " + g_cid[ti] + " " + str_i64(g_old[ti]) + " -> " + str_i64(g_new[ti])
+            + " (salience " + py_fixed(g_sal[ti], 2) + ")\n";
+        ti = ti + 1;
+    }
+    log_text = log_text + "top position fallers:\n";
+    var start_f: i64 = len(g_d) - 10;
+    if start_f < 0 { start_f = 0; }
+    var fi: i64 = len(g_d) - 1;
+    while fi >= start_f {
+        log_text = log_text + "  " + g_cid[fi] + " " + str_i64(g_old[fi]) + " -> " + str_i64(g_new[fi])
+            + " (salience " + py_fixed(g_sal[fi], 2) + ")\n";
+        fi = fi - 1;
+    }
+    oa_write(oa_cycles() + "/cycle-" + str_i64(n) + ".log", log_text);
+    print("cycle " + str_i64(n) + ": moved=" + str_i64(moved) + " moved_gt1000=" + str_i64(big) + " log written");
+}
+
+// int() truncation of a non-negative f64 (used for values
+// bounded by the component count)
+fn oa_f64_to_i64(x: f64) -> i64 {
+    var r: i64 = 0;
+    var f: f64 = x;
+    while f >= 1.0 {
+        f = f - 1.0;
+        r = r + 1;
+    }
+    return r;
+}
+
+// --- continuous cycle (next) ----------------------------------------------
+
+// first-match field scanners over raw log lines:
+// "name"\s*:\s*"([^"]*)" and "name"\s*:\s*(\d+)
+fn oa_scan_str_field(line: string, name: string, var found: Array<i64>) -> string {
+    let needle: string = "\"" + name + "\"";
+    var from_at: i64 = 0;
+    found[0] = 0;
+    while true {
+        let at: i64 = oa_find_from(line, needle, from_at);
+        if at < 0 { return ""; }
+        var j: i64 = at + len(needle);
+        while j < len(line) && oa_is_ws(ord_at(line, j)) { j = j + 1; }
+        if j < len(line) && ord_at(line, j) == 58 {
+            j = j + 1;
+            while j < len(line) && oa_is_ws(ord_at(line, j)) { j = j + 1; }
+            if j < len(line) && ord_at(line, j) == 34 {
+                var k: i64 = j + 1;
+                var val: string = "";
+                var closed: bool = false;
+                while k < len(line) && !closed {
+                    if ord_at(line, k) == 34 {
+                        closed = true;
+                    } else {
+                        val = val + chr(ord_at(line, k));
+                        k = k + 1;
+                    }
+                }
+                if closed {
+                    found[0] = 1;
+                    return val;
+                }
+            }
+        }
+        from_at = at + 1;
+    }
+    return "";
+}
+
+fn oa_scan_int_field(line: string, name: string, var found: Array<i64>) -> i64 {
+    let needle: string = "\"" + name + "\"";
+    var from_at: i64 = 0;
+    found[0] = 0;
+    while true {
+        let at: i64 = oa_find_from(line, needle, from_at);
+        if at < 0 { return 0; }
+        var j: i64 = at + len(needle);
+        while j < len(line) && oa_is_ws(ord_at(line, j)) { j = j + 1; }
+        if j < len(line) && ord_at(line, j) == 58 {
+            j = j + 1;
+            while j < len(line) && oa_is_ws(ord_at(line, j)) { j = j + 1; }
+            if j < len(line) && ord_at(line, j) >= 48 && ord_at(line, j) <= 57 {
+                var v: i64 = 0;
+                while j < len(line) && ord_at(line, j) >= 48 && ord_at(line, j) <= 57 {
+                    v = v * 10 + (ord_at(line, j) - 48);
+                    j = j + 1;
+                }
+                found[0] = 1;
+                return v;
+            }
+        }
+        from_at = at + 1;
+    }
+    return 0;
+}
+
+struct OaNewLines {
+    lines: Array<string>;
+    new_offset: i64;
+}
+
+fn oa_read_new_log_lines(path: string, offset_in: i64) -> OaNewLines {
+    var res: OaNewLines = OaNewLines { lines: [], new_offset: offset_in };
+    if !file_exists(path) { return res; }
+    let data: string = read_file(path);
+    var offset: i64 = offset_in;
+    if len(data) < offset { offset = 0; }
+    let seg: string = substring(data, offset, len(data) - offset);
+    var cut: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i < len(seg) {
+        if ord_at(seg, i) == 10 { cut = i; }
+        i = i + 1;
+    }
+    if cut < 0 {
+        res.new_offset = offset;
+        return res;
+    }
+    let text: string = substring(seg, 0, cut + 1);
+    res.lines = oa_lines(text);
+    res.new_offset = offset + cut + 1;
+    return res;
+}
+
+fn oa_cycle_next() {
+    let comps: OaComps = oa_load_base();
+    let n_comps: i64 = len(comps.cid);
+    let spath: string = oa_state() + "/demand_state.json";
+    var b_keys: Array<string> = [];
+    var b_events: Array<i64> = [];
+    var b_hits: Array<i64> = [];
+    var off1: i64 = 0;
+    var off2: i64 = 0;
+    var n: i64 = 3;
+    var purged: i64 = 0;
+    var purge_files: i64 = 0;
+    var dst: JVal = json_parse("{}").v;
+    var have_dst: bool = false;
+    if file_exists(spath) {
+        let r: JResult = json_parse(read_file(spath));
+        if !r.ok || r.v.kind != 6 { oa_fail("bad demand_state.json"); }
+        dst = r.v;
+        have_dst = true;
+    }
+    if have_dst && json_get(dst, "signal_format").raw == "aggregate-v2" {
+        let buckets: JVal = json_get(dst, "buckets");
+        if buckets.kind == 6 {
+            var bi: i64 = 0;
+            while bi < len(buckets.keys) {
+                let bv: JVal = buckets.vals[bi];
+                push(b_keys, buckets.keys[bi]);
+                push(b_events, oa_jint(json_get(bv, "events")));
+                push(b_hits, oa_jint(json_get(bv, "hits")));
+                bi = bi + 1;
+            }
+        }
+        let offs: JVal = json_get(dst, "log_offsets");
+        off1 = oa_jint(json_get(offs, oa_log1()));
+        off2 = oa_jint(json_get(offs, oa_log2()));
+        if json_has(dst, "cycle") { n = oa_jint(json_get(dst, "cycle")); }
+    } else {
+        if have_dst {
+            let cd1: JVal = json_get(dst, "concept_dem");
+            if cd1.kind == 6 { purged = purged + len(cd1.keys); }
+            let cd2: JVal = json_get(dst, "chunk_dem");
+            if cd2.kind == 6 { purged = purged + len(cd2.keys); }
+            if json_has(dst, "cycle") { n = oa_jint(json_get(dst, "cycle")); }
+        }
+        var fns: Array<string> = ["term_demand.json", "dem_post.tsv"];
+        var fi: i64 = 0;
+        while fi < 2 {
+            let p: string = oa_state() + "/" + fns[fi];
+            if file_exists(p) {
+                oa_remove(p);
+                purge_files = purge_files + 1;
+            }
+            fi = fi + 1;
+        }
+        off1 = 0;
+        off2 = 0;
+    }
+    // absorb new log lines: aggregate counts only
+    var n_lines: i64 = 0;
+    var n_unparsed: i64 = 0;
+    var paths: Array<string> = [oa_log1(), oa_log2()];
+    var pi: i64 = 0;
+    while pi < 2 {
+        var off: i64 = off1;
+        if pi == 1 { off = off2; }
+        let got: OaNewLines = oa_read_new_log_lines(paths[pi], off);
+        if pi == 0 {
+            off1 = got.new_offset;
+        } else {
+            off2 = got.new_offset;
+        }
+        n_lines = n_lines + len(got.lines);
+        var li: i64 = 0;
+        while li < len(got.lines) {
+            let line: string = got.lines[li];
+            var f1: Array<i64> = [0];
+            var f2: Array<i64> = [0];
+            var key: string = "";
+            var hits: i64 = 0;
+            var ok: bool = true;
+            if pi == 0 {
+                let ep: string = oa_scan_str_field(line, "ep", f1);
+                let hv: i64 = oa_scan_int_field(line, "hits", f2);
+                if f1[0] == 0 || f2[0] == 0 {
+                    ok = false;
+                } else {
+                    key = "db:" + ep;
+                    hits = hv;
+                }
+            } else {
+                var f3a: Array<i64> = [0];
+                let kind: string = oa_scan_str_field(line, "kind", f1);
+                let surf: string = oa_scan_str_field(line, "surface", f2);
+                let cnt: i64 = oa_scan_int_field(line, "count", f3a);
+                if f1[0] == 0 || f2[0] == 0 || f3a[0] == 0 {
+                    ok = false;
+                } else {
+                    key = "pub:" + surf + ":" + kind;
+                    hits = cnt;
+                }
+            }
+            if !ok {
+                n_unparsed = n_unparsed + 1;
+            } else {
+                var bat: i64 = 0 - 1;
+                var bt: i64 = 0;
+                while bt < len(b_keys) {
+                    if b_keys[bt] == key { bat = bt; }
+                    bt = bt + 1;
+                }
+                if bat >= 0 {
+                    b_events[bat] = b_events[bat] + 1;
+                    b_hits[bat] = b_hits[bat] + hits;
+                } else {
+                    push(b_keys, key);
+                    push(b_events, 1);
+                    push(b_hits, hits);
+                }
+            }
+            li = li + 1;
+        }
+        pi = pi + 1;
+    }
+    var released: i64 = 0;
+    var released_events: i64 = 0;
+    var suppressed: i64 = 0;
+    var suppressed_events: i64 = 0;
+    var bi2: i64 = 0;
+    while bi2 < len(b_keys) {
+        if b_events[bi2] >= oa_agg_threshold() {
+            released = released + 1;
+            released_events = released_events + b_events[bi2];
+        } else {
+            suppressed = suppressed + 1;
+            suppressed_events = suppressed_events + b_events[bi2];
+        }
+        bi2 = bi2 + 1;
+    }
+    n = n + 1;
+    var contested: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n_comps {
+        push(contested, 0);
+        i = i + 1;
+    }
+    let rp: string = oa_state() + "/recon_pairs.tsv";
+    if file_exists(rp) {
+        let rlines: Array<string> = oa_lines(read_file(rp));
+        var li2: i64 = 0;
+        while li2 < len(rlines) {
+            let at: i64 = oa_comps_index(comps, oa_strip_ws(rlines[li2]));
+            if at >= 0 { contested[at] = 1; }
+            li2 = li2 + 1;
+        }
+    }
+    var sal: Array<f64> = [];
+    var dyn: Array<f64> = [];
+    i = 0;
+    while i < n_comps {
+        var lift: f64 = 0.0;
+        if contested[i] == 1 { lift = oa_w_contested(); }
+        push(sal, comps.v[i][0] + lift);
+        push(dyn, comps.v[i][4] + lift);
+        i = i + 1;
+    }
+    let prop: OaSD = oa_propagate(comps, sal, dyn);
+    sal = prop.sal;
+    dyn = prop.dyn;
+    var prev: OaIMap = oa_imap_new();
+    let comp_path: string = oa_state() + "/components.tsv";
+    if file_exists(comp_path) {
+        let clines: Array<string> = oa_lines(read_file(comp_path));
+        var li3: i64 = 0;
+        while li3 < len(clines) {
+            let p: Array<string> = oa_split_char(clines[li3], 9);
+            if len(p) >= 8 {
+                prev = oa_imap_set(prev, p[0], to_i64(p[7]));
+            }
+            li3 = li3 + 1;
+        }
+    }
+    let pos: Array<i64> = oa_write_state(comps, sal, contested, n, dyn, true, "compact");
+    // snapshot rotation: keep the newest SNAPSHOT_KEEP state-*.tsv
+    let lstmp: string = oa_state() + "/.ls_tmp.txt";
+    let lrc: i64 = system("ls -1 " + oa_cycles() + " > " + lstmp);
+    var snap_nums: Array<i64> = [];
+    var snap_names: Array<string> = [];
+    if file_exists(lstmp) {
+        let llines: Array<string> = oa_lines(read_file(lstmp));
+        var li4: i64 = 0;
+        while li4 < len(llines) {
+            let fn2: string = llines[li4];
+            if oa_starts(fn2, "state-") && oa_ends(fn2, ".tsv") && len(fn2) > 10 {
+                let mid: string = substring(fn2, 6, len(fn2) - 10);
+                var alldig: bool = len(mid) > 0;
+                var mi: i64 = 0;
+                var neg: bool = false;
+                if ord_at(mid, 0) == 45 {
+                    neg = true;
+                    mi = 1;
+                    if len(mid) == 1 { alldig = false; }
+                }
+                while mi < len(mid) {
+                    let mc: i64 = ord_at(mid, mi);
+                    if mc < 48 || mc > 57 { alldig = false; }
+                    mi = mi + 1;
+                }
+                if alldig {
+                    var num: i64 = to_i64(mid);
+                    push(snap_nums, num);
+                    push(snap_names, fn2);
+                }
+            }
+            li4 = li4 + 1;
+        }
+        oa_remove(lstmp);
+    }
+    var si: i64 = 1;
+    while si < len(snap_nums) {
+        let vn: i64 = snap_nums[si];
+        let vf: string = snap_names[si];
+        var sj: i64 = si - 1;
+        var moving: bool = true;
+        while sj >= 0 && moving {
+            var before: bool = false;
+            if snap_nums[sj] > vn {
+                before = true;
+            } else {
+                if snap_nums[sj] == vn && snap_names[sj] > vf { before = true; }
+            }
+            if before {
+                snap_nums[sj + 1] = snap_nums[sj];
+                snap_names[sj + 1] = snap_names[sj];
+                sj = sj - 1;
+            } else {
+                moving = false;
+            }
+        }
+        snap_nums[sj + 1] = vn;
+        snap_names[sj + 1] = vf;
+        si = si + 1;
+    }
+    var del_to: i64 = len(snap_nums) - oa_snapshot_keep();
+    var di: i64 = 0;
+    while di < del_to {
+        oa_remove(oa_cycles() + "/" + snap_names[di]);
+        di = di + 1;
+    }
+    var moved: i64 = 0;
+    var big: i64 = 0;
+    i = 0;
+    while i < n_comps {
+        let old_at: i64 = oa_imap_index(prev, comps.cid[i]);
+        if old_at >= 0 {
+            let d: i64 = prev.vals[old_at] - pos[i];
+            if d != 0 { moved = moved + 1; }
+            if d > 1000 || d < 0 - 1000 { big = big + 1; }
+        }
+        i = i + 1;
+    }
+    var log_text: string = "OASIS CYCLE next-" + str_i64(n) + " (continuous, aggregate-only signals)\n";
+    log_text = log_text + "new_log_lines=" + str_i64(n_lines) + " unparsed_lines=" + str_i64(n_unparsed) + "\n";
+    log_text = log_text + "signal_fields_consumed=db:[ep,hits] public:[kind,count,surface] (query text and ip never deserialised)\n";
+    log_text = log_text + "buckets_total=" + str_i64(len(b_keys)) + " buckets_released=" + str_i64(released)
+        + " released_events=" + str_i64(released_events)
+        + " buckets_suppressed=" + str_i64(suppressed) + " suppressed_events=" + str_i64(suppressed_events)
+        + " threshold=" + str_i64(oa_agg_threshold()) + "\n";
+    log_text = log_text + "component_demand=suppressed (aggregate buckets carry no per-component signal; demand term is zero)\n";
+    if purged > 0 || purge_files > 0 {
+        log_text = log_text + "legacy_text_derived_demand_purged: entries=" + str_i64(purged)
+            + " files_removed=" + str_i64(purge_files) + "\n";
+    }
+    log_text = log_text + "components=" + str_i64(n_comps) + " moved=" + str_i64(moved)
+        + " moved_gt1000=" + str_i64(big) + "\n";
+    oa_write(oa_cycles() + "/cycle-next-" + str_i64(n) + ".log", log_text);
+    var out: JVal = pj_obj();
+    out = pj_put(out, "signal_format", pj_str("aggregate-v2"));
+    out = pj_put(out, "threshold", pj_int(oa_agg_threshold()));
+    out = pj_put(out, "cycle", pj_int(n));
+    var bobj: JVal = pj_obj();
+    bi2 = 0;
+    while bi2 < len(b_keys) {
+        var bv: JVal = pj_obj();
+        bv = pj_put(bv, "events", pj_int(b_events[bi2]));
+        bv = pj_put(bv, "hits", pj_int(b_hits[bi2]));
+        bobj = pj_put(bobj, b_keys[bi2], bv);
+        bi2 = bi2 + 1;
+    }
+    out = pj_put(out, "buckets", bobj);
+    var oobj: JVal = pj_obj();
+    oobj = pj_put(oobj, oa_log1(), pj_int(off1));
+    oobj = pj_put(oobj, oa_log2(), pj_int(off2));
+    out = pj_put(out, "log_offsets", oobj);
+    var sobj: JVal = pj_obj();
+    sobj = pj_put(sobj, "buckets", pj_int(suppressed));
+    sobj = pj_put(sobj, "events", pj_int(suppressed_events));
+    out = pj_put(out, "suppressed", sobj);
+    oa_write(spath, pj_dumps(out, -1, false, true));
+    var sig_keys: Array<string> = [];
+    var sig_vals: Array<f64> = [];
+    i = 0;
+    while i < n_comps {
+        if comps.v[i][4] > 0.0 {
+            push(sig_keys, comps.cid[i]);
+            push(sig_vals, comps.v[i][4]);
+        }
+        i = i + 1;
+    }
+    let ng: i64 = oa_write_graph_salience(sig_keys, sig_vals);
+    print("cycle next-" + str_i64(n) + ": lines=" + str_i64(n_lines)
+        + " buckets=" + str_i64(len(b_keys)) + " released=" + str_i64(released)
+        + " suppressed=" + str_i64(suppressed) + " moved=" + str_i64(moved)
+        + " moved_gt1000=" + str_i64(big));
+}
+
+// --- main --------------------------------------------------------------------
+
+fn oa_docstring() -> string {
+    var s: string = "oasis_state.py — Pandora Oasis v0: the living state layer (offline machinery).\n\nPandora Oasis is the next family of Pandora: a system of state above the frozen\nlibrary. Originals are NEVER written: this tool only reads /srv/pandora-db/data,\n/srv/pandora-db/staging/atoms.txt, the derived layer and the query logs, and\nwrites only inside /srv/pandora-oasis/. Components reference originals by id and\nby the input hashes recorded in the manifest — nothing is copied-and-edited.\n\nState model (v0):\n  component = atom (Webster 1913 sense) | chunk (passage) | derived artefact\n  every component has: identity, provenance (source + era), salience,\n  links to related components, and a position (rank by salience) that changes\n  from cycle to cycle.\n\n";
+    s = s + "Signals (documented weights, all in tools/oasis_state.py SAL section):\n  demand        — ANONYMISED AGGREGATE retrieval counts only (Andrei's\n                  boundary, 2026-12-29 20:32): the scheduled `next` cycle\n                  extracts only endpoint + count fields from the query\n                  logs (query text and client ip are never deserialised),\n                  aggregates them across sessions into (log, endpoint)\n                  buckets, retains no user or session identifier, and\n                  lets a bucket influence shared state only once it\n                  passes AGG_THRESHOLD independent retrieval events\n                  (rare-query suppression; sub-threshold buckets are\n                  counted and logged as numbers only). The logs carry no\n";
+    s = s + "                  per-component retrieved ids, so the scheduled cycle's\n                  per-component demand term is suppressed (zero). The\n                  tranche demand in base.tsv columns 5..7 is the\n                  pre-refinement build's record, kept for reproducibility\n                  of the v0/v1 measurements; the scheduled cycle purges\n                  its derived state and never rebuilds it.\n  corroboration — distinct independent sources discussing the same subject\n                  (atom: sources containing the headword term; chunk: sources\n                  containing the chunk's rarest term).\n  contradiction — components in a reconciliation record get a contested flag\n                  and a salience lift from cycle 2 on: conflict is surfaced,\n";
+    s = s + "                  never buried.\n  era           — carried as provenance on every record and every link target;\n                  used as provenance in reconciliations, not as a ranking veto.\n\nMotion: `cycle N` performs ONE bounded pass and exits (no daemon). Demand is\nabsorbed in three chronological tranches of the real query logs (cycle k sees\ntranches 1..k), contested flags enter at cycle 2, and each cycle applies one\nlink-propagation step (salience diffuses 15% toward the neighbourhood mean).\nPositions are recomputed every cycle; snapshots and cycle logs record the\nevolution.\n\nSubcommands:\n  build   ingest originals -> base state (cycle 0), demand model, links\n  recon   detect candidate reconciliations -> reconciliations.jsonl\n";
+    s = s + "  cycle N apply tranche N + propagation -> state for cycle N (N = 1..3)\n  next    one continuous-motion cycle (the scheduled path): absorb\n          query-log lines appended since the last cycle as AGGREGATE\n          counts only (see the demand signal above), recompute,\n          propagate, write state + a compact rotated snapshot\n  all     build + recon + cycles 1..3\n\nv1 serving change: write_state also emits chunk_dyn_salience.tsv /\natom_dyn_salience.tsv — the DYNAMIC salience (corroboration + contested,\nstatic IDF base removed; the experiments in docs/PANDORA-OASIS-V1.md also\nmeasured a demand term, which the aggregate-only privacy rule has since\nsuppressed in the scheduled cycle). Serving normalises dyn within each\nquery's candidate set (see tools/oasis_probe.cor / pandora_db.cor).\n\n";
+    s = s + "Serving files rewritten every cycle (read by tools/oasis_probe.cor):\n  state/chunk_salience.tsv, state/atom_salience.tsv\nStatic after build/recon:\n  state/components.tsv (rewritten per cycle), state/links.tsv,\n  state/concept_recon.tsv, state/base.tsv, state/oasis_manifest.json\n";
+    return s;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        print(oa_docstring());
+        return;
+    }
+    let cmd: string = a[0];
+    if cmd == "build" {
+        oa_build();
+    } else {
+        if cmd == "recon" {
+            oa_recon();
+        } else {
+            if cmd == "cycle" {
+                oa_cycle(to_i64(a[1]));
+            } else {
+                if cmd == "next" {
+                    oa_cycle_next();
+                } else {
+                    if cmd == "all" {
+                        oa_build();
+                        oa_recon();
+                        oa_cycle(1);
+                        oa_cycle(2);
+                        oa_cycle(3);
+                    } else {
+                        print("unknown subcommand " + cmd);
+                    }
+                }
+            }
+        }
+    }
+}
