@@ -4,7 +4,7 @@
 it would be a file / engine which would add guardrails." Concept note:
 `~/workspace/goals/cordon-artificial-programming-a-g-i/files/CORDON-SEAL-CONCEPT.md`.*
 
-> ## STATUS: INTEGRITY PROTOTYPE
+> ## STATUS: INTEGRITY PROTOTYPE — LIFTED BY ANDREI'S DECISION (2026-12-30 00:32), for Seal's verified artefact-authorisation boundary only; the broader Cordon preview remains RESEARCH PREVIEW
 >
 > Andrei's ruling (2026-12-29 23:42): *"An unsigned hash detects
 > accidental tampering, but cannot establish authority against someone
@@ -28,17 +28,23 @@ it would be a file / engine which would add guardrails." Concept note:
 > (3) the bytes actually loaded by the server are bound to the
 > verified seal.
 >
-> **Removal conditions met — 2026-12-30 00:28 UTC (§12).** All three
-> v2 conditions are live and proven: the preview serves as
-> `cordon-serve` (uid 993); the negative-verification suite records
-> the account failing to read the issuer key and failing to replace
-> the seal, engine, guard, registry, launcher, canonical artefact or
-> released snapshot; and the released, content-addressed snapshot is
-> what the server loads — its own READY line and an independent hash
-> through its mount namespace both equal the seal-bound hash. The
-> INTEGRITY PROTOTYPE label is therefore lifted by the condition
-> Andrei set; this block remains as the record, and the lift is
-> flagged to Andrei explicitly rather than done silently.
+> **Label lifted by Andrei's decision — 2026-12-30 00:32 UTC.**
+> Reviewing the v2 evidence, Andrei ruled: *"I'd lift the prototype
+> label for Seal's verified artifact-authorization boundary. The
+> permission tests, signed revocation and live byte binding are
+> exactly the evidence we needed."* The label was always the owner's
+> to strike: this lift is his act on the evidence of §12, not an
+> automatic consequence of the conditions being met — it replaces
+> the builder's earlier "lifted by the condition" framing.
+>
+> **Scope of the lift.** It covers Seal's verified
+> artefact-authorisation boundary ONLY. The broader Cordon preview
+> remains labelled **RESEARCH PREVIEW**, as Andrei directed in the
+> same ruling: *"Keep the broader Cordon preview labelled research
+> preview, of course. Secure model delivery is now demonstrated;
+> the model's intelligence still has to earn its own
+> certification."* Secure delivery says nothing about intelligence:
+> that certification is Fraction Plan Rung 1, still unclaimed.
 
 ## 0. What a Seal is — and is not
 
