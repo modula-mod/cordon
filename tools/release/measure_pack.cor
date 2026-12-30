@@ -1,0 +1,909 @@
+// measure_pack.cor — Cordon One release measurement pack, ported
+// from tools/release/measure_pack.py (Language Programme Phase B).
+// All measurements, file formats and report text are the Python's.
+// The repo root comes from CORDON_REPO, else from the executable's
+// own location (<repo>/build/measure_pack), mirroring the
+// Python's __file__-derived REPO. argparse failures print the
+// port's own usage and exit 2 (the Phase A bounded class).
+// sha256 of files is computed over the file bytes read whole —
+// the Python streams in 1 MiB chunks; identical digests.
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor tools/pyjson.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/release/measure_pack.cor -o build/measure_pack
+
+fn mp_shq(s: string) -> string {
+    var out: string = "'";
+    var i: i64 = 0;
+    while i < len(s) {
+        if substring(s, i, 1) == "'" {
+            out = out + "'\\''";
+        } else {
+            out = out + substring(s, i, 1);
+        }
+        i = i + 1;
+    }
+    return out + "'";
+}
+
+fn mp_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && (ord_at(s, a) == 32 || ord_at(s, a) == 9 || ord_at(s, a) == 10 || ord_at(s, a) == 13) {
+        a = a + 1;
+    }
+    while b > a && (ord_at(s, b - 1) == 32 || ord_at(s, b - 1) == 9 || ord_at(s, b - 1) == 10 || ord_at(s, b - 1) == 13) {
+        b = b - 1;
+    }
+    return substring(s, a, b - a);
+}
+
+fn mp_read(path: string) -> string {
+    if file_exists(path) {
+        return read_file(path);
+    }
+    return "";
+}
+
+fn mp_repo() -> string {
+    let r: string = getenv("CORDON_REPO");
+    if r != "" {
+        return r;
+    }
+    // exe at <repo>/build/measure_pack
+    let ep: string = exe_path();
+    var i: i64 = len(ep) - 1;
+    var slashes: i64 = 0;
+    while i >= 0 {
+        if substring(ep, i, 1) == "/" {
+            slashes = slashes + 1;
+            if slashes == 2 {
+                return substring(ep, 0, i);
+            }
+        }
+        i = i - 1;
+    }
+    return ".";
+}
+
+fn mp_serve_tool() -> string {
+    return mp_repo() + "/build/serve-tool";
+}
+
+fn mp_ace_model() -> string {
+    let env: string = getenv("CORDON_ACE_MODEL");
+    let cands: Array<string> = [env, mp_repo() + "/build/ace-model", "/root/cordon-ace/build/ace-model"];
+    var i: i64 = 0;
+    while i < len(cands) {
+        if cands[i] != "" && file_exists(cands[i]) {
+            return cands[i];
+        }
+        i = i + 1;
+    }
+    return cands[1];
+}
+
+fn mp_mar() -> bool {
+    system("command -v modula-agent-run > /tmp/mp_which.txt 2>/dev/null; true");
+    return mp_trim(mp_read("/tmp/mp_which.txt")) != "";
+}
+
+struct MpRun {
+    rc: i64,
+    out: string,
+    err: string,
+    secs: f64,
+}
+
+fn mp_run(cmd: Array<string>, cwd: string, wrap: bool) -> MpRun {
+    var full: Array<string> = [];
+    if wrap && mp_mar() {
+        push(full, "modula-agent-run");
+        push(full, "nice");
+        push(full, "-n");
+        push(full, "10");
+    }
+    var i: i64 = 0;
+    while i < len(cmd) {
+        push(full, cmd[i]);
+        i = i + 1;
+    }
+    var shell: string = "";
+    if cwd != "" {
+        shell = "cd " + mp_shq(cwd) + " && ";
+    }
+    i = 0;
+    while i < len(full) {
+        if i > 0 {
+            shell = shell + " ";
+        }
+        shell = shell + mp_shq(full[i]);
+        i = i + 1;
+    }
+    let t0: i64 = now_ms();
+    system(shell + " > /tmp/mp_out.txt 2> /tmp/mp_err.txt; echo $? > /tmp/mp_rc.txt");
+    let t1: i64 = now_ms();
+    var rc: i64 = 0;
+    let rct: AgInt = ag_py_int(mp_trim(mp_read("/tmp/mp_rc.txt")));
+    if rct.ok {
+        rc = rct.val;
+    }
+    return MpRun {rc: rc, out: mp_read("/tmp/mp_out.txt"), err: mp_read("/tmp/mp_err.txt"),
+                  secs: (t1 - t0) * 1.0 / 1000.0};
+}
+
+fn mp_sha256_file(path: string) -> string {
+    return sha256(read_file(path));
+}
+
+fn mp_fsize(path: string) -> i64 {
+    system("stat -c %s " + mp_shq(path) + " > /tmp/mp_size.txt 2>/dev/null; true");
+    let v: AgInt = ag_py_int(mp_trim(mp_read("/tmp/mp_size.txt")));
+    if v.ok {
+        return v.val;
+    }
+    return 0;
+}
+
+fn mp_write(path: string, text: string) {
+    if !write_file(path, text) {
+        eprint("error: could not write " + path);
+        exit(1);
+    }
+}
+
+fn mp_mkdir_p(path: string) {
+    system("mkdir -p " + mp_shq(path));
+}
+
+fn mp_split_lines(content: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(content) {
+        if ord_at(content, i) == 10 {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + substring(content, i, 1);
+        }
+        i = i + 1;
+    }
+    if cur != "" {
+        push(out, cur);
+    }
+    return out;
+}
+
+fn mp_split_tab(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == 9 {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + substring(s, i, 1);
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+// ------------------------------------------------------------------
+
+fn mp_read_cursor(ckpt: string) -> JVal {
+    let lines: Array<string> = mp_split_lines(read_file(ckpt + "/cursor.txt"));
+    var raw: Array<JVal> = [];
+    var i: i64 = 0;
+    while i < len(lines) {
+        push(raw, pj_str(lines[i]));
+        i = i + 1;
+    }
+    var out: JVal = pj_obj();
+    out = pj_put(out, "raw_lines", pj_arr(raw));
+    if len(lines) >= 7 {
+        let s1: AgInt = ag_py_int(lines[1]);
+        let s2: AgInt = ag_py_int(lines[2]);
+        let s3: AgInt = ag_py_int(lines[3]);
+        let s4: AgInt = ag_py_int(lines[4]);
+        if s1.ok && s2.ok && s3.ok && s4.ok {
+            out = pj_put(out, "step", pj_int(s1.val));
+            out = pj_put(out, "tokens", pj_int(s2.val));
+            out = pj_put(out, "supervised", pj_int(s3.val));
+            out = pj_put(out, "targets", pj_int(s4.val));
+        }
+    }
+    return out;
+}
+
+fn mp_freeze_rt(base: string, rt_model: string, src_ckpt: string, step: i64) -> string {
+    let d: string = base + "/checkpoints/v1/s" + str_i64(step);
+    mp_mkdir_p(d);
+    system("cp " + mp_shq(rt_model) + " " + mp_shq(d + "/model.cinf"));
+    let extras: Array<string> = ["m.cinf", "v.cinf", "cursor.txt"];
+    var i: i64 = 0;
+    while i < len(extras) {
+        if file_exists(src_ckpt + "/" + extras[i]) {
+            system("cp " + mp_shq(src_ckpt + "/" + extras[i]) + " " + mp_shq(d + "/" + extras[i]));
+        }
+        i = i + 1;
+    }
+    let names: Array<string> = ["model.cinf", "m.cinf", "v.cinf", "cursor.txt"];
+    var manifest: string = "";
+    i = 0;
+    while i < len(names) {
+        if file_exists(d + "/" + names[i]) {
+            manifest = manifest + mp_sha256_file(d + "/" + names[i]) + "  " + names[i] + "\n";
+        }
+        i = i + 1;
+    }
+    mp_write(d + "/SHA256SUMS.txt", manifest);
+    mp_write(d + "/verified", sha256(manifest) + "\n");
+    return d;
+}
+
+// SCORE (\S+) (\d+)/(\d+) at a line start
+fn mp_score_at(line: string) -> Array<string> {
+    var none: Array<string> = [];
+    if len(line) < 6 || substring(line, 0, 6) != "SCORE " {
+        return none;
+    }
+    var i: i64 = 6;
+    var mode: string = "";
+    while i < len(line) && ord_at(line, i) != 32 {
+        mode = mode + substring(line, i, 1);
+        i = i + 1;
+    }
+    if i >= len(line) || mode == "" {
+        return none;
+    }
+    i = i + 1;
+    var n: string = "";
+    while i < len(line) && ord_at(line, i) >= 48 && ord_at(line, i) <= 57 {
+        n = n + substring(line, i, 1);
+        i = i + 1;
+    }
+    if n == "" || i >= len(line) || ord_at(line, i) != 47 {
+        return none;
+    }
+    i = i + 1;
+    var d: string = "";
+    while i < len(line) && ord_at(line, i) >= 48 && ord_at(line, i) <= 57 {
+        d = d + substring(line, i, 1);
+        i = i + 1;
+    }
+    if d == "" {
+        return none;
+    }
+    return [mode, n, d];
+}
+
+fn mp_battery(eval_ws: string, ckpt: string, step: i64, out: string, tag: string, src_ckpt: string) -> JVal {
+    let ws: string = out + "/battery-" + tag;
+    let link: string = ws + "/checkpoints/v1/s" + str_i64(step);
+    mp_mkdir_p(ws + "/checkpoints/v1");
+    system("if [ -L " + mp_shq(link) + " ]; then rm " + mp_shq(link) + "; elif [ -e " + mp_shq(link) + " ]; then rm -rf " + mp_shq(link) + "; fi");
+    if tag == "f32" {
+        system("realpath " + mp_shq(ckpt) + " > /tmp/mp_rp.txt 2>/dev/null; true");
+        let resolved: string = mp_trim(mp_read("/tmp/mp_rp.txt"));
+        system("ln -s " + mp_shq(resolved) + " " + mp_shq(link));
+    } else {
+        mp_freeze_rt(ws, ckpt, src_ckpt, step);
+    }
+    var cmd: Array<string> = [];
+    push(cmd, eval_ws + "/build/v1-eval");
+    push(cmd, str_i64(step));
+    let r: MpRun = mp_run(cmd, ws, true);
+    mp_write(out + "/battery-" + tag + ".stdout.log", r.out);
+    mp_write(out + "/battery-" + tag + ".stderr.log", r.err);
+    var scores: JVal = pj_obj();
+    let lines: Array<string> = mp_split_lines(r.out + "\n" + r.err);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let m: Array<string> = mp_score_at(lines[i]);
+        if len(m) == 3 {
+            let nv: AgInt = ag_py_int(m[1]);
+            let dv: AgInt = ag_py_int(m[2]);
+            var pair: Array<JVal> = [];
+            push(pair, pj_int(nv.val));
+            push(pair, pj_int(dv.val));
+            scores = pj_put(scores, m[0], pj_arr(pair));
+        }
+        i = i + 1;
+    }
+    var b: JVal = pj_obj();
+    b = pj_put(b, "scores", scores);
+    b = pj_put(b, "seconds", pj_float(py_round_f64(r.secs, 1)));
+    b = pj_put(b, "rc", pj_int(r.rc));
+    return b;
+}
+
+fn mp_ace_probe(model_cinf: string, item_file: string, out_tsv: string) -> JVal {
+    var cmd: Array<string> = [];
+    push(cmd, mp_ace_model());
+    push(cmd, "probe");
+    push(cmd, model_cinf);
+    push(cmd, item_file);
+    push(cmd, out_tsv);
+    let r: MpRun = mp_run(cmd, "", true);
+    if r.rc != 0 {
+        var both: string = r.out + r.err;
+        if len(both) > 400 {
+            both = substring(both, len(both) - 400, 400);
+        }
+        var e: JVal = pj_obj();
+        e = pj_put(e, "error", pj_str(both));
+        e = pj_put(e, "seconds", pj_float(py_round_f64(r.secs, 1)));
+        return e;
+    }
+    var ok: i64 = 0;
+    var tot: i64 = 0;
+    var per: JVal = pj_obj();
+    let lines: Array<string> = mp_split_lines(read_file(out_tsv));
+    var i: i64 = 0;
+    while i < len(lines) {
+        let parts: Array<string> = mp_split_tab(lines[i]);
+        i = i + 1;
+        if len(parts) < 4 {
+            continue;
+        }
+        tot = tot + 1;
+        var good: i64 = 0;
+        if parts[3] == "1" {
+            good = 1;
+        }
+        ok = ok + good;
+        var cur: Array<JVal> = [];
+        if json_has(per, parts[2]) {
+            cur = json_get(per, parts[2]).items;
+        } else {
+            push(cur, pj_int(0));
+            push(cur, pj_int(0));
+        }
+        var ncur: Array<JVal> = [];
+        push(ncur, pj_int(cur[0].i + good));
+        push(ncur, pj_int(cur[1].i + 1));
+        per = pj_put(per, parts[2], pj_arr(ncur));
+    }
+    var o: JVal = pj_obj();
+    o = pj_put(o, "ok", pj_int(ok));
+    o = pj_put(o, "total", pj_int(tot));
+    o = pj_put(o, "per_structure", per);
+    o = pj_put(o, "seconds", pj_float(py_round_f64(r.secs, 1)));
+    return o;
+}
+
+fn mp_peak_rss(log_text: string) -> JVal {
+    let needle: string = "Maximum resident set size (kbytes): ";
+    let at: i64 = ag_index_of(log_text, needle, 0);
+    if at < 0 {
+        return jnull();
+    }
+    var i: i64 = at + len(needle);
+    var n: string = "";
+    while i < len(log_text) && ord_at(log_text, i) >= 48 && ord_at(log_text, i) <= 57 {
+        n = n + substring(log_text, i, 1);
+        i = i + 1;
+    }
+    let v: AgInt = ag_py_int(n);
+    if v.ok {
+        return pj_int(v.val);
+    }
+    return jnull();
+}
+
+fn mp_servegen(mode: string, dir_path: string, out: string, tag: string) -> JVal {
+    var cmd: Array<string> = [];
+    push(cmd, "/usr/bin/time");
+    push(cmd, "-v");
+    push(cmd, mp_serve_tool());
+    push(cmd, "servegen");
+    push(cmd, mode);
+    push(cmd, dir_path);
+    let r: MpRun = mp_run(cmd, "", true);
+    // mp_run wraps in modula-agent-run+nice when available, as the
+    // Python's servegen does (it builds the same wrapped command)
+    mp_write(out + "/samples-" + tag + ".txt", r.out);
+    mp_write(out + "/servegen-" + tag + ".time", r.err);
+    var o: JVal = pj_obj();
+    o = pj_put(o, "rss_kb", mp_peak_rss(r.err));
+    o = pj_put(o, "rc", pj_int(r.rc));
+    return o;
+}
+
+// filename suffix match: ^(.+?)-(fit|gen|phrasing|codefit|codefull31|codevar)\.tsv$
+fn mp_atomic_name_ok(name: string) -> bool {
+    if len(name) < 5 || substring(name, len(name) - 4, 4) != ".tsv" {
+        return false;
+    }
+    let stem: string = substring(name, 0, len(name) - 4);
+    let suffixes: Array<string> = ["fit", "gen", "phrasing", "codefit", "codefull31", "codevar"];
+    var i: i64 = 0;
+    while i < len(stem) {
+        if substring(stem, i, 1) == "-" {
+            let rest: string = substring(stem, i + 1, len(stem) - i - 1);
+            var si: i64 = 0;
+            while si < len(suffixes) {
+                if rest == suffixes[si] && i >= 1 {
+                    return true;
+                }
+                si = si + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mp_atomic_summary(dir_path: string) -> JVal {
+    system("ls -1 " + mp_shq(dir_path) + " > /tmp/mp_ls.txt 2>/dev/null; true");
+    let names: Array<string> = mp_split_lines(mp_read("/tmp/mp_ls.txt"));
+    // sorted() byte order: insertion sort
+    var sorted: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(names) {
+        var pos: i64 = len(sorted);
+        var j: i64 = 0;
+        while j < len(sorted) {
+            if names[i] < sorted[j] && pos == len(sorted) {
+                pos = j;
+            }
+            j = j + 1;
+        }
+        var ns: Array<string> = [];
+        var k: i64 = 0;
+        while k < len(sorted) {
+            if k == pos {
+                push(ns, names[i]);
+            }
+            push(ns, sorted[k]);
+            k = k + 1;
+        }
+        if pos == len(sorted) {
+            push(ns, names[i]);
+        }
+        sorted = ns;
+        i = i + 1;
+    }
+    var files: JVal = pj_obj();
+    i = 0;
+    while i < len(sorted) {
+        let name: string = sorted[i];
+        i = i + 1;
+        if !mp_atomic_name_ok(name) {
+            continue;
+        }
+        var ok: i64 = 0;
+        var tot: i64 = 0;
+        let lines: Array<string> = mp_split_lines(read_file(dir_path + "/" + name));
+        var li: i64 = 0;
+        while li < len(lines) {
+            let parts: Array<string> = mp_split_tab(lines[li]);
+            li = li + 1;
+            if len(parts) < 4 {
+                continue;
+            }
+            tot = tot + 1;
+            if parts[3] == "1" {
+                ok = ok + 1;
+            }
+        }
+        files = pj_put(files, name, pj_str(str_i64(ok) + "/" + str_i64(tot)));
+    }
+    var baseline: JVal = jnull();
+    if file_exists(dir_path + "/baseline.json") {
+        let r: JResult = json_parse(read_file(dir_path + "/baseline.json"));
+        if r.ok {
+            baseline = r.v;
+        }
+    }
+    var o: JVal = pj_obj();
+    o = pj_put(o, "files", files);
+    o = pj_put(o, "baseline", baseline);
+    return o;
+}
+
+// ------------------------------------------------------------------
+
+fn mp_pad2(x: i64) -> string {
+    if x < 10 {
+        return "0" + str_i64(x);
+    }
+    return str_i64(x);
+}
+
+fn mp_pad4(x: i64) -> string {
+    var s: string = str_i64(x);
+    while len(s) < 4 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+// time.strftime("%Y-%m-%d %H:%M GMT", time.gmtime())
+fn mp_gmt() -> string {
+    let secs: i64 = now_ms() / 1000;
+    let days: i64 = secs / 86400;
+    let sod: i64 = secs - days * 86400;
+    let hh: i64 = sod / 3600;
+    let mm: i64 = (sod - hh * 3600) / 60;
+    let z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    var m: i64 = mp + 3;
+    if mp >= 10 {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+    return mp_pad4(y) + "-" + mp_pad2(m) + "-" + mp_pad2(d) + " " + mp_pad2(hh) + ":" + mp_pad2(mm) + " GMT";
+}
+
+// params=(\d+) search in quantise stdout
+fn mp_params_of(stdout: string) -> JVal {
+    var i: i64 = 0;
+    while i + 7 < len(stdout) {
+        if substring(stdout, i, 7) == "params=" {
+            var j: i64 = i + 7;
+            var n: string = "";
+            while j < len(stdout) && ord_at(stdout, j) >= 48 && ord_at(stdout, j) <= 57 {
+                n = n + substring(stdout, j, 1);
+                j = j + 1;
+            }
+            if n != "" {
+                let v: AgInt = ag_py_int(n);
+                if v.ok {
+                    return pj_int(v.val);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return jnull();
+}
+
+fn mp_jstr_or(v: JVal, key: string, dflt: string) -> string {
+    if !json_has(v, key) {
+        return dflt;
+    }
+    let x: JVal = json_get(v, key);
+    if x.kind == 4 {
+        return x.raw;
+    }
+    if x.kind == 2 {
+        return str_i64(x.i);
+    }
+    if x.kind == 3 {
+        return py_repr_f64(to_f64(x.raw));
+    }
+    if x.kind == 0 {
+        return "None";
+    }
+    return dflt;
+}
+
+fn mp_sc(bscores: JVal, k: string) -> string {
+    if bscores.kind == 6 && json_has(bscores, k) {
+        let pair: JVal = json_get(bscores, k);
+        return str_i64(pair.items[0].i) + "/" + str_i64(pair.items[1].i);
+    }
+    return "PENDING";
+}
+
+fn mp_finish(M: JVal, out: string) {
+    mp_write(out + "/measurements.json", pj_dumps(M, 1, false, true));
+    var bscores: JVal = pj_obj();
+    let bf: JVal = json_get(M, "battery_f32");
+    if bf.kind == 6 {
+        bscores = json_get(bf, "scores");
+    }
+    var tokens: string = "PENDING";
+    let cursor: JVal = json_get(M, "cursor");
+    if cursor.kind == 6 && json_has(cursor, "tokens") {
+        tokens = str_i64(json_get(cursor, "tokens").i);
+    }
+    var rss_s: string = "PENDING";
+    let sg: JVal = json_get(M, "servegen_bcq");
+    if sg.kind == 6 {
+        let rss: JVal = json_get(sg, "rss_kb");
+        if rss.kind == 2 && rss.i != 0 {
+            rss_s = py_repr_f64(py_round_f64(rss.i * 1.0 / 1024.0, 1));
+        }
+    }
+    var manifest12: string = "";
+    let ms: string = mp_jstr_or(M, "manifest_sha256", "");
+    if len(ms) >= 12 {
+        manifest12 = substring(ms, 0, 12);
+    } else {
+        manifest12 = ms;
+    }
+    let row: string = "| " + mp_jstr_or(M, "candidate", "") + " (step " + str_i64(json_get(M, "step").i) + ") | neural "
+        + mp_sc(bscores, "neural") + " - think " + mp_sc(bscores, "neural-think")
+        + " - tool-assisted " + mp_sc(bscores, "workspace") + " | " + mp_jstr_or(M, "params", "PENDING")
+        + " | " + tokens + " | artefact " + mp_jstr_or(M, "bcq_bytes", "PENDING")
+        + " B int8, serving RSS " + rss_s + " MiB | measured by release pack "
+        + mp_jstr_or(M, "generated", "") + "; manifest " + manifest12 + " |";
+    mp_write(out + "/scoreboard-row.md", row + "\n");
+    var L: Array<string> = [];
+    push(L, "# Release measurement pack — " + mp_jstr_or(M, "candidate", "") + " (step " + str_i64(json_get(M, "step").i) + ")");
+    push(L, "");
+    push(L, "Generated " + mp_jstr_or(M, "generated", "") + " by tools/release/measure_pack.py.");
+    push(L, "");
+    push(L, "- model.cinf sha256 `" + mp_jstr_or(M, "model_sha256", "") + "`");
+    push(L, "- checkpoint manifest sha256 `" + mp_jstr_or(M, "manifest_sha256", "") + "`");
+    push(L, "- parameters: " + mp_jstr_or(M, "params", "PENDING"));
+    push(L, "- training tokens (cursor): " + tokens);
+    var ratio_s: string = "-";
+    if json_has(M, "compression_ratio") {
+        ratio_s = mp_jstr_or(M, "compression_ratio", "-");
+    }
+    push(L, "- FP32 weights: " + str_i64(json_get(M, "fp32_bytes").i) + " B -> int8 artefact: "
+        + mp_jstr_or(M, "bcq_bytes", "FAILED") + " B (ratio " + ratio_s + ")");
+    var f32_rss: string = "None";
+    var bcq_rss: string = "None";
+    let sgf: JVal = json_get(M, "servegen_f32");
+    if sgf.kind == 6 {
+        let r1: JVal = json_get(sgf, "rss_kb");
+        if r1.kind == 2 {
+            f32_rss = str_i64(r1.i);
+        }
+    }
+    if sg.kind == 6 {
+        let r2: JVal = json_get(sg, "rss_kb");
+        if r2.kind == 2 {
+            bcq_rss = str_i64(r2.i);
+        }
+    }
+    push(L, "- serving RSS: f32 " + f32_rss + " KB, bcq " + bcq_rss + " KB (servegen load path, /usr/bin/time -v)");
+    push(L, "");
+    if bf.kind == 6 {
+        push(L, "## Strict battery (paired)");
+        push(L, "");
+        push(L, "| mode | FP32 | int8 round-trip | delta |");
+        push(L, "|---|---|---|---|");
+        var rt_scores: JVal = pj_obj();
+        let brt: JVal = json_get(M, "battery_rt");
+        if brt.kind == 6 {
+            rt_scores = json_get(brt, "scores");
+        }
+        var bi: i64 = 0;
+        while bi < len(bscores.keys) {
+            let k: string = bscores.keys[bi];
+            let pair: JVal = bscores.vals[bi];
+            bi = bi + 1;
+            let n: i64 = pair.items[0].i;
+            let d: i64 = pair.items[1].i;
+            var rn_s: string = "None";
+            var delta: string = "-";
+            if rt_scores.kind == 6 && json_has(rt_scores, k) {
+                let rp: JVal = json_get(rt_scores, k);
+                rn_s = str_i64(rp.items[0].i);
+                let diff: i64 = rp.items[0].i - n;
+                if diff >= 0 {
+                    delta = "+" + str_i64(diff);
+                } else {
+                    delta = str_i64(diff);
+                }
+            }
+            push(L, "| " + k + " | " + str_i64(n) + "/" + str_i64(d) + " | " + rn_s + "/" + str_i64(d) + " | " + delta + " |");
+        }
+        push(L, "");
+    }
+    let probes: JVal = json_get(M, "probes");
+    if probes.kind == 6 {
+        push(L, "## ACE probes (paired)");
+        push(L, "");
+        push(L, "| set | FP32 | int8 round-trip | delta |");
+        push(L, "|---|---|---|---|");
+        var pi: i64 = 0;
+        while pi < len(probes.keys) {
+            let name: string = probes.keys[pi];
+            let pv: JVal = probes.vals[pi];
+            pi = pi + 1;
+            let f: JVal = json_get(pv, "f32");
+            let r: JVal = json_get(pv, "rt");
+            if json_has(f, "ok") && json_has(r, "ok") {
+                let fo: i64 = json_get(f, "ok").i;
+                let ro: i64 = json_get(r, "ok").i;
+                var delta: string = "";
+                if ro - fo >= 0 {
+                    delta = "+" + str_i64(ro - fo);
+                } else {
+                    delta = str_i64(ro - fo);
+                }
+                push(L, "| " + name + " | " + str_i64(fo) + "/" + str_i64(json_get(f, "total").i)
+                    + " | " + str_i64(ro) + "/" + str_i64(json_get(r, "total").i) + " | " + delta + " |");
+            } else {
+                push(L, "| " + name + " | ERROR | ERROR | - |");
+            }
+        }
+        push(L, "");
+    }
+    let atomic: JVal = json_get(M, "atomic");
+    if atomic.kind == 6 {
+        push(L, "## Atomic micro-gate summary");
+        push(L, "");
+        let files: JVal = json_get(atomic, "files");
+        var ai: i64 = 0;
+        while ai < len(files.keys) {
+            push(L, "- " + files.keys[ai] + ": " + files.vals[ai].raw);
+            ai = ai + 1;
+        }
+        push(L, "");
+    }
+    push(L, "## Scoreboard row");
+    push(L, "");
+    push(L, "```");
+    push(L, row);
+    push(L, "```");
+    push(L, "");
+    push(L, "Samples: samples-f32.txt (checkpoint) and samples-bcq.txt (artefact), verbatim.");
+    mp_write(out + "/report.md", ag_join_str(L, "\n") + "\n");
+    print(row);
+    print("pack written to " + out);
+}
+
+fn mp_flag(a: Array<string>, name: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn mp_has_flag(a: Array<string>, name: string) -> bool {
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mp_stem(path: string) -> string {
+    var base: string = path;
+    var i: i64 = len(path) - 1;
+    while i >= 0 {
+        if substring(path, i, 1) == "/" {
+            base = substring(path, i + 1, len(path) - i - 1);
+            break;
+        }
+        i = i - 1;
+    }
+    // Path.stem strips only the LAST suffix
+    var last: i64 = -1;
+    var j: i64 = 0;
+    while j < len(base) {
+        if substring(base, j, 1) == "." {
+            last = j;
+        }
+        j = j + 1;
+    }
+    if last > 0 {
+        return substring(base, 0, last);
+    }
+    return base;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let ckpt: string = mp_flag(a, "--ckpt", "");
+    let name: string = mp_flag(a, "--name", "");
+    let step_s: string = mp_flag(a, "--step", "");
+    let out: string = mp_flag(a, "--out", "");
+    if ckpt == "" || name == "" || step_s == "" || out == "" {
+        eprint("usage: measure_pack --ckpt DIR --name NAME --step N --out DIR [--eval-ws DIR] [--probe-sets f1,f2] [--atomic-results DIR] [--skip-battery]");
+        exit(2);
+    }
+    let step_v: AgInt = ag_py_int(step_s);
+    if !step_v.ok {
+        eprint("error: --step must be an integer");
+        exit(2);
+    }
+    let step: i64 = step_v.val;
+    let eval_ws: string = mp_flag(a, "--eval-ws", "/root/qa-eval-s90163");
+    let probe_sets: string = mp_flag(a, "--probe-sets", "");
+    let atomic_results: string = mp_flag(a, "--atomic-results", "");
+    let skip_battery: bool = mp_has_flag(a, "--skip-battery");
+    mp_mkdir_p(out);
+    var M: JVal = pj_obj();
+    M = pj_put(M, "candidate", pj_str(name));
+    M = pj_put(M, "step", pj_int(step));
+    M = pj_put(M, "generated", pj_str(mp_gmt()));
+    M = pj_put(M, "model_sha256", pj_str(mp_sha256_file(ckpt + "/model.cinf")));
+    M = pj_put(M, "manifest_sha256", pj_str(mp_sha256_file(ckpt + "/SHA256SUMS.txt")));
+    M = pj_put(M, "fp32_bytes", pj_int(mp_fsize(ckpt + "/model.cinf")));
+    M = pj_put(M, "cursor", mp_read_cursor(ckpt));
+
+    let art_dir: string = out + "/artefact";
+    var qcmd: Array<string> = [];
+    push(qcmd, mp_serve_tool());
+    push(qcmd, "quantise");
+    push(qcmd, ckpt);
+    push(qcmd, art_dir);
+    push(qcmd, str_i64(step));
+    let qr: MpRun = mp_run(qcmd, "", true);
+    mp_write(out + "/quantise.log", qr.out + qr.err);
+    if qr.rc != 0 {
+        var both: string = qr.out + qr.err;
+        if len(both) > 500 {
+            both = substring(both, len(both) - 500, 500);
+        }
+        M = pj_put(M, "quantise_error", pj_str(both));
+        mp_finish(M, out);
+        return;
+    }
+    M = pj_put(M, "params", mp_params_of(qr.out));
+    let bcq_bytes: i64 = mp_fsize(art_dir + "/weights.bcq");
+    M = pj_put(M, "bcq_bytes", pj_int(bcq_bytes));
+    M = pj_put(M, "bcq_sha256", pj_str(mp_sha256_file(art_dir + "/weights.bcq")));
+    let fp32: i64 = json_get(M, "fp32_bytes").i;
+    M = pj_put(M, "compression_ratio", pj_float(py_round_f64(bcq_bytes * 1.0 / (fp32 * 1.0), 4)));
+
+    let rt_dir: string = out + "/roundtrip";
+    var dcmd: Array<string> = [];
+    push(dcmd, mp_serve_tool());
+    push(dcmd, "dequantise");
+    push(dcmd, art_dir);
+    push(dcmd, rt_dir);
+    let dr: MpRun = mp_run(dcmd, "", true);
+    mp_write(out + "/dequantise.log", dr.out + dr.err);
+    let rt_model: string = rt_dir + "/model.cinf";
+
+    if !skip_battery {
+        M = pj_put(M, "battery_f32", mp_battery(eval_ws, ckpt, step, out, "f32", ckpt));
+        M = pj_put(M, "battery_rt", mp_battery(eval_ws, rt_model, step, out, "rt", ckpt));
+    }
+    if probe_sets != "" {
+        var probes: JVal = pj_obj();
+        var parts: Array<string> = [];
+        var cur: string = "";
+        var i: i64 = 0;
+        while i < len(probe_sets) {
+            if substring(probe_sets, i, 1) == "," {
+                push(parts, cur);
+                cur = "";
+            } else {
+                cur = cur + substring(probe_sets, i, 1);
+            }
+            i = i + 1;
+        }
+        push(parts, cur);
+        i = 0;
+        while i < len(parts) {
+            let f: string = mp_trim(parts[i]);
+            i = i + 1;
+            if f == "" {
+                continue;
+            }
+            let nm: string = mp_stem(f);
+            var entry: JVal = pj_obj();
+            entry = pj_put(entry, "f32", mp_ace_probe(ckpt + "/model.cinf", f, out + "/probe-" + nm + "-f32.tsv"));
+            entry = pj_put(entry, "rt", mp_ace_probe(rt_model, f, out + "/probe-" + nm + "-rt.tsv"));
+            probes = pj_put(probes, nm, entry);
+        }
+        M = pj_put(M, "probes", probes);
+    }
+    M = pj_put(M, "servegen_f32", mp_servegen("f32", ckpt, out, "f32"));
+    M = pj_put(M, "servegen_bcq", mp_servegen("bcq", art_dir, out, "bcq"));
+    if atomic_results != "" {
+        M = pj_put(M, "atomic", mp_atomic_summary(atomic_results));
+    }
+    mp_finish(M, out);
+}
