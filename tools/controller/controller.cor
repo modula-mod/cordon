@@ -45,6 +45,15 @@
 //       question in, full evidence trace out (selection, binding,
 //       execution, Bleed mark). Nothing live; a standalone binary.
 //
+//   evalfb  ITEMS.tsv DUMP.tsv IDX.tsv LABELS.tsv HEADS SETNAME OUT.tsv TRACE.tsv
+//       Engine 4 (failure-feedback loop): learned-mode evaluation
+//       that additionally runs ONE bounded re-selection after a
+//       detected first-attempt failure (binding failure, execution
+//       failure, Bleed contradiction). OUT carries the Stage 1
+//       per-item columns for the first attempt plus loop columns;
+//       TRACE logs every item that entered the loop.
+//       Design: docs/v1/FEEDBACK-LOOP.md.
+//
 // Design: docs/v1/SYMBOLIC-CONTROLLER.md (incl. section 13 mission
 // addendum). Selector features: xin layers 0..5 + xfin at the
 // position, concatenated: 7 * 512 = 3584.
@@ -1048,6 +1057,361 @@ fn ctrl_eval(items_path: string, dump_path: string, idx_path: string,
     }
 }
 
+
+// ---------- failure-feedback loop (engine 4) ----------
+//
+// Design: docs/v1/FEEDBACK-LOOP.md. The loop wraps the learned
+// cycle (ctrl_predict -> ctrl_exec -> ctrl_bleed_check) inside the
+// evaluation harness. It consumes only detected first-attempt
+// failures (BINDFAIL / EXECFAIL / CONTRADICTED), constructs ONE
+// re-selection that differs from the excluded first selection in
+// operation or binding, and executes it as a full new cycle. It
+// never fires on a PROVEN first attempt, never retries an
+// abstention (that would relax tau), and never lowers any
+// threshold: an alternative operation is admissible only at
+// OP-head probability >= tau.
+
+struct CFbAlt {
+    val: i64;
+    prob: f64;
+}
+
+struct CFbCand {
+    ok: bool;
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+    score: f64;
+    frank: i64;
+    slot: i64;
+    kind: string;
+}
+
+// NUM decode of a span slot, with an optional forced value.
+fn fb_dec(heads: CHeads, feats: CFeats, i: i64, slot: i64, force_slot: i64, force_val: i64) -> i64 {
+    if force_slot == slot { return force_val; }
+    if slot == 0 { return ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i)); }
+    return ctrl_num_decode(heads, 1, ctrl_row(feats.s1, i));
+}
+
+// The standard binder for an already-chosen operation, mirroring
+// ctrl_predict's binding rules for the trained operations, with an
+// optional forced NUM decoding (force_slot) and forced place
+// (force_place >= 0). abstain is always false here: this binds a
+// chosen operation; it does not choose one.
+fn fb_bind(heads: CHeads, feats: CFeats, i: i64, prompt: string, op: i64,
+           force_slot: i64, force_val: i64, force_place: i64) -> CPred {
+    var p: CPred = CPred { abstain: false, bindfail: false, op: op, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if op == 0 || op == 1 {
+        if feats.span0val[i] < 0 { p.bindfail = true; return p; }
+        p.a1 = fb_dec(heads, feats, i, 0, force_slot, force_val);
+        if force_place >= 0 { p.a2 = force_place; } else {
+            p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, ctrl_row(feats.pf, i)));
+        }
+        return p;
+    }
+    if op == 3 {
+        if feats.span0val[i] < 0 { p.bindfail = true; return p; }
+        p.a1 = fb_dec(heads, feats, i, 0, force_slot, force_val);
+        if feats.has1[i] != 1 { p.a2 = 0; return p; }
+        p.a2 = fb_dec(heads, feats, i, 1, force_slot, force_val);
+        return p;
+    }
+    if op == 5 {
+        if feats.span0val[i] < 0 || feats.has1[i] != 1 { p.bindfail = true; return p; }
+        p.a1 = fb_dec(heads, feats, i, 0, force_slot, force_val);
+        var known: i64 = fb_dec(heads, feats, i, 1, force_slot, force_val);
+        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    p.bindfail = true;
+    return p;
+}
+
+// Runner-up NUM decoding of a span slot: the value != decoded that
+// maximises the joint tens*ones probability under the slot's NUM
+// heads, with that product as its score.
+fn fb_alt_num(heads: CHeads, slot: i64, feat: Array<f64>, decoded: i64) -> CFbAlt {
+    var ht: CHead = heads.n0t;
+    var ho: CHead = heads.n0o;
+    if slot == 1 { ht = heads.n1t; ho = heads.n1o; }
+    let pt: Array<f64> = ctrl_head_probs(ht, feat);
+    let po: Array<f64> = ctrl_head_probs(ho, feat);
+    var best: CFbAlt = CFbAlt { val: -1, prob: -1.0 };
+    for t in 0..ht.nc {
+        for o in 0..ho.nc {
+            let v: i64 = t * 10 + o;
+            if v == decoded { continue; }
+            let pr: f64 = pt[t] * po[o];
+            if pr > best.prob { best.prob = pr; best.val = v; }
+        }
+    }
+    return best;
+}
+
+// Consider one constructed candidate against the current best.
+// A candidate must bind successfully and must differ from the
+// excluded first selection. Ordering: score desc, then family A
+// (frank 0) before family B (frank 1), then lower slot.
+fn fb_consider(best: CFbCand, cp: CPred, excl: CPred, score: f64, frank: i64, slot: i64, kind: string) -> CFbCand {
+    if cp.bindfail { return best; }
+    if cp.op == excl.op && cp.a1 == excl.a1 && cp.a2 == excl.a2 && cp.phrase == excl.phrase { return best; }
+    if best.ok {
+        if score < best.score { return best; }
+        if score == best.score {
+            if frank > best.frank { return best; }
+            if frank == best.frank && slot >= best.slot { return best; }
+        }
+    }
+    return CFbCand { ok: true, op: cp.op, a1: cp.a1, a2: cp.a2, phrase: cp.phrase,
+        score: score, frank: frank, slot: slot, kind: kind };
+}
+
+// Construct the single retry candidate for a failed first attempt.
+// EXECFAIL / CONTRADICTED: family A (same-op binding alternatives)
+// and family B (alternative operation at probability >= tau).
+// BINDFAIL: family B only (the failed binding cannot be repaired).
+fn fb_construct(heads: CHeads, feats: CFeats, i: i64, prompt: string, p1: CPred, fclass: string) -> CFbCand {
+    var best: CFbCand = CFbCand { ok: false, op: 12, a1: 0, a2: 0, phrase: "", score: -1.0, frank: 9, slot: 9, kind: "-" };
+    if fclass == "EXECFAIL" || fclass == "CONTRADICTED" {
+        var slots: Array<i64> = [];
+        if p1.op == 0 || p1.op == 1 { push(slots, 0); }
+        if p1.op == 3 {
+            push(slots, 0);
+            if feats.has1[i] == 1 { push(slots, 1); }
+        }
+        if p1.op == 5 { push(slots, 0); push(slots, 1); }
+        for si in 0..len(slots) {
+            let s: i64 = slots[si];
+            var row: Array<f64> = ctrl_row(feats.s0, i);
+            if s == 1 { row = ctrl_row(feats.s1, i); }
+            let decoded: i64 = ctrl_num_decode(heads, s, row);
+            let alt: CFbAlt = fb_alt_num(heads, s, row, decoded);
+            if alt.val >= 0 {
+                let cp: CPred = fb_bind(heads, feats, i, prompt, p1.op, s, alt.val, -1);
+                best = fb_consider(best, cp, p1, alt.prob, 0, s, "bind-alt");
+            }
+        }
+        if p1.op == 0 || p1.op == 1 {
+            let plp: Array<f64> = ctrl_head_probs(heads.pl, ctrl_row(feats.pf, i));
+            let cur: i64 = ctrl_argmax(plp);
+            let other: i64 = 1 - cur;
+            if other >= 0 && other < len(plp) {
+                let cp: CPred = fb_bind(heads, feats, i, prompt, p1.op, -1, 0, other);
+                best = fb_consider(best, cp, p1, plp[other], 0, 9, "bind-alt-place");
+            }
+        }
+    }
+    if fclass == "EXECFAIL" || fclass == "CONTRADICTED" || fclass == "BINDFAIL" {
+        let probs: Array<f64> = ctrl_head_probs(heads.op, ctrl_row(feats.pf, i));
+        for c in 0..heads.op.nc {
+            let op2: i64 = ctrl_class_op(c);
+            if op2 == p1.op { continue; }
+            if probs[c] < heads.tau { continue; }
+            let cp: CPred = fb_bind(heads, feats, i, prompt, op2, -1, 0, -1);
+            best = fb_consider(best, cp, p1, probs[c], 1, 9, "op-alt");
+        }
+    }
+    return best;
+}
+
+fn ctrl_evalfb(items_path: string, dump_path: string, idx_path: string,
+               labels_path: string, heads_path: string,
+               setname: string, out_path: string, trace_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    let n: i64 = len(items);
+    var labels: Array<CLabel> = ctrl_load_labels(labels_path, n);
+    var feats: CFeats = ctrl_load_dump(dump_path, idx_path, n);
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    var out: string = "";
+    var trace: string = "";
+    // first-attempt tallies (Stage 1 definitions, identical to ctrl_eval)
+    var op_ok: i64 = 0;
+    var bind_all: i64 = 0;
+    var bind_cond_ok: i64 = 0;
+    var final_ok: i64 = 0;
+    var abst: i64 = 0;
+    var corr_abst: i64 = 0;
+    var over_abst: i64 = 0;
+    var proven: i64 = 0;
+    var contradicted: i64 = 0;
+    var noclaim: i64 = 0;
+    var cov_n: i64 = 0;
+    var cov_final: i64 = 0;
+    // loop tallies
+    var final_with: i64 = 0;
+    var f_abstain: i64 = 0;
+    var f_nofeat: i64 = 0;
+    var f_bindfail: i64 = 0;
+    var f_execfail: i64 = 0;
+    var f_contra: i64 = 0;
+    var retries: i64 = 0;
+    var rec_correct: i64 = 0;
+    var rec_wrong: i64 = 0;
+    var still_failed: i64 = 0;
+    var no_candidate: i64 = 0;
+    var harm: i64 = 0;
+    var mirror_mismatch: i64 = 0;
+    var fam_names: Array<string> = [];
+    var fam_n: Array<i64> = [];
+    var fam_first: Array<i64> = [];
+    var fam_with: Array<i64> = [];
+    for i in 0..n {
+        let lab: CLabel = labels[i];
+        let pred: CPred = ctrl_predict(heads, feats, i, items[i].prompt);
+        var this_op_ok: i64 = 0;
+        var this_bind: i64 = 0;
+        var this_final: i64 = 0;
+        var mark: string = "NO-CLAIM";
+        var rendered: string = "";
+        var fclass: string = "NONE";
+        if pred.abstain || pred.bindfail {
+            abst = abst + 1;
+            if ctrl_op_trained(lab.op) { over_abst = over_abst + 1; } else { corr_abst = corr_abst + 1; }
+            noclaim = noclaim + 1;
+            if pred.bindfail { fclass = "BINDFAIL"; f_bindfail = f_bindfail + 1; }
+            else {
+                if feats.present[i] != 1 { fclass = "NOFEAT"; f_nofeat = f_nofeat + 1; }
+                else { fclass = "ABSTAIN"; f_abstain = f_abstain + 1; }
+            }
+        } else {
+            if pred.op == lab.op {
+                this_op_ok = 1;
+                var plab: CLabel = CLabel { op: pred.op, a1: pred.a1, a2: pred.a2, phrase: pred.phrase };
+                if ctrl_args_eq(lab.op, plab, lab) { this_bind = 1; }
+            }
+            if pred.op != 12 {
+                let r: CExec = ctrl_exec(pred.op, pred.a1, pred.a2, pred.phrase);
+                if r.ok {
+                    rendered = r.text;
+                    mark = ctrl_bleed_check(pred.op, pred.a1, pred.a2, pred.phrase, rendered);
+                    if rendered == items[i].expected { this_final = 1; }
+                    if mark == "CONTRADICTED" { fclass = "CONTRADICTED"; f_contra = f_contra + 1; }
+                } else {
+                    noclaim = noclaim + 1;
+                    fclass = "EXECFAIL"; f_execfail = f_execfail + 1;
+                }
+            } else {
+                noclaim = noclaim + 1;
+            }
+        }
+        if mark == "PROVEN" { proven = proven + 1; }
+        if mark == "CONTRADICTED" { contradicted = contradicted + 1; }
+        op_ok = op_ok + this_op_ok;
+        if this_op_ok == 1 { bind_cond_ok = bind_cond_ok + this_bind; }
+        if this_op_ok == 1 && this_bind == 1 { bind_all = bind_all + 1; }
+        final_ok = final_ok + this_final;
+        if ctrl_op_trained(lab.op) {
+            cov_n = cov_n + 1;
+            cov_final = cov_final + this_final;
+        }
+        // mirror check: fb_bind with no forcing must reproduce the
+        // first attempt's binding exactly for every bound prediction.
+        if !pred.abstain && !pred.bindfail {
+            let mb: CPred = fb_bind(heads, feats, i, items[i].prompt, pred.op, -1, 0, -1);
+            if mb.bindfail || mb.op != pred.op || mb.a1 != pred.a1 || mb.a2 != pred.a2 {
+                mirror_mismatch = mirror_mismatch + 1;
+            }
+        }
+        // ---- the loop: at most one re-selection, on detected failure ----
+        var this_with: i64 = this_final;
+        var outcome: string = "none";
+        var rcand: CFbCand = CFbCand { ok: false, op: 12, a1: 0, a2: 0, phrase: "", score: -1.0, frank: 9, slot: 9, kind: "-" };
+        var rmark: string = "-";
+        var rrendered: string = "";
+        if fclass == "BINDFAIL" || fclass == "EXECFAIL" || fclass == "CONTRADICTED" {
+            rcand = fb_construct(heads, feats, i, items[i].prompt, pred, fclass);
+            trace = trace + "ITEM " + str_i64(i) + " set=" + setname + " family=" + items[i].structure + "\n";
+            trace = trace + "PROMPT: " + items[i].prompt + "\n";
+            trace = trace + "FIRST: op=" + ctrl_op_name(pred.op) + " a1=" + str_i64(pred.a1)
+                + " a2=" + str_i64(pred.a2) + " prob=" + str_f64(pred.prob) + " -> " + fclass + "\n";
+            trace = trace + "EXCLUDED: " + ctrl_op_name(pred.op) + "(" + str_i64(pred.a1) + "," + str_i64(pred.a2) + ")\n";
+            if rcand.ok {
+                retries = retries + 1;
+                let r2: CExec = ctrl_exec(rcand.op, rcand.a1, rcand.a2, rcand.phrase);
+                trace = trace + "RETRY: kind=" + rcand.kind + " op=" + ctrl_op_name(rcand.op)
+                    + " a1=" + str_i64(rcand.a1) + " a2=" + str_i64(rcand.a2)
+                    + " score=" + str_f64(rcand.score) + "\n";
+                if r2.ok {
+                    rrendered = r2.text;
+                    rmark = ctrl_bleed_check(rcand.op, rcand.a1, rcand.a2, rcand.phrase, rrendered);
+                    trace = trace + "RETRY-EXEC: ok=1 text=" + rrendered + " mark=" + rmark + "\n";
+                    if rrendered == items[i].expected {
+                        this_with = 1;
+                        outcome = "recovered-correct";
+                        rec_correct = rec_correct + 1;
+                    } else {
+                        outcome = "recovered-wrong";
+                        rec_wrong = rec_wrong + 1;
+                    }
+                } else {
+                    trace = trace + "RETRY-EXEC: ok=0 (executor refused)\n";
+                    outcome = "still-failed";
+                    still_failed = still_failed + 1;
+                }
+            } else {
+                trace = trace + "RETRY: none (no admissible candidate)\n";
+                outcome = "no-candidate";
+                no_candidate = no_candidate + 1;
+            }
+            trace = trace + "EXPECTED: " + items[i].expected + "\n";
+            trace = trace + "OUTCOME: " + outcome + "\n---\n";
+        }
+        if this_final == 1 && this_with != 1 { harm = harm + 1; }
+        final_with = final_with + this_with;
+        // family tallies
+        var fi: i64 = -1;
+        for k in 0..len(fam_names) { if fam_names[k] == items[i].structure { fi = k; } }
+        if fi < 0 {
+            push(fam_names, items[i].structure);
+            push(fam_n, 0); push(fam_first, 0); push(fam_with, 0);
+            fi = len(fam_names) - 1;
+        }
+        fam_n[fi] = fam_n[fi] + 1;
+        fam_first[fi] = fam_first[fi] + this_final;
+        fam_with[fi] = fam_with[fi] + this_with;
+        out = out + str_i64(i) + "\t" + items[i].structure + "\t" + ctrl_op_name(lab.op)
+            + "\t" + ctrl_op_name(pred.op) + "\t" + str_i64(pred.a1) + "\t" + str_i64(pred.a2)
+            + "\t" + pred.phrase + "\t" + str_i64(this_op_ok) + "\t" + str_i64(this_bind)
+            + "\t" + str_i64(this_final) + "\t" + mark + "\t" + rendered
+            + "\t" + fclass + "\t" + ctrl_op_name(rcand.op) + "\t" + str_i64(rcand.a1)
+            + "\t" + str_i64(rcand.a2) + "\t" + rcand.kind + "\t" + rmark + "\t" + rrendered
+            + "\t" + str_i64(this_with) + "\t" + outcome + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write evalfb rows");
+    ctrl_require(write_file(trace_path, trace), "write evalfb trace");
+    let nf: f64 = ctrl_f64i(n);
+    var cond_denom: i64 = op_ok;
+    if cond_denom == 0 { cond_denom = 1; }
+    print("EVAL set=" + setname + " mode=learned n=" + str_i64(n)
+        + " op_acc=" + str_f64(ctrl_f64i(op_ok) / nf)
+        + " bind_joint_all=" + str_f64(ctrl_f64i(bind_all) / nf)
+        + " bind_joint_cond=" + str_f64(ctrl_f64i(bind_cond_ok) / ctrl_f64i(cond_denom))
+        + " final=" + str_i64(final_ok) + "/" + str_i64(n)
+        + " abstain=" + str_i64(abst) + " correct_abstain=" + str_i64(corr_abst)
+        + " over_abstain=" + str_i64(over_abst)
+        + " proven=" + str_i64(proven) + " contradicted=" + str_i64(contradicted)
+        + " noclaim=" + str_i64(noclaim)
+        + " covered_n=" + str_i64(cov_n) + " covered_final=" + str_i64(cov_final) + "\n");
+    print("FB-EVAL set=" + setname + " n=" + str_i64(n)
+        + " final_without=" + str_i64(final_ok) + " final_with=" + str_i64(final_with)
+        + " fail_abstain=" + str_i64(f_abstain) + " fail_nofeat=" + str_i64(f_nofeat)
+        + " fail_bindfail=" + str_i64(f_bindfail) + " fail_execfail=" + str_i64(f_execfail)
+        + " fail_contradicted=" + str_i64(f_contra)
+        + " retries=" + str_i64(retries) + " recovered_correct=" + str_i64(rec_correct)
+        + " recovered_wrong=" + str_i64(rec_wrong) + " still_failed=" + str_i64(still_failed)
+        + " no_candidate=" + str_i64(no_candidate)
+        + " loop_exhausted=" + str_i64(still_failed + no_candidate)
+        + " harm=" + str_i64(harm) + " mirror_mismatch=" + str_i64(mirror_mismatch) + "\n");
+    for k in 0..len(fam_names) {
+        print("FB-FAMILY set=" + setname + " family=" + fam_names[k]
+            + " n=" + str_i64(fam_n[k]) + " final_without=" + str_i64(fam_first[k])
+            + " final_with=" + str_i64(fam_with[k]) + "\n");
+    }
+}
+
 // ---------- composition set generation (sealed, evaluation-only) --
 
 struct CComp {
@@ -1353,7 +1717,7 @@ fn ctrl_ask(model_path: string, heads_path: string, q_path: string) {
 
 fn main() {
     let a: Array<string> = args();
-    ctrl_require(len(a) >= 1, "usage: controller <labels|ops|dump|train|eval|gencomp|evalcomp|ask> ...");
+    ctrl_require(len(a) >= 1, "usage: controller <labels|ops|dump|train|eval|evalfb|gencomp|evalcomp|ask> ...");
     if a[0] == "labels" {
         ctrl_require(len(a) == 3, "labels ITEMS OUT");
         var items: Array<CItem> = ctrl_load_items(a[1]);
@@ -1379,6 +1743,11 @@ fn main() {
     if a[0] == "eval" {
         ctrl_require(len(a) == 9, "eval ITEMS DUMP IDX LABELS MODE HEADS SETNAME OUT");
         ctrl_eval(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        return;
+    }
+    if a[0] == "evalfb" {
+        ctrl_require(len(a) == 9, "evalfb ITEMS DUMP IDX LABELS HEADS SETNAME OUT TRACE");
+        ctrl_evalfb(a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
         return;
     }
     if a[0] == "gencomp" {
