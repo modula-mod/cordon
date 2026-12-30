@@ -125,6 +125,19 @@ further builtins serve local / client use:
   resolved via `getaddrinfo`). The connected socket gets 5-second
   send/receive timeouts and SIGPIPE is ignored. Returns the connected
   fd, or -1 on failure (for example a closed port).
+- `net_listen_unix(path) -> i64` — Unix-domain stream listener. Any
+  stale socket at `path` is unlinked, the socket is created under a
+  0077 umask and chmodded 0600, and the returned fd is used with
+  `net_accept`, `net_read`, `net_write` and `net_close` exactly like
+  a TCP listener. Returns -1 on failure.
+- `net_connect_unix(path) -> i64` — Unix-domain stream client with
+  the same 5-second send/receive timeouts as `net_connect`.
+- `net_peer_name(fd) -> string` — the peer address of an accepted or
+  connected socket (`"127.0.0.1"` for loopback TCP, `"unix"` for a
+  Unix-domain socket, or `""` when unavailable).
+- `now_epoch_ms() -> i64` — wall-clock Unix epoch milliseconds, for
+  provenance and rate windows; `now_ms()` remains the monotonic
+  clock for intervals and must not be presented as epoch time.
 
 ## Not yet in v0.1 (spec-proposed, unimplemented)
 

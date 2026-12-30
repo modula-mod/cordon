@@ -1,0 +1,129 @@
+// net_runtime_proofs.cor — proofs for the Phase C runtime features:
+// net_listen_unix, net_connect_unix, net_peer_name and now_epoch_ms.
+//
+// One binary, server modes launched as subprocesses of itself:
+//   net_runtime_proofs                         run all proofs
+//   net_runtime_proofs unix-server PATH DONE   serve one framed exchange
+//   net_runtime_proofs tcp-server PORT DONE    serve one framed exchange
+//
+// Messages are framed HTTP-style because net_read returns early once
+// a Content-Length body is complete. Prints NET_RUNTIME_PROOFS PASS.
+
+fn nr_frame(body: string) -> string {
+    let crlf: string = chr(13) + chr(10);
+    return "POST / HTTP/1.1" + crlf + "Content-Length: " + str_i64(len(body)) + crlf + crlf + body;
+}
+
+fn nr_contains(s: string, needle: string) -> bool {
+    var i: i64 = 0;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn nr_fail(msg: string) {
+    eprint("NET_RUNTIME_PROOFS FAIL: " + msg);
+    exit(1);
+}
+
+fn nr_unix_server(path: string, done: string) {
+    let lfd: i64 = net_listen_unix(path);
+    if lfd < 0 { nr_fail("net_listen_unix"); }
+    let cfd: i64 = net_accept(lfd);
+    if cfd < 0 { nr_fail("unix net_accept"); }
+    if net_peer_name(cfd) != "unix" { nr_fail("unix peer name"); }
+    let req: string = net_read(cfd, 65536);
+    if !nr_contains(req, "ping") { nr_fail("unix request body"); }
+    let _w: i64 = net_write(cfd, nr_frame("pong"));
+    let _c: i64 = net_close(cfd);
+    let _cl: i64 = net_close(lfd);
+    let _d: bool = write_file(done, "done");
+}
+
+fn nr_tcp_server(port: i64, done: string) {
+    let lfd: i64 = net_listen_local(port);
+    if lfd < 0 { nr_fail("net_listen_local"); }
+    let cfd: i64 = net_accept(lfd);
+    if cfd < 0 { nr_fail("tcp net_accept"); }
+    if net_peer_name(cfd) != "127.0.0.1" { nr_fail("tcp peer name: " + net_peer_name(cfd)); }
+    let req: string = net_read(cfd, 65536);
+    if !nr_contains(req, "ping") { nr_fail("tcp request body"); }
+    let _w: i64 = net_write(cfd, nr_frame("pong"));
+    let _c: i64 = net_close(cfd);
+    let _cl: i64 = net_close(lfd);
+    let _d: bool = write_file(done, "done");
+}
+
+fn nr_wait_done(path: string) -> bool {
+    var tries: i64 = 0;
+    while !file_exists(path) && tries < 100 {
+        let _s: i64 = system("sleep 0.05");
+        tries = tries + 1;
+    }
+    return file_exists(path);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) >= 1 && a[0] == "unix-server" {
+        nr_unix_server(a[1], a[2]);
+        return;
+    }
+    if len(a) >= 1 && a[0] == "tcp-server" {
+        nr_tcp_server(to_i64(a[1]), a[2]);
+        return;
+    }
+
+    let epoch: i64 = now_epoch_ms();
+    if epoch < 1700000000000 { nr_fail("now_epoch_ms is not wall-clock epoch time"); }
+    if now_ms() <= 0 { nr_fail("now_ms"); }
+
+    let usock: string = "/tmp/cordon-net-runtime.sock";
+    let udone: string = "/tmp/cordon-net-runtime-unix.done";
+    let _rm1: i64 = system("rm -f " + usock + " " + udone + " /tmp/cordon-net-runtime-unix.log");
+    let _lu: i64 = system(exe_path() + " unix-server " + usock + " " + udone + " > /tmp/cordon-net-runtime-unix.log 2>&1 &");
+    var ufd: i64 = -1;
+    var tries: i64 = 0;
+    while ufd < 0 && tries < 100 {
+        ufd = net_connect_unix(usock);
+        if ufd < 0 {
+            let _s: i64 = system("sleep 0.05");
+            tries = tries + 1;
+        }
+    }
+    if ufd < 0 { nr_fail("net_connect_unix"); }
+    let _uw: i64 = net_write(ufd, nr_frame("ping"));
+    let uresp: string = net_read(ufd, 65536);
+    if uresp != nr_frame("pong") { nr_fail("unix response"); }
+    let _uc: i64 = net_close(ufd);
+    if !nr_wait_done(udone) { nr_fail("unix server did not finish"); }
+    var mode: string = "";
+    let _stat: i64 = system("stat -c %a " + usock + " > /tmp/cordon-net-runtime-mode.txt");
+    if file_exists("/tmp/cordon-net-runtime-mode.txt") { mode = read_file("/tmp/cordon-net-runtime-mode.txt"); }
+    if mode != "600\n" { nr_fail("unix socket mode is not 0600: " + mode); }
+
+    let port: i64 = 18473;
+    let tdone: string = "/tmp/cordon-net-runtime-tcp.done";
+    let _rm2: i64 = system("rm -f " + tdone + " /tmp/cordon-net-runtime-tcp.log");
+    let _lt: i64 = system(exe_path() + " tcp-server " + str_i64(port) + " " + tdone + " > /tmp/cordon-net-runtime-tcp.log 2>&1 &");
+    var tfd: i64 = -1;
+    tries = 0;
+    while tfd < 0 && tries < 100 {
+        tfd = net_connect("127.0.0.1", port);
+        if tfd < 0 {
+            let _s2: i64 = system("sleep 0.05");
+            tries = tries + 1;
+        }
+    }
+    if tfd < 0 { nr_fail("tcp connect for peer proof"); }
+    let _tw: i64 = net_write(tfd, nr_frame("ping"));
+    let tresp: string = net_read(tfd, 65536);
+    if tresp != nr_frame("pong") { nr_fail("tcp response"); }
+    let _tc: i64 = net_close(tfd);
+    if !nr_wait_done(tdone) { nr_fail("tcp server did not finish"); }
+
+    if net_connect_unix("/tmp/cordon-net-runtime-absent.sock") != -1 { nr_fail("absent unix socket did not refuse"); }
+    print("NET_RUNTIME_PROOFS PASS");
+}

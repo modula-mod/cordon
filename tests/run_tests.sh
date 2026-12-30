@@ -467,6 +467,15 @@ ok "crypto library: Ed25519 strict-semantics review battery (27 verify cases, di
 grep -q "JSON: ALL CHECKS PASS" /tmp/cordon-json.log || { echo "FAIL - json proofs incomplete"; cat /tmp/cordon-json.log; exit 1; }
 ok "data library: JSON parse/canonical/pretty + Base64 (real Seal artefacts verified end to end)"
 
+# Language Programme Phase C runtime features: Unix-domain sockets,
+# socket peer identity and the wall-clock epoch builtin. The relays
+# in deploy/ and the public Pandora proxy stand on these primitives;
+# the proof is self-contained on loopback and /tmp sockets.
+"$CORDON" build tests/net_runtime_proofs.cor -o /tmp/cordon-net-runtime-proofs > /dev/null || { echo "FAIL - net runtime proofs build"; exit 1; }
+/tmp/cordon-net-runtime-proofs > /tmp/cordon-net-runtime.log 2>&1 || { echo "FAIL - net runtime proofs"; cat /tmp/cordon-net-runtime.log; exit 1; }
+grep -q "NET_RUNTIME_PROOFS PASS" /tmp/cordon-net-runtime.log || { echo "FAIL - net runtime proofs incomplete"; cat /tmp/cordon-net-runtime.log; exit 1; }
+ok "runtime networking: Unix sockets (0600), peer identity and wall-clock epoch proofs"
+
 # Phase 0 enforcement (LANGUAGE-PROGRAMME.md): no NEW foreign files
 # beyond the enforcement baseline — the suite-level fence behind the
 # commit-time hook (tools/enforcement/hooks/pre-commit). Fires in

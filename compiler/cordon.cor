@@ -953,7 +953,8 @@ fn is_builtin(n: string) -> bool {
         || n == "zeros_f32" || n == "zeros_i64" || n == "zeros_u8"
         || n == "hw_threads"
         || n == "net_listen" || n == "net_accept" || n == "net_read" || n == "net_write" || n == "net_close"
-        || n == "net_connect" || n == "net_listen_local";
+        || n == "net_connect" || n == "net_listen_local"
+        || n == "net_listen_unix" || n == "net_connect_unix" || n == "net_peer_name" || n == "now_epoch_ms";
 }
 
 fn is_numeric_t(t: string) -> bool {
@@ -1573,6 +1574,12 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "now_ms" {
                     return "i64";
                 }
+                if callee.text == "now_epoch_ms" {
+                    return "i64";
+                }
+                if callee.text == "net_peer_name" {
+                    return "string";
+                }
                 if callee.text == "ftrunc" {
                     return "i64";
                 }
@@ -1627,8 +1634,11 @@ fn check_expr(ctx: Ctx, env: Env, e: Node, in_ai: bool) -> string {
                 if callee.text == "hw_threads" {
                     return "i64";
                 }
-                if callee.text == "net_listen" || callee.text == "net_accept" || callee.text == "net_write" || callee.text == "net_close" || callee.text == "net_connect" || callee.text == "net_listen_local" {
+                if callee.text == "net_listen" || callee.text == "net_accept" || callee.text == "net_write" || callee.text == "net_close" || callee.text == "net_connect" || callee.text == "net_listen_local" || callee.text == "net_listen_unix" || callee.text == "net_connect_unix" {
                     return "i64";
+                }
+                if callee.text == "net_peer_name" {
+                    return "string";
                 }
                 if callee.text == "net_read" {
                     return "string";
@@ -1680,6 +1690,9 @@ fn prelude_lines() -> Array<string> {
     push(lines, "#include <thread>");
     push(lines, "#include <omp.h>");
     push(lines, "#include <sys/socket.h>");
+    push(lines, "#include <sys/un.h>");
+    push(lines, "#include <sys/stat.h>");
+    push(lines, "#include <arpa/inet.h>");
     push(lines, "#include <netinet/in.h>");
     push(lines, "#include <netdb.h>");
     push(lines, "#include <unistd.h>");
@@ -1795,6 +1808,7 @@ fn prelude_lines() -> Array<string> {
     push(lines, "static long long cordon_abs(long long v) { return llabs(v); }");
     push(lines, "static double cordon_abs(double v) { return fabs(v); }");
     push(lines, "static long long cordon_now_ms() { return (long long)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count(); }");
+    push(lines, "static long long cordon_now_epoch_ms() { return (long long)chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(); }");
     push(lines, "static long long cordon_f64_bits(double v) { long long b; memcpy(&b, &v, 8); return b; }");
     push(lines, "static double cordon_bits_f64(long long b) { double v; memcpy(&v, &b, 8); return v; }");
     push(lines, "static long long cordon_f64_byte(double v, long long k) { unsigned char b[8]; memcpy(b, &v, 8); return (long long)b[k & 7]; }");
@@ -1881,6 +1895,39 @@ fn prelude_lines() -> Array<string> {
     push(lines, "    if (fd < 0) return -1;");
     push(lines, "    size_t sent = 0; while (sent < data.size()) { ssize_t n = ::send((int)fd, data.data() + sent, data.size() - sent, 0); if (n <= 0) return -1; sent += (size_t)n; }");
     push(lines, "    return (long long)sent;");
+    push(lines, "}");
+    push(lines, "static long long cordon_net_listen_unix(const string& path) {");
+    push(lines, "    signal(SIGPIPE, SIG_IGN);");
+    push(lines, "    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return -1;");
+    push(lines, "    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);");
+    push(lines, "    if (fd < 0) return -1;");
+    push(lines, "    ::unlink(path.c_str());");
+    push(lines, "    mode_t old_umask = ::umask(0077);");
+    push(lines, "    sockaddr_un addr{}; addr.sun_family = AF_UNIX; ::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);");
+    push(lines, "    if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0) { ::umask(old_umask); ::close(fd); return -1; }");
+    push(lines, "    ::umask(old_umask);");
+    push(lines, "    ::chmod(path.c_str(), 0600);");
+    push(lines, "    if (::listen(fd, 64) < 0) { ::close(fd); ::unlink(path.c_str()); return -1; }");
+    push(lines, "    return (long long)fd;");
+    push(lines, "}");
+    push(lines, "static long long cordon_net_connect_unix(const string& path) {");
+    push(lines, "    signal(SIGPIPE, SIG_IGN);");
+    push(lines, "    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return -1;");
+    push(lines, "    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);");
+    push(lines, "    if (fd < 0) return -1;");
+    push(lines, "    sockaddr_un addr{}; addr.sun_family = AF_UNIX; ::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);");
+    push(lines, "    if (::connect(fd, (sockaddr*)&addr, sizeof(addr)) < 0) { ::close(fd); return -1; }");
+    push(lines, "    timeval tv{}; tv.tv_sec = 5; tv.tv_usec = 0; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));");
+    push(lines, "    return (long long)fd;");
+    push(lines, "}");
+    push(lines, "static string cordon_net_peer_name(long long fd) {");
+    push(lines, "    if (fd < 0) return string();");
+    push(lines, "    sockaddr_storage addr{}; socklen_t len = sizeof(addr);");
+    push(lines, "    if (::getpeername((int)fd, (sockaddr*)&addr, &len) < 0) return string();");
+    push(lines, "    if (addr.ss_family == AF_INET) { char buf[INET_ADDRSTRLEN]{}; sockaddr_in* a = (sockaddr_in*)&addr; if (::inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf))) return string(buf); }");
+    push(lines, "    if (addr.ss_family == AF_INET6) { char buf[INET6_ADDRSTRLEN]{}; sockaddr_in6* a = (sockaddr_in6*)&addr; if (::inet_ntop(AF_INET6, &a->sin6_addr, buf, sizeof(buf))) return string(buf); }");
+    push(lines, "    if (addr.ss_family == AF_UNIX) return string(\"unix\");");
+    push(lines, "    return string();");
     push(lines, "}");
     push(lines, "static long long cordon_net_close(long long fd) { if (fd < 0) return 0; return (long long)::close((int)fd); }");
     return lines;
@@ -2088,13 +2135,13 @@ fn cg_typeof(cg: Cg, e: Node) -> string {
             if n == "len" {
                 return "i64";
             }
-            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" || n == "getenv" || n == "exe_path" {
+            if n == "read_file" || n == "substring" || n == "chr" || n == "join" || n == "str_i64" || n == "str_f64" || n == "getenv" || n == "exe_path" || n == "net_peer_name" {
                 return "string";
             }
             if n == "args" {
                 return "Array<string>";
             }
-            if n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "ftrunc" || n == "f64_bits" {
+            if n == "to_i64" || n == "ord_at" || n == "system" || n == "now_ms" || n == "now_epoch_ms" || n == "ftrunc" || n == "f64_bits" {
                 return "i64";
             }
             if n == "bits_f64" {
@@ -2482,6 +2529,12 @@ fn gen_call(cg: Cg, e: Node) -> string {
     if n == "now_ms" {
         return "cordon_now_ms()";
     }
+    if n == "now_epoch_ms" {
+        return "cordon_now_epoch_ms()";
+    }
+    if n == "net_listen_unix" { return "cordon_net_listen_unix(" + args[0] + ")"; }
+    if n == "net_connect_unix" { return "cordon_net_connect_unix(" + args[0] + ")"; }
+    if n == "net_peer_name" { return "cordon_net_peer_name(" + args[0] + ")"; }
     if n == "ftrunc" {
         return "((long long)(" + args[0] + "))";
     }
