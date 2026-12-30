@@ -222,6 +222,80 @@ never silent):
   honest end of the road this programme starts on — stated as
   direction, not as schedule.
 
+## Part 3 — Domain primitives with a small core (chartered 2026-12-30)
+
+*Andrei's direction (00:28): "extend the language itself with
+domain-specific primitives for documents, databases, media and
+distributed computation, while preserving a small core." The
+seven domains are chartered in the goal file
+`CORDON-DOMAINS.md` — Code, Reason, Research, Memory, Language,
+Vision, Business — **Code first**. This part charters the
+language side of that architecture. **No implementation in
+this pass; the phase is sequenced after purity** (the Part 1
+migration reaches COMPLIANCE: PASS first, or Andrei directs
+otherwise by name).*
+
+**The design tension, stated honestly.** Two goods pull
+against each other: a language that grows the primitives its
+domains need (documents, databases, media, distributed
+computation) and a core small enough to hold in one mind and
+prove things about. The resolution is architectural, not
+rhetorical:
+
+- **The core stays small and frozen.** The core is where the
+  epistemic discipline lives — the grade lattice, the three
+  introduction forms, the scope machinery (Phase 3 design).
+  Domain growth does not enter it. The core changes only
+  under the Phase 3 growth rule: demonstrated need, fixpoint
+  preserved, budget accounted.
+- **Domain primitives grow outside the core, as
+  libraries/domains in Cordon.** A documents domain, a
+  database domain, a media domain, a distributed-computation
+  domain — each a Cordon library with its own primitives,
+  admitted the way lineage advances: by proof. Compiled,
+  tested, fixpoint preserved, compliance green. A primitive
+  that cannot meet that bar stays a proposal.
+- **No domain primitive may weaken the core's epistemic
+  rules — non-compliance by construction, not by review.**
+  Concretely: (i) a domain primitive's outputs carry grades
+  like everything else — a documents primitive that extracts
+  claims from a PDF returns them **TESTING** (or scoped
+  PROVEN where it ran an introduction form against the
+  estate), never unmarked-and-therefore-trusted; a primitive
+  that returned unmarked claims would be non-compliant by
+  construction, the way a foreign file is a C-001 violation
+  by construction. (ii) **Domains cannot mint new
+  introduction forms.** The three kinds (execution, estate
+  check, sealed-artefact check) are the core's, closed set.
+  A domain check that wants to ground PROVEN must *be* one
+  of the three — a database primitive proves by executing
+  against the database or checking against the estate, not
+  by declaring a fourth door. (iii) A domain primitive that
+  needs a capability the core lacks files the need against
+  the core's growth rule; it does not route around it
+  through `system(` or a foreign call.
+
+**The primitive families, mapped to the domains** (charter
+level — design per family comes with its phase):
+documents (parse, extract, cite — Research, Language);
+databases (query, transact, prove-by-execution against
+stored state — Business, Memory); media (decode, describe,
+embed — Vision); distributed computation (address, send,
+replicate, verify-at-a-distance — the substrate every
+domain eventually needs). **Cordon Code is the first domain
+programme**: its primitives are the ones this programme
+already lives on — build, test, verify — and the compiler
+as the perfect verifier is its founding instrument, per the
+2026-12-29 domain decision.
+
+**Sequencing.** Charter now; design per family after the
+purity migration lands (Part 1) and alongside the epistemic
+stages (Phase 3, E1–E3) that give the primitives their grade
+discipline. The first implementation slice is expected to
+be Cordon Code's, because its consumers (this programme)
+already exist and its evidence bar (the compiler verifies)
+is the cheapest to meet honestly.
+
 ## Sequencing against the rest of the programme
 
 The atomic programme's bursts own the box's heavy compute;
@@ -275,3 +349,12 @@ suite says COMPLIANCE: PASS; this log is the running record.
   Fixpoint: untouched (no compiler sources modified; the
   gate edit is to a tool, and the suite's bootstrap proof
   remains the standing verification).
+
+**2026-12-30 — Part 3 chartered (Andrei, 00:28).** Domain
+primitives with a small core added as a chartered phase:
+seven domains (Code first, per `CORDON-DOMAINS.md`),
+primitives growing as Cordon libraries outside the frozen
+epistemic core, each admitted by proof, none permitted to
+weaken the core's epistemic rules (no unmarked claims, no
+new introduction forms). No implementation in this pass;
+sequenced after purity.
