@@ -79,6 +79,19 @@ struct InfStepScratch {
     att_scores: Array<f32>;
     v_pred: Array<f32>;
     logits: Array<f32>;
+    // Architecture-phase B1 hook (place-class embeddings, streaming
+    // path): when place_on == 1, inf_step_stream adds place[cls * D + d]
+    // to the embedding of every digit token, cls = min(place_run, 3)
+    // with place_run counting the digit tokens of the current run fed
+    // before this one on this stream. place_on == 0 for every stock
+    // caller (the table is zero and place_run is never maintained), so
+    // the step is bit-identical to stock. place_run is stream state
+    // carried in the scratch: a caller that installs a table sets
+    // place_on before the stream starts and resets place_run whenever
+    // a stream restarts.
+    place: Array<f32>;
+    place_on: i64;
+    place_run: i64;
 }
 
 // Chunk activation buffer for exact analytical BPTT + chunked SW attention
@@ -127,6 +140,16 @@ struct InfBuf {
     dx_next: Array<f32>;
     dxn: Array<f32>;
     dxnf_aux: Array<f32>;
+    // Architecture-phase B1 hooks (place-class embeddings, chunk
+    // path): when place_on == 1, inf_forward_chunk adds
+    // place[cls * D + d] to the embedding of every digit token (cls
+    // from inf_place_class) and inf_backward_from_dlogits accumulates
+    // the matching input-side gradient into dplace. place_on == 0 for
+    // every stock caller: both hooks are skipped and training is
+    // bit-identical to stock.
+    place: Array<f32>;
+    dplace: Array<f32>;
+    place_on: i64;
     dq: Array<f32>;
     dk: Array<f32>;
     dv: Array<f32>;
@@ -892,7 +915,10 @@ fn inf_alloc_step_scratch(c: InfConfig) -> InfStepScratch {
         h3: zeros_f32(c.MLP),
         att_scores: zeros_f32(c.W),
         v_pred: zeros_f32(HD),
-        logits: zeros_f32(c.V)
+        logits: zeros_f32(c.V),
+        place: zeros_f32(5 * c.D),
+        place_on: 0,
+        place_run: 0
     };
 }
 
@@ -974,6 +1000,9 @@ fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
         dx_next: zeros_f32(T_cap * c.D),
         dxn: zeros_f32(T_cap * c.D),
         dxnf_aux: zeros_f32(T_cap * c.D),
+        place: zeros_f32(5 * c.D),
+        dplace: zeros_f32(5 * c.D),
+        place_on: 0,
         dq: zeros_f32(T_cap * c.D),
         dk: zeros_f32(T_cap * c.D),
         dv: zeros_f32(T_cap * c.D),
@@ -1141,6 +1170,19 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
     let wte_off: i64 = tok_id * D;
     for d in 0..D {
         sc.x[d] = m.wte[wte_off + d];
+    }
+    if sc.place_on == 1 {
+        if tok_id >= 48 && tok_id <= 57 {
+            var cls: i64 = sc.place_run;
+            if cls > 3 { cls = 3; }
+            let p_off: i64 = cls * D;
+            for d in 0..D {
+                sc.x[d] = sc.x[d] + sc.place[p_off + d];
+            }
+            sc.place_run = sc.place_run + 1;
+        } else {
+            sc.place_run = 0;
+        }
     }
 
     for l in 0..m.cfg.L {
@@ -1333,6 +1375,35 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
 // Chunked State-Carrying Forward & Exact Analytical Backward (Training)
 // =========================================================================
 
+// B1 place class of the token at chunk position t: digit tokens (ids
+// 48..57) are classified by their rank within the current digit run
+// counted from the START of the run (0 = first digit, 1 = second,
+// 2 = third, 3 = fourth-or-later); non-digit tokens return -1 (no
+// embedding added). The design doc (MODEL-ARCHITECTURE-PHASE.md
+// section 6, arm B1) specifies distance from the END of the run; that
+// quantity is not a causal function of the stream — a streaming
+// server consuming a generated digit cannot know how many digits
+// will follow it — so training and serving could never agree on it
+// for generated tokens. Rank-from-start is its causal sibling: a
+// function of the prefix alone, identical in the chunk forward, the
+// streaming step and the probe dump, and at every completed run the
+// pair (rank, run length) determines the end-distance exactly. The
+// class is chunk-local; every B1 caller forwards complete sequences,
+// so a run never spans a chunk boundary in practice. See
+// docs/v1/ARCHPHASE-B1-RESULTS.md, Amendment A.
+fn inf_place_class(seq: Array<i64>, tok_off: i64, t: i64) -> i64 {
+    let id: i64 = seq[tok_off + t];
+    if id < 48 || id > 57 { return -1; }
+    var k: i64 = 0;
+    var j: i64 = t - 1;
+    while j >= 0 && seq[tok_off + j] >= 48 && seq[tok_off + j] <= 57 {
+        k = k + 1;
+        j = j - 1;
+    }
+    if k > 3 { k = 3; }
+    return k;
+}
+
 fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, has_targets: i64, T: i64, var st: InfStreamState, var buf: InfBuf) -> f64 {
     let D: i64 = m.cfg.D;
     let H: i64 = m.cfg.H;
@@ -1354,6 +1425,15 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
         let dst_off: i64 = t * D;
         for d in 0..D {
             buf.layers[0].x_in[dst_off + d] = m.wte[src_off + d];
+        }
+        if buf.place_on == 1 {
+            let cls: i64 = inf_place_class(seq, tok_off, t);
+            if cls >= 0 {
+                let p_off: i64 = cls * D;
+                for d in 0..D {
+                    buf.layers[0].x_in[dst_off + d] = buf.layers[0].x_in[dst_off + d] + buf.place[p_off + d];
+                }
+            }
         }
     }
 
@@ -1871,13 +1951,29 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
         l = l - 1;
     }
 
-    // Backprop into token embeddings wte
+    // Backprop into token embeddings wte. B1: the same input-side
+    // gradient also accumulates into buf.dplace at the token's place
+    // class (x_in = wte[id] + place[cls], so both summands receive the
+    // full dx). dplace is zeroed here, per backward call, so it holds
+    // exactly this chunk's table gradient for the trainer to collect.
+    if buf.place_on == 1 {
+        for i in 0..(5 * D) { buf.dplace[i] = 0.0; }
+    }
     for t in 0..T {
         let id: i64 = seq[tok_off + t];
         let w_off: i64 = id * D;
         let dx_off: i64 = t * D;
         for d in 0..D {
             g.wte[w_off + d] = g.wte[w_off + d] + buf.dx[dx_off + d];
+        }
+        if buf.place_on == 1 {
+            let cls: i64 = inf_place_class(seq, tok_off, t);
+            if cls >= 0 {
+                let p_off: i64 = cls * D;
+                for d in 0..D {
+                    buf.dplace[p_off + d] = buf.dplace[p_off + d] + buf.dx[dx_off + d];
+                }
+            }
         }
     }
 }

@@ -5,6 +5,8 @@
 //       sample numbers in isolation and in prompt context. No model needed.
 //
 //   actdump MODEL.cinf ITEMS.tsv OUT.tsv
+//   actdumpb1 MODEL.cinf PLACE.bin ITEMS.tsv OUT.tsv
+//       actdump with the B1 place-class table installed (arm B1).
 //       Teacher-forced forward pass per item (read-only on the checkpoint).
 //       Locates the target number's token span in the prompt (params field
 //       "pv:<num>,<place>"), then dumps residual-stream (x_in per layer,
@@ -167,7 +169,23 @@ fn mind_vec_csv(a: Array<f32>, off: i64, n: i64) -> string {
     return s;
 }
 
-fn mind_actdump(model_path: string, items_path: string, out_path: string) {
+// B1 place-table sidecar (weights only; format owned by
+// tools/ace/ace_model.cor — "PLB1" | u32 version | u32 D | w | m | v |
+// FNV-1a). Read with the same integrity checks as the writer.
+fn mind_b1_table(path: string, D: i64) -> Array<f32> {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = 5 * D;
+    m01_require(len(b) == 12 + n * 12 + 8, "place sidecar size in " + path);
+    m01_require(b[0] == 80 && b[1] == 76 && b[2] == 66 && b[3] == 49, "place sidecar magic in " + path);
+    m01_require(cinf_get_u32(b, 4) == 1 && cinf_get_u32(b, 8) == D, "place sidecar header in " + path);
+    m01_require(cinf_get_i64(b, len(b) - 8) == cinf_fnv1a_bytes(b, len(b) - 8), "place sidecar checksum in " + path);
+    var w: Array<f32> = zeros_f32(n);
+    var p: i64 = 12;
+    for i in 0..n { w[i] = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4; }
+    return w;
+}
+
+fn mind_actdump(model_path: string, place_path: string, items_path: string, out_path: string) {
     var items: Array<MindItem> = mind_load_items(items_path);
     var mdl: InfModel = v1_read_model(model_path);
     var tok: InfTok = m01_tok();
@@ -175,6 +193,10 @@ fn mind_actdump(model_path: string, items_path: string, out_path: string) {
     let D: i64 = mdl.cfg.D;
     let MLP: i64 = mdl.cfg.MLP;
     var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    if len(place_path) > 0 {
+        buf.place = mind_b1_table(place_path, D);
+        buf.place_on = 1;
+    }
     var out: string = "# cfg L=" + str_i64(L) + " D=" + str_i64(D) + " MLP=" + str_i64(MLP) + " model=" + model_path + "\n";
     var skipped: i64 = 0;
     for i in 0..len(items) {
@@ -278,7 +300,12 @@ fn main() {
     }
     if a[0] == "actdump" {
         m01_require(len(a) == 4, "actdump MODEL.cinf ITEMS.tsv OUT.tsv");
-        mind_actdump(a[1], a[2], a[3]);
+        mind_actdump(a[1], "", a[2], a[3]);
+        return;
+    }
+    if a[0] == "actdumpb1" {
+        m01_require(len(a) == 5, "actdumpb1 MODEL.cinf PLACE.bin ITEMS.tsv OUT.tsv");
+        mind_actdump(a[1], a[2], a[3], a[4]);
         return;
     }
     m01_require(false, "unknown subcommand");
