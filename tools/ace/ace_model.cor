@@ -1,4 +1,4 @@
-// tools/ace/ace_model.cor — ACE model tool: probe + burst + burstc1.
+// tools/ace/ace_model.cor — ACE model tool: probe + burst + burstc1 + burst16.
 //
 //   probe MODEL.cinf ITEMS.tsv OUT.tsv
 //       Greedy-score a checkpoint on an ACE item set (house V2Item TSV).
@@ -575,6 +575,182 @@ fn ace_burst_c1(src: string, mix_path: string, outdir: string, steps: i64, lr: f
     eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
 }
 
+// burst16: the batched-GEMM burst (docs/v1/GEMM-BATCH.md). Identical
+// contract to burst — same pack stream, same shuffle/RNG consumption,
+// same LR schedule, same freeze discipline — but the 16 lane-sequences
+// of each step execute through inf_forward16 / inf_backward16: the
+// contraction-over-K GEMMs run once per step at M = sum(T_i), the dW
+// products stay per-lane, and loss accounting plus inf_add_grads run
+// in the original pack order. Buffer slots are assigned to each step's
+// packs in descending-length order (caps are the pool's 16 largest
+// pack lengths); slot assignment permutes scratch only, never
+// arithmetic.
+// ---------------------------------------------------------------------------
+
+fn ace_burst16(src: string, mix_path: string, outdir: string, steps: i64, lr: f32, seed: i64, base_step: i64) {
+    m01_require(lr > 0.0 && lr <= 0.0002, "LR must be in (0, 2e-4] (diagnosis stability bound)");
+    m01_require(steps > 0 && steps <= 100000, "steps bound");
+    let parent: string = ace_verify_dir(src);
+    var items: Array<AceItem> = ace_load_items(mix_path);
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = v1_read_model(src + "/model.cinf");
+    var opt: InfAdamW = InfAdamW { step: base_step, m: ace_moment(src + "/m.cinf"), v: ace_moment(src + "/v.cinf") };
+    var packs: Array<OneTokPack> = [];
+    var famidx: Array<i64> = [];
+    var fams: Array<string> = [];
+    for i in 0..len(items) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, items[i].prompt, items[i].completion, 255);
+        m01_require(pk.valid, "burst pack invalid");
+        push(packs, pk);
+        var fi: i64 = -1;
+        for j in 0..len(fams) { if fams[j] == items[i].kind { fi = j; } }
+        if fi < 0 { push(fams, items[i].kind); fi = len(fams) - 1; }
+        push(famidx, fi);
+    }
+    // Lane workspace: caps are the pool's 16 largest pack lengths.
+    var plen: Array<i64> = [];
+    for i in 0..len(packs) { push(plen, len(packs[i].ids) - 1); }
+    var sorted: Array<i64> = [];
+    for i in 0..len(plen) { push(sorted, plen[i]); }
+    for i in 1..len(sorted) {
+        var j: i64 = i;
+        while j > 0 && sorted[j] > sorted[j - 1] {
+            let t: i64 = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = t;
+            j = j - 1;
+        }
+    }
+    var sts16: Array<InfStreamState> = [];
+    var bufs16: Array<InfBuf> = [];
+    var grads16: Array<InfGrads> = [];
+    var smax: i64 = 0;
+    for s in 0..16 {
+        var c: i64 = sorted[s % len(sorted)];
+        if c < 1 { c = 1; }
+        smax = smax + c;
+        push(sts16, inf_alloc_state(mdl.cfg));
+        push(bufs16, inf_alloc_buf(mdl.cfg, c));
+        push(grads16, inf_alloc_grads(mdl.cfg));
+    }
+    var sc16: InfGemm16 = inf_alloc_gemm16(mdl.cfg, smax);
+    var acc: InfGrads = inf_alloc_grads(mdl.cfg);
+    var order: Array<i64> = [];
+    for i in 0..len(packs) { push(order, i); }
+    var rng: InfRng = inf_rng_make(seed);
+    ace_shuffle(rng, order);
+    var pos: i64 = 0;
+    var tokens: i64 = 0;
+    var fam_loss: Array<f64> = [];
+    var fam_cnt: Array<i64> = [];
+    for j in 0..len(fams) { push(fam_loss, 0.0); push(fam_cnt, 0); }
+    eprint("ACE BURST start src_step=" + str_i64(base_step) + " steps=" + str_i64(steps)
+        + " pool=" + str_i64(len(packs)) + " lr=" + str_f64(lr) + " parent=" + parent);
+    var step: i64 = 0;
+    var win_loss: f64 = 0.0;
+    var win_n: i64 = 0;
+    while step < steps {
+        inf_zero_grads(acc);
+        // Draw the step's 16 packs in the original order.
+        var didx: Array<i64> = [];
+        var dlen: Array<i64> = [];
+        for draw in 0..16 {
+            if pos >= len(order) { ace_shuffle(rng, order); pos = 0; }
+            let idx: i64 = order[pos];
+            pos = pos + 1;
+            push(didx, idx);
+            push(dlen, plen[idx]);
+        }
+        // Assign draws to buffer slots in descending-length order.
+        var dord: Array<i64> = [];
+        for draw in 0..16 { push(dord, draw); }
+        for i in 1..16 {
+            var j: i64 = i;
+            while j > 0 && dlen[dord[j]] > dlen[dord[j - 1]] {
+                let t: i64 = dord[j - 1];
+                dord[j - 1] = dord[j];
+                dord[j] = t;
+                j = j - 1;
+            }
+        }
+        var slot_of: Array<i64> = [];
+        for draw in 0..16 { push(slot_of, 0); }
+        var Ts: Array<i64> = [];
+        var offs: Array<i64> = [];
+        var ids16: Array<Array<i64>> = [];
+        var mask16: Array<i64> = [];
+        var run_off: i64 = 0;
+        for slot in 0..16 {
+            let draw: i64 = dord[slot];
+            slot_of[draw] = slot;
+            push(Ts, dlen[draw]);
+            push(offs, run_off);
+            run_off = run_off + dlen[draw];
+            push(ids16, packs[didx[draw]].ids);
+            push(mask16, packs[didx[draw]].mask_start);
+        }
+        for slot in 0..16 {
+            inf_reset_state(sts16[slot]);
+            inf_zero_grads(grads16[slot]);
+        }
+        inf_forward16(mdl, ids16, Ts, offs, sts16, bufs16, sc16);
+        var losses: Array<f64> = [];
+        for slot in 0..16 {
+            let loss: f64 = inf_dlogits_masked(mdl, ids16[slot], 0, 1, Ts[slot], mask16[slot], bufs16[slot], 0.0625);
+            m01_require(inf_is_finite(loss), "nonfinite lane loss");
+            push(losses, loss);
+        }
+        inf_backward16(mdl, ids16, Ts, offs, bufs16, grads16, sc16);
+        for draw in 0..16 {
+            let loss: f64 = losses[slot_of[draw]];
+            let idx: i64 = didx[draw];
+            fam_loss[famidx[idx]] = fam_loss[famidx[idx]] + loss;
+            fam_cnt[famidx[idx]] = fam_cnt[famidx[idx]] + 1;
+            win_loss = win_loss + loss;
+            win_n = win_n + 1;
+            tokens = tokens + dlen[draw];
+        }
+        for draw in 0..16 {
+            inf_add_grads(acc, grads16[slot_of[draw]]);
+        }
+        var lrt: f32 = lr;
+        if step < 10 { lrt = lr * (step + 1) / 10.0; }
+        let norm: f32 = inf_adamw_step(opt, mdl, acc, lrt, 0.01, 1.0);
+        m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+        step = step + 1;
+        if step % 25 == 0 || step == steps {
+            var line: string = "BURST step=" + str_i64(step) + " loss=" + str_f64(win_loss / win_n) + " tokens=" + str_i64(tokens) + " per-family:";
+            for j in 0..len(fams) {
+                if fam_cnt[j] > 0 { line = line + " " + fams[j] + "=" + str_f64(fam_loss[j] / fam_cnt[j]); }
+            }
+            eprint(line);
+            win_loss = 0.0; win_n = 0;
+            for j in 0..len(fams) { fam_loss[j] = 0.0; fam_cnt[j] = 0; }
+        }
+    }
+    // Freeze with house discipline: tmp dir, manifest, verified, cold check.
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "freeze target");
+    ace_save_part(mdl, tmp + "/model.cinf");
+    ace_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    ace_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    let mix_sha: string = sha256(read_file(mix_path));
+    let cursor: string = "cordon-ace-burst\n" + str_i64(base_step + steps) + "\n" + str_i64(steps) + "\n"
+        + str_i64(tokens) + "\n" + parent + "\n" + mix_sha + "\n" + str_i64(seed) + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let manifest: string = ace_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "durability");
+    m01_require(ace_manifest(outdir) == manifest && read_file(outdir + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = v1_read_model(outdir + "/model.cinf");
+    var st: InfStreamState = inf_alloc_state(cold.cfg);
+    var buf: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    let closs: f64 = one_masked_loss_only(cold, packs[0].ids, len(packs[0].ids) - 1, packs[0].mask_start, st, buf);
+    m01_require(inf_is_finite(closs), "cold forward");
+    eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
+}
+
 fn main() {
     var a: Array<string> = args();
     m01_require(len(a) >= 1, "subcommand");
@@ -595,5 +771,11 @@ fn main() {
         ace_burst_c1(a[1], a[2], a[3], to_i64(a[4]), lrf2, to_i64(a[6]), to_i64(a[7]));
         return;
     }
-    m01_require(false, "unknown subcommand");
+
+    if a[0] == "burst16" {
+            m01_require(len(a) == 8, "burst16 SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
+            var lrf: f32 = to_f64(a[5]);
+            ace_burst16(a[1], a[2], a[3], to_i64(a[4]), lrf, to_i64(a[6]), to_i64(a[7]));
+            return;
+        }    m01_require(false, "unknown subcommand");
 }

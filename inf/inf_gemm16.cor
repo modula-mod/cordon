@@ -1,0 +1,962 @@
+// inf/inf_gemm16.cor — Batched-GEMM restructure of the ACE burst path.
+//
+// Design: docs/v1/GEMM-BATCH.md. Rule: faster, never different. The 16
+// lane-sequences of one optimiser step run their contraction-over-K
+// GEMMs as single batched kernels at M = sum(T_i) (~1,248) instead of
+// 16 kernels at M = T_i (~78). Every output element keeps its exact
+// original accumulation order:
+//
+//   - inf_mm_nn16 / inf_mm_nt_add16 batch ROWS only. A row's output
+//     elements contract over K (or N) ascending, operands unchanged.
+//   - Lane-aligned blocking: each lane's rows are processed by exactly
+//     the path the per-lane kernel would take — its own 4-row blocks
+//     (inf_mm_nn_blk) and its own remainder rows through the zero-skip
+//     remainder loop (inf_mm_nn_rem) — so the blocked/remainder split,
+//     the only M-dependent numeric branch in inf_mm_nn, is preserved
+//     per lane by construction.
+//   - inf_mm_nt_add16 takes the blocked/fallback branch PER LANE with
+//     that lane's T (the decay/beta products, N = H = 8, always take
+//     the fallback, as today). The weight transpose is a pure copy,
+//     computed once per batched call instead of once per lane.
+//   - The dW products (inf_mm_tn_add) are NOT batched: they contract
+//     over the row dimension, and a cross-lane chain would
+//     re-parenthesise each lane's sum. They stay per-lane (see the
+//     design doc, section 2).
+//   - The mixer scalar sections below (inf_delta_fwd, inf_sw_fwd,
+//     inf_delta_bwd, inf_sw_bwd) are the corresponding sections of
+//     inf_forward_chunk / inf_backward_from_dlogits extracted verbatim
+//     (only buf.layers[l]. -> la. and st.layers[l]. -> stl. reference
+//     substitutions). The originals are untouched; the existing burst
+//     path is byte-for-byte unchanged.
+
+// ---------------------------------------------------------------------------
+// Flat copy helpers (pure copies: bit-exact by construction)
+// ---------------------------------------------------------------------------
+
+fn inf_gather16(var dst: Array<f32>, var src: Array<f32>, dst_off: i64, n: i64) {
+    if n >= 65536 {
+        parallel for i in 0..n {
+            dst[dst_off + i] = src[i];
+        }
+    } else {
+        for i in 0..n {
+            dst[dst_off + i] = src[i];
+        }
+    }
+}
+
+fn inf_scatter16(var dst: Array<f32>, var src: Array<f32>, src_off: i64, n: i64) {
+    if n >= 65536 {
+        parallel for i in 0..n {
+            dst[i] = src[src_off + i];
+        }
+    } else {
+        for i in 0..n {
+            dst[i] = src[src_off + i];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane-aligned batched GEMM kernels
+// ---------------------------------------------------------------------------
+
+// One remainder row of inf_mm_nn, verbatim (zero-skip included).
+fn inf_mm_nn_rem(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, i: i64, K: i64, N: i64) {
+    let a_off: i64 = i * K;
+    let c_off: i64 = i * N;
+    for k in 0..K {
+        let av: f32 = A[a_off + k];
+        if av == 0.0 { continue; }
+        let b_off: i64 = k * N;
+        for j in 0..N {
+            C[c_off + j] = C[c_off + j] + av * B[b_off + j];
+        }
+    }
+}
+
+// C[rows of all lanes] = (add ? C : 0) + A @ B, lane-aligned (see header).
+fn inf_mm_nn16(var A: Array<f32>, var B: Array<f32>, var C: Array<f32>, var offs: Array<i64>, var Ts: Array<i64>, S: i64, K: i64, N: i64, add: i64) {
+    if add == 0 {
+        parallel for idx in 0..(S * N) {
+            C[idx] = 0.0;
+        }
+    }
+    var rows: Array<i64> = [];
+    for s in 0..len(Ts) {
+        let nb: i64 = Ts[s] / 4;
+        for b in 0..nb {
+            push(rows, offs[s] + b * 4);
+        }
+    }
+    if len(rows) >= 4 {
+        parallel for b in 0..len(rows) {
+            inf_mm_nn_blk(A, B, C, rows[b], K, N);
+        }
+    } else {
+        for b in 0..len(rows) {
+            inf_mm_nn_blk(A, B, C, rows[b], K, N);
+        }
+    }
+    for s in 0..len(Ts) {
+        var i: i64 = offs[s] + (Ts[s] / 4) * 4;
+        let i_end: i64 = offs[s] + Ts[s];
+        while i < i_end {
+            inf_mm_nn_rem(A, B, C, i, K, N);
+            i = i + 1;
+        }
+    }
+}
+
+// The W transpose phase of inf_mm_nt_add, verbatim (pure copies).
+fn inf_transpose16(var W: Array<f32>, var WT: Array<f32>, K: i64, N: i64) {
+    let nkb: i64 = (K + 15) / 16;
+    if nkb >= 4 {
+        parallel for b in 0..nkb {
+            inf_transpose_blk(W, WT, b * 16, K, N);
+        }
+    } else {
+        for b in 0..nkb {
+            inf_transpose_blk(W, WT, b * 16, K, N);
+        }
+    }
+}
+
+// dX[rows of all lanes] += dY @ W^T, with the blocked/fallback branch
+// taken per lane exactly as inf_mm_nt_add takes it for that lane's T.
+fn inf_mm_nt_add16(var dY: Array<f32>, var W: Array<f32>, var dX: Array<f32>, var offs: Array<i64>, var Ts: Array<i64>, K: i64, N: i64) {
+    var any_blocked: bool = false;
+    for s in 0..len(Ts) {
+        if Ts[s] >= 8 && K >= 16 && N >= 16 { any_blocked = true; }
+    }
+    if any_blocked {
+        var WT: Array<f32> = zeros_f32(N * K);
+        inf_transpose16(W, WT, K, N);
+        var rows: Array<i64> = [];
+        for s in 0..len(Ts) {
+            if Ts[s] >= 8 && K >= 16 && N >= 16 {
+                let nb: i64 = Ts[s] / 4;
+                for b in 0..nb {
+                    push(rows, offs[s] + b * 4);
+                }
+            }
+        }
+        if len(rows) >= 4 {
+            parallel for b in 0..len(rows) {
+                inf_mm_nn_blk(dY, WT, dX, rows[b], N, K);
+            }
+        } else {
+            for b in 0..len(rows) {
+                inf_mm_nn_blk(dY, WT, dX, rows[b], N, K);
+            }
+        }
+        for s in 0..len(Ts) {
+            if Ts[s] >= 8 && K >= 16 && N >= 16 {
+                var i: i64 = offs[s] + (Ts[s] / 4) * 4;
+                let i_end: i64 = offs[s] + Ts[s];
+                while i < i_end {
+                    inf_mm_nn_rem(dY, WT, dX, i, N, K);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    for s in 0..len(Ts) {
+        if !(Ts[s] >= 8 && K >= 16 && N >= 16) {
+            var i: i64 = offs[s];
+            let i_end: i64 = offs[s] + Ts[s];
+            while i < i_end {
+                let dy_off: i64 = i * N;
+                let dx_off: i64 = i * K;
+                for k in 0..K {
+                    let w_off: i64 = k * N;
+                    var sm: f32 = 0.0;
+                    for j in 0..N {
+                        sm = sm + dY[dy_off + j] * W[w_off + j];
+                    }
+                    dX[dx_off + k] = dX[dx_off + k] + sm;
+                }
+                i = i + 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixer scalar sections, extracted verbatim from inf_forward_chunk and
+// inf_backward_from_dlogits (see header). la = the lane's InfLayerAct,
+// stl = the lane's InfLayerState, buf = the lane's InfBuf (bwd only).
+// ---------------------------------------------------------------------------
+
+fn inf_delta_fwd(var m: InfModel, l: i64, T: i64, var stl: InfLayerState, var la: InfLayerAct) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let eps: f32 = 0.00001;
+    let S_stride: i64 = HD * HD;
+        // --- Gated Delta-Rule Recurrent State Forward (carries state stl.S!) ---
+        for t in 0..T {
+            let x_off: i64 = t * D;
+            let h_base: i64 = t * H;
+            for h in 0..H {
+                var a_log: f32 = m.layers[l].b_decay[h];
+                var b_log: f32 = m.layers[l].b_beta[h];
+                for d in 0..D {
+                    let xv: f32 = la.xn1[x_off + d];
+                    a_log = a_log + xv * m.layers[l].w_decay[d * H + h];
+                    b_log = b_log + xv * m.layers[l].w_beta[d * H + h];
+                }
+                let dec: f32 = inf_sigmoid(a_log);
+                let bet: f32 = inf_sigmoid(b_log);
+                la.decay[h_base + h] = dec;
+                la.beta[h_base + h] = bet;
+
+                let hoff: i64 = t * D + h * HD;
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    let qv: f32 = la.q[hoff + i];
+                    let kv: f32 = la.k[hoff + i];
+                    qss = qss + qv * qv;
+                    kss = kss + kv * kv;
+                }
+                let qr: f32 = sqrt(qss + eps);
+                let kr: f32 = sqrt(kss + eps);
+                la.q_r[h_base + h] = qr;
+                la.k_r[h_base + h] = kr;
+                let inv_qr: f32 = 1.0 / qr;
+                let inv_kr: f32 = 1.0 / kr;
+                for i in 0..HD {
+                    la.q_unit[hoff + i] = la.q[hoff + i] * inv_qr;
+                    la.k_unit[hoff + i] = la.k[hoff + i] * inv_kr;
+                }
+
+                // Save S_{t-1} into S_prev_hist for exact BPTT
+                let soff: i64 = h * S_stride;
+                let hist_off: i64 = (t * H + h) * S_stride;
+                for p in 0..S_stride {
+                    la.S_prev_hist[hist_off + p] = stl.S[soff + p];
+                }
+
+                // v_pred[j] = sum_i S_prev[i, j] * k_unit[i]
+                // err[j] = v[j] - v_pred[j]
+                for j in 0..HD {
+                    var vp: f32 = 0.0;
+                    for i in 0..HD {
+                        vp = vp + stl.S[soff + i * HD + j] * la.k_unit[hoff + i];
+                    }
+                    la.err[hoff + j] = la.v[hoff + j] - vp;
+                }
+
+                // S_cur[i, j] = dec * S_prev[i, j] + bet * k_unit[i] * err[j]
+                // mix_out[j] = sum_i S_cur[i, j] * q_unit[i]
+                for j in 0..HD {
+                    la.mix_out[hoff + j] = 0.0;
+                }
+                for i in 0..HD {
+                    let bki: f32 = bet * la.k_unit[hoff + i];
+                    let qi: f32 = la.q_unit[hoff + i];
+                    let row_off: i64 = soff + i * HD;
+                    for j in 0..HD {
+                        let s_new: f32 = dec * stl.S[row_off + j] + bki * la.err[hoff + j];
+                        stl.S[row_off + j] = s_new;
+                        la.mix_out[hoff + j] = la.mix_out[hoff + j] + s_new * qi;
+                    }
+                }
+            }
+        }
+}
+
+fn inf_sw_fwd(var m: InfModel, l: i64, T: i64, start_pos: i64, var stl: InfLayerState, var la: InfLayerAct) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let W: i64 = m.cfg.W;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let att_stride: i64 = W + T;
+        // --- Sliding-Window Local Attention with Analytical RoPE & Carried KV Ring Buffer ---
+        // Snapshot incoming chronological KV context (up to W entries) from st.layers[l]
+        let ctx_len: i64 = stl.kv_len;
+        la.kv_ctx_len = ctx_len;
+        // Oldest chronological token in ring buffer is at (start_pos - ctx_len) % W
+        for c_idx in 0..ctx_len {
+            let abs_p: i64 = start_pos - ctx_len + c_idx;
+            let slot: i64 = abs_p % W;
+            let src_off: i64 = slot * D;
+            let dst_off: i64 = c_idx * D;
+            for d in 0..D {
+                la.kv_k_ctx[dst_off + d] = stl.kv_k[src_off + d];
+                la.kv_v_ctx[dst_off + d] = stl.kv_v[src_off + d];
+            }
+        }
+
+        // Apply analytical RoPE to Q and K at their true unbounded positions (start_pos + t)
+        for t in 0..T {
+            let abs_pos: i64 = start_pos + t;
+            inf_rope_apply_pos(la.q, t * D, abs_pos, m.rope_inv_freq, H, HD, 1.0);
+            inf_rope_apply_pos(la.k, t * D, abs_pos, m.rope_inv_freq, H, HD, 1.0);
+        }
+
+        // Causal sliding-window attention over combined timeline [0 .. ctx_len + t]
+        // For token t (timeline index pos_in_all = ctx_len + t), attend to [win_lo .. pos_in_all]
+        // where win_lo = max(0, pos_in_all - W + 1)
+        for h in 0..H {
+            for t in 0..T {
+                let q_off: i64 = t * D + h * HD;
+                let pos_all: i64 = ctx_len + t;
+                var win_lo: i64 = pos_all - W + 1;
+                if win_lo < 0 {
+                    win_lo = 0;
+                }
+                let p_off: i64 = (h * T + t) * att_stride;
+                var mx: f32 = -1000000000.0;
+                var s: i64 = win_lo;
+                while s <= pos_all {
+                    var dot: f32 = 0.0;
+                    if s < ctx_len {
+                        let k_off: i64 = s * D + h * HD;
+                        for i in 0..HD {
+                            dot = dot + la.q[q_off + i] * la.kv_k_ctx[k_off + i];
+                        }
+                    } else {
+                        let s_t: i64 = s - ctx_len;
+                        let k_off: i64 = s_t * D + h * HD;
+                        for i in 0..HD {
+                            dot = dot + la.q[q_off + i] * la.k[k_off + i];
+                        }
+                    }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    la.att_probs[p_off + s] = scv;
+                    if scv > mx {
+                        mx = scv;
+                    }
+                    s = s + 1;
+                }
+                var sm: f32 = 0.0;
+                s = win_lo;
+                while s <= pos_all {
+                    let ev: f32 = exp((la.att_probs[p_off + s] - mx) * 1.0);
+                    la.att_probs[p_off + s] = ev;
+                    sm = sm + ev;
+                    s = s + 1;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for i in 0..HD {
+                    la.mix_out[q_off + i] = 0.0;
+                }
+                s = win_lo;
+                while s <= pos_all {
+                    let pv: f32 = la.att_probs[p_off + s] * inv_sm;
+                    la.att_probs[p_off + s] = pv;
+                    if s < ctx_len {
+                        let v_off: i64 = s * D + h * HD;
+                        for i in 0..HD {
+                            la.mix_out[q_off + i] = la.mix_out[q_off + i] + pv * la.kv_v_ctx[v_off + i];
+                        }
+                    } else {
+                        let s_t: i64 = s - ctx_len;
+                        let v_off: i64 = s_t * D + h * HD;
+                        for i in 0..HD {
+                            la.mix_out[q_off + i] = la.mix_out[q_off + i] + pv * la.v[v_off + i];
+                        }
+                    }
+                    s = s + 1;
+                }
+            }
+        }
+
+        // Update st.layers[l] ring buffer with the chunk's rotated K, V
+        for t in 0..T {
+            let abs_pos: i64 = start_pos + t;
+            let slot: i64 = abs_pos % W;
+            let src_off: i64 = t * D;
+            let dst_off: i64 = slot * D;
+            for d in 0..D {
+                stl.kv_k[dst_off + d] = la.k[src_off + d];
+                stl.kv_v[dst_off + d] = la.v[src_off + d];
+            }
+        }
+        var new_len: i64 = ctx_len + T;
+        if new_len > W {
+            new_len = W;
+        }
+        stl.kv_len = new_len;
+}
+
+fn inf_delta_bwd(var m: InfModel, l: i64, T: i64, var buf: InfBuf, var la: InfLayerAct, var g: InfGrads) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let S_stride: i64 = HD * HD;
+        // --- Exact Gated Delta-Rule BPTT Backward ---
+        for p in 0..(H * S_stride) {
+            buf.dS[p] = 0.0;
+        }
+        for p in 0..(T * H) {
+            buf.da_logit[p] = 0.0;
+            buf.db_logit[p] = 0.0;
+        }
+
+        var t: i64 = T - 1;
+        while t >= 0 {
+            let h_base: i64 = t * H;
+            for h in 0..H {
+                let hoff: i64 = t * D + h * HD;
+                let dec: f32 = la.decay[h_base + h];
+                let bet: f32 = la.beta[h_base + h];
+                let soff: i64 = h * S_stride;
+                let hist_off: i64 = (t * H + h) * S_stride;
+
+                // 1. From y_t[j] = sum_i S_cur[i,j] * q_unit[i]
+                //    S_cur[i,j] = dec * S_prev[i,j] + bet * k_unit[i] * err[j]
+                //    dq_unit[i] = sum_j S_cur[i,j] * dmix[j]
+                //    dS[i,j] += q_unit[i] * dmix[j]
+                var dq_dot_q: f32 = 0.0;
+                for i in 0..HD {
+                    let bki: f32 = bet * la.k_unit[hoff + i];
+                    let qi: f32 = la.q_unit[hoff + i];
+                    let row_s: i64 = soff + i * HD;
+                    let row_h: i64 = hist_off + i * HD;
+                    var dqu: f32 = 0.0;
+                    for j in 0..HD {
+                        let s_cur: f32 = dec * la.S_prev_hist[row_h + j] + bki * la.err[hoff + j];
+                        let dyj: f32 = buf.dmix[hoff + j];
+                        dqu = dqu + s_cur * dyj;
+                        buf.dS[row_s + j] = buf.dS[row_s + j] + qi * dyj;
+                    }
+                    buf.dq[hoff + i] = dqu;
+                    dq_dot_q = dq_dot_q + dqu * qi;
+                }
+                // L2-norm backward for q
+                let inv_qr: f32 = 1.0 / la.q_r[h_base + h];
+                for i in 0..HD {
+                    buf.dq[hoff + i] = (buf.dq[hoff + i] - la.q_unit[hoff + i] * dq_dot_q) * inv_qr;
+                }
+
+                // 2. From S_cur[i,j] = dec * S_prev[i,j] + bet * k_unit[i] * err[j]
+                //    and err[j] = v[j] - sum_i S_prev[i,j] * k_unit[i]
+                var d_dec: f32 = 0.0;
+                var d_bet: f32 = 0.0;
+                for j in 0..HD {
+                    var d_err_j: f32 = 0.0;
+                    for i in 0..HD {
+                        let ds_ij: f32 = buf.dS[soff + i * HD + j];
+                        d_err_j = d_err_j + ds_ij * la.k_unit[hoff + i];
+                    }
+                    d_err_j = d_err_j * bet;
+                    buf.dv[hoff + j] = d_err_j;
+                }
+
+                var dk_dot_k: f32 = 0.0;
+                for i in 0..HD {
+                    let ki: f32 = la.k_unit[hoff + i];
+                    let row_s: i64 = soff + i * HD;
+                    let row_h: i64 = hist_off + i * HD;
+                    var dk1: f32 = 0.0;
+                    var dk2: f32 = 0.0;
+                    for j in 0..HD {
+                        let ds_ij: f32 = buf.dS[row_s + j];
+                        let sp_ij: f32 = la.S_prev_hist[row_h + j];
+                        let er_j: f32 = la.err[hoff + j];
+                        let dv_j: f32 = buf.dv[hoff + j];
+                        d_dec = d_dec + ds_ij * sp_ij;
+                        d_bet = d_bet + ds_ij * ki * er_j;
+                        dk1 = dk1 + ds_ij * er_j;
+                        dk2 = dk2 - sp_ij * dv_j;
+                        // Propagate dS <- dS_prev = dec * dS - k_unit * dv^T
+                        buf.dS[row_s + j] = dec * ds_ij - ki * dv_j;
+                    }
+                    let dku: f32 = bet * dk1 + dk2;
+                    buf.dk[hoff + i] = dku;
+                    dk_dot_k = dk_dot_k + dku * ki;
+                }
+                // L2-norm backward for k
+                let inv_kr: f32 = 1.0 / la.k_r[h_base + h];
+                for i in 0..HD {
+                    buf.dk[hoff + i] = (buf.dk[hoff + i] - la.k_unit[hoff + i] * dk_dot_k) * inv_kr;
+                }
+
+                // Sigmoid backward for decay & beta
+                buf.da_logit[h_base + h] = d_dec * dec * (1.0 - dec);
+                buf.db_logit[h_base + h] = d_bet * bet * (1.0 - bet);
+                g.layers[l].b_decay[h] = g.layers[l].b_decay[h] + buf.da_logit[h_base + h];
+                g.layers[l].b_beta[h] = g.layers[l].b_beta[h] + buf.db_logit[h_base + h];
+            }
+            t = t - 1;
+        }
+}
+
+fn inf_sw_bwd(var m: InfModel, l: i64, T: i64, var buf: InfBuf, var la: InfLayerAct) {
+    let D: i64 = m.cfg.D;
+    let H: i64 = m.cfg.H;
+    let HD: i64 = D / H;
+    let W: i64 = m.cfg.W;
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+    let att_stride: i64 = W + T;
+    let start_pos: i64 = buf.chunk_start_pos;
+        // --- Sliding-Window RoPE Attention Backward ---
+        let ctx_len: i64 = la.kv_ctx_len;
+        for h in 0..H {
+            for t in 0..T {
+                let q_off: i64 = t * D + h * HD;
+                let pos_all: i64 = ctx_len + t;
+                var win_lo: i64 = pos_all - W + 1;
+                if win_lo < 0 {
+                    win_lo = 0;
+                }
+                let p_off: i64 = (h * T + t) * att_stride;
+
+                var dot_dp: f32 = 0.0;
+                var s: i64 = win_lo;
+                while s <= pos_all {
+                    let pv: f32 = la.att_probs[p_off + s];
+                    var dpv: f32 = 0.0;
+                    if s < ctx_len {
+                        let v_off: i64 = s * D + h * HD;
+                        for i in 0..HD {
+                            dpv = dpv + buf.dmix[q_off + i] * la.kv_v_ctx[v_off + i];
+                        }
+                    } else {
+                        let s_t: i64 = s - ctx_len;
+                        let v_off: i64 = s_t * D + h * HD;
+                        for i in 0..HD {
+                            dpv = dpv + buf.dmix[q_off + i] * la.v[v_off + i];
+                            buf.dv[v_off + i] = buf.dv[v_off + i] + pv * buf.dmix[q_off + i];
+                        }
+                    }
+                    buf.dp_row[s] = dpv;
+                    dot_dp = dot_dp + pv * dpv;
+                    s = s + 1;
+                }
+
+                s = win_lo;
+                while s <= pos_all {
+                    let pv: f32 = la.att_probs[p_off + s];
+                    let ds: f32 = pv * (buf.dp_row[s] - dot_dp) * inv_sqrt_hd;
+                    if s < ctx_len {
+                        let k_off: i64 = s * D + h * HD;
+                        for i in 0..HD {
+                            buf.dq[q_off + i] = buf.dq[q_off + i] + ds * la.kv_k_ctx[k_off + i];
+                        }
+                    } else {
+                        let s_t: i64 = s - ctx_len;
+                        let k_off: i64 = s_t * D + h * HD;
+                        for i in 0..HD {
+                            buf.dq[q_off + i] = buf.dq[q_off + i] + ds * la.k[k_off + i];
+                            buf.dk[k_off + i] = buf.dk[k_off + i] + ds * la.q[q_off + i];
+                        }
+                    }
+                    s = s + 1;
+                }
+            }
+        }
+        // Inverse analytical RoPE on dq and dk
+        for t in 0..T {
+            let abs_pos: i64 = start_pos + t;
+            inf_rope_apply_pos(buf.dq, t * D, abs_pos, m.rope_inv_freq, H, HD, -1.0);
+            inf_rope_apply_pos(buf.dk, t * D, abs_pos, m.rope_inv_freq, H, HD, -1.0);
+        }
+}
+
+// ---------------------------------------------------------------------------
+// Masked-CE dlogits + loss: the first half of inf_backward_ce_masked,
+// verbatim, split so the batched driver can run it per lane before the
+// batched backward. (The original function is untouched.)
+// ---------------------------------------------------------------------------
+
+fn inf_dlogits_masked(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, T: i64, mask_start: i64, var buf: InfBuf, batch_scale: f32) -> f64 {
+    let V: i64 = m.cfg.V;
+    var active: i64 = T - mask_start;
+    if active < 1 { active = 1; }
+    let lscale: f32 = batch_scale / (active * 1.0);
+    var loss_sum: f64 = 0.0;
+    for t in 0..T {
+        let l_off: i64 = t * V;
+        if t < mask_start {
+            for v in 0..V {
+                buf.dlogits[l_off + v] = 0.0;
+            }
+        } else {
+            var mx: f32 = buf.logits[l_off];
+            for v in 1..V {
+                if buf.logits[l_off + v] > mx {
+                    mx = buf.logits[l_off + v];
+                }
+            }
+            var sm: f64 = 0.0;
+            for v in 0..V {
+                let ev: f64 = exp((buf.logits[l_off + v] - mx) * 1.0);
+                buf.dlogits[l_off + v] = ev;
+                sm = sm + ev;
+            }
+            let tgt: i64 = seq[tgt_off + t];
+            let p_tgt: f64 = (buf.dlogits[l_off + tgt] * 1.0) / sm;
+            if p_tgt > 1e-12 {
+                loss_sum = loss_sum - ln(p_tgt);
+            } else {
+                loss_sum = loss_sum + 27.631;
+            }
+            let inv_sm: f32 = 1.0 / sm;
+            for v in 0..V {
+                buf.dlogits[l_off + v] = buf.dlogits[l_off + v] * inv_sm * lscale;
+            }
+            buf.dlogits[l_off + tgt] = buf.dlogits[l_off + tgt] - lscale;
+        }
+    }
+    return loss_sum / (active * 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Stacked scratch for one batched step (transient: refilled per phase
+// from the per-lane buffers, which remain the activation storage).
+// ---------------------------------------------------------------------------
+
+struct InfGemm16 {
+    smax: i64;
+    xn1: Array<f32>;
+    q: Array<f32>;
+    k: Array<f32>;
+    v: Array<f32>;
+    mix: Array<f32>;
+    xmid: Array<f32>;
+    xn2: Array<f32>;
+    hg: Array<f32>;
+    hu: Array<f32>;
+    ha: Array<f32>;
+    out: Array<f32>;
+    xnorm: Array<f32>;
+    logits: Array<f32>;
+    dlogits: Array<f32>;
+    dx: Array<f32>;
+    dxn: Array<f32>;
+    dxnext: Array<f32>;
+    dact: Array<f32>;
+    dhg: Array<f32>;
+    dhu: Array<f32>;
+    dmix: Array<f32>;
+    dq: Array<f32>;
+    dk: Array<f32>;
+    dv: Array<f32>;
+    da: Array<f32>;
+    db: Array<f32>;
+}
+
+fn inf_alloc_gemm16(c: InfConfig, smax: i64) -> InfGemm16 {
+    return InfGemm16 {
+        smax: smax,
+        xn1: zeros_f32(smax * c.D),
+        q: zeros_f32(smax * c.D),
+        k: zeros_f32(smax * c.D),
+        v: zeros_f32(smax * c.D),
+        mix: zeros_f32(smax * c.D),
+        xmid: zeros_f32(smax * c.D),
+        xn2: zeros_f32(smax * c.D),
+        hg: zeros_f32(smax * c.MLP),
+        hu: zeros_f32(smax * c.MLP),
+        ha: zeros_f32(smax * c.MLP),
+        out: zeros_f32(smax * c.D),
+        xnorm: zeros_f32(smax * c.D),
+        logits: zeros_f32(smax * c.V),
+        dlogits: zeros_f32(smax * c.V),
+        dx: zeros_f32(smax * c.D),
+        dxn: zeros_f32(smax * c.D),
+        dxnext: zeros_f32(smax * c.D),
+        dact: zeros_f32(smax * c.MLP),
+        dhg: zeros_f32(smax * c.MLP),
+        dhu: zeros_f32(smax * c.MLP),
+        dmix: zeros_f32(smax * c.D),
+        dq: zeros_f32(smax * c.D),
+        dk: zeros_f32(smax * c.D),
+        dv: zeros_f32(smax * c.D),
+        da: zeros_f32(smax * c.H),
+        db: zeros_f32(smax * c.H)
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Batched forward over 16 lane-sequences. Mirrors inf_forward_chunk
+// phase by phase: row-local phases run per lane on the lane's own
+// buffers (the original code); every contraction-over-K GEMM runs once
+// over the stacked rows. has_targets = 0, as in the burst path (the
+// loss comes from the masked backward).
+// ---------------------------------------------------------------------------
+
+fn inf_forward16(var m: InfModel, var ids16: Array<Array<i64>>, var Ts: Array<i64>, var offs: Array<i64>, var sts: Array<InfStreamState>, var bufs: Array<InfBuf>, var sc: InfGemm16) {
+    let D: i64 = m.cfg.D;
+    let MLP: i64 = m.cfg.MLP;
+    let V: i64 = m.cfg.V;
+    let NL: i64 = len(Ts);
+    let S: i64 = offs[NL - 1] + Ts[NL - 1];
+
+    // Input token embeddings (ZERO pos_emb!)
+    for s in 0..NL {
+        let T: i64 = Ts[s];
+        bufs[s].chunk_start_pos = sts[s].stream_pos;
+        for t in 0..T {
+            let id: i64 = ids16[s][t];
+            let src_off: i64 = id * D;
+            let dst_off: i64 = t * D;
+            for d in 0..D {
+                bufs[s].layers[0].x_in[dst_off + d] = m.wte[src_off + d];
+            }
+        }
+    }
+
+    for l in 0..m.cfg.L {
+        for s in 0..NL {
+            inf_rmsnorm_fwd(bufs[s].layers[l].x_in, m.layers[l].rms_mix, bufs[s].layers[l].xn1, bufs[s].layers[l].inv_rms1, Ts[s], D);
+        }
+        for s in 0..NL {
+            inf_gather16(sc.xn1, bufs[s].layers[l].xn1, offs[s] * D, Ts[s] * D);
+        }
+        inf_mm_nn16(sc.xn1, m.layers[l].wq, sc.q, offs, Ts, S, D, D, 0);
+        inf_mm_nn16(sc.xn1, m.layers[l].wk, sc.k, offs, Ts, S, D, D, 0);
+        inf_mm_nn16(sc.xn1, m.layers[l].wv, sc.v, offs, Ts, S, D, D, 0);
+        for s in 0..NL {
+            inf_scatter16(bufs[s].layers[l].q, sc.q, offs[s] * D, Ts[s] * D);
+            inf_scatter16(bufs[s].layers[l].k, sc.k, offs[s] * D, Ts[s] * D);
+            inf_scatter16(bufs[s].layers[l].v, sc.v, offs[s] * D, Ts[s] * D);
+        }
+        for s in 0..NL {
+            if m.layers[l].kind == 0 {
+                inf_delta_fwd(m, l, Ts[s], sts[s].layers[l], bufs[s].layers[l]);
+            } else {
+                inf_sw_fwd(m, l, Ts[s], bufs[s].chunk_start_pos, sts[s].layers[l], bufs[s].layers[l]);
+            }
+        }
+
+        // Output projection + residual -> x_mid
+        for s in 0..NL {
+            inf_gather16(sc.mix, bufs[s].layers[l].mix_out, offs[s] * D, Ts[s] * D);
+        }
+        inf_mm_nn16(sc.mix, m.layers[l].wo, sc.xmid, offs, Ts, S, D, D, 0);
+        for s in 0..NL {
+            inf_scatter16(bufs[s].layers[l].x_mid, sc.xmid, offs[s] * D, Ts[s] * D);
+            parallel for i in 0..(Ts[s] * D) {
+                bufs[s].layers[l].x_mid[i] = bufs[s].layers[l].x_in[i] + bufs[s].layers[l].x_mid[i];
+            }
+        }
+
+        // FFN Pre-RMSNorm + SwiGLU
+        for s in 0..NL {
+            inf_rmsnorm_fwd(bufs[s].layers[l].x_mid, m.layers[l].rms_ffn, bufs[s].layers[l].xn2, bufs[s].layers[l].inv_rms2, Ts[s], D);
+        }
+        for s in 0..NL {
+            inf_gather16(sc.xn2, bufs[s].layers[l].xn2, offs[s] * D, Ts[s] * D);
+        }
+        inf_mm_nn16(sc.xn2, m.layers[l].w1, sc.hg, offs, Ts, S, D, MLP, 0);
+        inf_mm_nn16(sc.xn2, m.layers[l].w3, sc.hu, offs, Ts, S, D, MLP, 0);
+        for s in 0..NL {
+            inf_scatter16(bufs[s].layers[l].h_gate, sc.hg, offs[s] * MLP, Ts[s] * MLP);
+            inf_scatter16(bufs[s].layers[l].h_up, sc.hu, offs[s] * MLP, Ts[s] * MLP);
+            parallel for i in 0..(Ts[s] * MLP) {
+                let g: f32 = bufs[s].layers[l].h_gate[i];
+                let sig: f32 = inf_sigmoid(g);
+                bufs[s].layers[l].h_act[i] = (g * sig) * bufs[s].layers[l].h_up[i];
+            }
+        }
+        for s in 0..NL {
+            inf_gather16(sc.ha, bufs[s].layers[l].h_act, offs[s] * MLP, Ts[s] * MLP);
+        }
+        inf_mm_nn16(sc.ha, m.layers[l].w2, sc.out, offs, Ts, S, MLP, D, 0);
+        if l + 1 < m.cfg.L {
+            for s in 0..NL {
+                inf_scatter16(bufs[s].layers[l + 1].x_in, sc.out, offs[s] * D, Ts[s] * D);
+                parallel for i in 0..(Ts[s] * D) {
+                    bufs[s].layers[l + 1].x_in[i] = bufs[s].layers[l].x_mid[i] + bufs[s].layers[l + 1].x_in[i];
+                }
+            }
+        } else {
+            for s in 0..NL {
+                inf_scatter16(bufs[s].x_final, sc.out, offs[s] * D, Ts[s] * D);
+                parallel for i in 0..(Ts[s] * D) {
+                    bufs[s].x_final[i] = bufs[s].layers[l].x_mid[i] + bufs[s].x_final[i];
+                }
+            }
+        }
+    }
+
+    for s in 0..NL {
+        sts[s].stream_pos = bufs[s].chunk_start_pos + Ts[s];
+    }
+
+    // Final RMSNorm + tied LM head logits
+    for s in 0..NL {
+        inf_rmsnorm_fwd(bufs[s].x_final, m.rms_final, bufs[s].x_norm_f, bufs[s].inv_rms_f, Ts[s], D);
+        inf_gather16(sc.xnorm, bufs[s].x_norm_f, offs[s] * D, Ts[s] * D);
+    }
+    parallel for idx in 0..(S * V) {
+        sc.logits[idx] = 0.0;
+    }
+    inf_mm_nt_add16(sc.xnorm, m.wte, sc.logits, offs, Ts, V, D);
+    for s in 0..NL {
+        inf_scatter16(bufs[s].logits, sc.logits, offs[s] * V, Ts[s] * V);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batched backward over 16 lane-sequences. Mirrors
+// inf_backward_from_dlogits phase by phase; dlogits must already be
+// filled per lane (inf_dlogits_masked). The dW products stay per-lane
+// at their original sites (see header); everything else batches.
+// ---------------------------------------------------------------------------
+
+fn inf_backward16(var m: InfModel, var ids16: Array<Array<i64>>, var Ts: Array<i64>, var offs: Array<i64>, var bufs: Array<InfBuf>, var gs: Array<InfGrads>, var sc: InfGemm16) {
+    let D: i64 = m.cfg.D;
+    let MLP: i64 = m.cfg.MLP;
+    let V: i64 = m.cfg.V;
+    let NL: i64 = len(Ts);
+    let S: i64 = offs[NL - 1] + Ts[NL - 1];
+
+    // Output projection (tied wte): dxn = dlogits @ wte, dwte += dlogits^T @ x_norm_f
+    for s in 0..NL {
+        inf_fill_val(bufs[s].dx, 0.0);
+        inf_gather16(sc.dlogits, bufs[s].dlogits, offs[s] * V, Ts[s] * V);
+    }
+    inf_mm_nn16(sc.dlogits, m.wte, sc.dxn, offs, Ts, S, V, D, 0);
+    for s in 0..NL {
+        inf_scatter16(bufs[s].dxn, sc.dxn, offs[s] * D, Ts[s] * D);
+        inf_mm_tn_add(bufs[s].dlogits, bufs[s].x_norm_f, gs[s].wte, Ts[s], V, D);
+        inf_rmsnorm_bwd(bufs[s].x_final, m.rms_final, bufs[s].inv_rms_f, bufs[s].dxn, bufs[s].dx, gs[s].rms_final, Ts[s], D);
+    }
+
+    var l: i64 = m.cfg.L - 1;
+    while l >= 0 {
+        // --- FFN backward ---
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * MLP) {
+                bufs[s].dh_act[i] = 0.0;
+            }
+            inf_gather16(sc.dx, bufs[s].dx, offs[s] * D, Ts[s] * D);
+        }
+        parallel for idx in 0..(S * MLP) {
+            sc.dact[idx] = 0.0;
+        }
+        inf_mm_nt_add16(sc.dx, m.layers[l].w2, sc.dact, offs, Ts, MLP, D);
+        for s in 0..NL {
+            inf_scatter16(bufs[s].dh_act, sc.dact, offs[s] * MLP, Ts[s] * MLP);
+            inf_mm_tn_add(bufs[s].layers[l].h_act, bufs[s].dx, gs[s].layers[l].w2, Ts[s], MLP, D);
+        }
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * MLP) {
+                let gv: f32 = bufs[s].layers[l].h_gate[i];
+                let sig: f32 = inf_sigmoid(gv);
+                let silu: f32 = gv * sig;
+                let dsilu: f32 = sig * (1.0 + gv * (1.0 - sig));
+                let da: f32 = bufs[s].dh_act[i];
+                bufs[s].dh_up[i] = da * silu;
+                bufs[s].dh_gate[i] = da * bufs[s].layers[l].h_up[i] * dsilu;
+            }
+        }
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * D) {
+                bufs[s].dxn[i] = 0.0;
+            }
+            inf_gather16(sc.dhg, bufs[s].dh_gate, offs[s] * MLP, Ts[s] * MLP);
+            inf_gather16(sc.dhu, bufs[s].dh_up, offs[s] * MLP, Ts[s] * MLP);
+        }
+        parallel for idx in 0..(S * D) {
+            sc.dxn[idx] = 0.0;
+        }
+        inf_mm_nt_add16(sc.dhg, m.layers[l].w1, sc.dxn, offs, Ts, D, MLP);
+        inf_mm_nt_add16(sc.dhu, m.layers[l].w3, sc.dxn, offs, Ts, D, MLP);
+        for s in 0..NL {
+            inf_scatter16(bufs[s].dxn, sc.dxn, offs[s] * D, Ts[s] * D);
+            inf_mm_tn_add(bufs[s].layers[l].xn2, bufs[s].dh_gate, gs[s].layers[l].w1, Ts[s], D, MLP);
+            inf_mm_tn_add(bufs[s].layers[l].xn2, bufs[s].dh_up, gs[s].layers[l].w3, Ts[s], D, MLP);
+        }
+
+        // Residual around FFN: dx_mid = dx + rmsnorm_bwd(dxn)
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * D) {
+                bufs[s].dx_next[i] = bufs[s].dx[i];
+            }
+            inf_rmsnorm_bwd(bufs[s].layers[l].x_mid, m.layers[l].rms_ffn, bufs[s].layers[l].inv_rms2, bufs[s].dxn, bufs[s].dx_next, gs[s].layers[l].rms_ffn, Ts[s], D);
+        }
+
+        // --- Mixer backward ---
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * D) {
+                bufs[s].dmix[i] = 0.0;
+                bufs[s].dq[i] = 0.0;
+                bufs[s].dk[i] = 0.0;
+                bufs[s].dv[i] = 0.0;
+            }
+            inf_gather16(sc.dxnext, bufs[s].dx_next, offs[s] * D, Ts[s] * D);
+        }
+        parallel for idx in 0..(S * D) {
+            sc.dmix[idx] = 0.0;
+        }
+        inf_mm_nt_add16(sc.dxnext, m.layers[l].wo, sc.dmix, offs, Ts, D, D);
+        for s in 0..NL {
+            inf_scatter16(bufs[s].dmix, sc.dmix, offs[s] * D, Ts[s] * D);
+            inf_mm_tn_add(bufs[s].layers[l].mix_out, bufs[s].dx_next, gs[s].layers[l].wo, Ts[s], D, D);
+        }
+        for s in 0..NL {
+            if m.layers[l].kind == 0 {
+                inf_delta_bwd(m, l, Ts[s], bufs[s], bufs[s].layers[l], gs[s]);
+            } else {
+                inf_sw_bwd(m, l, Ts[s], bufs[s], bufs[s].layers[l]);
+            }
+        }
+
+        // Backprop through Q, K, V (and decay/beta for Delta-Rule layers) into xn1
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * D) {
+                bufs[s].dxn[i] = 0.0;
+            }
+            inf_gather16(sc.dq, bufs[s].dq, offs[s] * D, Ts[s] * D);
+            inf_gather16(sc.dk, bufs[s].dk, offs[s] * D, Ts[s] * D);
+            inf_gather16(sc.dv, bufs[s].dv, offs[s] * D, Ts[s] * D);
+        }
+        parallel for idx in 0..(S * D) {
+            sc.dxn[idx] = 0.0;
+        }
+        inf_mm_nt_add16(sc.dq, m.layers[l].wq, sc.dxn, offs, Ts, D, D);
+        inf_mm_nt_add16(sc.dk, m.layers[l].wk, sc.dxn, offs, Ts, D, D);
+        inf_mm_nt_add16(sc.dv, m.layers[l].wv, sc.dxn, offs, Ts, D, D);
+        for s in 0..NL {
+            inf_mm_tn_add(bufs[s].layers[l].xn1, bufs[s].dq, gs[s].layers[l].wq, Ts[s], D, D);
+            inf_mm_tn_add(bufs[s].layers[l].xn1, bufs[s].dk, gs[s].layers[l].wk, Ts[s], D, D);
+            inf_mm_tn_add(bufs[s].layers[l].xn1, bufs[s].dv, gs[s].layers[l].wv, Ts[s], D, D);
+        }
+        if m.layers[l].kind == 0 {
+            for s in 0..NL {
+                inf_gather16(sc.da, bufs[s].da_logit, offs[s] * m.cfg.H, Ts[s] * m.cfg.H);
+                inf_gather16(sc.db, bufs[s].db_logit, offs[s] * m.cfg.H, Ts[s] * m.cfg.H);
+            }
+            inf_mm_nt_add16(sc.da, m.layers[l].w_decay, sc.dxn, offs, Ts, D, m.cfg.H);
+            inf_mm_nt_add16(sc.db, m.layers[l].w_beta, sc.dxn, offs, Ts, D, m.cfg.H);
+            for s in 0..NL {
+                inf_mm_tn_add(bufs[s].layers[l].xn1, bufs[s].da_logit, gs[s].layers[l].w_decay, Ts[s], D, m.cfg.H);
+                inf_mm_tn_add(bufs[s].layers[l].xn1, bufs[s].db_logit, gs[s].layers[l].w_beta, Ts[s], D, m.cfg.H);
+            }
+        }
+        for s in 0..NL {
+            inf_scatter16(bufs[s].dxn, sc.dxn, offs[s] * D, Ts[s] * D);
+        }
+
+        // Residual around mixer: dx = dx_next + rmsnorm_bwd(dxn)
+        for s in 0..NL {
+            parallel for i in 0..(Ts[s] * D) {
+                bufs[s].dx[i] = bufs[s].dx_next[i];
+            }
+            inf_rmsnorm_bwd(bufs[s].layers[l].x_in, m.layers[l].rms_mix, bufs[s].layers[l].inv_rms1, bufs[s].dxn, bufs[s].dx, gs[s].layers[l].rms_mix, Ts[s], D);
+        }
+
+        l = l - 1;
+    }
+
+    // Backprop into token embeddings wte
+    for s in 0..NL {
+        let T: i64 = Ts[s];
+        for t in 0..T {
+            let id: i64 = ids16[s][t];
+            let w_off: i64 = id * D;
+            let dx_off: i64 = t * D;
+            for d in 0..D {
+                gs[s].wte[w_off + d] = gs[s].wte[w_off + d] + bufs[s].dx[dx_off + d];
+            }
+        }
+    }
+}
