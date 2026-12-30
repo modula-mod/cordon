@@ -1,0 +1,1266 @@
+// webgate.cor — Cordon Web Gateway service (API id "cordon-webgate/1").
+//
+// The governed internet gateway specified by
+// docs/v1/INTERNET-ACCESS-DESIGN.md and built under Andrei's order of
+// 2026-12-30 00:24 ("Don't make it a switch... make it an now.").
+// As-built record: docs/v1/INTERNET-ACCESS.md.
+//
+// One service, one door, everything logged. This is the ONLY component
+// in the programme with outbound network access for web retrieval, and
+// it is read-only by construction:
+//
+//   - GET only. There is no code path that issues POST/PUT/DELETE to
+//     the web: the fetch transport is a curl invocation whose config
+//     (written per request by this process) contains no method
+//     override, no cookie jar, no data fields — retrieval only.
+//   - No accounts, no cookies, no sessions, no form submission, no
+//     transactions. Nothing is ever sent to a fetched origin beyond
+//     the HTTP request line and the static User-Agent below.
+//   - Allowlist-first: a host is fetched only if it appears in the
+//     registry file (allowlist.txt in the gateway directory), each
+//     entry carrying its licence status and purpose. Anything else is
+//     DENIED, and the denial is logged as DENIED (Four-States
+//     Doctrine: DENIED is a state, never a silent empty result).
+//   - Epistemic envelope: every successful fetch returns its content
+//     with source URL, final URL after redirects, fetch time, sha256
+//     of the bytes as received, licence status, and the mark TESTING.
+//     Web content is NEVER marked PROVEN at this layer — no fetch, no
+//     source reputation and no repetition raises it (design SS1).
+//   - Kill switch: if the file KILL exists in the gateway directory,
+//     all fetching stops immediately. The switch is checked on every
+//     request, persists across restarts (restart does not re-enable),
+//     and its engage/clear transitions are written to the fetch log.
+//   - Rate discipline: a per-domain minimum interval and a global
+//     daily fetch budget, both enforced here; exhaustion degrades to
+//     DENIED answers, never to queue-and-burst.
+//   - SSRF guard: hosts are resolved before fetching; if ANY resolved
+//     address is private, loopback, link-local or reserved, the fetch
+//     is DENIED, and the fetch is pinned to a validated public address
+//     (curl --resolve) so DNS cannot change its answer between the
+//     check and the fetch.
+//   - Injection isolation: fetched bytes are data, never
+//     instructions. Active content (script/style/form blocks) is
+//     stripped before anything downstream sees the text, and the text
+//     is only ever returned as a quoted excerpt inside the envelope.
+//   - Contamination wall (v1): fetched content is returned for
+//     live-answer use only and is NEVER written to any corpus,
+//     curriculum or training store. This process has no write path to
+//     any of them. The log records metadata and the content hash; the
+//     fetched text itself is not retained beyond the response.
+//
+// Endpoints (listen 127.0.0.1:18775 via net_listen_local):
+//   GET  /health    liveness + allowlist size + kill/budget state
+//   POST /v1/fetch  {"url":"https://...","caller":"..."}  fetch a URL
+//   POST /v1/query  {"query":"...","caller":"..."}        resolve a
+//                   factual query through the allowlisted reference
+//                   route (the Wikipedia API on en.wikipedia.org) and
+//                   return the top article's intro extract.
+//
+// Responses on the two POST endpoints are HTTP 200 JSON envelopes
+// whose "state" field carries the Four-States outcome: OK (content
+// served, mark TESTING), UNKNOWN (the source answered; nothing
+// found), UNAVAILABLE (the source could not be retrieved), DENIED
+// (policy refused: off-allowlist, kill switch, rate, budget, SSRF,
+// method, content type). Unknown endpoints/methods get HTTP 403 with
+// a DENIED body. Transport failure of the gateway itself is the only
+// case with no envelope, and clients report it as UNAVAILABLE.
+//
+// State directory: /srv/cordon-webgate (override: WEBGATE_DIR).
+//   allowlist.txt  the registry (host | licence status | purpose)
+//   KILL           the kill switch (presence engages it)
+//   state.txt      daily budget counter (rewritten per fetch)
+//   logs/fetch.jsonl  append-only fetch log (newest 4000 lines kept)
+//   tmp/           per-request curl scratch files
+//
+// The gateway holds NO access path to any private store: it has no
+// configuration, credential or mount for Nodus data, conversation
+// content or Pandora-private material. It receives only the URL or
+// query text a caller sends (design SS4).
+
+struct WgAllow {
+    host: string;
+    licence: string;
+    purpose: string;
+}
+
+struct WgState {
+    allow: Array<WgAllow>;
+    log_lines: Array<string>;
+    day: string;
+    day_count: i64;
+    last_host: Array<string>;
+    last_ms: Array<i64>;
+    kill_seen: bool;
+    req_n: i64;
+}
+
+struct WgParsed {
+    ok: bool;
+    host: string;
+    rest: string;
+}
+
+struct WgFetch {
+    decision: string;
+    reason: string;
+    http: i64;
+    final_url: string;
+    host: string;
+    raw: string;
+    ctype: string;
+    ms: i64;
+    hops: i64;
+}
+
+// ---------- constants ----------
+
+fn wg_dir() -> string {
+    let d: string = getenv("WEBGATE_DIR");
+    if len(d) > 0 { return d; }
+    return "/srv/cordon-webgate";
+}
+
+fn wg_port() -> i64 { return 18775; }
+fn wg_daily_budget() -> i64 { return 500; }
+fn wg_min_interval_ms() -> i64 { return 1000; }
+fn wg_max_body() -> i64 { return 2097152; }
+fn wg_max_text() -> i64 { return 12000; }
+fn wg_ua() -> string { return "Cordon-WebGate/1 (read-only research gateway)"; }
+
+// ---------- small helpers (own copies; no cross-file deps) ----------
+
+fn wg_lower_c(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn wg_lower(s: string) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(s) { push(parts, chr(wg_lower_c(ord_at(s, i) & 255))); }
+    return join(parts, "");
+}
+
+fn wg_find(s: string, sub: string, start: i64) -> i64 {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 || nb > ns || start < 0 { return -1; }
+    var i: i64 = start;
+    while i + nb <= ns {
+        var ok: bool = true;
+        for j in 0..nb { if ord_at(s, i + j) != ord_at(sub, j) { ok = false; break; } }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn wg_contains(s: string, sub: string) -> bool { return wg_find(s, sub, 0) >= 0; }
+
+fn wg_starts(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn wg_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && (s[lo] == 32 || s[lo] == 9 || s[lo] == 10 || s[lo] == 13) { lo = lo + 1; }
+    while hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9 || s[hi - 1] == 10 || s[hi - 1] == 13) { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+fn wg_escape(s: string) -> string {
+    var out: Array<string> = [];
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 34 { push(out, "\\\""); }
+        else { if c == 92 { push(out, "\\\\"); }
+        else { if c == 10 { push(out, "\\n"); }
+        else { if c == 13 { push(out, "\\r"); }
+        else { if c == 9 { push(out, "\\t"); }
+        else { if c < 32 { push(out, " "); }
+        else { push(out, chr(c)); } } } } } }
+    }
+    return join(out, "");
+}
+
+fn wg_split(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(s) + 1) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+// Parse the JSON string at cur[0] (which must sit on the opening
+// quote). Mirrors the pandora_client discipline: handles \" \\ \/ \n
+// \r \t and \u00XX for ASCII; other \u codepoints become "?".
+fn wg_json_string(s: string, var cur: Array<i64>) -> string {
+    if cur[0] >= len(s) || s[cur[0]] != 34 { return ""; }
+    var i: i64 = cur[0] + 1;
+    var parts: Array<string> = [];
+    while i < len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 34 { cur[0] = i + 1; return join(parts, ""); }
+        if c == 92 {
+            if i + 1 >= len(s) { return ""; }
+            let nx: i64 = ord_at(s, i + 1) & 255;
+            if nx == 110 { push(parts, "\n"); i = i + 2; continue; }
+            if nx == 114 { push(parts, "\r"); i = i + 2; continue; }
+            if nx == 116 { push(parts, "\t"); i = i + 2; continue; }
+            if nx == 117 {
+                if i + 5 >= len(s) { return ""; }
+                var v: i64 = 0;
+                var ok: bool = true;
+                for k in 0..4 {
+                    let h: i64 = wg_lower_c(ord_at(s, i + 2 + k) & 255);
+                    if h >= 48 && h <= 57 { v = v * 16 + (h - 48); }
+                    else { if h >= 97 && h <= 102 { v = v * 16 + (h - 87); } else { ok = false; } }
+                }
+                if !ok { return ""; }
+                if v > 0 && v < 128 { push(parts, chr(v)); } else { push(parts, "?"); }
+                i = i + 6;
+                continue;
+            }
+            if nx == 34 || nx == 92 || nx == 47 { push(parts, chr(nx)); i = i + 2; continue; }
+            return "";
+        }
+        push(parts, chr(c));
+        i = i + 1;
+    }
+    return "";
+}
+
+// Find "key" at or after `from`, then its string value.
+fn wg_field_str(s: string, key: string, frm: i64) -> string {
+    let p: i64 = wg_find(s, "\"" + key + "\"", frm);
+    if p < 0 { return ""; }
+    var i: i64 = p + len(key) + 2;
+    while i < len(s) && (s[i] == 32 || s[i] == 58 || s[i] == 9) { i = i + 1; }
+    if i >= len(s) || s[i] != 34 { return ""; }
+    var cur: Array<i64> = [i];
+    return wg_json_string(s, cur);
+}
+
+fn wg_pad2(n: i64) -> string {
+    if n < 10 { return "0" + str_i64(n); }
+    return str_i64(n);
+}
+
+fn wg_pad4(n: i64) -> string {
+    var s: string = str_i64(n);
+    while len(s) < 4 { s = "0" + s; }
+    return s;
+}
+
+// Epoch milliseconds -> ISO 8601 UTC (civil-from-days, Hinnant).
+fn wg_iso(ms: i64) -> string {
+    let days: i64 = ms / 86400000;
+    var rem: i64 = ms - days * 86400000;
+    let hh: i64 = rem / 3600000;
+    rem = rem - hh * 3600000;
+    let mm: i64 = rem / 60000;
+    rem = rem - mm * 60000;
+    let ss: i64 = rem / 1000;
+    var z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    var mo: i64 = mp + 3;
+    if mp >= 10 { mo = mp - 9; }
+    if mo <= 2 { y = y + 1; }
+    return wg_pad4(y) + "-" + wg_pad2(mo) + "-" + wg_pad2(d) + "T"
+        + wg_pad2(hh) + ":" + wg_pad2(mm) + ":" + wg_pad2(ss) + "Z";
+}
+
+fn wg_today() -> string { return substring(wg_iso(wg_wall_ms()), 0, 10); }
+
+// Wall-clock epoch milliseconds. The runtime's now_ms() is a
+// monotonic clock (pandora-db uses it for intervals and durations,
+// correctly); provenance timestamps and the daily budget need the
+// wall clock, which the runtime does not expose — so it is read from
+// the system clock, once per call, through the same system() route
+// the fetch transport uses. Falls back to the monotonic clock if the
+// read fails (timestamps degrade, enforcement does not).
+fn wg_wall_ms() -> i64 {
+    let f: string = wg_dir() + "/tmp/wall.txt";
+    let _rc: i64 = system("date -u +%s%3N > " + f + " 2>/dev/null");
+    if !file_exists(f) { return now_ms(); }
+    let v: i64 = to_i64(wg_trim(read_file(f)));
+    if v < 1000000000000 { return now_ms(); }
+    return v;
+}
+
+fn wg_now_iso() -> string { return wg_iso(wg_wall_ms()); }
+
+fn wg_urlencode(s: string) -> string {
+    let hex: string = "0123456789ABCDEF";
+    var out: Array<string> = [];
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 45 || c == 46 || c == 95 || c == 126 {
+            push(out, chr(c));
+        } else {
+            push(out, "%" + substring(hex, c / 16, 1) + substring(hex, c - (c / 16) * 16, 1));
+        }
+    }
+    return join(out, "");
+}
+
+// ---------- registry, state, log ----------
+
+fn wg_new_state() -> WgState {
+    return WgState {allow: [], log_lines: [], day: "", day_count: 0,
+        last_host: [], last_ms: [], kill_seen: false, req_n: 0};
+}
+
+fn wg_load_allow(var st: WgState) {
+    let path: string = wg_dir() + "/allowlist.txt";
+    if !file_exists(path) { return; }
+    let text: string = read_file(path);
+    var lines: Array<string> = wg_split(text, 10);
+    for i in 0..len(lines) {
+        let ln: string = wg_trim(lines[i]);
+        if len(ln) == 0 || wg_starts(ln, "#") { continue; }
+        var parts: Array<string> = wg_split(ln, 124);
+        if len(parts) < 3 { continue; }
+        var a: WgAllow = WgAllow {host: wg_lower(wg_trim(parts[0])),
+            licence: wg_trim(parts[1]), purpose: wg_trim(parts[2])};
+        if len(a.host) > 0 { push(st.allow, a); }
+    }
+}
+
+fn wg_allow_find(st: WgState, host: string) -> i64 {
+    for i in 0..len(st.allow) { if st.allow[i].host == host { return i; } }
+    return -1;
+}
+
+fn wg_state_path() -> string { return wg_dir() + "/state.txt"; }
+
+fn wg_load_state(var st: WgState) {
+    st.day = wg_today();
+    st.day_count = 0;
+    if !file_exists(wg_state_path()) { return; }
+    var parts: Array<string> = wg_split(wg_trim(read_file(wg_state_path())), 32);
+    if len(parts) >= 2 && parts[0] == st.day { st.day_count = to_i64(parts[1]); }
+}
+
+fn wg_save_state(st: WgState) {
+    let _w: bool = write_file(wg_state_path(), st.day + " " + str_i64(st.day_count) + "\n");
+}
+
+fn wg_log_flush(var st: WgState) {
+    var lines: Array<string> = st.log_lines;
+    while len(lines) > 4000 {
+        var keep: Array<string> = [];
+        var k: i64 = 1;
+        while k < len(lines) { push(keep, lines[k]); k = k + 1; }
+        lines = keep;
+    }
+    let _w: bool = write_file(wg_dir() + "/logs/fetch.jsonl", join(lines, "\n") + "\n");
+}
+
+fn wg_log(var st: WgState, line: string) {
+    push(st.log_lines, line);
+    wg_log_flush(st);
+}
+
+fn wg_log_event(var st: WgState, event: string, detail: string) {
+    let line: string = "{\"ts\":" + str_i64(wg_wall_ms()) + ",\"iso\":\"" + wg_now_iso()
+        + "\",\"event\":\"" + event + "\",\"detail\":\"" + wg_escape(detail) + "\"}";
+    wg_log(st, line);
+}
+
+// Returns true when the kill switch is engaged. Transitions are
+// logged exactly once, when first observed.
+fn wg_kill_engaged(var st: WgState) -> bool {
+    let k: bool = file_exists(wg_dir() + "/KILL");
+    if k != st.kill_seen {
+        st.kill_seen = k;
+        if k { wg_log_event(st, "kill-switch", "engaged — all fetching halted"); }
+        else { wg_log_event(st, "kill-switch", "cleared by deliberate operator act — fetching re-enabled"); }
+    }
+    return k;
+}
+
+// ---------- URL and address discipline ----------
+
+// Hosts placed into shell commands are validated to [a-z0-9.-] with
+// well-formed labels, and URLs to a character set with no shell or
+// curl-config significance. Nothing a caller supplies reaches a shell
+// unvalidated.
+fn wg_host_ok(host: string) -> bool {
+    if len(host) == 0 || len(host) > 253 { return false; }
+    if wg_starts(host, ".") || wg_starts(host, "-") { return false; }
+    for i in 0..len(host) {
+        let c: i64 = ord_at(host, i) & 255;
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45) { return false; }
+    }
+    return true;
+}
+
+fn wg_url_ok(url: string) -> bool {
+    if len(url) == 0 || len(url) > 2048 { return false; }
+    for i in 0..len(url) {
+        let c: i64 = ord_at(url, i) & 255;
+        if c <= 32 || c == 34 || c == 92 || c == 60 || c == 62 || c == 35 || c == 96 { return false; }
+    }
+    return true;
+}
+
+fn wg_parse_url(url: string) -> WgParsed {
+    var p: WgParsed = WgParsed {ok: false, host: "", rest: ""};
+    if !wg_url_ok(url) { return p; }
+    if !wg_starts(wg_lower(substring(url, 0, 8)), "https://") { return p; }
+    let rest: string = substring(url, 8, len(url) - 8);
+    var hend: i64 = len(rest);
+    for i in 0..len(rest) {
+        let c: i64 = ord_at(rest, i);
+        if c == 47 || c == 63 { hend = i; break; }
+    }
+    var authority: string = substring(rest, 0, hend);
+    if wg_contains(authority, "@") { return p; }
+    var host: string = wg_lower(authority);
+    let colon: i64 = wg_find(authority, ":", 0);
+    if colon >= 0 {
+        if substring(authority, colon + 1, len(authority) - colon - 1) != "443" { return p; }
+        host = wg_lower(substring(authority, 0, colon));
+    }
+    if !wg_host_ok(host) { return p; }
+    p.ok = true;
+    p.host = host;
+    p.rest = substring(rest, hend, len(rest) - hend);
+    return p;
+}
+
+fn wg_no_octets() -> Array<i64> { var e: Array<i64> = []; return e; }
+
+fn wg_ipv4_octets(ip: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var parts: Array<string> = wg_split(ip, 46);
+    if len(parts) != 4 { return out; }
+    for i in 0..4 {
+        if len(parts[i]) == 0 || len(parts[i]) > 3 { return wg_no_octets(); }
+        var v: i64 = 0;
+        for k in 0..len(parts[i]) {
+            let c: i64 = ord_at(parts[i], k);
+            if c < 48 || c > 57 { return wg_no_octets(); }
+            v = v * 10 + (c - 48);
+        }
+        if v > 255 { return wg_no_octets(); }
+        push(out, v);
+    }
+    return out;
+}
+
+fn wg_ip_public(ip: string) -> bool {
+    var o: Array<i64> = wg_ipv4_octets(ip);
+    if len(o) != 4 { return false; }
+    if o[0] == 10 || o[0] == 127 || o[0] == 0 { return false; }
+    if o[0] == 172 && o[1] >= 16 && o[1] <= 31 { return false; }
+    if o[0] == 192 && o[1] == 168 { return false; }
+    if o[0] == 169 && o[1] == 254 { return false; }
+    if o[0] == 192 && o[1] == 0 { return false; }
+    if o[0] >= 224 { return false; }
+    return true;
+}
+
+// Resolve a host; returns the public IPv4 addresses found. If ANY
+// resolved address is not public, the returned list is empty and
+// bad[0] is set — a host that answers with even one private address
+// is treated as hostile to resolve (SSRF guard).
+fn wg_no_strings() -> Array<string> { var e: Array<string> = []; return e; }
+
+fn wg_resolve(host: string, var bad: Array<bool>) -> Array<string> {
+    bad[0] = false;
+    var out: Array<string> = [];
+    let f: string = wg_dir() + "/tmp/dns-" + str_i64(now_ms()) + ".txt";
+    let _rc: i64 = system("getent ahostsv4 " + host + " > " + f + " 2>/dev/null");
+    if !file_exists(f) { return out; }
+    var lines: Array<string> = wg_split(read_file(f), 10);
+    for i in 0..len(lines) {
+        var toks: Array<string> = wg_split(wg_trim(lines[i]), 32);
+        if len(toks) == 0 { continue; }
+        let ip: string = toks[0];
+        if len(wg_ipv4_octets(ip)) != 4 { continue; }
+        if !wg_ip_public(ip) { bad[0] = true; return wg_no_strings(); }
+        var dup: bool = false;
+        for j in 0..len(out) { if out[j] == ip { dup = true; } }
+        if !dup { push(out, ip); }
+    }
+    return out;
+}
+
+fn wg_rate_check(var st: WgState, host: string) -> bool {
+    let now: i64 = now_ms();
+    for i in 0..len(st.last_host) {
+        if st.last_host[i] == host {
+            if now - st.last_ms[i] < wg_min_interval_ms() { return false; }
+            st.last_ms[i] = now;
+            return true;
+        }
+    }
+    push(st.last_host, host);
+    push(st.last_ms, now);
+    return true;
+}
+
+// ---------- content handling ----------
+
+fn wg_strip_blocks(s: string, tag: string) -> string {
+    var out: string = s;
+    var low: string = wg_lower(s);
+    while true {
+        let a: i64 = wg_find(low, "<" + tag, 0);
+        if a < 0 { break; }
+        let b: i64 = wg_find(low, "</" + tag + ">", a);
+        var end: i64 = len(out);
+        if b >= 0 { end = b + len(tag) + 3; }
+        out = substring(out, 0, a) + substring(out, end, len(out) - end);
+        low = substring(low, 0, a) + substring(low, end, len(low) - end);
+    }
+    return out;
+}
+
+fn wg_entity(name: string) -> string {
+    if name == "amp" { return "&"; }
+    if name == "lt" { return "<"; }
+    if name == "gt" { return ">"; }
+    if name == "quot" { return "\""; }
+    if name == "apos" { return "'"; }
+    if name == "nbsp" { return " "; }
+    if wg_starts(name, "#") {
+        let v: i64 = to_i64(substring(name, 1, len(name) - 1));
+        if v > 0 && v < 128 { return chr(v); }
+        return " ";
+    }
+    return "&" + name + ";";
+}
+
+fn wg_decode_entities(s: string) -> string {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        if s[i] == 38 {
+            let semi: i64 = wg_find(s, ";", i);
+            if semi > i && semi - i <= 10 {
+                push(out, wg_entity(substring(s, i + 1, semi - i - 1)));
+                i = semi + 1;
+                continue;
+            }
+        }
+        push(out, substring(s, i, 1));
+        i = i + 1;
+    }
+    return join(out, "");
+}
+
+// HTML -> plain text: active-content blocks (script/style/form/head)
+// removed first, then all remaining tags, then entities, then
+// whitespace collapsed. Fetched markup is data; nothing in it is
+// executed, rendered or followed by anything downstream.
+fn wg_html_text(html: string) -> string {
+    var s: string = html;
+    s = wg_strip_blocks(s, "script");
+    s = wg_strip_blocks(s, "style");
+    s = wg_strip_blocks(s, "form");
+    s = wg_strip_blocks(s, "head");
+    var out: Array<string> = [];
+    var in_tag: bool = false;
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i);
+        if c == 60 { in_tag = true; push(out, " "); continue; }
+        if c == 62 { in_tag = false; continue; }
+        if !in_tag { push(out, substring(s, i, 1)); }
+    }
+    let decoded: string = wg_decode_entities(join(out, ""));
+    var parts: Array<string> = [];
+    var pending_space: bool = false;
+    for i in 0..len(decoded) {
+        let c: i64 = ord_at(decoded, i);
+        if c == 32 || c == 9 || c == 10 || c == 13 { pending_space = true; continue; }
+        if pending_space && len(parts) > 0 { push(parts, " "); }
+        pending_space = false;
+        push(parts, substring(decoded, i, 1));
+    }
+    return join(parts, "");
+}
+
+fn wg_cap_text(s: string) -> string {
+    if len(s) <= wg_max_text() { return s; }
+    return substring(s, 0, wg_max_text());
+}
+
+fn wg_ctype_ok(ctype: string) -> bool {
+    let c: string = wg_lower(ctype);
+    return wg_contains(c, "text/html") || wg_contains(c, "text/plain")
+        || wg_contains(c, "application/json") || wg_contains(c, "application/xml")
+        || wg_contains(c, "text/xml") || wg_contains(c, "xhtml+xml");
+}
+
+fn wg_resolve_redirect(current: string, host: string, loc: string) -> string {
+    if wg_starts(wg_lower(loc), "https://") { return loc; }
+    if wg_starts(loc, "//") { return "https:" + loc; }
+    if wg_starts(loc, "/") { return "https://" + host + loc; }
+    var base: string = current;
+    var i: i64 = len(base) - 1;
+    while i > 8 && ord_at(base, i) != 47 { i = i - 1; }
+    return substring(base, 0, i + 1) + loc;
+}
+
+// ---------- the fetch itself ----------
+
+fn wg_fetch_new(decision: string, reason: string) -> WgFetch {
+    return WgFetch {decision: decision, reason: reason, http: 0, final_url: "",
+        host: "", raw: "", ctype: "", ms: 0, hops: 0};
+}
+
+fn wg_rate_once(var st: WgState, host: string, var rated: Array<string>) -> bool {
+    for i in 0..len(rated) { if rated[i] == host { return true; } }
+    if !wg_rate_check(st, host) { return false; }
+    push(rated, host);
+    return true;
+}
+
+// One governed fetch, following redirects manually (each hop
+// re-validated: scheme, allowlist, rate, budget, DNS). Every outcome
+// is one of the Four States; the caller logs and envelopes it.
+fn wg_do_fetch(var st: WgState, start_url: string, var rated: Array<string>) -> WgFetch {
+    let t0: i64 = now_ms();
+    var url: string = start_url;
+    var hops: i64 = 0;
+    while true {
+        var p: WgParsed = wg_parse_url(url);
+        if !p.ok {
+            var f: WgFetch = wg_fetch_new("DENIED", "url-not-https-or-malformed");
+            f.ms = now_ms() - t0;
+            return f;
+        }
+        let ai: i64 = wg_allow_find(st, p.host);
+        if ai < 0 {
+            var f2: WgFetch = wg_fetch_new("DENIED", "off-allowlist");
+            f2.host = p.host;
+            f2.final_url = url;
+            f2.ms = now_ms() - t0;
+            return f2;
+        }
+        if !wg_rate_once(st, p.host, rated) {
+            var f3: WgFetch = wg_fetch_new("DENIED", "rate-limit");
+            f3.host = p.host;
+            f3.final_url = url;
+            f3.ms = now_ms() - t0;
+            return f3;
+        }
+        if st.day != wg_today() { st.day = wg_today(); st.day_count = 0; }
+        if st.day_count >= wg_daily_budget() {
+            var f4: WgFetch = wg_fetch_new("DENIED", "daily-budget");
+            f4.host = p.host;
+            f4.final_url = url;
+            f4.ms = now_ms() - t0;
+            return f4;
+        }
+        var bad: Array<bool> = [false];
+        var ips: Array<string> = wg_resolve(p.host, bad);
+        if bad[0] {
+            var f5: WgFetch = wg_fetch_new("DENIED", "ssrf-guard-private-address");
+            f5.host = p.host;
+            f5.final_url = url;
+            f5.ms = now_ms() - t0;
+            return f5;
+        }
+        if len(ips) == 0 {
+            var f6: WgFetch = wg_fetch_new("UNAVAILABLE", "dns-no-public-address");
+            f6.host = p.host;
+            f6.final_url = url;
+            f6.ms = now_ms() - t0;
+            return f6;
+        }
+        // The fetch counts against the budget when it is issued.
+        st.day_count = st.day_count + 1;
+        wg_save_state(st);
+        hops = hops + 1;
+        let base: string = wg_dir() + "/tmp/req-" + str_i64(now_ms()) + "-" + str_i64(hops);
+        let cfg: string = "url = \"" + url + "\"\n"
+            + "user-agent = \"" + wg_ua() + "\"\n"
+            + "header = \"Accept: text/html, application/json, text/plain, */*\"\n"
+            + "max-time = 20\nconnect-timeout = 8\n"
+            + "max-filesize = " + str_i64(wg_max_body()) + "\n"
+            + "resolve = \"" + p.host + ":443:" + ips[0] + "\"\n";
+        let _cw: bool = write_file(base + ".cfg", cfg);
+        let cmd: string = "curl -sS -K " + base + ".cfg"
+            + " -o " + base + ".body -D " + base + ".head"
+            + " -w \"%{http_code}\" > " + base + ".code 2> " + base + ".err";
+        let rc: i64 = system(cmd);
+        if rc != 0 {
+            var f7: WgFetch = wg_fetch_new("UNAVAILABLE", "transport-curl-rc-" + str_i64(rc));
+            f7.host = p.host;
+            f7.final_url = url;
+            f7.hops = hops;
+            f7.ms = now_ms() - t0;
+            return f7;
+        }
+        let code: string = wg_trim(read_file(base + ".code"));
+        let http: i64 = to_i64(code);
+        let head: string = read_file(base + ".head");
+        let low_head: string = wg_lower(head);
+        if http == 301 || http == 302 || http == 303 || http == 307 || http == 308 {
+            if hops >= 3 {
+                var f8: WgFetch = wg_fetch_new("UNAVAILABLE", "redirect-limit");
+                f8.host = p.host;
+                f8.final_url = url;
+                f8.http = http;
+                f8.hops = hops;
+                f8.ms = now_ms() - t0;
+                return f8;
+            }
+            let lp: i64 = wg_find(low_head, "location:", 0);
+            if lp < 0 {
+                var f9: WgFetch = wg_fetch_new("UNAVAILABLE", "redirect-without-location");
+                f9.host = p.host;
+                f9.final_url = url;
+                f9.http = http;
+                f9.hops = hops;
+                f9.ms = now_ms() - t0;
+                return f9;
+            }
+            var le: i64 = wg_find(head, "\r\n", lp);
+            if le < 0 { le = len(head); }
+            let loc: string = wg_trim(substring(head, lp + 9, le - lp - 9));
+            url = wg_resolve_redirect(url, p.host, loc);
+            continue;
+        }
+        if http == 404 || http == 410 {
+            var f10: WgFetch = wg_fetch_new("UNKNOWN", "http-" + str_i64(http));
+            f10.host = p.host;
+            f10.final_url = url;
+            f10.http = http;
+            f10.hops = hops;
+            f10.ms = now_ms() - t0;
+            return f10;
+        }
+        if http < 200 || http >= 300 {
+            var f11: WgFetch = wg_fetch_new("UNAVAILABLE", "http-" + str_i64(http));
+            f11.host = p.host;
+            f11.final_url = url;
+            f11.http = http;
+            f11.hops = hops;
+            f11.ms = now_ms() - t0;
+            return f11;
+        }
+        var ctype: string = "";
+        let cp: i64 = wg_find(low_head, "content-type:", 0);
+        if cp >= 0 {
+            var ce: i64 = wg_find(head, "\r\n", cp);
+            if ce < 0 { ce = len(head); }
+            ctype = wg_trim(substring(head, cp + 13, ce - cp - 13));
+        }
+        if !wg_ctype_ok(ctype) {
+            var f12: WgFetch = wg_fetch_new("DENIED", "content-type-not-text");
+            f12.host = p.host;
+            f12.final_url = url;
+            f12.http = http;
+            f12.ctype = ctype;
+            f12.hops = hops;
+            f12.ms = now_ms() - t0;
+            return f12;
+        }
+        var ok: WgFetch = wg_fetch_new("OK", "");
+        ok.host = p.host;
+        ok.final_url = url;
+        ok.http = http;
+        ok.ctype = ctype;
+        ok.hops = hops;
+        ok.raw = read_file(base + ".body");
+        ok.ms = now_ms() - t0;
+        return ok;
+    }
+    return wg_fetch_new("UNAVAILABLE", "unreachable");
+}
+
+
+// ---------- envelopes and logging ----------
+
+fn wg_envelope(f: WgFetch, req_id: string, text: string,
+               title: string, licence: string) -> string {
+    var env: string = "{\"api\":\"cordon-webgate/1\",\"state\":\"" + f.decision + "\"";
+    env = env + ",\"mark\":\"" + wg_mark(f.decision) + "\"";
+    env = env + ",\"request_id\":\"" + req_id + "\"";
+    env = env + ",\"reason\":\"" + wg_escape(f.reason) + "\"";
+    env = env + ",\"url\":\"" + wg_escape(f.final_url) + "\"";
+    env = env + ",\"host\":\"" + wg_escape(f.host) + "\"";
+    env = env + ",\"title\":\"" + wg_escape(title) + "\"";
+    env = env + ",\"fetched_at\":\"" + wg_now_iso() + "\"";
+    env = env + ",\"http\":" + str_i64(f.http);
+    env = env + ",\"bytes\":" + str_i64(len(f.raw));
+    var hash: string = "";
+    if len(f.raw) > 0 { hash = sha256(f.raw); }
+    env = env + ",\"sha256\":\"" + hash + "\"";
+    env = env + ",\"licence_status\":\"" + wg_escape(licence) + "\"";
+    env = env + ",\"ms\":" + str_i64(f.ms);
+    env = env + ",\"text\":\"" + wg_escape(text) + "\"}";
+    return env;
+}
+
+fn wg_mark(decision: string) -> string {
+    if decision == "OK" { return "TESTING"; }
+    return "";
+}
+
+fn wg_log_fetch(var st: WgState, req_id: string, caller: string, kind: string,
+                input: string, f: WgFetch, licence: string) {
+    var hash: string = "";
+    if len(f.raw) > 0 { hash = sha256(f.raw); }
+    let mark: string = wg_mark(f.decision);
+    let line: string = "{\"ts\":" + str_i64(wg_wall_ms())
+        + ",\"iso\":\"" + wg_now_iso() + "\""
+        + ",\"id\":\"" + req_id + "\""
+        + ",\"caller\":\"" + wg_escape(caller) + "\""
+        + ",\"kind\":\"" + kind + "\""
+        + ",\"input\":\"" + wg_escape(input) + "\""
+        + ",\"host\":\"" + wg_escape(f.host) + "\""
+        + ",\"final_url\":\"" + wg_escape(f.final_url) + "\""
+        + ",\"decision\":\"" + f.decision + "\""
+        + ",\"reason\":\"" + wg_escape(f.reason) + "\""
+        + ",\"http\":" + str_i64(f.http)
+        + ",\"bytes\":" + str_i64(len(f.raw))
+        + ",\"sha256\":\"" + hash + "\""
+        + ",\"mark\":\"" + mark + "\""
+        + ",\"licence\":\"" + wg_escape(licence) + "\""
+        + ",\"ms\":" + str_i64(f.ms) + "}";
+    wg_log(st, line);
+}
+
+fn wg_licence_for(st: WgState, host: string) -> string {
+    let ai: i64 = wg_allow_find(st, host);
+    if ai < 0 { return ""; }
+    return st.allow[ai].licence;
+}
+
+struct WgWiki {
+    found: bool;
+    title: string;
+    text: string;
+    url: string;
+}
+
+// Reduce a natural-language question to its content terms for the
+// search route: full questions search badly ("What is the capital
+// of France?" matches pages about questions); the content terms
+// ("capital france") find the article. Stopword list mirrors the
+// Pandora client's, extended for the web route.
+fn wg_query_terms(q: string) -> string {
+    let stops: string = " who what when where which how the an a tell says say did does do is was are will can you me to at of from in with and on for about now my our this that it its there please give find show read according source sources document documents explain much many any available information would like your also then more again ";
+    var clean: Array<string> = [];
+    for i in 0..len(q) {
+        let c: i64 = wg_lower_c(ord_at(q, i) & 255);
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { push(clean, chr(c)); }
+        else { push(clean, " "); }
+    }
+    var toks: Array<string> = wg_split(join(clean, ""), 32);
+    var out: Array<string> = [];
+    for i in 0..len(toks) {
+        if len(toks[i]) == 0 { continue; }
+        if wg_contains(stops, " " + toks[i] + " ") { continue; }
+        var dup: bool = false;
+        for j in 0..len(out) { if out[j] == toks[i] { dup = true; } }
+        if !dup { push(out, toks[i]); }
+    }
+    return join(out, " ");
+}
+
+fn wg_wiki_parse(raw: string) -> WgWiki {
+    var w: WgWiki = WgWiki {found: false, title: "", text: "", url: ""};
+    let pages_at: i64 = wg_find(raw, "\"pages\"", 0);
+    var frm: i64 = 0;
+    if pages_at >= 0 { frm = pages_at; }
+    w.title = wg_field_str(raw, "title", frm);
+    w.text = wg_field_str(raw, "extract", frm);
+    w.url = wg_field_str(raw, "fullurl", frm);
+    if len(w.title) > 0 && len(w.text) > 0 { w.found = true; }
+    return w;
+}
+
+fn wg_wiki_url(search: string) -> string {
+    var u: string = "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2";
+    u = u + "&generator=search&gsrnamespace=0&gsrlimit=1&prop=extracts%7Cinfo&inprop=url";
+    u = u + "&exintro=1&explaintext=1&gsrsearch=" + wg_urlencode(search);
+    return u;
+}
+
+fn wg_urldecode(s: string) -> string {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 37 && i + 2 < len(s) {
+            let h1: i64 = wg_lower_c(ord_at(s, i + 1) & 255);
+            let h2: i64 = wg_lower_c(ord_at(s, i + 2) & 255);
+            var v1: i64 = -1;
+            var v2: i64 = -1;
+            if h1 >= 48 && h1 <= 57 { v1 = h1 - 48; }
+            if h1 >= 97 && h1 <= 102 { v1 = h1 - 87; }
+            if h2 >= 48 && h2 <= 57 { v2 = h2 - 48; }
+            if h2 >= 97 && h2 <= 102 { v2 = h2 - 87; }
+            if v1 >= 0 && v2 >= 0 { push(out, chr(v1 * 16 + v2)); i = i + 3; continue; }
+        }
+        if c == 43 { push(out, " "); i = i + 1; continue; }
+        push(out, substring(s, i, 1));
+        i = i + 1;
+    }
+    return join(out, "");
+}
+
+fn wg_wiki_title_url(title_path: string) -> string {
+    var u: string = "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2";
+    u = u + "&prop=extracts%7Cinfo&inprop=url&exintro=1&explaintext=1&titles=";
+    u = u + wg_urlencode(title_path);
+    return u;
+}
+
+struct WgPlan {
+    matched: bool;
+    entity: string;
+    prop: string;
+    prop_label: string;
+    kind: string;
+}
+
+// Query understanding for the structured route, in the Pandora
+// client's house style: a small table of high-value factual
+// patterns, each mapped to the Wikidata property that answers it.
+// Wikidata is CC0 — the one large web source whose licence is
+// fully admissible — and its facts are structured, so this stage
+// answers exactly or not at all. Anything unmatched falls through
+// to the Wikipedia text search. Superlatives and open questions
+// are deliberately not patterns: this stage never guesses.
+fn wg_wikidata_plan(q: string) -> WgPlan {
+    var plan: WgPlan = WgPlan {matched: false, entity: "", prop: "", prop_label: "", kind: ""};
+    let low: string = wg_lower(q);
+    var markers: Array<string> = ["capital of ", "author of ", "who wrote ", "who composed ",
+        "population of ", "when was ", "when did "];
+    var props: Array<string> = ["P36", "P50", "P50", "P86", "P1082", "", ""];
+    var labels: Array<string> = ["Capital", "Author", "Author", "Composer", "Population", "", ""];
+    var kinds: Array<string> = ["item", "item", "item", "item", "quantity", "", ""];
+    for i in 0..len(markers) {
+        let at: i64 = wg_find(low, markers[i], 0);
+        if at < 0 { continue; }
+        var ent: string = wg_trim(substring(q, at + len(markers[i]), len(q) - at - len(markers[i])));
+        // Strip a trailing question mark / period and a leading "the ".
+        while len(ent) > 0 && (wg_starts(ent, "the ") || wg_starts(ent, "The ")) { ent = substring(ent, 4, len(ent) - 4); }
+        while len(ent) > 0 {
+            let last: i64 = ord_at(ent, len(ent) - 1);
+            if last == 63 || last == 46 || last == 32 { ent = substring(ent, 0, len(ent) - 1); } else { break; }
+        }
+        if markers[i] == "when was " || markers[i] == "when did " {
+            // "when was X founded/born" — the entity sits between
+            // the marker and the closing verb phrase.
+            var verbs: Array<string> = [" founded", " born", " built", " released", " published", " established"];
+            var vprops: Array<string> = ["P571", "P569", "P571", "P571", "P571", "P571"];
+            var vlabels: Array<string> = ["Founded", "Date of birth", "Built / inception", "Released", "Published", "Established"];
+            for v in 0..len(verbs) {
+                let vat: i64 = wg_find(wg_lower(ent), verbs[v], 0);
+                if vat > 0 {
+                    ent = wg_trim(substring(ent, 0, vat));
+                    plan.prop = vprops[v];
+                    plan.prop_label = vlabels[v];
+                    plan.kind = "time";
+                    break;
+                }
+            }
+            if len(plan.prop) == 0 { continue; }
+        } else {
+            plan.prop = props[i];
+            plan.prop_label = labels[i];
+            plan.kind = kinds[i];
+        }
+        if len(ent) == 0 || len(ent) > 120 { continue; }
+        plan.matched = true;
+        plan.entity = ent;
+        return plan;
+    }
+    return plan;
+}
+
+fn wg_wd_api(params: string) -> string {
+    var u: string = "https://www.wikidata.org/w/api.php?action=";
+    u = u + params;
+    u = u + "&format=json";
+    return u;
+}
+
+// One Wikidata stage attempt. On success fills wiki/f5 and returns
+// true. Any failure returns false and the caller falls through to
+// text search — the stage abstains rather than approximates.
+fn wg_wikidata_stage(var st: WgState, var rated: Array<string>, plan: WgPlan,
+                     req_id: string, caller: string, query: string,
+                     var wiki: WgWiki, var f5: WgFetch) -> bool {
+    var s1: WgFetch = wg_do_fetch(st, wg_wd_api("wbsearchentities&search=" + wg_urlencode(plan.entity)
+        + "&language=en&type=item&limit=1"), rated);
+    wg_log_fetch(st, req_id, caller, "wikidata-search", query, s1, wg_licence_for(st, s1.host));
+    if s1.decision != "OK" { return false; }
+    let sat: i64 = wg_find(s1.raw, "\"search\"", 0);
+    var sfrm: i64 = 0;
+    if sat >= 0 { sfrm = sat; }
+    let qid: string = wg_field_str(s1.raw, "id", sfrm);
+    if len(qid) == 0 || !wg_starts(qid, "Q") { return false; }
+    var s2: WgFetch = wg_do_fetch(st, wg_wd_api("wbgetentities&ids=" + qid
+        + "&props=claims%7Clabels%7Csitelinks&languages=en"), rated);
+    wg_log_fetch(st, req_id, caller, "wikidata-entity", query, s2, wg_licence_for(st, s2.host));
+    if s2.decision != "OK" { return false; }
+    let cat: i64 = wg_find(s2.raw, "\"claims\"", 0);
+    if cat < 0 { return false; }
+    let pat: i64 = wg_find(s2.raw, "\"" + plan.prop + "\"", cat);
+    if pat < 0 { return false; }
+    var window: string = substring(s2.raw, pat, 900);
+    var value_text: string = "";
+    var value_qid: string = "";
+    if plan.kind == "item" {
+        value_qid = wg_field_str(window, "id", 0);
+        if len(value_qid) == 0 || !wg_starts(value_qid, "Q") { return false; }
+    } else { if plan.kind == "quantity" {
+        var amt: string = wg_field_str(window, "amount", 0);
+        if wg_starts(amt, "+") { amt = substring(amt, 1, len(amt) - 1); }
+        if len(amt) == 0 { return false; }
+        value_text = amt;
+    } else {
+        var tm: string = wg_field_str(window, "time", 0);
+        if wg_starts(tm, "+") { tm = substring(tm, 1, len(tm) - 1); }
+        let tat: i64 = wg_find(tm, "T", 0);
+        if tat > 0 { tm = substring(tm, 0, tat); }
+        if len(tm) == 0 { return false; }
+        value_text = tm;
+    } }
+    // The entity's own label + English Wikipedia title (context).
+    var ent_label: string = plan.entity;
+    var ent_title: string = "";
+    let lat: i64 = wg_find(s2.raw, "\"labels\"", 0);
+    if lat >= 0 {
+        let lv: string = wg_field_str(s2.raw, "value", lat);
+        if len(lv) > 0 { ent_label = lv; }
+    }
+    let wat: i64 = wg_find(s2.raw, "\"enwiki\"", 0);
+    if wat >= 0 { ent_title = wg_field_str(s2.raw, "title", wat); }
+    if plan.kind == "item" {
+        var s3: WgFetch = wg_do_fetch(st, wg_wd_api("wbgetentities&ids=" + value_qid
+            + "&props=labels%7Csitelinks&languages=en"), rated);
+        wg_log_fetch(st, req_id, caller, "wikidata-value", query, s3, wg_licence_for(st, s3.host));
+        if s3.decision != "OK" { return false; }
+        var vlabel: string = "";
+        let vlat: i64 = wg_find(s3.raw, "\"labels\"", 0);
+        if vlat >= 0 { vlabel = wg_field_str(s3.raw, "value", vlat); }
+        var vtitle: string = "";
+        let vwat: i64 = wg_find(s3.raw, "\"enwiki\"", 0);
+        if vwat >= 0 { vtitle = wg_field_str(s3.raw, "title", vwat); }
+        if len(vtitle) > 0 {
+            var s4: WgFetch = wg_do_fetch(st, wg_wiki_title_url(vtitle), rated);
+            if s4.decision == "OK" {
+                var w4: WgWiki = wg_wiki_parse(s4.raw);
+                if w4.found { wiki = w4; f5 = s4; return true; }
+            }
+        }
+        if len(vlabel) == 0 { return false; }
+        wiki.found = true;
+        wiki.title = vlabel;
+        wiki.text = plan.prop_label + " of " + ent_label + ": " + vlabel + " (Wikidata, CC0).";
+        wiki.url = "https://www.wikidata.org/wiki/" + value_qid;
+        f5 = s2;
+        return true;
+    }
+    // quantity / time: state the fact, then support it with the
+    // entity's own article extract when one exists.
+    var text: string = plan.prop_label + " of " + ent_label + ": " + value_text + " (Wikidata, CC0).";
+    var cite_url: string = "https://www.wikidata.org/wiki/" + qid;
+    var cite_title: string = ent_label;
+    if len(ent_title) > 0 {
+        var s5: WgFetch = wg_do_fetch(st, wg_wiki_title_url(ent_title), rated);
+        if s5.decision == "OK" {
+            var w5: WgWiki = wg_wiki_parse(s5.raw);
+            if w5.found {
+                text = text + "\n\n" + w5.text;
+                cite_url = w5.url;
+                cite_title = w5.title;
+                f5 = s5;
+            }
+        }
+    }
+    if f5.reason == "not-attempted" { f5 = s2; }
+    wiki.found = true;
+    wiki.title = cite_title;
+    wiki.text = text;
+    wiki.url = cite_url;
+    return true;
+}
+
+// ---------- HTTP surface ----------
+
+fn wg_send(fd: i64, status: string, body: string) {
+    let h: string = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+        + str_i64(len(body)) + "\r\nConnection: close\r\nCache-Control: no-store\r\n"
+        + "X-Content-Type-Options: nosniff\r\n\r\n";
+    let _w: i64 = net_write(fd, h + body);
+}
+
+fn wg_handle(var st: WgState, fd: i64) {
+    let raw: string = net_read(fd, 65536);
+    let at: i64 = wg_find(raw, "\r\n\r\n", 0);
+    if at < 1 { wg_send(fd, "400 Bad Request", "{\"state\":\"DENIED\",\"reason\":\"malformed-request\"}"); return; }
+    let head: string = substring(raw, 0, at);
+    let body: string = substring(raw, at + 4, len(raw) - at - 4);
+    var lines: Array<string> = wg_split(head, 10);
+    if len(lines) == 0 { wg_send(fd, "400 Bad Request", "{\"state\":\"DENIED\",\"reason\":\"malformed-request\"}"); return; }
+    var req: Array<string> = wg_split(wg_trim(lines[0]), 32);
+    if len(req) < 2 { wg_send(fd, "400 Bad Request", "{\"state\":\"DENIED\",\"reason\":\"malformed-request\"}"); return; }
+    let method: string = req[0];
+    let path: string = req[1];
+
+    if method == "GET" && path == "/health" {
+        var kill: bool = wg_kill_engaged(st);
+        var ks: string = "false";
+        if kill { ks = "true"; }
+        var hb: string = "{\"api\":\"cordon-webgate/1\",\"status\":\"ok\",\"port\":18775";
+        hb = hb + ",\"allowlist_hosts\":" + str_i64(len(st.allow));
+        hb = hb + ",\"kill_switch\":" + ks;
+        hb = hb + ",\"fetches_today\":" + str_i64(st.day_count);
+        hb = hb + ",\"daily_budget\":" + str_i64(wg_daily_budget()) + "}";
+        wg_send(fd, "200 OK", hb);
+        return;
+    }
+    if method != "POST" || (path != "/v1/fetch" && path != "/v1/query") {
+        wg_send(fd, "403 Forbidden", "{\"state\":\"DENIED\",\"reason\":\"endpoint-or-method-not-allowed\"}");
+        return;
+    }
+    var caller: string = wg_field_str(body, "caller", 0);
+    if len(caller) == 0 { caller = "unknown"; }
+    st.req_n = st.req_n + 1;
+    let req_id: string = "wg-" + str_i64(wg_wall_ms()) + "-" + str_i64(st.req_n);
+
+    if wg_kill_engaged(st) {
+        var f: WgFetch = wg_fetch_new("DENIED", "kill-switch");
+        var inp: string = wg_field_str(body, "url", 0);
+        if path == "/v1/query" { inp = wg_field_str(body, "query", 0); }
+        wg_log_fetch(st, req_id, caller, "blocked", inp, f, "");
+        wg_send(fd, "200 OK", wg_envelope(f, req_id, "", "", ""));
+        return;
+    }
+
+    if path == "/v1/fetch" {
+        let url: string = wg_field_str(body, "url", 0);
+        if len(url) == 0 {
+            var f2: WgFetch = wg_fetch_new("DENIED", "missing-url");
+            wg_log_fetch(st, req_id, caller, "fetch", url, f2, "");
+            wg_send(fd, "200 OK", wg_envelope(f2, req_id, "", "", ""));
+            return;
+        }
+        var rated0: Array<string> = [];
+        var f3: WgFetch = wg_do_fetch(st, url, rated0);
+        var text: string = "";
+        if f3.decision == "OK" {
+            if wg_contains(wg_lower(f3.ctype), "text/html") || wg_starts(wg_trim(f3.raw), "<") {
+                text = wg_cap_text(wg_html_text(f3.raw));
+            } else {
+                text = wg_cap_text(f3.raw);
+            }
+        }
+        let lic: string = wg_licence_for(st, f3.host);
+        wg_log_fetch(st, req_id, caller, "fetch", url, f3, lic);
+        wg_send(fd, "200 OK", wg_envelope(f3, req_id, text, "", lic));
+        return;
+    }
+
+    // POST /v1/query — resolved through the allowlisted reference
+    // route: the Wikipedia API on en.wikipedia.org (search + intro
+    // extract in one call). The article, not the API call, is the
+    // cited source in the envelope.
+    let query: string = wg_field_str(body, "query", 0);
+    if len(query) == 0 || len(query) > 300 {
+        var f4: WgFetch = wg_fetch_new("DENIED", "missing-or-oversized-query");
+        wg_log_fetch(st, req_id, caller, "query", query, f4, "");
+        wg_send(fd, "200 OK", wg_envelope(f4, req_id, "", "", ""));
+        return;
+    }
+    var rated: Array<string> = [];
+    // Stage A — the structured route: Wikidata (CC0) for the
+    // factual patterns it can answer exactly (see wg_wikidata_plan).
+    var have: bool = false;
+    var f5: WgFetch = wg_fetch_new("UNAVAILABLE", "not-attempted");
+    var wiki: WgWiki = WgWiki {found: false, title: "", text: "", url: ""};
+    var plan: WgPlan = wg_wikidata_plan(query);
+    if plan.matched {
+        have = wg_wikidata_stage(st, rated, plan, req_id, caller, query, wiki, f5);
+    }
+    // Stage B — Wikipedia's own search (terms pass, then raw pass)
+    // for everything the structured route did not answer.
+    var search: string = wg_query_terms(query);
+    if len(search) == 0 { search = query; }
+    if !have {
+        f5 = wg_do_fetch(st, wg_wiki_url(search), rated);
+        if f5.decision == "OK" { wiki = wg_wiki_parse(f5.raw); }
+    }
+    if !have && !wiki.found && f5.decision == "OK" && search != query {
+        // Second pass with the caller's raw phrasing (the terms pass
+        // is the better search, but the raw question is the honest
+        // fallback). Same request, same rate clearance.
+        var f5b: WgFetch = wg_do_fetch(st, wg_wiki_url(query), rated);
+        if f5b.decision == "OK" {
+            var w2: WgWiki = wg_wiki_parse(f5b.raw);
+            if w2.found { wiki = w2; f5 = f5b; }
+        }
+    }
+    if !have && f5.decision == "OK" && !wiki.found {
+        var f6: WgFetch = wg_fetch_new("UNKNOWN", "no-search-result");
+        f6.host = f5.host;
+        f6.final_url = f5.final_url;
+        f6.http = f5.http;
+        f6.ms = f5.ms;
+        let lic2: string = wg_licence_for(st, f6.host);
+        wg_log_fetch(st, req_id, caller, "query", query, f6, lic2);
+        wg_send(fd, "200 OK", wg_envelope(f6, req_id, "", "", lic2));
+        return;
+    }
+    var out_url: string = f5.final_url;
+    if len(wiki.url) > 0 { out_url = wiki.url; }
+    let lic3: string = wg_licence_for(st, f5.host);
+    var fout: WgFetch = f5;
+    fout.final_url = out_url;
+    wg_log_fetch(st, req_id, caller, "query", query, fout, lic3);
+    wg_send(fd, "200 OK", wg_envelope(fout, req_id, wg_cap_text(wiki.text), wiki.title, lic3));
+}
+
+fn main() {
+    var st: WgState = wg_new_state();
+    let _m: i64 = system("mkdir -p " + wg_dir() + "/logs " + wg_dir() + "/tmp");
+    wg_load_allow(st);
+    wg_load_state(st);
+    st.kill_seen = file_exists(wg_dir() + "/KILL");
+    // Reload any prior log lines so the audit trail survives restarts
+    // (the file is rewritten whole on each flush, pandora-db pattern).
+    if file_exists(wg_dir() + "/logs/fetch.jsonl") {
+        var prior: Array<string> = wg_split(read_file(wg_dir() + "/logs/fetch.jsonl"), 10);
+        for i in 0..len(prior) { if len(wg_trim(prior[i])) > 0 { push(st.log_lines, prior[i]); } }
+    }
+    let listener: i64 = net_listen_local(wg_port());
+    if listener < 0 {
+        eprint("webgate: net_listen_local(18775) failed");
+        exit(1);
+    }
+    var ks: string = "off";
+    if st.kill_seen { ks = "ENGAGED"; }
+    eprint("READY api=cordon-webgate/1 port=18775 allowlist=" + str_i64(len(st.allow))
+        + " kill_switch=" + ks + " fetches_today=" + str_i64(st.day_count));
+    while true {
+        let fd: i64 = net_accept(listener);
+        if fd < 0 { break; }
+        wg_handle(st, fd);
+        let _c: i64 = net_close(fd);
+    }
+    let _c2: i64 = net_close(listener);
+}

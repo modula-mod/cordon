@@ -1,0 +1,193 @@
+// webgate_client.cor — self-contained client for the Cordon Web
+// Gateway (tools/webgate.cor, API id "cordon-webgate/1").
+//
+// The gateway is a governed, read-only web service on
+// 127.0.0.1:18775 (inside the preview worker's namespace it is
+// bridged to the host service exactly like Pandora's 18773 — see
+// deploy/webgate_relay.py and one/v1/server.cor). This file has NO V1
+// types and no dependencies beyond the Cordon core builtins, so it
+// can be built standalone or linked into the cordon-one binary. Every
+// helper is prefixed wgc_/webgate_ to avoid collisions.
+//
+// FOUR-STATES DOCTRINE (Andrei, 2026-12-29): WebResult.state keeps
+// the gateway's states distinct and never folds them together:
+//   "OK"          content retrieved; it arrives under the mark
+//                 TESTING (mark field) — web content is a witness,
+//                 never an authority, and is never PROVEN here.
+//   "UNKNOWN"     the source answered; nothing was found.
+//   "UNAVAILABLE" the gateway or the source could not be reached
+//                 (connect failure, non-200, malformed body, or an
+//                 upstream transport failure reported by the gateway).
+//   "DENIED"      the gateway refused by policy (off-allowlist,
+//                 kill switch, rate limit, budget, SSRF guard) and
+//                 said so; reason carries the gateway's reason code.
+//
+// PRIVACY BY CONSTRUCTION (design SS4): the only payload this client
+// can send is {"query": ..., "caller": "preview-assist"} (or a URL
+// for webgate_fetch). There is no parameter, field or code path by
+// which a session id, conversation history, memory content or any
+// user-identifying context could be included in a gateway request.
+
+struct WebResult {
+    state: string;
+    reason: string;
+    url: string;
+    host: string;
+    title: string;
+    text: string;
+    fetched_at: string;
+    licence: string;
+    sha256: string;
+    mark: string;
+}
+
+fn wgc_empty_result(state: string) -> WebResult {
+    return WebResult {state: state, reason: "", url: "", host: "", title: "",
+        text: "", fetched_at: "", licence: "", sha256: "", mark: ""};
+}
+
+// ---------- small string helpers (own copies; no cross-file deps) ----------
+
+fn wgc_lower_c(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn wgc_find(s: string, sub: string, start: i64) -> i64 {
+    let ns: i64 = len(s);
+    let nb: i64 = len(sub);
+    if nb == 0 || nb > ns || start < 0 { return -1; }
+    var i: i64 = start;
+    while i + nb <= ns {
+        var ok: bool = true;
+        for j in 0..nb { if ord_at(s, i + j) != ord_at(sub, j) { ok = false; break; } }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn wgc_escape(s: string) -> string {
+    var out: Array<string> = [];
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 34 { push(out, "\\\""); }
+        else { if c == 92 { push(out, "\\\\"); }
+        else { if c == 10 { push(out, "\\n"); }
+        else { if c == 13 { push(out, "\\r"); }
+        else { if c == 9 { push(out, "\\t"); }
+        else { push(out, chr(c)); } } } } }
+    }
+    return join(out, "");
+}
+
+fn wgc_json_string(s: string, var cur: Array<i64>) -> string {
+    if cur[0] >= len(s) || s[cur[0]] != 34 { return ""; }
+    var i: i64 = cur[0] + 1;
+    var parts: Array<string> = [];
+    while i < len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 34 { cur[0] = i + 1; return join(parts, ""); }
+        if c == 92 {
+            if i + 1 >= len(s) { return ""; }
+            let nx: i64 = ord_at(s, i + 1) & 255;
+            if nx == 110 { push(parts, "\n"); i = i + 2; continue; }
+            if nx == 114 { push(parts, "\r"); i = i + 2; continue; }
+            if nx == 116 { push(parts, "\t"); i = i + 2; continue; }
+            if nx == 117 {
+                if i + 5 >= len(s) { return ""; }
+                var v: i64 = 0;
+                var ok: bool = true;
+                for k in 0..4 {
+                    let h: i64 = wgc_lower_c(ord_at(s, i + 2 + k) & 255);
+                    if h >= 48 && h <= 57 { v = v * 16 + (h - 48); }
+                    else { if h >= 97 && h <= 102 { v = v * 16 + (h - 87); } else { ok = false; } }
+                }
+                if !ok { return ""; }
+                if v > 0 && v < 128 { push(parts, chr(v)); } else { push(parts, "?"); }
+                i = i + 6;
+                continue;
+            }
+            if nx == 34 || nx == 92 || nx == 47 { push(parts, chr(nx)); i = i + 2; continue; }
+            return "";
+        }
+        push(parts, chr(c));
+        i = i + 1;
+    }
+    return "";
+}
+
+fn wgc_field_str(s: string, key: string, frm: i64) -> string {
+    let p: i64 = wgc_find(s, "\"" + key + "\"", frm);
+    if p < 0 { return ""; }
+    var i: i64 = p + len(key) + 2;
+    while i < len(s) && (s[i] == 32 || s[i] == 58 || s[i] == 9) { i = i + 1; }
+    if i >= len(s) || s[i] != 34 { return ""; }
+    var cur: Array<i64> = [i];
+    return wgc_json_string(s, cur);
+}
+
+// ---------- HTTP transport ----------
+
+fn wgc_body(raw: string) -> string {
+    let at: i64 = wgc_find(raw, "\r\n\r\n", 0);
+    if at < 0 { return ""; }
+    if len(raw) < 12 || substring(raw, 9, 3) != "200" { return ""; }
+    return substring(raw, at + 4, len(raw) - at - 4);
+}
+
+fn webgate_post(path: string, payload: string) -> string {
+    let fd: i64 = net_connect("127.0.0.1", 18775);
+    if fd < 0 { return ""; }
+    let req: string = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:18775\r\nContent-Type: application/json\r\nContent-Length: " + str_i64(len(payload)) + "\r\nConnection: close\r\n\r\n" + payload;
+    if net_write(fd, req) != len(req) { let _c: i64 = net_close(fd); return ""; }
+    let raw: string = net_read(fd, 1048576);
+    let _c2: i64 = net_close(fd);
+    return wgc_body(raw);
+}
+
+fn webgate_available() -> bool {
+    let fd: i64 = net_connect("127.0.0.1", 18775);
+    if fd < 0 { return false; }
+    let req: string = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:18775\r\nConnection: close\r\n\r\n";
+    if net_write(fd, req) != len(req) { let _c: i64 = net_close(fd); return false; }
+    let raw: string = net_read(fd, 65536);
+    let _c2: i64 = net_close(fd);
+    let body: string = wgc_body(raw);
+    return len(body) > 0 && wgc_find(body, "cordon-webgate", 0) >= 0;
+}
+
+fn wgc_parse(body: string) -> WebResult {
+    if len(body) == 0 { return wgc_empty_result("UNAVAILABLE"); }
+    var r: WebResult = wgc_empty_result("UNAVAILABLE");
+    r.state = wgc_field_str(body, "state", 0);
+    if len(r.state) == 0 { return wgc_empty_result("UNAVAILABLE"); }
+    r.reason = wgc_field_str(body, "reason", 0);
+    r.url = wgc_field_str(body, "url", 0);
+    r.host = wgc_field_str(body, "host", 0);
+    r.title = wgc_field_str(body, "title", 0);
+    r.text = wgc_field_str(body, "text", 0);
+    r.fetched_at = wgc_field_str(body, "fetched_at", 0);
+    r.licence = wgc_field_str(body, "licence_status", 0);
+    r.sha256 = wgc_field_str(body, "sha256", 0);
+    r.mark = wgc_field_str(body, "mark", 0);
+    if r.state == "OK" && len(r.text) == 0 { return wgc_empty_result("UNAVAILABLE"); }
+    return r;
+}
+
+// Resolve a factual question through the gateway's allowlisted
+// reference route. The question text is the whole payload: it is the
+// caller's factual need, minimised by the caller (see one/v1/webgate.cor).
+fn webgate_query(question: string) -> WebResult {
+    let body: string = webgate_post("/v1/query",
+        "{\"query\":\"" + wgc_escape(question) + "\",\"caller\":\"preview-assist\"}");
+    return wgc_parse(body);
+}
+
+// Fetch one URL through the gateway (allowlist and all other policy
+// still apply at the gateway; this client cannot widen them).
+fn webgate_fetch(url: string) -> WebResult {
+    let body: string = webgate_post("/v1/fetch",
+        "{\"url\":\"" + wgc_escape(url) + "\",\"caller\":\"preview-assist\"}");
+    return wgc_parse(body);
+}
