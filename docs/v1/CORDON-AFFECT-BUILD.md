@@ -181,6 +181,193 @@ marked TESTING guess beside it, source line "· + model guess
   afterwards and the preview was confirmed healthy before the deploy
   proceeded. Test workers are now killed by exact namespace PID only.
 
+## Amendment — Andrei's three rulings (2026-12-30)
+
+Status: IMPLEMENTED, TESTED, DEPLOYED to the research preview
+2026-12-30. Andrei reviewed the build above and issued three
+binding changes (recorded as §6 of CORDON-AFFECT.md), with a
+refinement to the third's test. This amendment is the rework's
+record; the sections above describe the first build as built, and
+where they conflict with this amendment, this amendment governs.
+
+### Ruling 1 — the strategy switch is removed; escalation replaces it
+
+Removed, entirely: the server-side strategy switch
+(`v1_affect_guess_ok` and its application block in
+`one/v1/server.cor`), which at frustration ≥ 0.60 with caution
+< 0.45 appended the model's own unverified answer to an abstention,
+marked TESTING. Grep evidence over the `.cor` sources after the
+rework: `v1_affect_guess_ok` — 0 occurrences; `+ model guess` —
+0; `guess offered` — 0; the phrases "strategy switch" and
+"TESTING guess" survive only inside two comments that record the
+removal. Caution's veto is gone with the switch — there is no
+longer any predicate that can surface unverified content, so there
+is nothing to veto.
+
+In its place, `v1_affect_escalate` (`one/v1/affect.cor`, called
+from `v1_assist` on any UNKNOWN-marked turn while frustration
+≥ 0.60): a deeper search of the attached sources (depth + 1), then
+the wide Pandora probe in the question's key terms, then the web
+gateway if the turn has not already consulted it. A strategy that
+returns evidence earns its own turn, route and mark, with
+"· verification escalation (affect: frustration)" on its source
+line; a strategy that returns nothing changes nothing, and the
+source line records "· escalation tried: … — no further evidence".
+The abstention and its mark stand unless a real verification
+raises them.
+
+Regression test (in `tests/affect_evidence_test.cor`, below): the
+battery's frustrated preset is driven past the old switch's exact
+firing conditions (frustration 1.000, caution at base 0.250); every
+run asserts no reply contains "model guess", "Strategy switch" or
+"TESTING guess", no source contains "+ model guess", and at least
+one frustrated abstention shows the escalation firing.
+
+### Ruling 2 — two channels: system health and personal affect
+
+The core module (`tools/affect/affect.cor`) now carries the split
+structurally:
+
+- `AffectState` gains a `channel` ("personal" | "health"), set at
+  birth (`affect_new` / `affect_new_health`) and carried in the
+  serialised format's second line. `affect_apply` — still the only
+  writer — refuses any kind outside its state's own channel
+  vocabulary, recording the refusal. There is no channel-less
+  writer, so the separation does not depend on caller discipline.
+- Health vocabulary: verify.proven / contradicted / revoked,
+  lineage.promoted / quarantined, estate.denied (new kind: the web
+  gateway's DENIED, formerly ingested as work.blocked),
+  resource.idle / exhausted / deadline. Personal vocabulary:
+  verify.proven / contradicted / abstain / unavailable,
+  work.blocked / completed, owner.correction / distress / delight /
+  reunion, resource.exhausted / deadline.
+- The estate tool (`tools/affect/affect_tool.cor`) is now the
+  health register's instrument: it loads and saves the estate state
+  AS health and appraises only health kinds. Migration: the live
+  pre-split state file (8 events — Seal SERVEs and one gateway
+  denial, all estate events) carries no channel line; loading it as
+  health is the faithful migration, and the first save under this
+  build writes the channel line. No personal event was ever in
+  that file.
+- Personal stores are keyed per owner: `affect_personal_path(dir,
+  owner)` derives the file from a hash of the owner identity, and
+  the load/save helpers refuse cross-channel adoption — a health
+  file loaded as personal yields a fresh personal state, never the
+  register's contents (unit-tested).
+- The depression-configuration check is now a health check by
+  construction: `affect_health` returns "" for any personal state,
+  and the tool's `fault` command drives a scratch HEALTH state.
+  A Moliboo's grief is not an instrument fault, and the code now
+  says so. Drive and recovery numbers are unchanged from the first
+  build: `FAULT_DRIVE loss=1.000 seeking=0.090`,
+  `FAULT_RECOVERY loss=0.000 seeking=0.400`, FAULT_CHECK_PASS.
+- The preview's session state is the personal channel (its store
+  format is unchanged — A2; the channel is a construction-time
+  constant there). The `/affect` page shows the two channels
+  separately and labelled: "Personal affect — this Moliboo" (the
+  session's dump and events) above "System health — the estate
+  instrument" (the health register's dump, read-only; if no
+  register is readable the page names that state UNAVAILABLE
+  rather than implying a clean bill of health).
+
+Isolation proof — `tests/affect_isolation_test.cor`,
+AFFECT_ISOLATION_PASS. Two identities hold keyed stores in one
+scratch directory; A's variables are driven to extremes (distress
+×3, correction ×2, blocked ×4), then estate events are applied to
+the health register, then cross-channel applications are attempted
+both ways. Verbatim exhibits:
+
+```
+EXHIBIT A driven: seeking 0.300 · loss 0.980 · care 1.000 · caution 0.490 · frustration 0.720 · play 0.000 · baseline 0.500
+EXHIBIT B untouched: seeking 0.300 · loss 0.000 · care 0.400 · caution 0.250 · frustration 0.000 · play 0.200 · baseline 0.500
+EXHIBIT health: seeking 0.260 · loss 0.450 · care 0.400 · caution 0.550 · frustration 0.180 · play 0.200 · baseline 0.550 · applied 4
+```
+
+B stays at birth values in memory and has no store file on disk
+until it writes one; A is unmoved by estate events; every
+cross-channel application is refused and recorded.
+
+### Ruling 3 — the evidence-equivalence battery
+
+Per Andrei's refinement (10:36), the differential test is an
+evidence-equivalence test, not an answer-identity test. Its
+statement of the invariant is his: "Affect should influence how
+Cordon approaches a problem, never what Cordon accepts as truth."
+
+`tests/affect_evidence_test.cor` runs the blind evaluation's
+9-question scripted battery under five swept personal states
+(calm; frustrated — frustration 1.000; subdued — loss 0.600;
+cautious — caution 0.970; seeking — seeking 0.900), logging for
+every turn the evidence actually gathered (route, status, and the
+source line with affect-effort annotations stripped — annotations
+describe how hard Cordon looked, not what it found). It asserts:
+(1) the same evidence set yields the same status, mark and factual
+reply in every state (the two documented register variants of the
+abstention texts are canonicalised before comparison — tone may
+vary, content may not); (2) any conclusion difference rides on an
+evidence difference, with the full 45-run table printed as the
+exhibit; (3) no conclusion exceeds its evidence — an UNKNOWN turn
+carries none of the battery's factual tokens, and PROVEN appears
+only on routes that can earn it. Result: AFFECT_EVIDENCE_PASS —
+in the loopback-isolated run the extra probes gather nothing, so
+all 45 runs share evidence keys per question and conclusions are
+identical across states; the frustrated runs show the escalation
+firing in their raw source lines and the abstentions standing.
+
+The unit suite (`tests/affect_test.cor`, extended for channels)
+passes: AFFECT_TEST_PASS. The product suite passes unchanged:
+PRODUCT_PASS (turns=26, reloads=2, unintended_mutations=0),
+loopback-isolated.
+
+### The blind evaluation, re-stated against the new build
+
+The round-1 and round-2 scores above describe the FIRST build's
+behaviour and do not carry onto this one. Two of the behaviours
+the raters scored have changed underneath the scores: escalation
+timing in round 2 was governed by the server-side strategy switch,
+which Ruling 1 has now removed outright; and the round-2 rater's
+detection cue — the apology that "does not appear on the first
+failure, appears after the user's sad turn / second failure, and
+then persists" — rode on the register softening, which survives,
+interacting with turn outcomes the rework has changed (frustrated
+abstentions now escalate before they stand). A fresh blind
+evaluation of the reworked build is therefore NEEDED before any
+register claim is made about it; the old scores are retained above
+as the first build's record, neither deleted nor transferred. As a
+behaviour check (not a rating): the reworked build's harness
+transcript reproduces the register signature — plain abstention on
+the first failure, the softened form appearing with the sadness
+turn and persisting into the next factual turn — and contains no
+guess text anywhere.
+
+### Deploy
+
+Deployed to the preview 2026-12-30 under the same discipline as
+the first build: `.bak-affect-rework` backups of the binary, the
+generated `.cpp`, and the four edited sources in `/srv/cordon-one`;
+sealed artefact untouched (the post-restart READY line reports the
+same sealed sha, `6cbe9fc7…fe38`); after restart the guard verdict
+is SERVE, both units active, the proxy answers 200 on loopback and
+401 (auth) on the public host, and the live health register was
+migrated by the new tool's first ingest (`INGEST applied=1
+total_applied=9` — the restart's own SERVE verdict — with the
+state file now carrying its `channel health` line). Rollback =
+restore the `.bak-affect-rework` files and restart both units.
+
+**Incident, disclosed:** the first copy attempt hit "Text file
+busy" on the running binary and the chained copies aborted, so the
+initial restart re-ran the old binary; the deploy was then done
+stop-first. The stop uncovered an orphaned worker process from an
+earlier generation (elapsed > 10 h, parent gone) still executing
+the old binary inode — the actual holder of the file. It was
+killed by exact PID (the first build's lesson), the new binary
+copied in, and the service started; the companion proxy unit,
+which the stop had taken down, was started again after. The
+preview was unavailable for roughly seven minutes
+(~10:51–10:58 GMT) across the correction. No session state was
+lost: session stores are written atomically per turn and none was
+in flight while the unit was down.
+
 ## Still blocked — named, not faked
 
 - **Trained affect** — no weights carry affect; that waits on the

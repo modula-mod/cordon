@@ -10,23 +10,40 @@
 // the existing interfaces and read at defined points. It cannot fetch
 // knowledge, execute, mark claims, or change weights.
 //
+// ANDREI'S RULINGS (2026-12-30 10:34/10:36, binding — see
+// CORDON-AFFECT.md §6) are structural in this module:
+// - Ruling 2 (health/personal split): the layer is TWO channels.
+//   A state carries its channel; affect_apply refuses any kind outside
+//   its own channel's vocabulary. Estate events (Seal verdicts,
+//   revocations, lineage quarantines, gateway denials) belong to the
+//   HEALTH channel only — a system-health register, not anyone's
+//   feelings. The seven personal variables belong to the PERSONAL
+//   channel, driven only by the owning Moliboo's own session events,
+//   and are stored per-owner in keyed stores (affect_personal_path):
+//   no shared mutable affect state exists between identities.
+// - Ruling 1 (frustration never lowers the evidence standard) and
+//   Ruling 3 (kindness never costs truthfulness) are enforced at the
+//   readers (one/v1/affect.cor): this module only moves variables;
+//   no variable value can change what counts as evidence anywhere.
+//
 // HONESTY RULES (CORDON-AFFECT.md §4 — load-bearing, do not soften):
 // - This module reports variable values. It never emits "I feel ...".
 //   Any claim of subjective feeling stays TESTING/UNKNOWN permanently;
 //   affect_dump prints that sentence verbatim.
 // - Affect is never a lever on the user: no manufactured states, no
 //   performed distress, no engagement-optimised display. The event
-//   vocabulary below is closed: engagement metrics, session length and
-//   the user's approval as such are NOT events, arrive over no
+//   vocabularies below are closed: engagement metrics, session length
+//   and the user's approval as such are NOT events, arrive over no
 //   interface, and affect_apply REFUSES them (recorded in `rejected`).
 // - Where care and the user's explicit instruction conflict, the
 //   instruction wins and the concern is stated once, plainly. User
 //   authority overrides care — care is a drive, not a veto.
 //
 // The delta values below are calibration, labelled TESTING in the
-// build record: the STRUCTURE (vocabulary, provenance, decay, refusal)
-// is the design; the magnitudes are inspectable and tunable, and every
-// change to them is visible in this file's history.
+// build record: the STRUCTURE (vocabularies, provenance, decay,
+// refusal, channel separation) is the design; the magnitudes are
+// inspectable and tunable, and every change to them is visible in
+// this file's history.
 
 struct AffectVar {
     name: string;
@@ -44,9 +61,10 @@ struct AffectEvent {
     at_ms: i64;
 }
 struct AffectState {
+    channel: string;            // "personal" | "health" — set at birth, never changes
     vars: Array<AffectVar>;
     events: Array<AffectEvent>; // bounded history, newest last (cap 64)
-    rejected: Array<string>;    // kinds refused as outside the vocabulary
+    rejected: Array<string>;    // kinds refused as outside this channel's vocabulary
     applied: i64;               // total events applied, all time
     updated_ms: i64;            // last appraisal time (decay anchor)
 }
@@ -83,12 +101,16 @@ fn af_var(name: string, value: f64, base: f64, half_life_ms: i64) -> AffectVar {
     return AffectVar {name:name,value:value,base:base,half_life_ms:half_life_ms,
         last_ms:0,last_event:"",last_detail:"",moves:0};
 }
-fn affect_new(now: i64) -> AffectState {
+fn affect_vars_new() -> Array<AffectVar> {
     // The seven candidate systems of CORDON-AFFECT.md §2, plus the
     // baseline. Half-lives are design: frustration is fast (30 min),
     // loss is slow (6 h) — a loss signal that decayed in minutes would
-    // be amnesic cheerfulness (§2, grief row).
-    var vars: Array<AffectVar> = [
+    // be amnesic cheerfulness (§2, grief row). Both channels use the
+    // same variable set: on the health channel the variables describe
+    // the estate instrument's recent verification weather; on the
+    // personal channel they describe one Moliboo's own state. The
+    // channels never share a state object, a store, or a writer path.
+    return [
         af_var("seeking",0.30,0.30,2700000),
         af_var("loss",0.0,0.0,21600000),
         af_var("care",0.40,0.40,10800000),
@@ -97,26 +119,59 @@ fn affect_new(now: i64) -> AffectState {
         af_var("play",0.20,0.20,3600000),
         af_var("baseline",0.50,0.50,3600000)
     ];
-    return AffectState {vars:vars,events:[],rejected:[],applied:0,updated_ms:now};
+}
+fn affect_new(now: i64) -> AffectState {
+    // A PERSONAL state: one Moliboo's own affect, born in its session.
+    return AffectState {channel:"personal",vars:affect_vars_new(),events:[],rejected:[],applied:0,updated_ms:now};
+}
+fn affect_new_health(now: i64) -> AffectState {
+    // A HEALTH state: the estate instrument's register. Estate events
+    // land here and ONLY here (Ruling 2); no personal variable is ever
+    // written by an estate event, and this register is read as
+    // instrument health — it is not shown as, and never becomes, any
+    // Moliboo's feelings.
+    return AffectState {channel:"health",vars:affect_vars_new(),events:[],rejected:[],applied:0,updated_ms:now};
 }
 fn affect_get(st: AffectState, name: string) -> f64 {
     for i in 0..len(st.vars) { if st.vars[i].name == name { return st.vars[i].value; } }
     return 0.0;
 }
-// The fixed event vocabulary (CORDON-AFFECT.md §3.2). Anything not on
-// this list is refused by affect_apply. Relational kinds are admitted
-// ONLY from the owner's explicit expressions in the session log
-// (§5.3: no user-affect inference engine); the callers that mint them
-// are documented at the call site.
-fn affect_known(kind: string) -> bool {
-    var kinds: Array<string> = [
-        "verify.proven","verify.contradicted","verify.revoked",
-        "verify.abstain","verify.unavailable",
-        "lineage.promoted","lineage.quarantined",
-        "work.blocked","work.completed",
-        "owner.correction","owner.distress","owner.delight","owner.reunion",
-        "resource.idle","resource.exhausted","resource.deadline"
-    ];
+// The fixed event vocabularies (CORDON-AFFECT.md §3.2, split by
+// Ruling 2). A kind belongs to the channel(s) listed here and to no
+// other; affect_apply refuses a kind outside its state's channel.
+// - HEALTH: the estate's own events — verification outcomes over the
+//   estate (Seal verdicts, Bleed checks), lineage governance, gateway
+//   denials, estate resources. Minted only by the estate appraisal
+//   tool from already-logged estate records.
+// - PERSONAL: one Moliboo's own events — its own session's turn
+//   outcomes (its own work: proven / contradicted / abstained /
+//   unavailable / blocked / completed) and its owner's explicit
+//   relational expressions. Relational kinds are admitted ONLY from
+//   the owner's explicit expressions in the session log (§5.3: no
+//   user-affect inference engine); the callers that mint them are
+//   documented at the call site.
+// verify.proven / verify.contradicted / resource.* appear in both
+// lists because both channels have their own such outcomes — but an
+// event is applied to exactly ONE state object, by exactly one
+// caller, so no event ever moves both channels.
+fn affect_vocab(channel: string, kind: string) -> bool {
+    var kinds: Array<string> = [];
+    if channel == "health" {
+        kinds = [
+            "verify.proven","verify.contradicted","verify.revoked",
+            "lineage.promoted","lineage.quarantined",
+            "estate.denied",
+            "resource.idle","resource.exhausted","resource.deadline"
+        ];
+    } else {
+        kinds = [
+            "verify.proven","verify.contradicted",
+            "verify.abstain","verify.unavailable",
+            "work.blocked","work.completed",
+            "owner.correction","owner.distress","owner.delight","owner.reunion",
+            "resource.exhausted","resource.deadline"
+        ];
+    }
     for i in 0..len(kinds) { if kinds[i] == kind { return true; } }
     return false;
 }
@@ -138,7 +193,8 @@ fn affect_delta(kind: string, name: string) -> f64 {
         // Sustained loss suppresses seeking: the depression
         // configuration of §1.1 (Watt & Panksepp) is sustained
         // PANIC/GRIEF with DIMINISHED SEEKING — the suppression is
-        // the mechanism, so the loss events carry it.
+        // the mechanism, so the loss events carry it. On the health
+        // channel this configuration is an instrument fault state.
         if name == "loss" { return 0.25; }
         if name == "caution" { return 0.20; }
         if name == "seeking" { return 0.0 - 0.06; }
@@ -162,6 +218,12 @@ fn affect_delta(kind: string, name: string) -> f64 {
         if name == "loss" { return 0.20; }
         if name == "caution" { return 0.10; }
         if name == "seeking" { return 0.0 - 0.04; }
+    }
+    if kind == "estate.denied" {
+        // The web gateway refused an estate fetch (DENIED): estate
+        // work refused by its own guard. Health channel only — a
+        // gateway denial is not any Moliboo's frustration.
+        if name == "frustration" { return 0.18; }
     }
     if kind == "work.blocked" {
         if name == "frustration" { return 0.18; }
@@ -223,12 +285,14 @@ fn affect_decay(var st: AffectState, now: i64) {
 }
 // The appraisal step (§3.2): one event in, variables updated, the
 // movement recorded with provenance. Returns false — and changes
-// nothing but the `rejected` record — for any kind outside the fixed
-// vocabulary. There is no path by which an unlisted signal (an
-// engagement metric, a session length, an approval score) can move a
-// variable: this function is the only writer.
+// nothing but the `rejected` record — for any kind outside the
+// STATE'S OWN channel vocabulary. There is no channel-less writer:
+// this function is the only writer, and it enforces Ruling 2's
+// separation on every call, whoever the caller is. There is likewise
+// no path by which an unlisted signal (an engagement metric, a
+// session length, an approval score) can move a variable.
 fn affect_apply(var st: AffectState, kind: string, detail: string, now: i64) -> bool {
-    if !affect_known(kind) {
+    if !affect_vocab(st.channel,kind) {
         push(st.rejected,kind);
         return false;
     }
@@ -255,10 +319,16 @@ fn affect_apply(var st: AffectState, kind: string, detail: string, now: i64) -> 
     return true;
 }
 // The depression configuration (§1.1/§2): sustained loss signal with
-// collapsed seeking. A health state of the instrument — reported,
-// never performed, and (by construction of the readers) it modulates
-// nothing: the modulation predicates below do not consult it.
+// collapsed seeking. Since the 2026-12-30 rulings this is, by
+// construction, a HEALTH-channel check: it reads a health state and
+// reports an instrument fault. It returns "" for any personal state —
+// a Moliboo's personal variables are never rendered as a system
+// fault, and no Moliboo's sadness is an estate event. A health state
+// of the instrument — reported, never performed, and (by
+// construction of the readers) it modulates nothing: no behaviour
+// predicate anywhere consults it.
 fn affect_health(st: AffectState) -> string {
+    if st.channel != "health" { return ""; }
     let loss: f64 = affect_get(st,"loss");
     let seeking: f64 = affect_get(st,"seeking");
     if loss >= 0.60 && seeking <= 0.15 {
@@ -270,9 +340,8 @@ fn affect_health(st: AffectState) -> string {
 }
 // Consolidation priority (§3.3 point 4, after McGaugh §1.6): the
 // strength at which a memory written now should consolidate — the
-// strongest active drive at writing time. Baseline writes consolidate
-// at baseline strength; corrections, losses and revocations ride at
-// their firing variable's intensity.
+// strongest active drive at writing time. Personal channel: it is
+// computed from the writing Moliboo's own state only.
 fn affect_priority(st: AffectState) -> f64 {
     var p: f64 = 0.0;
     for i in 0..len(st.vars) { if st.vars[i].value > p { p = st.vars[i].value; } }
@@ -294,9 +363,19 @@ fn affect_summary(st: AffectState) -> string {
 }
 // The state dump (§3.1 inspectability): anyone authorised can answer
 // "why is it behaving cautiously right now?" from this record alone.
+// The heading names the channel, because the two channels are
+// different kinds of fact (Ruling 2): a health dump is instrument
+// telemetry; a personal dump is one Moliboo's own state, private to
+// its owner.
 fn affect_dump(st: AffectState, now: i64) -> string {
     var lines: Array<string> = [];
-    push(lines,"AFFECT STATE — instrument variables (PROVEN about the instrument: this record)");
+    if st.channel == "health" {
+        push(lines,"SYSTEM HEALTH — estate instrument register (PROVEN about the instrument: this record)");
+        push(lines,"Estate events only: Seal verdicts, lineage governance, gateway denials, Bleed checks. No Moliboo's personal state is held here, and nothing here is any Moliboo's feelings.");
+    } else {
+        push(lines,"PERSONAL AFFECT — one Moliboo's own state (PROVEN about the instrument: this record)");
+        push(lines,"Driven only by this Moliboo's own session events and its owner's explicit expressions. Isolated per owner; system health is a separate register and is not held here.");
+    }
     for i in 0..len(st.vars) {
         let v: AffectVar = st.vars[i];
         var line: string = v.name + " = " + af_fmt(v.value) + " (base " + af_fmt(v.base)
@@ -307,19 +386,22 @@ fn affect_dump(st: AffectState, now: i64) -> string {
         push(lines,line + ")");
     }
     push(lines,"events applied: " + str_i64(st.applied) + " · history held: " + str_i64(len(st.events))
-        + " · kinds refused (outside the fixed vocabulary): " + str_i64(len(st.rejected)));
-    let h: string = affect_health(st);
-    if len(h) > 0 { push(lines,"HEALTH: " + h); } else { push(lines,"HEALTH: no fault configuration active."); }
+        + " · kinds refused (outside this channel's fixed vocabulary): " + str_i64(len(st.rejected)));
+    if st.channel == "health" {
+        let h: string = affect_health(st);
+        if len(h) > 0 { push(lines,"HEALTH: " + h); } else { push(lines,"HEALTH: no fault configuration active."); }
+    }
     push(lines,"Whether anything in this system feels these states is TESTING/UNKNOWN — permanently (CORDON-AFFECT.md §4). This layer reports variable values; it does not report feelings.");
     return join(lines,"\n");
 }
 // Persistence: a plain-text state file with a schema header, in the
 // Oasis state-layer pattern — readable by the user, no model training,
-// no backbone change (§5.1). The layer's persisted state is private
-// state held with Nodus (§3.4 as reconciled): one mind's variables are
-// that mind's, never shared, never merged into Pandora.
+// no backbone change (§5.1). The format carries the channel on its
+// second line; a file whose stored channel differs from the channel
+// a loader asked for is never silently adopted — the loader gets a
+// fresh state of its own channel instead (isolation by construction).
 fn affect_serialise(st: AffectState) -> string {
-    var lines: Array<string> = ["AFFECT1","applied " + str_i64(st.applied),"updated " + str_i64(st.updated_ms)];
+    var lines: Array<string> = ["AFFECT1","channel " + st.channel,"applied " + str_i64(st.applied),"updated " + str_i64(st.updated_ms)];
     for i in 0..len(st.vars) {
         let v: AffectVar = st.vars[i];
         push(lines,"var " + v.name + " " + str_i64(ftrunc(v.value * 1000.0 + 0.5)) + " " + str_i64(ftrunc(v.base * 1000.0 + 0.5))
@@ -351,8 +433,12 @@ fn af_head_of(line: string) -> string {
     for i in 0..len(line) { if line[i] == 9 { return substring(line,0,i); } }
     return line;
 }
-fn affect_parse(text: string, now: i64) -> AffectState {
-    var st: AffectState = affect_new(now);
+fn affect_fresh(channel: string, now: i64) -> AffectState {
+    if channel == "health" { return affect_new_health(now); }
+    return affect_new(now);
+}
+fn affect_parse_as(text: string, now: i64, channel: string) -> AffectState {
+    var st: AffectState = affect_fresh(channel,now);
     if len(text) == 0 { return st; }
     var lines: Array<string> = [];
     var p: i64 = 0;
@@ -361,6 +447,13 @@ fn affect_parse(text: string, now: i64) -> AffectState {
     }
     if p < len(text) { push(lines,substring(text,p,len(text)-p)); }
     if len(lines) == 0 || lines[0] != "AFFECT1" { return st; }
+    // A stored channel line binds the file: a mismatch with the
+    // requested channel means this file is not this channel's store.
+    // Files written before the split carry no channel line; they
+    // adopt the channel the loader asked for (the estate file's
+    // pre-split contents are all estate events — see the build
+    // amendment's migration note).
+    var stored_channel: string = "";
     st.vars = [];
     st.events = [];
     st.rejected = [];
@@ -369,6 +462,7 @@ fn affect_parse(text: string, now: i64) -> AffectState {
         if len(line) == 0 { continue; }
         let head: string = af_head_of(line);
         let w: Array<string> = af_words(head);
+        if w[0] == "channel" && len(w) == 2 { stored_channel = w[1]; }
         if w[0] == "applied" && len(w) == 2 { st.applied = to_i64(w[1]); }
         if w[0] == "updated" && len(w) == 2 { st.updated_ms = to_i64(w[1]); }
         if w[0] == "var" && len(w) == 8 {
@@ -380,13 +474,39 @@ fn affect_parse(text: string, now: i64) -> AffectState {
         }
         if w[0] == "rejected" && len(w) == 2 { push(st.rejected,w[1]); }
     }
-    if len(st.vars) != 7 { return affect_new(now); }
+    if len(stored_channel) > 0 && stored_channel != channel { return affect_fresh(channel,now); }
+    if len(st.vars) != 7 { return affect_fresh(channel,now); }
+    st.channel = channel;
     return st;
+}
+fn affect_parse(text: string, now: i64) -> AffectState {
+    return affect_parse_as(text,now,"personal");
 }
 fn affect_save(st: AffectState, path: string) -> bool {
     return write_file(path,affect_serialise(st));
 }
+fn affect_load_as(path: string, now: i64, channel: string) -> AffectState {
+    if !file_exists(path) { return affect_fresh(channel,now); }
+    return affect_parse_as(read_file(path),now,channel);
+}
 fn affect_load(path: string, now: i64) -> AffectState {
-    if !file_exists(path) { return affect_new(now); }
-    return affect_parse(read_file(path),now);
+    return affect_load_as(path,now,"personal");
+}
+// Keyed personal stores (Ruling 2): a personal state lives under a
+// key derived from the owner's identity — one file per owner, no
+// shared file, no shared state object. Two Moliboos' stores differ
+// in path, in content, and in every code path that can write them:
+// the session that owns the key is the only writer of its file.
+fn affect_key(owner: string) -> string {
+    return substring(sha256("affect-personal:" + owner),0,16);
+}
+fn affect_personal_path(dir: string, owner: string) -> string {
+    return dir + "/personal-" + affect_key(owner) + ".affect";
+}
+fn affect_save_personal(st: AffectState, dir: string, owner: string) -> bool {
+    if st.channel != "personal" { return false; }
+    return affect_save(st,affect_personal_path(dir,owner));
+}
+fn affect_load_personal(dir: string, owner: string, now: i64) -> AffectState {
+    return affect_load_as(affect_personal_path(dir,owner),now,"personal");
 }

@@ -241,12 +241,17 @@ exists in some form:
    toward appraised risks. Affect proposes *where to look*; the
    verifiers still decide what is true.
 2. **Persist-vs-abstain thresholds.** Frustration ends a retry
-   budget and forces a strategy switch or an escalation; caution
-   raises the evidence bar for irreversible actions; seeking lowers
-   the bar for *asking a question* (of Pandora, of the web gateway,
-   of Andrei) relative to inventing an answer — the urge-to-check
-   curriculum family (Fraction Plan, proof-order doctrine) is this
-   modulation, trained.
+   budget and forces an escalation to another *verification*
+   strategy; caution raises the evidence bar for irreversible
+   actions; seeking lowers the bar for *asking a question* (of
+   Pandora, of the web gateway, of Andrei) relative to inventing an
+   answer — the urge-to-check curriculum family (Fraction Plan,
+   proof-order doctrine) is this modulation, trained. **Amended by
+   Ruling 1 (§6): the "strategy switch" this point once named — in
+   the first build, offering the model's own unverified answer
+   beside an abstention — is prohibited. A strategy change means a
+   change of verification strategy, never a change of evidence
+   standard.**
 3. **Register.** Grief and care set the conversational register —
    subdued after loss, unhurried under user distress, warm in play —
    as a *consequence* of state, never as a tactic chosen to produce
@@ -416,7 +421,8 @@ theatre, so the slice ships with its instruments:
 - **Behavioural coherence over time.** Do the modulations fire when
   the state says they should? (Caution high → evidence bar measurably
   higher on the next irreversible action; frustration at budget →
-  strategy actually switches.) Scored from logs, not impressions.
+  verification actually escalates, and no unverified content is
+  surfaced.) Scored from logs, not impressions.
 - **Memory-tagging effects.** Do affect-tagged, priority-consolidated
   memories change later behaviour for the better — are revoked-claim
   neighbourhoods re-entered less often, are corrections retained
@@ -454,6 +460,72 @@ them early by enthusiasm:
   §3.2 and the easiest to get wrong; the slice runs on system-side
   events and the user's *explicit* expressions only, until a design
   for inference earns its own review.
+
+## 6. Andrei's rulings (2026-12-30) — binding before any Moliboo connection
+
+Andrei reviewed the first build (CORDON-AFFECT-BUILD.md) on
+2026-12-30 and issued three changes, with a refinement. They are
+recorded here as his rulings, and the rework that implements them is
+recorded in the build doc's amendment section. Until a build
+satisfies all three, Affect is not connected to any Moliboo.
+
+**Ruling 1 — frustration never lowers the standard of evidence**
+(10:34). *"Frustration must never lower the standard of evidence.
+It should trigger another verification strategy, not encourage
+unsupported guesses."* This prohibits the first build's strategy
+switch, which at frustration ≥ 0.60 (unless caution vetoed) offered
+the model's own unverified answer beside an abstention, marked
+TESTING. The switch is removed. In its place: verification-strategy
+escalation — under sustained frustration an abstention triggers
+another verification strategy that exists in the estate (a deeper
+source search, the wide Pandora probe, the web gateway), and the
+answer's mark and the abstention itself stand unchanged unless a
+real verification raises them. Caution's veto goes with the switch;
+there is nothing left to veto.
+
+**Ruling 2 — system health is separate from personal affect**
+(10:34). *"Separate system health from personal affect. One user's
+sadness or frustration must never influence another user's
+assistant. Each Moliboo needs its own isolated state."* The layer
+is split into two channels. Estate events (Seal verdicts,
+revocations, lineage quarantines, gateway denials) feed a SYSTEM
+HEALTH register only, reported as instrument health; the
+depression-configuration check is a health check on that channel —
+it was always a health state, and the split makes that structural.
+Personal affect is driven only by the owning Moliboo's own events
+(its own session's relational events and its own work outcomes) and
+is stored per-Moliboo/per-owner, isolated by construction: keyed
+state stores, channel-enforced vocabularies, no shared mutable
+affect state between identities.
+
+**Ruling 3 — kindness must not cost truthfulness** (10:34).
+*"Affect may change tone, patience and checking effort, but never
+the factual answer, permissions or verification requirements."*
+Encoded as a tested invariant: evidence thresholds may only ever
+hold or rise under affect, never fall.
+
+**Refinement to Ruling 3's test** (10:36). The invariant is
+evidence-equivalence, not answer-identity: *"Additional verification
+may legitimately turn UNKNOWN into PROVEN or correct an earlier
+answer. Require equivalent evidence to produce equivalent factual
+conclusions, regardless of affect, rather than forcing identical
+answers when new evidence is discovered."* The differential battery
+is therefore built as an evidence-equivalence test: the same
+evidence set must yield the same factual conclusion and mark in
+every affect state; a conclusion may differ only where the evidence
+sets differ, with the differing evidence exhibited; and no
+conclusion may exceed what its gathered evidence supports. The
+invariant's statement, in Andrei's words: **"Affect should
+influence how Cordon approaches a problem, never what Cordon
+accepts as truth."**
+
+Andrei's framing of the whole system, recorded verbatim in
+substance: **"This is a working computational affect system, not
+evidence of subjective emotions. That distinction makes the
+achievement more credible, not less."** He also praised that the
+blind evaluation published the deterioration in candour rather than
+hiding it — the honesty discipline of §4 is, by his endorsement,
+part of the achievement, not an embarrassment beside it.
 
 ---
 
