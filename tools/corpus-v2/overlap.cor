@@ -1,0 +1,327 @@
+// overlap.cor — corpus overlap check, ported from
+// tools/corpus-v2/overlap.py (Language Programme Phase A).
+// Method (unchanged): normalised word 8-gram sets of the
+// synthetic corpus vs the frozen eval corpora (heldout + audit);
+// exact normalised-question matches against strict-eval prompts;
+// 13-gram checks for extra plain-text corpora.
+//
+// Stated deviations, presentation only:
+// - The Python prints up to 10 shared 8-grams in set-iteration
+//   order, which is not deterministic between processes
+//   (hash randomisation). The port prints the shared 8-grams
+//   sorted, at most 10, so its output is reproducible; every
+//   reported count is identical to the Python's.
+// - Input files are read as bytes; Python's errors="replace"
+//   decoding of invalid UTF-8 is not replicated (the corpora
+//   in this domain are valid UTF-8).
+//
+// Usage: overlap SYNTH EVAL_SRC HELDOUT AUDIT [EXTRA ...]
+
+fn ov_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+// norm_words: lowercase, [^a-z0-9 ] -> space, split
+fn ov_norm_words(t: string) -> Array<string> {
+    var words: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(t) {
+        var c: i64 = ov_lower_byte(ord_at(t, i));
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            cur = cur + chr(c);
+        } else {
+            if len(cur) > 0 {
+                push(words, cur);
+                cur = "";
+            }
+        }
+        i = i + 1;
+    }
+    if len(cur) > 0 {
+        push(words, cur);
+    }
+    return words;
+}
+
+fn ov_str_cmp(a: string, b: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(a) && i < len(b) {
+        if ord_at(a, i) != ord_at(b, i) {
+            return ord_at(a, i) - ord_at(b, i);
+        }
+        i = i + 1;
+    }
+    return len(a) - len(b);
+}
+
+fn ov_sorted(items: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) {
+        push(out, items[i]);
+        i = i + 1;
+    }
+    var x: i64 = 1;
+    while x < len(out) {
+        var y: i64 = x;
+        while y > 0 && ov_str_cmp(out[y - 1], out[y]) > 0 {
+            let tmp: string = out[y - 1];
+            out[y - 1] = out[y];
+            out[y] = tmp;
+            y = y - 1;
+        }
+        x = x + 1;
+    }
+    return out;
+}
+
+// sorted-unique n-gram set (grams joined with single spaces;
+// words are [a-z0-9]+ so the join is unambiguous)
+fn ov_ngram_set(words: Array<string>, n: i64) -> Array<string> {
+    var grams: Array<string> = [];
+    var i: i64 = 0;
+    while i + n <= len(words) {
+        var g: string = "";
+        var j: i64 = 0;
+        while j < n {
+            if j > 0 {
+                g = g + " ";
+            }
+            g = g + words[i + j];
+            j = j + 1;
+        }
+        push(grams, g);
+        i = i + 1;
+    }
+    let sorted: Array<string> = ov_sorted(grams);
+    var uniq: Array<string> = [];
+    i = 0;
+    while i < len(sorted) {
+        if i == 0 || sorted[i] != sorted[i - 1] {
+            push(uniq, sorted[i]);
+        }
+        i = i + 1;
+    }
+    return uniq;
+}
+
+fn ov_in_sorted(set: Array<string>, s: string) -> bool {
+    var lo: i64 = 0;
+    var hi: i64 = len(set) - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let cmp: i64 = ov_str_cmp(set[mid], s);
+        if cmp == 0 {
+            return true;
+        }
+        if cmp < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return false;
+}
+
+fn ov_join_words(words: Array<string>) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(words) {
+        if i > 0 {
+            out = out + " ";
+        }
+        out = out + words[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ov_find(s: string, needle: string, start: i64) -> i64 {
+    var i: i64 = start;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// extract  prompt: "..."  captures (raw, escapes kept) — the
+// regex is  prompt: "((?:[^"\\]|\\.)*)"
+fn ov_prompts(text: string) -> Array<string> {
+    var out: Array<string> = [];
+    var pos: i64 = 0;
+    while true {
+        let at: i64 = ov_find(text, "prompt: \"", pos);
+        if at < 0 {
+            return out;
+        }
+        var i: i64 = at + 9;
+        var cap: string = "";
+        var closed: bool = false;
+        while i < len(text) && !closed {
+            let c: i64 = ord_at(text, i);
+            if c == 92 && i + 1 < len(text) {
+                cap = cap + chr(c) + chr(ord_at(text, i + 1));
+                i = i + 2;
+            } else {
+                if c == 34 {
+                    closed = true;
+                    i = i + 1;
+                } else {
+                    cap = cap + chr(c);
+                    i = i + 1;
+                }
+            }
+        }
+        if closed {
+            let normed: string = ov_join_words(ov_norm_words(cap));
+            var dup: bool = false;
+            var k: i64 = 0;
+            while k < len(out) {
+                if out[k] == normed {
+                    dup = true;
+                }
+                k = k + 1;
+            }
+            if !dup {
+                push(out, normed);
+            }
+        }
+        pos = i;
+    }
+    return out;
+}
+
+// re.findall(r"User: (.*?)\nAssistant:", synth, re.S)
+fn ov_questions(synth: string) -> Array<string> {
+    var out: Array<string> = [];
+    var pos: i64 = 0;
+    while true {
+        let at: i64 = ov_find(synth, "User: ", pos);
+        if at < 0 {
+            return out;
+        }
+        let start: i64 = at + 6;
+        let end: i64 = ov_find(synth, "\nAssistant:", start);
+        if end < 0 {
+            return out;
+        }
+        push(out, substring(synth, start, end - start));
+        pos = end + 11;
+    }
+    return out;
+}
+
+fn ov_load(path: string) -> string {
+    if !file_exists(path) {
+        eprint("overlap: cannot read " + path);
+        exit(1);
+    }
+    return read_file(path);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 4 {
+        eprint("usage: overlap SYNTH EVAL_SRC HELDOUT AUDIT [EXTRA ...]");
+        exit(2);
+    }
+    let synth: string = ov_load(a[0]);
+    let eval_src: string = ov_load(a[1]);
+    let heldout: string = ov_load(a[2]);
+    let audit: string = ov_load(a[3]);
+
+    var frozen_words: Array<string> = ov_norm_words(heldout);
+    let audit_words: Array<string> = ov_norm_words(audit);
+    var ai: i64 = 0;
+    while ai < len(audit_words) {
+        push(frozen_words, audit_words[ai]);
+        ai = ai + 1;
+    }
+    // frozen 8-gram set = union over the two corpora separately
+    // (ngrams do not span the boundary) — build from both lists
+    var frozen_grams: Array<string> = ov_ngram_set(ov_norm_words(heldout), 8);
+    let audit_grams: Array<string> = ov_ngram_set(audit_words, 8);
+    ai = 0;
+    while ai < len(audit_grams) {
+        if !ov_in_sorted(frozen_grams, audit_grams[ai]) {
+            push(frozen_grams, audit_grams[ai]);
+        }
+        ai = ai + 1;
+    }
+    frozen_grams = ov_sorted(frozen_grams);
+
+    let sw: Array<string> = ov_norm_words(synth);
+    let s8: Array<string> = ov_ngram_set(sw, 8);
+    var hits: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s8) {
+        if ov_in_sorted(frozen_grams, s8[i]) {
+            push(hits, s8[i]);
+        }
+        i = i + 1;
+    }
+    print("synthetic words=" + str_i64(len(sw)) + " distinct-8grams=" + str_i64(len(s8)) + " frozen-8grams=" + str_i64(len(frozen_grams)) + " shared-8grams=" + str_i64(len(hits)));
+    i = 0;
+    while i < len(hits) && i < 10 {
+        print("HIT: " + hits[i]);
+        i = i + 1;
+    }
+
+    let prompts: Array<string> = ov_prompts(eval_src);
+    let qs: Array<string> = ov_questions(synth);
+    var exact: i64 = 0;
+    i = 0;
+    while i < len(qs) {
+        let nq: string = ov_join_words(ov_norm_words(qs[i]));
+        var found: bool = false;
+        var k: i64 = 0;
+        while k < len(prompts) {
+            if prompts[k] == nq {
+                found = true;
+            }
+            k = k + 1;
+        }
+        if found {
+            exact = exact + 1;
+        }
+        i = i + 1;
+    }
+    print("eval prompts=" + str_i64(len(prompts)) + " synthetic questions=" + str_i64(len(qs)) + " exact-question-matches=" + str_i64(exact));
+
+    // frozen 13-gram set for the extras
+    var frozen13: Array<string> = ov_ngram_set(ov_norm_words(heldout), 13);
+    let audit13: Array<string> = ov_ngram_set(audit_words, 13);
+    ai = 0;
+    while ai < len(audit13) {
+        if !ov_in_sorted(frozen13, audit13[ai]) {
+            push(frozen13, audit13[ai]);
+        }
+        ai = ai + 1;
+    }
+    frozen13 = ov_sorted(frozen13);
+    var ei: i64 = 4;
+    while ei < len(a) {
+        let t: string = ov_load(a[ei]);
+        let w: Array<string> = ov_norm_words(t);
+        let g: Array<string> = ov_ngram_set(w, 13);
+        var shared: i64 = 0;
+        i = 0;
+        while i < len(g) {
+            if ov_in_sorted(frozen13, g[i]) {
+                shared = shared + 1;
+            }
+            i = i + 1;
+        }
+        print(a[ei] + ": words=" + str_i64(len(w)) + " shared-13grams-vs-frozen=" + str_i64(shared));
+        ei = ei + 1;
+    }
+    print("OVERLAP CHECK DONE");
+    exit(0);
+}
