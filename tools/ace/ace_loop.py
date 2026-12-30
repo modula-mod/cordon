@@ -38,6 +38,9 @@ import argparse, json, os, shutil, subprocess, sys
 
 HERE = __file__.rsplit("/", 1)[0]
 BIN = os.environ.get("ACE_BIN", "/root/cordon-ace/build/ace-model")
+# ace_diff was ported to Cordon in Language Programme Phase A
+# (tools/ace/ace_diff.cor); the loop now calls the built binary.
+ACE_DIFF_BIN = os.environ.get("ACE_DIFF_BIN", "/root/cordon-ace/build/ace_diff")
 CWD = os.environ.get("ACE_CWD", "/workspace/cordon-one-v1")
 GATE_DIR = os.environ.get("ACE_GATE_DIR", "/root/cordon-diagnosis/runs/v2gate")
 CERT_DIR = os.environ.get("ACE_CERT_DIR", "/root/cordon-ace/tools/certification/forms")
@@ -135,7 +138,7 @@ def cmd_iterate(args):
         with open(mix, "a", encoding="utf-8") as f, open(args.teacher, encoding="utf-8") as t:
             f.write(t.read())
         print("appended teacher items from %s" % args.teacher)
-    run([sys.executable, os.path.join(HERE, "ace_diff.py"),
+    run([ACE_DIFF_BIN,
          "--gate-dir", GATE_DIR, "--cert-dir", CERT_DIR,
          "--candidate", mix, "--also", probes])
 

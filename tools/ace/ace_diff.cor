@@ -1,0 +1,292 @@
+// ace_diff.cor — ACE contamination diff, ported from
+// tools/ace/ace_diff.py (Language Programme Phase A), over the
+// shared shape machinery in tools/ace/ace_shape.cor.
+//
+// Before any ACE-generated batch may be trained on, its
+// structures and question shapes are diffed against the sealed
+// material: the V2 gate sets (probe200 / var200 / abst100) and
+// the three sealed certification forms. A structural collision
+// (same structure id, or same abstracted question shape)
+// invalidates the batch: exit 1, collisions printed. Also
+// checks exact (kind, params-head) overlap between a candidate
+// file and an --also file.
+//
+// Exit 0 = clean. Exit 1 = collision (or, as in the Python, an
+// unloadable input file). Exit 2 = usage error.
+//
+// Build: ./build/cordon build runtime/json.cor
+//   tools/ace/ace_shape.cor tools/ace/ace_diff.cor -o build/ace_diff
+
+fn ad_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn ad_rstrip_slash(s: string) -> string {
+    var b: i64 = len(s);
+    while b > 0 && ord_at(s, b - 1) == 47 {
+        b = b - 1;
+    }
+    return substring(s, 0, b);
+}
+
+fn ad_head(s: string, sep: string) -> string {
+    var i: i64 = 0;
+    while i + len(sep) <= len(s) {
+        if substring(s, i, len(sep)) == sep {
+            return substring(s, 0, i);
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+// cert_items as ace_diff defines them: kind = family, params ""
+struct AdLoad {
+    ok: bool;
+    items: Array<AceItem>;
+}
+
+fn ad_cert_items(cert_dir: string) -> AdLoad {
+    var items: Array<AceItem> = [];
+    let forms: Array<string> = ["A", "B", "C"];
+    var fi: i64 = 0;
+    while fi < 3 {
+        let path: string = ad_rstrip_slash(cert_dir) + "/form-" + forms[fi] + ".jsonl";
+        if !file_exists(path) {
+            return AdLoad {ok: false, items: items};
+        }
+        let lines: Array<string> = as_split_char(read_file(path), 10);
+        var li: i64 = 0;
+        while li < len(lines) {
+            let line: string = lines[li];
+            var blank: bool = true;
+            var bi: i64 = 0;
+            while bi < len(line) {
+                if !as_is_ws(ord_at(line, bi)) {
+                    blank = false;
+                }
+                bi = bi + 1;
+            }
+            if !blank {
+                let p: JResult = json_parse(line);
+                if !p.ok {
+                    return AdLoad {ok: false, items: items};
+                }
+                let prompt: string = json_get(p.v, "prompt").raw;
+                if !as_starts(prompt, "User: ") || !as_ends(prompt, "\nAssistant: ") {
+                    return AdLoad {ok: false, items: items};
+                }
+                var it: AceItem = AceItem {
+                    kind: json_get(p.v, "family").raw, subtype: "",
+                    structure: json_get(p.v, "structure").raw,
+                    question: substring(prompt, 6, len(prompt) - 18),
+                    completion: "", expected: "", params: "", source: ""};
+                push(items, it);
+            }
+            li = li + 1;
+        }
+        fi = fi + 1;
+    }
+    return AdLoad {ok: true, items: items};
+}
+
+fn ad_load_or_fail(path: string) -> AdLoad {
+    let r: AsLoad = as_load_tsv(path);
+    if !r.ok {
+        eprint("ace_diff: failed to load house-format TSV: " + path);
+        exit(1);
+    }
+    var out: AdLoad = AdLoad {ok: true, items: r.items};
+    return out;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let gate_dir: string = ad_flag(a, "--gate-dir");
+    let cert_dir: string = ad_flag(a, "--cert-dir");
+    let candidate: string = ad_flag(a, "--candidate");
+    let also_path: string = ad_flag(a, "--also");
+    let curriculum: string = ad_flag(a, "--curriculum");
+    if len(gate_dir) == 0 || len(cert_dir) == 0 || len(candidate) == 0 {
+        eprint("usage: ace_diff --gate-dir DIR --cert-dir DIR --candidate FILE [--also FILE] [--curriculum FILE]");
+        exit(2);
+    }
+
+    var sealed: Array<AceItem> = [];
+    let gd: string = ad_rstrip_slash(gate_dir);
+    let gate_files: Array<string> = ["probe200.txt", "var200.txt", "abst100.txt"];
+    var gi: i64 = 0;
+    while gi < 3 {
+        let g: AdLoad = ad_load_or_fail(gd + "/" + gate_files[gi]);
+        var i: i64 = 0;
+        while i < len(g.items) {
+            push(sealed, g.items[i]);
+            i = i + 1;
+        }
+        gi = gi + 1;
+    }
+    let cert: AdLoad = ad_cert_items(cert_dir);
+    if !cert.ok {
+        eprint("ace_diff: failed to load certification forms from " + cert_dir);
+        exit(1);
+    }
+    gi = 0;
+    while gi < len(cert.items) {
+        push(sealed, cert.items[gi]);
+        gi = gi + 1;
+    }
+    let cand: AdLoad = ad_load_or_fail(candidate);
+    var also: Array<AceItem> = [];
+    if len(also_path) > 0 {
+        let al: AdLoad = ad_load_or_fail(also_path);
+        also = al.items;
+    }
+
+    var all_q: Array<string> = [];
+    var i2: i64 = 0;
+    while i2 < len(sealed) {
+        push(all_q, sealed[i2].question);
+        i2 = i2 + 1;
+    }
+    i2 = 0;
+    while i2 < len(cand.items) {
+        push(all_q, cand.items[i2].question);
+        i2 = i2 + 1;
+    }
+    i2 = 0;
+    while i2 < len(also) {
+        push(all_q, also[i2].question);
+        i2 = i2 + 1;
+    }
+    let names: Array<string> = as_harvest_names(all_q);
+
+    // sealed structure -> kind (first wins), sig -> structure (first wins)
+    var ss_keys: Array<string> = [];
+    var ss_kinds: Array<string> = [];
+    var sg_keys: Array<string> = [];
+    var sg_structs: Array<string> = [];
+    i2 = 0;
+    while i2 < len(sealed) {
+        if !as_in(ss_keys, sealed[i2].structure) {
+            push(ss_keys, sealed[i2].structure);
+            push(ss_kinds, sealed[i2].kind);
+        }
+        let sg: string = as_signature(sealed[i2].question, names);
+        if !as_in(sg_keys, sg) {
+            push(sg_keys, sg);
+            push(sg_structs, sealed[i2].structure);
+        }
+        i2 = i2 + 1;
+    }
+
+    var fail: i64 = 0;
+    var batch_names: Array<string> = ["candidate", "also"];
+    var bi2: i64 = 0;
+    while bi2 < 2 {
+        var batch: Array<AceItem> = cand.items;
+        if bi2 == 1 {
+            batch = also;
+        }
+        var i: i64 = 0;
+        while i < len(batch) {
+            let it: AceItem = batch[i];
+            var ki: i64 = 0;
+            var kind_hit: string = "";
+            var has_kind: bool = false;
+            while ki < len(ss_keys) {
+                if ss_keys[ki] == it.structure {
+                    kind_hit = ss_kinds[ki];
+                    has_kind = true;
+                }
+                ki = ki + 1;
+            }
+            if has_kind {
+                print("STRUCTURE COLLISION [" + batch_names[bi2] + "] " + it.structure + " (sealed kind " + kind_hit + ")");
+                fail = fail + 1;
+            }
+            let sig: string = as_signature(it.question, names);
+            var si: i64 = 0;
+            var sig_hit: string = "";
+            var has_sig: bool = false;
+            while si < len(sg_keys) {
+                if sg_keys[si] == sig {
+                    sig_hit = sg_structs[si];
+                    has_sig = true;
+                }
+                si = si + 1;
+            }
+            if has_sig {
+                var q90: string = it.question;
+                if len(q90) > 90 {
+                    q90 = substring(q90, 0, 90);
+                }
+                print("SHAPE COLLISION [" + batch_names[bi2] + "] " + it.structure + " ~ sealed " + sig_hit + " :: " + q90);
+                fail = fail + 1;
+            }
+            i = i + 1;
+        }
+        bi2 = bi2 + 1;
+    }
+
+    if len(also) > 0 {
+        // (kind, params-head) overlap between candidate and also
+        var i: i64 = 0;
+        while i < len(also) {
+            let it2: AceItem = also[i];
+            let head2: string = ad_head(it2.params, ";");
+            var j: i64 = 0;
+            var overlap: bool = false;
+            while j < len(cand.items) {
+                if cand.items[j].kind == it2.kind && ad_head(cand.items[j].params, ";") == head2 {
+                    overlap = true;
+                }
+                j = j + 1;
+            }
+            if overlap {
+                print("VALUE OVERLAP candidate/also: " + it2.kind + " " + it2.params);
+                fail = fail + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    var info: string = "";
+    if len(curriculum) > 0 {
+        let cur: AdLoad = ad_load_or_fail(curriculum);
+        var shared: i64 = 0;
+        var counted: Array<string> = [];
+        var i3: i64 = 0;
+        while i3 < len(cand.items) {
+            let s: string = cand.items[i3].structure;
+            if !as_in(counted, s) {
+                push(counted, s);
+                var j3: i64 = 0;
+                var in_cur: bool = false;
+                while j3 < len(cur.items) {
+                    if cur.items[j3].structure == s {
+                        in_cur = true;
+                    }
+                    j3 = j3 + 1;
+                }
+                if in_cur {
+                    shared = shared + 1;
+                }
+            }
+            i3 = i3 + 1;
+        }
+        info = " (info: " + str_i64(shared) + " candidate structures also in v2 training curriculum)";
+    }
+
+    print("diff: sealed=" + str_i64(len(sealed)) + " candidate=" + str_i64(len(cand.items)) + " also=" + str_i64(len(also)) + " collisions=" + str_i64(fail) + info);
+    if fail > 0 {
+        exit(1);
+    }
+    exit(0);
+}
