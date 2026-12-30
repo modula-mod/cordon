@@ -1,0 +1,1294 @@
+// pandora_enhance.cor — Pandora DB derived-layer pipeline
+// (Language Programme Phase D port of tools/
+// pandora_enhance.py). Workstream C, Pandora Phase 2: select
+// slice -> generate (the authored glosses in enhance_data.cor)
+// -> admission gates -> write store. Originals are read-only
+// inputs, never written; the store is JSONL under the output
+// directory (argv[1], default /srv/pandora-db/derived).
+//
+// Artefact types: gloss | tags | summary | link. Every
+// artefact is UNVERIFIED from generation until it passes ALL
+// gates; admitted artefacts are VERIFIED-BY-GATES, rejected
+// are DENIED with reasons (Four-State Doctrine).
+//
+// Bounded substitutions (recorded per programme rules):
+//   * Paths: the Python hardcodes DATA, the probes file and
+//     the eval corpora directory. The port takes them from
+//     PANDORA_ENHANCE_DATA / PANDORA_ENHANCE_PROBES /
+//     PANDORA_ENHANCE_EVALDIR and the API port from
+//     PANDORA_ENHANCE_API_PORT, each defaulting to the
+//     Python's exact value, so fixtures run on scratch data
+//     with a stub API server. Defaults reproduce the original
+//     behaviour.
+//   * Text handling is byte-wise with ASCII case folding.
+//     The Python lowercases and tokenises Unicode text; every
+//     character class the patterns accept is ASCII, so the
+//     results coincide on this data.
+//   * API failure: the Python raises (traceback, exit 1);
+//     the port prints a one-line message and exits 1. The
+//     store files are not written in either case.
+//   * Python regexes are hand-coded scanners (sentence
+//     splitting, the tokeniser, the gate-b reference
+//     strippers); the fixture doc records the differential
+//     evidence over adversarial cases.
+
+fn enh_data_dir() -> string {
+    let e: string = getenv("PANDORA_ENHANCE_DATA");
+    if len(e) > 0 { return e; }
+    return "/srv/pandora-db/data";
+}
+
+fn enh_probes_path() -> string {
+    let e: string = getenv("PANDORA_ENHANCE_PROBES");
+    if len(e) > 0 { return e; }
+    return "/root/cordon-pandora/tests/pandora/probes.txt";
+}
+
+fn enh_eval_dir() -> string {
+    let e: string = getenv("PANDORA_ENHANCE_EVALDIR");
+    if len(e) > 0 { return e; }
+    return "/root/cordon-pandora/datasets/eval";
+}
+
+fn enh_api_port() -> i64 {
+    let e: string = getenv("PANDORA_ENHANCE_API_PORT");
+    if len(e) > 0 { return to_i64(e); }
+    return 18773;
+}
+
+fn enh_fail(msg: string) {
+    eprint("pandora_enhance: " + msg);
+    exit(1);
+}
+
+// --- text primitives -------------------------------------------------
+
+fn enh_lower(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        var c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn enh_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+// Python str.split() with no arguments.
+fn enh_split_ws(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if enh_is_ws(c) {
+            if len(cur) > 0 {
+                push(out, cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + chr(c);
+        }
+        i = i + 1;
+    }
+    if len(cur) > 0 { push(out, cur); }
+    return out;
+}
+
+fn enh_join(parts: Array<string>, sep: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = out + sep; }
+        out = out + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn enh_norm(text: string) -> string {
+    return enh_join(enh_split_ws(enh_lower(text)), " ");
+}
+
+fn enh_starts(s: string, prefix: string) -> bool {
+    if len(s) < len(prefix) { return false; }
+    return substring(s, 0, len(prefix)) == prefix;
+}
+
+fn enh_ends(s: string, suffix: string) -> bool {
+    if len(s) < len(suffix) { return false; }
+    return substring(s, len(s) - len(suffix), len(suffix)) == suffix;
+}
+
+fn enh_find_from(s: string, sub: string, start: i64) -> i64 {
+    var i: i64 = start;
+    if i < 0 { i = 0; }
+    while i + len(sub) <= len(s) {
+        if substring(s, i, len(sub)) == sub { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn enh_contains(s: string, sub: string) -> bool {
+    return enh_find_from(s, sub, 0) >= 0;
+}
+
+fn enh_str_in(xs: Array<string>, v: string) -> bool {
+    var i: i64 = 0;
+    while i < len(xs) {
+        if xs[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// file iteration lines (terminators stripped; a final
+// unterminated line is included)
+fn enh_lines(content: string) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(content) {
+        if ord_at(content, i) == 10 {
+            push(out, substring(content, start, i - start));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < len(content) {
+        push(out, substring(content, start, len(content) - start));
+    }
+    return out;
+}
+
+fn enh_split_char(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == sep {
+            push(out, cur);
+            cur = "";
+        } else {
+            cur = cur + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    push(out, cur);
+    return out;
+}
+
+// --- stop set, stemmer, tokeniser -------------------------------------
+
+fn enh_stop_words() -> Array<string> {
+    let raw: string = "the a an and or of to in on for with as by at from is are was were be been it its this that these those who what when where which how did does do will can you me my our your their his her he she they we i not no but if then than so such into about over under more most other others some any all each";
+    return enh_split_ws(raw);
+}
+
+fn enh_stem(w: string) -> string {
+    var sufs: Array<string> = ["ingly", "edly", "ing", "ed", "es", "ly", "s"];
+    var i: i64 = 0;
+    while i < len(sufs) {
+        let suf: string = sufs[i];
+        if len(w) > len(suf) + 3 && enh_ends(w, suf) {
+            return substring(w, 0, len(w) - len(suf));
+        }
+        i = i + 1;
+    }
+    return w;
+}
+
+// re.findall(r"[a-z][a-z\-']+", text.lower()) filtered to
+// len >= 4 and not stopwords; order and duplicates kept.
+fn enh_content_terms(text: string, stops: Array<string>) -> Array<string> {
+    let s: string = enh_lower(text);
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c >= 97 && c <= 122 {
+            var j: i64 = i;
+            var scanning: bool = true;
+            while j < len(s) && scanning {
+                let d: i64 = ord_at(s, j);
+                if (d >= 97 && d <= 122) || d == 45 || d == 39 {
+                    j = j + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+            if j - i >= 2 {
+                let w: string = substring(s, i, j - i);
+                if len(w) >= 4 && !enh_str_in(stops, w) {
+                    push(out, w);
+                }
+                i = j;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// re.split(r"(?<=[.!?])\s+", text); parts .strip()ed, len > 25
+fn enh_sentences(text: string) -> Array<string> {
+    var parts: Array<string> = [];
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < len(text) {
+        let c: i64 = ord_at(text, i);
+        if (c == 46 || c == 33 || c == 63) && i + 1 < len(text) && enh_is_ws(ord_at(text, i + 1)) {
+            push(parts, substring(text, start, i + 1 - start));
+            var j: i64 = i + 1;
+            while j < len(text) && enh_is_ws(ord_at(text, j)) {
+                j = j + 1;
+            }
+            start = j;
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    push(parts, substring(text, start, len(text) - start));
+    var out: Array<string> = [];
+    var k: i64 = 0;
+    while k < len(parts) {
+        var lo: i64 = 0;
+        while lo < len(parts[k]) && enh_is_ws(ord_at(parts[k], lo)) { lo = lo + 1; }
+        var hi: i64 = len(parts[k]);
+        while hi > lo && enh_is_ws(ord_at(parts[k], hi - 1)) { hi = hi - 1; }
+        if hi > lo {
+            let sent: string = substring(parts[k], lo, hi - lo);
+            if len(sent) > 25 { push(out, sent); }
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn enh_distinct_count(xs: Array<string>) -> i64 {
+    var distinct: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(xs) {
+        if !enh_str_in(distinct, xs[i]) { push(distinct, xs[i]); }
+        i = i + 1;
+    }
+    return len(distinct);
+}
+
+fn enh_extractive_summary(text: string, focus: string, has_focus: bool, stops: Array<string>) -> string {
+    let sents: Array<string> = enh_sentences(text);
+    if len(sents) == 0 {
+        if len(text) > 240 { return substring(text, 0, 240); }
+        return text;
+    }
+    if has_focus {
+        let fl: string = enh_lower(focus);
+        var i: i64 = 0;
+        while i < len(sents) {
+            if enh_contains(enh_lower(sents[i]), fl) {
+                if len(sents[i]) > 400 { return substring(sents[i], 0, 400); }
+                return sents[i];
+            }
+            i = i + 1;
+        }
+    }
+    var best: string = sents[0];
+    var best_n: i64 = 0 - 1;
+    var j: i64 = 0;
+    while j < len(sents) {
+        let n: i64 = enh_distinct_count(enh_content_terms(sents[j], stops));
+        if n > best_n {
+            best_n = n;
+            best = sents[j];
+        }
+        j = j + 1;
+    }
+    if len(best) > 400 { return substring(best, 0, 400); }
+    return best;
+}
+
+// Counter.most_common(k) over content terms (ties keep
+// first-encounter order), then title terms with new stems
+fn enh_top_tags(text: string, title: string, k: i64, stops: Array<string>) -> Array<string> {
+    let terms: Array<string> = enh_content_terms(text, stops);
+    var words: Array<string> = [];
+    var counts: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(terms) {
+        var at: i64 = 0 - 1;
+        var j: i64 = 0;
+        while j < len(words) {
+            if words[j] == terms[i] { at = j; }
+            j = j + 1;
+        }
+        if at >= 0 {
+            counts[at] = counts[at] + 1;
+        } else {
+            push(words, terms[i]);
+            push(counts, 1);
+        }
+        i = i + 1;
+    }
+    var order: Array<i64> = [];
+    var m: i64 = 0;
+    while m < len(words) {
+        push(order, m);
+        m = m + 1;
+    }
+    var a: i64 = 1;
+    while a < len(order) {
+        let v: i64 = order[a];
+        var b: i64 = a - 1;
+        var moving: bool = true;
+        while b >= 0 && moving {
+            if counts[order[b]] < counts[v] {
+                order[b + 1] = order[b];
+                b = b - 1;
+            } else {
+                moving = false;
+            }
+        }
+        order[b + 1] = v;
+        a = a + 1;
+    }
+    var tags: Array<string> = [];
+    var t: i64 = 0;
+    while t < len(order) && t < k {
+        push(tags, words[order[t]]);
+        t = t + 1;
+    }
+    var have: Array<string> = [];
+    var h: i64 = 0;
+    while h < len(tags) {
+        push(have, enh_stem(tags[h]));
+        h = h + 1;
+    }
+    let tterms: Array<string> = enh_content_terms(title, stops);
+    var u: i64 = 0;
+    while u < len(tterms) {
+        let st: string = enh_stem(tterms[u]);
+        if !enh_str_in(have, st) {
+            push(tags, tterms[u]);
+            push(have, st);
+        }
+        u = u + 1;
+    }
+    return tags;
+}
+
+// --- loaders ---------------------------------------------------------
+
+struct EnhChunks {
+    ords: Array<i64>;
+    texts: Array<string>;
+    mords: Array<i64>;
+    msrcs: Array<string>;
+    mf3: Array<i64>;
+}
+
+fn enh_chunks_index(c: EnhChunks, ord: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len(c.ords) {
+        if c.ords[i] == ord { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn enh_meta_src(c: EnhChunks, ord: i64) -> string {
+    var i: i64 = 0;
+    while i < len(c.mords) {
+        if c.mords[i] == ord { return c.msrcs[i]; }
+        i = i + 1;
+    }
+    enh_fail("chunk ord missing from chunkmeta");
+    return "";
+}
+
+// CHUNK|(\d+)|(\S+)|(\d+)|(\d+) header match (re.match,
+// anchored at line start, not at end), hand-coded with the
+// regex engine's backtracking outcome: the source group is
+// \S+ (greedy, may itself contain '|'), shortened one char
+// at a time until |(digits)|(digits) matches after it.
+// On a match fills ord_o[0], src_o[0], f3_o[0] (group 3;
+// group 4 is captured by the original but unused) -> true.
+fn enh_chunk_header(line: string, var ord_o: Array<i64>, var src_o: Array<string>, var f3_o: Array<i64>) -> bool {
+    if !enh_starts(line, "CHUNK|") { return false; }
+    var i: i64 = 6;
+    var ord: i64 = 0;
+    var ndig: i64 = 0;
+    while i < len(line) && ord_at(line, i) >= 48 && ord_at(line, i) <= 57 {
+        ord = ord * 10 + (ord_at(line, i) - 48);
+        i = i + 1;
+        ndig = ndig + 1;
+    }
+    if ndig == 0 || i >= len(line) || ord_at(line, i) != 124 { return false; }
+    i = i + 1;
+    var run_start: i64 = i;
+    var run_end: i64 = i;
+    while run_end < len(line) && !enh_is_ws(ord_at(line, run_end)) {
+        run_end = run_end + 1;
+    }
+    var runlen: i64 = run_end - run_start;
+    if runlen == 0 { return false; }
+    var L: i64 = runlen;
+    while L >= 1 {
+        var rp: i64 = run_start + L;
+        if rp < len(line) && ord_at(line, rp) == 124 {
+            var j: i64 = rp + 1;
+            var f3: i64 = 0;
+            var nd3: i64 = 0;
+            while j < len(line) && ord_at(line, j) >= 48 && ord_at(line, j) <= 57 {
+                f3 = f3 * 10 + (ord_at(line, j) - 48);
+                j = j + 1;
+                nd3 = nd3 + 1;
+            }
+            if nd3 > 0 && j < len(line) && ord_at(line, j) == 124 {
+                var k: i64 = j + 1;
+                var nd4: i64 = 0;
+                while k < len(line) && ord_at(line, k) >= 48 && ord_at(line, k) <= 57 {
+                    k = k + 1;
+                    nd4 = nd4 + 1;
+                }
+                if nd4 > 0 {
+                    ord_o[0] = ord;
+                    src_o[0] = substring(line, run_start, L);
+                    f3_o[0] = f3;
+                    return true;
+                }
+            }
+        }
+        L = L - 1;
+    }
+    return false;
+}
+
+fn enh_load_chunks() -> EnhChunks {
+    let path: string = enh_data_dir() + "/chunks.txt";
+    if !file_exists(path) { enh_fail("cannot read " + path); }
+    // file iteration keeps each line's trailing newline in the
+    // buffer; enh_lines strips terminators, so re-add them.
+    let lines: Array<string> = enh_lines(read_file(path));
+    var res: EnhChunks = EnhChunks { ords: [], texts: [], mords: [], msrcs: [], mf3: [] };
+    var have_cur: bool = false;
+    var cur: i64 = 0;
+    var buf: string = "";
+    var li: i64 = 0;
+    while li < len(lines) {
+        var oo: Array<i64> = [0];
+        var so: Array<string> = [""];
+        var fo: Array<i64> = [0];
+        if enh_chunk_header(lines[li], oo, so, fo) {
+            if have_cur {
+                let normed: string = enh_join(enh_split_ws(buf), " ");
+                let at: i64 = enh_chunks_index(res, cur);
+                if at >= 0 {
+                    res.texts[at] = normed;
+                } else {
+                    push(res.ords, cur);
+                    push(res.texts, normed);
+                }
+            }
+            cur = oo[0];
+            have_cur = true;
+            buf = "";
+            // meta is assigned at header time (overwrite wins)
+            var mi: i64 = 0;
+            var mfound: bool = false;
+            while mi < len(res.mords) {
+                if res.mords[mi] == cur {
+                    res.msrcs[mi] = so[0];
+                    res.mf3[mi] = fo[0];
+                    mfound = true;
+                }
+                mi = mi + 1;
+            }
+            if !mfound {
+                push(res.mords, cur);
+                push(res.msrcs, so[0]);
+                push(res.mf3, fo[0]);
+            }
+        } else {
+            buf = buf + lines[li] + "\n";
+        }
+        li = li + 1;
+    }
+    if have_cur {
+        let normed2: string = enh_join(enh_split_ws(buf), " ");
+        let at2: i64 = enh_chunks_index(res, cur);
+        if at2 >= 0 {
+            res.texts[at2] = normed2;
+        } else {
+            push(res.ords, cur);
+            push(res.texts, normed2);
+        }
+    }
+    return res;
+}
+
+struct EnhSources {
+    ids: Array<string>;
+    titles: Array<string>;
+    eras: Array<string>;
+}
+
+fn enh_load_sources() -> EnhSources {
+    let path: string = enh_data_dir() + "/sources.txt";
+    if !file_exists(path) { enh_fail("cannot read " + path); }
+    let lines: Array<string> = enh_lines(read_file(path));
+    var res: EnhSources = EnhSources { ids: [], titles: [], eras: [] };
+    var li: i64 = 0;
+    while li < len(lines) {
+        let parts: Array<string> = enh_split_char(lines[li], 124);
+        if len(parts) >= 6 && parts[0] == "SRC" {
+            push(res.ids, parts[1]);
+            push(res.titles, parts[2]);
+            push(res.eras, parts[4]);
+        }
+        li = li + 1;
+    }
+    return res;
+}
+
+fn enh_source_title(srcs: EnhSources, id: string) -> string {
+    var i: i64 = 0;
+    while i < len(srcs.ids) {
+        if srcs.ids[i] == id { return srcs.titles[i]; }
+        i = i + 1;
+    }
+    return id;
+}
+
+fn enh_source_era(srcs: EnhSources, id: string) -> string {
+    var i: i64 = 0;
+    while i < len(srcs.ids) {
+        if srcs.ids[i] == id { return srcs.eras[i]; }
+        i = i + 1;
+    }
+    return "?";
+}
+
+// --- API (mirrors tools/pandora_client.cor's transport) --------------
+
+fn enh_api(ep: string, payload: JVal) -> JVal {
+    let port: i64 = enh_api_port();
+    let body_text: string = pj_dumps(payload, -1, false, true);
+    let fd: i64 = net_connect("127.0.0.1", port);
+    if fd < 0 { enh_fail("api unavailable: " + ep); }
+    let req: string = "POST /v1/" + ep + " HTTP/1.1\r\nHost: 127.0.0.1:" + str_i64(port)
+        + "\r\nContent-Type: application/json\r\nContent-Length: " + str_i64(len(body_text))
+        + "\r\nConnection: close\r\n\r\n" + body_text;
+    if net_write(fd, req) != len(req) {
+        let c1: i64 = net_close(fd);
+        enh_fail("api write failed: " + ep);
+    }
+    let raw: string = net_read(fd, 524288);
+    let c2: i64 = net_close(fd);
+    let at: i64 = enh_find_from(raw, "\r\n\r\n", 0);
+    if at < 0 { enh_fail("api bad response: " + ep); }
+    if len(raw) < 12 || substring(raw, 9, 3) != "200" { enh_fail("api status not 200: " + ep); }
+    let body: string = substring(raw, at + 4, len(raw) - at - 4);
+    let res: JResult = json_parse(body);
+    if !res.ok { enh_fail("api bad json: " + ep); }
+    return res.v;
+}
+
+// --- generation --------------------------------------------------------
+
+struct EnhArt {
+    typ: string;
+    ref: string;
+    source: string;
+    era: string;
+    title: string;
+    text: string;
+    srctext: string;
+}
+
+fn enh_first_colon(s: string) -> string {
+    let at: i64 = enh_find_from(s, ":", 0);
+    if at < 0 { return s; }
+    return substring(s, 0, at);
+}
+
+fn enh_replace_dash(s: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(s) {
+        if ord_at(s, i) == 45 {
+            out = out + " ";
+        } else {
+            out = out + chr(ord_at(s, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn enh_ordset_add(xs: Array<i64>, v: i64) -> Array<i64> {
+    var out: Array<i64> = xs;
+    if !enh_i64_in(out, v) { push(out, v); }
+    return out;
+}
+
+fn enh_i64_in(xs: Array<i64>, v: i64) -> bool {
+    var i: i64 = 0;
+    while i < len(xs) {
+        if xs[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn enh_sort_i64(xs: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = xs;
+    var i: i64 = 1;
+    while i < len(out) {
+        let v: i64 = out[i];
+        var j: i64 = i - 1;
+        var moving: bool = true;
+        while j >= 0 && moving {
+            if out[j] > v {
+                out[j + 1] = out[j];
+                j = j - 1;
+            } else {
+                moving = false;
+            }
+        }
+        out[j + 1] = v;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn enh_generate(chunks: EnhChunks, srcs: EnhSources, stops: Array<string>) -> Array<EnhArt> {
+    var arts: Array<EnhArt> = [];
+    // --- atoms (Webster): the authored gloss slice ---
+    let terms: Array<string> = enh_atom_terms();
+    let texts: Array<string> = enh_atom_texts();
+    var ti: i64 = 0;
+    while ti < len(terms) {
+        let term: string = terms[ti];
+        var payload: JVal = pj_obj();
+        payload = pj_put(payload, "term", pj_str(term));
+        let d: JVal = enh_api("atom", payload);
+        let hits: JVal = json_get(d, "hits");
+        if hits.kind == 5 && len(hits.items) > 0 {
+            var srctext: string = "";
+            var hi: i64 = 0;
+            while hi < len(hits.items) {
+                let h: JVal = hits.items[hi];
+                if hi > 0 { srctext = srctext + " "; }
+                srctext = srctext + json_get(h, "meaning").raw + " ";
+                let syns: JVal = json_get(h, "synonyms");
+                if syns.kind == 5 {
+                    var si: i64 = 0;
+                    while si < len(syns.items) {
+                        if si > 0 { srctext = srctext + " "; }
+                        srctext = srctext + syns.items[si].raw;
+                        si = si + 1;
+                    }
+                }
+                hi = hi + 1;
+            }
+            let ref: string = json_get(hits.items[0], "atom").raw;
+            let title: string = "Webster's Revised Unabridged Dictionary";
+            let gloss: string = texts[ti];
+            push(arts, EnhArt { typ: "gloss", ref: ref, source: "websters-1913", era: "1913", title: title, text: gloss, srctext: srctext });
+            var focus: string = enh_first_colon(gloss);
+            if len(focus) > 20 { focus = substring(focus, 0, 20); }
+            let summ: string = enh_extractive_summary(srctext, focus, true, stops);
+            push(arts, EnhArt { typ: "summary", ref: ref, source: "websters-1913", era: "1913", title: title, text: summ, srctext: srctext });
+            var tags: Array<string> = enh_top_tags(srctext, term, 8, stops);
+            if !enh_contains(enh_join(tags, " "), enh_replace_dash(term)) {
+                var ntags: Array<string> = [term];
+                var ki: i64 = 0;
+                while ki < len(tags) {
+                    push(ntags, tags[ki]);
+                    ki = ki + 1;
+                }
+                tags = ntags;
+            }
+            push(arts, EnhArt { typ: "tags", ref: ref, source: "websters-1913", era: "1913", title: title, text: enh_join(tags, ", "), srctext: srctext });
+        }
+        ti = ti + 1;
+    }
+    // --- passage chunks: probe-evidence chunks + neighbours ---
+    var probe_exp: Array<string> = [];
+    var probe_src: Array<string> = [];
+    let ppath: string = enh_probes_path();
+    if !file_exists(ppath) { enh_fail("cannot read " + ppath); }
+    let plines: Array<string> = enh_lines(read_file(ppath));
+    var pi: i64 = 0;
+    while pi < len(plines) {
+        let fields: Array<string> = enh_split_char(plines[pi], 9);
+        if len(fields) == 3 && fields[1] != "ABSTAIN" && fields[2] != "websters-1913" {
+            push(probe_exp, fields[1]);
+            push(probe_src, fields[2]);
+        }
+        pi = pi + 1;
+    }
+    var mo_ords: Array<i64> = [];
+    var mo_focus: Array<string> = [];
+    pi = 0;
+    while pi < len(probe_exp) {
+        var oi: i64 = 0;
+        var matched: bool = false;
+        while oi < len(chunks.ords) && !matched {
+            let co: i64 = chunks.ords[oi];
+            let cidx: i64 = enh_chunks_index(chunks, co);
+            if enh_meta_src(chunks, co) == probe_src[pi]
+                && enh_contains(enh_lower(chunks.texts[cidx]), enh_lower(probe_exp[pi])) {
+                if enh_i64_in(mo_ords, co) {
+                    var ui: i64 = 0;
+                    while ui < len(mo_ords) {
+                        if mo_ords[ui] == co { mo_focus[ui] = probe_exp[pi]; }
+                        ui = ui + 1;
+                    }
+                } else {
+                    push(mo_ords, co);
+                    push(mo_focus, probe_exp[pi]);
+                }
+                matched = true;
+            }
+            oi = oi + 1;
+        }
+        pi = pi + 1;
+    }
+    var ex_ords: Array<i64> = [22372, 68202, 64, 1691, 9465, 87299, 80647, 102524];
+    var ex_focus: Array<string> = ["natural selection", "greatest happiness", "confederation", "Hare and the Tortoise", "Of Studies", "liberty of thought", "Nightingale", "impediment"];
+    var xi: i64 = 0;
+    while xi < len(ex_ords) {
+        var at3: i64 = 0 - 1;
+        var yi: i64 = 0;
+        while yi < len(mo_ords) {
+            if mo_ords[yi] == ex_ords[xi] { at3 = yi; }
+            yi = yi + 1;
+        }
+        if at3 >= 0 {
+            mo_focus[at3] = ex_focus[xi];
+        } else {
+            push(mo_ords, ex_ords[xi]);
+            push(mo_focus, ex_focus[xi]);
+        }
+        xi = xi + 1;
+    }
+    var ordset: Array<i64> = [];
+    var mi: i64 = 0;
+    while mi < len(mo_ords) {
+        let o: i64 = mo_ords[mi];
+        ordset = enh_ordset_add(ordset, o);
+        let src_o: string = enh_meta_src(chunks, o);
+        if enh_chunks_index(chunks, o - 1) >= 0 && enh_meta_src(chunks, o - 1) == src_o {
+            ordset = enh_ordset_add(ordset, o - 1);
+        }
+        if enh_chunks_index(chunks, o + 1) >= 0 && enh_meta_src(chunks, o + 1) == src_o {
+            ordset = enh_ordset_add(ordset, o + 1);
+        }
+        mi = mi + 1;
+    }
+    let sorted_ords: Array<i64> = enh_sort_i64(ordset);
+    var si2: i64 = 0;
+    while si2 < len(sorted_ords) {
+        let o2: i64 = sorted_ords[si2];
+        let cidx2: i64 = enh_chunks_index(chunks, o2);
+        let src2: string = enh_meta_src(chunks, o2);
+        let title2: string = enh_source_title(srcs, src2);
+        let era2: string = enh_source_era(srcs, src2);
+        let ref2: string = src2 + ":" + str_i64(o2);
+        let text2: string = chunks.texts[cidx2];
+        push(arts, EnhArt { typ: "tags", ref: ref2, source: src2, era: era2, title: title2, text: enh_join(enh_top_tags(text2, title2, 10, stops), ", "), srctext: text2 });
+        var fidx2: i64 = 0 - 1;
+        var fi2: i64 = 0;
+        while fi2 < len(mo_ords) {
+            if mo_ords[fi2] == o2 { fidx2 = fi2; }
+            fi2 = fi2 + 1;
+        }
+        var summ2: string = "";
+        if fidx2 >= 0 {
+            summ2 = enh_extractive_summary(text2, mo_focus[fidx2], true, stops);
+        } else {
+            summ2 = enh_extractive_summary(text2, "", false, stops);
+        }
+        push(arts, EnhArt { typ: "summary", ref: ref2, source: src2, era: era2, title: title2, text: summ2, srctext: text2 });
+        let cg_ords: Array<i64> = enh_chunk_ords();
+        let cg_texts: Array<string> = enh_chunk_texts();
+        var gi: i64 = 0;
+        while gi < len(cg_ords) {
+            if cg_ords[gi] == o2 {
+                push(arts, EnhArt { typ: "gloss", ref: ref2, source: src2, era: era2, title: title2, text: cg_texts[gi], srctext: text2 });
+            }
+            gi = gi + 1;
+        }
+        si2 = si2 + 1;
+    }
+    // --- cross-source links ---
+    let lk_concepts: Array<string> = enh_link_concepts();
+    let lk_ords: Array<Array<i64>> = enh_link_ords();
+    var li2: i64 = 0;
+    while li2 < len(lk_concepts) {
+        let olist: Array<i64> = lk_ords[li2];
+        if len(olist) >= 2 {
+            var oi2: i64 = 0;
+            while oi2 < len(olist) {
+                let o3: i64 = olist[oi2];
+                let src3: string = enh_meta_src(chunks, o3);
+                var others: string = "";
+                var oj: i64 = 0;
+                var first_o: bool = true;
+                while oj < len(olist) {
+                    if olist[oj] != o3 {
+                        if !first_o { others = others + ", "; }
+                        others = others + enh_meta_src(chunks, olist[oj]) + ":" + str_i64(olist[oj]);
+                        first_o = false;
+                    }
+                    oj = oj + 1;
+                }
+                let ltext: string = "Concept '" + lk_concepts[li2] + "' also appears in chunk " + others
+                    + " - the same concept in a different source and era; compare, do not merge.";
+                let cidx3: i64 = enh_chunks_index(chunks, o3);
+                push(arts, EnhArt { typ: "link", ref: src3 + ":" + str_i64(o3), source: src3, era: enh_source_era(srcs, src3), title: enh_source_title(srcs, src3), text: ltext, srctext: chunks.texts[cidx3] });
+                oi2 = oi2 + 1;
+            }
+        }
+        li2 = li2 + 1;
+    }
+    return arts;
+}
+
+// --- admission gates ---------------------------------------------------
+
+fn enh_load_shingles() -> Array<string> {
+    var sh: Array<string> = [];
+    var names: Array<string> = ["heldout", "audit"];
+    var ni: i64 = 0;
+    while ni < 2 {
+        let path: string = enh_eval_dir() + "/" + names[ni] + ".txt";
+        if !file_exists(path) { enh_fail("cannot read " + path); }
+        let words: Array<string> = enh_split_ws(enh_norm(read_file(path)));
+        var i: i64 = 0;
+        while i + 7 < len(words) {
+            push(sh, enh_join(enh_slice_str(words, i, i + 8), " "));
+            i = i + 1;
+        }
+        ni = ni + 1;
+    }
+    return sh;
+}
+
+fn enh_slice_str(xs: Array<string>, a: i64, b: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = a;
+    while i < b {
+        push(out, xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// re.sub(r"\b[a-z]+\d*:\d+\b", " ", text), hand-coded with
+// Python's backtracking outcome on the boundary cases.
+fn enh_strip_refs1(text: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        let c: i64 = ord_at(text, i);
+        var is_start: bool = false;
+        if c >= 97 && c <= 122 {
+            if i == 0 {
+                is_start = true;
+            } else {
+                let p: i64 = ord_at(text, i - 1);
+                let pword: bool = (p >= 65 && p <= 90) || (p >= 97 && p <= 122) || (p >= 48 && p <= 57) || p == 95;
+                if !pword { is_start = true; }
+            }
+        }
+        var matched: bool = false;
+        var mend: i64 = 0;
+        if is_start {
+            var j: i64 = i;
+            while j < len(text) && ord_at(text, j) >= 97 && ord_at(text, j) <= 122 { j = j + 1; }
+            var k: i64 = j;
+            while k < len(text) && ord_at(text, k) >= 48 && ord_at(text, k) <= 57 { k = k + 1; }
+            if k < len(text) && ord_at(text, k) == 58 && k + 1 < len(text)
+                && ord_at(text, k + 1) >= 48 && ord_at(text, k + 1) <= 57 {
+                var m: i64 = k + 1;
+                while m < len(text) && ord_at(text, m) >= 48 && ord_at(text, m) <= 57 { m = m + 1; }
+                var endword: bool = false;
+                if m < len(text) {
+                    let q: i64 = ord_at(text, m);
+                    endword = (q >= 65 && q <= 90) || (q >= 97 && q <= 122) || (q >= 48 && q <= 57) || q == 95;
+                }
+                if !endword {
+                    matched = true;
+                    mend = m;
+                }
+            }
+        }
+        if matched {
+            out = out + " ";
+            i = mend;
+        } else {
+            out = out + chr(c);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// re.sub(r"w1913:\S+", " ", text), hand-coded.
+fn enh_strip_refs2(text: string) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(text) {
+        if i + 6 < len(text) && substring(text, i, 6) == "w1913:" {
+            var j: i64 = i + 6;
+            while j < len(text) && !enh_is_ws(ord_at(text, j)) { j = j + 1; }
+            if j > i + 6 {
+                out = out + " ";
+                i = j;
+            } else {
+                out = out + chr(ord_at(text, i));
+                i = i + 1;
+            }
+        } else {
+            out = out + chr(ord_at(text, i));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// re.findall(r"\d+", s)
+fn enh_digit_runs(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c >= 48 && c <= 57 {
+            var j: i64 = i;
+            while j < len(s) && ord_at(s, j) >= 48 && ord_at(s, j) <= 57 { j = j + 1; }
+            push(out, substring(s, i, j - i));
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// re.findall(r"[A-Z][a-z]{2,}", s)
+fn enh_name_runs(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if c >= 65 && c <= 90 {
+            var j: i64 = i + 1;
+            while j < len(s) && ord_at(s, j) >= 97 && ord_at(s, j) <= 122 { j = j + 1; }
+            if j - (i + 1) >= 2 {
+                push(out, substring(s, i, j - i));
+                i = j;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// re.findall(r"[A-Za-z]+", s), lowercased, as a set (array)
+fn enh_alpha_words(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let c: i64 = ord_at(s, i);
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            var j: i64 = i;
+            while j < len(s) {
+                let d: i64 = ord_at(s, j);
+                if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) {
+                    j = j + 1;
+                } else {
+                    j = len(s);
+                }
+            }
+            // the loop above overshoots via the sentinel; recompute
+            var k: i64 = i;
+            var run: bool = true;
+            while k < len(s) && run {
+                let d2: i64 = ord_at(s, k);
+                if (d2 >= 65 && d2 <= 90) || (d2 >= 97 && d2 <= 122) {
+                    k = k + 1;
+                } else {
+                    run = false;
+                }
+            }
+            let w: string = enh_lower(substring(s, i, k - i));
+            if !enh_str_in(out, w) { push(out, w); }
+            i = k;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn enh_stem_set(xs: Array<string>) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(xs) {
+        let st: string = enh_stem(xs[i]);
+        if !enh_str_in(out, st) { push(out, st); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn enh_set_overlap(a: Array<string>, b: Array<string>) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len(a) {
+        if enh_str_in(b, a[i]) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn enh_gates(art: EnhArt, chunk_ids: Array<string>, atom_ids: Array<string>,
+             shingles: Array<string>, stops: Array<string>) -> Array<string> {
+    var reasons: Array<string> = [];
+    // (a) exact source reference must exist
+    if !enh_str_in(chunk_ids, art.ref) && !enh_str_in(atom_ids, art.ref) {
+        push(reasons, "gate-a: unknown source ref " + art.ref);
+    }
+    // (b) no new dates / numbers / proper names
+    var claim: string = enh_strip_refs1(art.text);
+    claim = enh_strip_refs2(claim);
+    let src_nums: Array<string> = enh_digit_runs(art.srctext);
+    var nums: Array<string> = enh_digit_runs(claim);
+    var i: i64 = 0;
+    while i < len(nums) {
+        if !enh_str_in(src_nums, nums[i]) {
+            push(reasons, "gate-b: number " + nums[i] + " absent from source");
+        }
+        i = i + 1;
+    }
+    let src_words: Array<string> = enh_alpha_words(art.srctext);
+    var names: Array<string> = enh_name_runs(claim);
+    i = 0;
+    while i < len(names) {
+        if !enh_str_in(src_words, enh_lower(names[i])) && names[i] != "Concept" {
+            push(reasons, "gate-b: proper name " + names[i] + " absent from source");
+        }
+        i = i + 1;
+    }
+    // (c) term overlap of distinct content stems
+    if art.typ == "gloss" || art.typ == "summary" {
+        let a_set: Array<string> = enh_stem_set(enh_content_terms(art.text, stops));
+        let b_set: Array<string> = enh_stem_set(enh_content_terms(art.srctext, stops));
+        if len(a_set) > 0 {
+            let ov: f64 = to_f64(str_i64(enh_set_overlap(a_set, b_set))) / to_f64(str_i64(len(a_set)));
+            if ov < 0.6 {
+                push(reasons, "gate-c: overlap " + py_fixed(ov, 2) + " < 0.60");
+            }
+        }
+    }
+    if art.typ == "tags" {
+        var a2: Array<string> = enh_stem_set(enh_content_terms(art.text, stops));
+        var b2: Array<string> = enh_stem_set(enh_content_terms(art.srctext, stops));
+        var bt: Array<string> = enh_stem_set(enh_content_terms(art.title, stops));
+        var j: i64 = 0;
+        while j < len(bt) {
+            if !enh_str_in(b2, bt[j]) { push(b2, bt[j]); }
+            j = j + 1;
+        }
+        var tail: string = art.ref;
+        let colon: i64 = enh_find_from(art.ref, ":", 0);
+        if colon >= 0 {
+            var last: i64 = colon;
+            var scan: i64 = 0;
+            while scan < len(art.ref) {
+                if ord_at(art.ref, scan) == 58 { last = scan; }
+                scan = scan + 1;
+            }
+            tail = substring(art.ref, last + 1, len(art.ref) - last - 1);
+        }
+        var br: Array<string> = enh_stem_set(enh_content_terms(enh_replace_dash(tail), stops));
+        j = 0;
+        while j < len(br) {
+            if !enh_str_in(b2, br[j]) { push(b2, br[j]); }
+            j = j + 1;
+        }
+        if len(a2) > 0 {
+            let ov2: f64 = to_f64(str_i64(enh_set_overlap(a2, b2))) / to_f64(str_i64(len(a2)));
+            if ov2 < 0.9 {
+                push(reasons, "gate-c: tag absent from source/title");
+            }
+        }
+    }
+    // (d) eval exclusion: no shared 8-word shingle
+    let words: Array<string> = enh_split_ws(enh_norm(art.text));
+    i = 0;
+    var d_hit: bool = false;
+    while i + 7 < len(words) && !d_hit {
+        let shingle: string = enh_join(enh_slice_str(words, i, i + 8), " ");
+        if enh_str_in(shingles, shingle) {
+            push(reasons, "gate-d: 8-word shingle matches frozen eval corpus");
+            d_hit = true;
+        }
+        i = i + 1;
+    }
+    return reasons;
+}
+
+// --- main ---------------------------------------------------------------
+
+fn enh_pad4(i: i64) -> string {
+    var s: string = str_i64(i);
+    while len(s) < 4 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+// collections.Counter repr: most_common order (count
+// descending, ties keep first-seen order)
+fn enh_counter_str(keys: Array<string>, vals: Array<i64>) -> string {
+    if len(keys) == 0 { return "Counter()"; }
+    var order: Array<i64> = [];
+    var m: i64 = 0;
+    while m < len(keys) {
+        push(order, m);
+        m = m + 1;
+    }
+    var a: i64 = 1;
+    while a < len(order) {
+        let v: i64 = order[a];
+        var b: i64 = a - 1;
+        var moving: bool = true;
+        while b >= 0 && moving {
+            if vals[order[b]] < vals[v] {
+                order[b + 1] = order[b];
+                b = b - 1;
+            } else {
+                moving = false;
+            }
+        }
+        order[b + 1] = v;
+        a = a + 1;
+    }
+    var out: string = "Counter({";
+    var i: i64 = 0;
+    while i < len(order) {
+        if i > 0 { out = out + ", "; }
+        out = out + "'" + keys[order[i]] + "': " + str_i64(vals[order[i]]);
+        i = i + 1;
+    }
+    return out + "})";
+}
+
+fn enh_counter_add(var keys: Array<string>, var vals: Array<i64>, key: string) -> i64 {
+    var i: i64 = 0;
+    while i < len(keys) {
+        if keys[i] == key {
+            vals[i] = vals[i] + 1;
+            return 1;
+        }
+        i = i + 1;
+    }
+    push(keys, key);
+    push(vals, 1);
+    return 0;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    var out_dir: string = "/srv/pandora-db/derived";
+    if len(a) >= 1 { out_dir = a[0]; }
+    let stops: Array<string> = enh_stop_words();
+    let chunks: EnhChunks = enh_load_chunks();
+    let srcs: EnhSources = enh_load_sources();
+    let shingles: Array<string> = enh_load_shingles();
+    var chunk_ids: Array<string> = [];
+    var ci: i64 = 0;
+    while ci < len(chunks.ords) {
+        push(chunk_ids, enh_meta_src(chunks, chunks.ords[ci]) + ":" + str_i64(chunks.ords[ci]));
+        ci = ci + 1;
+    }
+    let arts: Array<EnhArt> = enh_generate(chunks, srcs, stops);
+    var atom_ids: Array<string> = [];
+    var ai: i64 = 0;
+    while ai < len(arts) {
+        if enh_starts(arts[ai].ref, "w1913:") && !enh_str_in(atom_ids, arts[ai].ref) {
+            push(atom_ids, arts[ai].ref);
+        }
+        ai = ai + 1;
+    }
+    var admitted: string = "";
+    var rejected: string = "";
+    var n_adm: i64 = 0;
+    var n_rej: i64 = 0;
+    var type_keys: Array<string> = [];
+    var type_vals: Array<i64> = [];
+    var rej_keys: Array<string> = [];
+    var rej_vals: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(arts) {
+        let art: EnhArt = arts[i];
+        let reasons: Array<string> = enh_gates(art, chunk_ids, atom_ids, shingles, stops);
+        var rec: JVal = pj_obj();
+        rec = pj_put(rec, "id", pj_str("enh-" + enh_pad4(i)));
+        rec = pj_put(rec, "type", pj_str(art.typ));
+        rec = pj_put(rec, "ref", pj_str(art.ref));
+        rec = pj_put(rec, "source", pj_str(art.source));
+        rec = pj_put(rec, "era", pj_str(art.era));
+        rec = pj_put(rec, "title", pj_str(art.title));
+        rec = pj_put(rec, "text", pj_str(art.text));
+        rec = pj_put(rec, "enhancer", pj_str("matei-offline/1"));
+        if len(reasons) > 0 {
+            rec = pj_put(rec, "state", pj_str("DENIED"));
+            var jr: Array<JVal> = [];
+            var ri: i64 = 0;
+            while ri < len(reasons) {
+                push(jr, pj_str(reasons[ri]));
+                ri = ri + 1;
+            }
+            rec = pj_put(rec, "reasons", pj_arr(jr));
+            rejected = rejected + pj_dumps(rec, -1, false, true) + "\n";
+            n_rej = n_rej + 1;
+            var qi: i64 = 0;
+            while qi < len(reasons) {
+                let dummy: i64 = enh_counter_add(rej_keys, rej_vals, reasons[qi]);
+                qi = qi + 1;
+            }
+        } else {
+            rec = pj_put(rec, "state", pj_str("VERIFIED-BY-GATES"));
+            rec = pj_put(rec, "gates", pj_str("abcd-pass"));
+            admitted = admitted + pj_dumps(rec, -1, false, true) + "\n";
+            n_adm = n_adm + 1;
+            let dummy2: i64 = enh_counter_add(type_keys, type_vals, art.typ);
+        }
+        i = i + 1;
+    }
+    let mkrc: i64 = system("mkdir -p " + out_dir);
+    let w1: bool = write_file(out_dir + "/artefacts.jsonl", admitted);
+    if !w1 { enh_fail("cannot write artefacts.jsonl"); }
+    let w2: bool = write_file(out_dir + "/rejected.jsonl", rejected);
+    if !w2 { enh_fail("cannot write rejected.jsonl"); }
+    print("generated=" + str_i64(len(arts)) + " admitted=" + str_i64(n_adm) + " rejected=" + str_i64(n_rej));
+    print("by type: " + enh_counter_str(type_keys, type_vals));
+    print("rejections: " + enh_counter_str(rej_keys, rej_vals));
+}
