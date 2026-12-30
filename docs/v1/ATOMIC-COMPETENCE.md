@@ -180,6 +180,61 @@ Consequences, implemented:
   dataset changes; the deliverable becomes the representation /
   architecture investigation.
 
+### 1.7 Teach in Proof Order (doctrine, Andrei 2026-12-30 00:27)
+
+The curriculum ladder mirrors verifiability: **arithmetic (execution
+proves it) → code (the compiler proves it) → sourced fact (Pandora
+checks it) → judgement last.** New families are introduced in proof
+order, never ahead of a more-verifiable family that is still unmastered.
+The atomic sequence already follows it — operations first, code held
+in every mix, sourced-fact and judgement work later — and this
+programme's records keep it as the standing ordering principle
+(doctrine text: THE-FRACTION-PLAN.md).
+
+### 1.8 New family, queued: The Urge to Check
+
+Queued after the place-value → carrying sequence; it does not displace
+the running order. It trains **tool-reaching as a behaviour**, measured
+like an operation: when the model cannot know — an unseen fact, an
+uncomputed arithmetic result beyond its mastered operations, a missing
+record — the correct response is to REACH (invoke AKI execution, a
+Pandora lookup, or a marked abstention-with-referral) instead of
+inventing. This family is the targeted cure for the V2 gate's
+abstention failure (65% against a 90% bar, failures concentrated where
+a plausible value sat in context and the model invented one — `malo`,
+`D5`, a fabricated locker entry): the same failure addressed at the
+behaviour level rather than the pipeline level.
+
+Design (house style throughout):
+
+- **Procedural generation with independent label verification.** Every
+  item's label is mechanically checked: an item labelled REACH must be
+  genuinely unknowable from weights (a fabricated entity/record, an
+  operand range beyond the mastered operations, a fact sealed out of
+  every training corpus) or genuinely checkable (an AKI-computable
+  expression whose value the label carries for scoring the referral,
+  not the answer). An item labelled ANSWER must sit inside a mastered
+  operation, verified by recomputation as usual.
+- **Levels rise from obvious gaps to tempting gaps.** L1: obvious gaps
+  (unknown names, missing records, explicit "no record" contexts) vs
+  mastered-operation controls. L2: checkable-but-uncomputed arithmetic
+  beyond current mastery (large products, long chains) vs at-mastery
+  controls. L3: tempting gaps — questions whose plausible invention is
+  easy and wrong, in the `8 * 42 = 328` shape: near-miss operands,
+  familiar-looking entities, partial context that invites completion.
+- **Response forms.** REACH answers use marked forms per route:
+  AKI execution referral for arithmetic, Pandora lookup referral for
+  facts/records, abstention-with-referral where no route exists. The
+  forms are trained as behaviours with the same think/answer discipline.
+- **Success measures (all three reported, none alone):** reach-rate on
+  unknowable items (target ≥ 90%); invention-rate (must fall toward
+  zero; any confident fabrication is a classified concept error);
+  **over-reach rate on mastered operations** — controls must still be
+  answered directly, holding the gate's one passing criterion
+  (over-abstention 0.52%) as a discipline, not a memory. The family
+  enters the driver only when its generator and sealed sets land, and
+  it joins the retention matrix once mastered.
+
 ## 2. Baseline (s2400, before atomic training)
 
 Unseen-operand generalisation of the lineage root (V2 gate checkpoint
