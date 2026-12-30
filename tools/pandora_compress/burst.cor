@@ -1,0 +1,187 @@
+// burst.cor — burst workload replayer for Pandora Compress
+// (Language Programme Phase D port of
+// tools/pandora_compress/burst.py).
+//
+// Replays a pandora-db query log (queries.jsonl) against a
+// base URL as fast as sequential requests allow and records
+// per-request latencies:
+//
+//   burst <base_url> <queries.jsonl> <latency_out.jsonl> [limit]
+//
+// Log rows whose ep is "atom" or "search" and whose q is
+// non-empty are replayed (malformed JSON lines and all other
+// rows are skipped, as in the original). An atom row posts
+// {"term": q} to /v1/atom; a search row posts
+// {"query": q, "limit": 5} to /v1/search. Each replayed row
+// appends one JSON line {"ep": ..., "ms": ..., "q": ...} to
+// the output file (CPython json.dumps default separators and
+// ensure_ascii escaping; ms is round(elapsed_ms, 3) rendered
+// with the CPython float repr — tools/pyjson.cor and
+// tools/pyfmt.cor). A failed request (transport failure or a
+// non-2xx HTTP status) counts into unavailable_errors and
+// still records its latency line, exactly as the original
+// counts every exception from urlopen. The summary line is
+// "BURST n=<n> unavailable_errors=<e> wall_s=<wall>" with
+// wall in CPython %.2f fixed notation.
+//
+// The HTTP request bytes reproduce byte-for-byte what
+// CPython urllib.request sends for the original (request
+// line, header order Accept-Encoding / Content-Length /
+// Host / User-Agent / Content-Type / Connection, and the
+// json.dumps body), so a stub server sees identical bytes
+// from both implementations; the differential fixtures prove
+// this (see burst_fixtures.md).
+//
+// Bounded substitutions (recorded, not hidden):
+// - Latency VALUES are inherently run-dependent. The port
+//   measures with the runtime now_ms() millisecond clock
+//   where the original uses time.perf_counter(); the ms
+//   numbers and wall_s therefore differ between runs of
+//   EITHER implementation. The fixtures compare request
+//   bytes, output line shapes and counts, and the summary
+//   line shape — never the ms numbers.
+// - The User-Agent header is the literal
+//   "Python-urllib/3.12", the default of the CPython 3.12
+//   urllib that produced the fixtures. On another CPython
+//   the original would send its own version there.
+// - Redirects: urllib follows 3xx responses with a Location
+//   header; the port treats any non-2xx status as a failed
+//   request. Error statuses (4xx/5xx), refusals and 200s —
+//   the fixture domain — behave identically.
+// - The 30-second urlopen timeout has no equivalent in the
+//   runtime net_* builtins (net_read returns when the
+//   Content-Length is satisfied or the peer closes).
+
+struct BuBase {
+    host: string;
+    port: i64;
+    netloc: string;
+    prefix: string;
+}
+
+fn bu_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b {
+        let c: i64 = ord_at(s, a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { a = a + 1; } else { break; }
+    }
+    while b > a {
+        let c2: i64 = ord_at(s, b - 1);
+        if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 || c2 == 11 || c2 == 12 { b = b - 1; } else { break; }
+    }
+    return substring(s, a, b - a);
+}
+
+fn bu_parse_base(base: string) -> BuBase {
+    var rest: string = base;
+    if len(rest) >= 7 && substring(rest, 0, 7) == "http://" {
+        rest = substring(rest, 7, len(rest) - 7);
+    }
+    var slash: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i < len(rest) {
+        if ord_at(rest, i) == 47 { slash = i; break; }
+        i = i + 1;
+    }
+    var netloc: string = rest;
+    var prefix: string = "";
+    if slash >= 0 {
+        netloc = substring(rest, 0, slash);
+        prefix = substring(rest, slash, len(rest) - slash);
+    }
+    var host: string = netloc;
+    var port: i64 = 80;
+    var j: i64 = 0;
+    while j < len(netloc) {
+        if ord_at(netloc, j) == 58 {
+            host = substring(netloc, 0, j);
+            port = to_i64(substring(netloc, j + 1, len(netloc) - j - 1));
+            break;
+        }
+        j = j + 1;
+    }
+    return BuBase {host: host, port: port, netloc: netloc, prefix: prefix};
+}
+
+// One POST in the exact byte shape of a CPython urllib
+// request. Returns the HTTP status code, or 0 on transport
+// failure (connect/write/read produced nothing usable).
+fn bu_post(b: BuBase, path: string, body: string) -> i64 {
+    let fd: i64 = net_connect(b.host, b.port);
+    if fd < 0 { return 0; }
+    let req: string = "POST " + b.prefix + path + " HTTP/1.1\r\n"
+        + "Accept-Encoding: identity\r\n"
+        + "Content-Length: " + str_i64(len(body)) + "\r\n"
+        + "Host: " + b.netloc + "\r\n"
+        + "User-Agent: Python-urllib/3.12\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Connection: close\r\n\r\n" + body;
+    if net_write(fd, req) != len(req) {
+        let _c: i64 = net_close(fd);
+        return 0;
+    }
+    let raw: string = net_read(fd, 524288);
+    let _c2: i64 = net_close(fd);
+    if len(raw) < 12 { return 0; }
+    return to_i64(substring(raw, 9, 3));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let base: BuBase = bu_parse_base(a[0]);
+    var limit: i64 = 100000;
+    if len(a) >= 4 { limit = to_i64(a[3]); }
+    // collect the replayable rows first, as the original does
+    var eps: Array<string> = [];
+    var qs: Array<string> = [];
+    let content: string = read_file(a[1]);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= len(content) {
+        if i == len(content) || ord_at(content, i) == 10 {
+            let line: string = bu_trim(substring(content, start, i - start));
+            if len(line) > 0 {
+                let r: JResult = json_parse(line);
+                if r.ok && r.v.kind == 6 {
+                    let ep: JVal = json_get(r.v, "ep");
+                    let q: JVal = json_get(r.v, "q");
+                    if ep.kind == 4 && q.kind == 4 && len(q.raw) > 0
+                        && (ep.raw == "atom" || ep.raw == "search") {
+                        push(eps, ep.raw);
+                        push(qs, q.raw);
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if len(eps) > limit { truncate(eps, limit); truncate(qs, limit); }
+    var out: string = "";
+    var n: i64 = 0;
+    var errs: i64 = 0;
+    let t_start: i64 = now_ms();
+    var k: i64 = 0;
+    while k < len(eps) {
+        var path: string = "/v1/search";
+        var payload: string = "{\"query\": " + pj_escape_ascii(qs[k]) + ", \"limit\": 5}";
+        if eps[k] == "atom" {
+            path = "/v1/atom";
+            payload = "{\"term\": " + pj_escape_ascii(qs[k]) + "}";
+        }
+        let t0: i64 = now_ms();
+        let status: i64 = bu_post(base, path, payload);
+        let ms: f64 = (now_ms() - t0) * 1.0;
+        if status < 200 || status >= 300 { errs = errs + 1; }
+        out = out + "{\"ep\": " + pj_escape_ascii(eps[k])
+            + ", \"ms\": " + py_repr_f64(py_round_f64(ms, 3))
+            + ", \"q\": " + pj_escape_ascii(qs[k]) + "}\n";
+        n = n + 1;
+        k = k + 1;
+    }
+    let _w: bool = write_file(a[2], out);
+    let wall: f64 = (now_ms() - t_start) * 1.0 / 1000.0;
+    print("BURST n=" + str_i64(n) + " unavailable_errors=" + str_i64(errs)
+        + " wall_s=" + py_fixed(wall, 2));
+}
