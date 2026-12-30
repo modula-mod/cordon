@@ -1,4 +1,4 @@
-// tools/ace/ace_model.cor — ACE model tool: probe + burst.
+// tools/ace/ace_model.cor — ACE model tool: probe + burst + burstc1.
 //
 //   probe MODEL.cinf ITEMS.tsv OUT.tsv
 //       Greedy-score a checkpoint on an ACE item set (house V2Item TSV).
@@ -280,6 +280,301 @@ fn ace_burst(src: string, mix_path: string, outdir: string, steps: i64, lr: f32,
     eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
 }
 
+// ---------------------------------------------------------------------------
+// burstc1 — Model Architecture Phase, arm C1 (auxiliary factorised heads).
+//
+//   burstc1 SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP
+//
+// Identical to burst in pool, schedule, accumulation and freeze
+// discipline, plus two training-only heads (D -> 10 each, 10,240
+// params, zero-initialised, discarded at serving — never written to
+// the checkpoint). Each head reads buf.x_norm_f at the numlast
+// position of every digit run in the item's PROMPT (digit tokens are
+// ids 48..57; a run's numlast is its last token index, <= mask_start)
+// and is trained with cross-entropy to predict that number's tens
+// digit (head T) and ones digit (head O) as separate targets. The
+// targets are computed mechanically from the tokenised items
+// themselves — the pool is unchanged, no data is authored. The
+// auxiliary loss joins the main loss at lambda = 0.1, fixed in
+// advance (docs/v1/MODEL-ARCHITECTURE-PHASE.md section 7): per lane,
+// each position's gradient carries the main CE's batch_scale (0.0625)
+// times lambda / n_positions. The gradient wrt x_norm_f is staged in
+// buf.dxnf_aux and joins the backward inside
+// inf_backward_from_dlogits. Zero-initialised heads make the step-0
+// gradient wrt the model exactly zero: the arm starts from s2400's
+// exact function and step-1 update. The heads carry their own AdamW
+// (same lr schedule as the model, no weight decay) and are the only
+// new state.
+// ---------------------------------------------------------------------------
+
+struct AceC1Heads {
+    wt: Array<f32>;
+    wo: Array<f32>;
+    gwt: Array<f32>;
+    gwo: Array<f32>;
+    mwt: Array<f32>;
+    mwo: Array<f32>;
+    vwt: Array<f32>;
+    vwo: Array<f32>;
+    step: i64;
+}
+
+fn ace_c1_heads_init(D: i64, base_step: i64) -> AceC1Heads {
+    return AceC1Heads {
+        wt: zeros_f32(D * 10), wo: zeros_f32(D * 10),
+        gwt: zeros_f32(D * 10), gwo: zeros_f32(D * 10),
+        mwt: zeros_f32(D * 10), mwo: zeros_f32(D * 10),
+        vwt: zeros_f32(D * 10), vwo: zeros_f32(D * 10),
+        step: base_step
+    };
+}
+
+// Digit runs in the prompt region: token indices [0, mask_start]
+// (mask_start is the last prompt token). Appends, per run: the
+// numlast index, the tens target, the ones target — parsed from the
+// token ids themselves.
+fn ace_c1_targets(ids: Array<i64>, mask_start: i64, var pos: Array<i64>, var tt: Array<i64>, var ot: Array<i64>) {
+    var i: i64 = 0;
+    while i <= mask_start {
+        let id: i64 = ids[i];
+        if id >= 48 && id <= 57 {
+            var v: i64 = 0;
+            var j: i64 = i;
+            while j <= mask_start && ids[j] >= 48 && ids[j] <= 57 {
+                v = v * 10 + (ids[j] - 48);
+                j = j + 1;
+            }
+            push(pos, j - 1);
+            push(tt, (v / 10) % 10);
+            push(ot, v % 10);
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+// One head at one position: cross-entropy + argmax correctness; the
+// gradient wrt x_norm_f is staged into buf.dxnf_aux (row xoff) and
+// the gradient wrt W accumulated into gW. Returns [ce, correct01].
+fn ace_c1_head(var buf: InfBuf, xoff: i64, D: i64, var W: Array<f32>, var gW: Array<f32>, target: i64, scale: f32) -> Array<f64> {
+    var lg: Array<f32> = zeros_f32(10);
+    for d in 0..D {
+        let xv: f32 = buf.x_norm_f[xoff + d];
+        for k in 0..10 {
+            lg[k] = lg[k] + W[d * 10 + k] * xv;
+        }
+    }
+    var mx: f32 = lg[0];
+    var am: i64 = 0;
+    for k in 1..10 {
+        if lg[k] > mx { mx = lg[k]; am = k; }
+    }
+    var pr: Array<f32> = zeros_f32(10);
+    var sm: f64 = 0.0;
+    for k in 0..10 {
+        let ev: f64 = exp((lg[k] - mx) * 1.0);
+        pr[k] = ev;
+        sm = sm + ev;
+    }
+    let inv_sm: f64 = 1.0 / sm;
+    let pt: f64 = (pr[target] * 1.0) * inv_sm;
+    var ce: f64 = 27.631;
+    if pt > 1e-12 { ce = 0.0 - ln(pt); }
+    for d in 0..D {
+        let xv: f32 = buf.x_norm_f[xoff + d];
+        var g: f32 = 0.0;
+        for k in 0..10 {
+            var dl: f32 = (pr[k] * 1.0) * inv_sm;
+            if k == target { dl = dl - 1.0; }
+            dl = dl * scale;
+            g = g + dl * W[d * 10 + k];
+            gW[d * 10 + k] = gW[d * 10 + k] + dl * xv;
+        }
+        buf.dxnf_aux[xoff + d] = buf.dxnf_aux[xoff + d] + g;
+    }
+    var out: Array<f64> = [];
+    push(out, ce);
+    if am == target { push(out, 1.0); } else { push(out, 0.0); }
+    return out;
+}
+
+// Stages one lane's auxiliary gradient (called after the forward,
+// before the stock backward) and accumulates the head gradients.
+// Returns [aux_loss_sum, n_positions, tens_correct, ones_correct],
+// aux_loss_sum = sum over positions of (CE_tens + CE_ones).
+fn ace_c1_lane(var buf: InfBuf, D: i64, pos: Array<i64>, tt: Array<i64>, ot: Array<i64>, var hd: AceC1Heads) -> Array<f64> {
+    for i in 0..(buf.T_cap * D) { buf.dxnf_aux[i] = 0.0; }
+    var out: Array<f64> = [0.0, 0.0, 0.0, 0.0];
+    let npos: i64 = len(pos);
+    if npos == 0 { return out; }
+    let scale: f32 = 0.0625 * 0.1 / (npos * 1.0);
+    var loss: f64 = 0.0;
+    var tc: f64 = 0.0;
+    var oc: f64 = 0.0;
+    for q in 0..npos {
+        let xoff: i64 = pos[q] * D;
+        var rt: Array<f64> = ace_c1_head(buf, xoff, D, hd.wt, hd.gwt, tt[q], scale);
+        var ro: Array<f64> = ace_c1_head(buf, xoff, D, hd.wo, hd.gwo, ot[q], scale);
+        loss = loss + rt[0] + ro[0];
+        tc = tc + rt[1];
+        oc = oc + ro[1];
+    }
+    out[0] = loss;
+    out[1] = npos * 1.0;
+    out[2] = tc;
+    out[3] = oc;
+    return out;
+}
+
+fn ace_c1_heads_step(var hd: AceC1Heads, lr: f32) {
+    hd.step = hd.step + 1;
+    let bc1: f32 = 1.0 - pow(0.9, hd.step * 1.0);
+    let bc2: f32 = 1.0 - pow(0.95, hd.step * 1.0);
+    let step_lr: f32 = lr / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+    inf_adamw_arr(hd.wt, hd.gwt, hd.mwt, hd.vwt, 1.0, lr, step_lr, inv_sqrt_bc2, 0.0);
+    inf_adamw_arr(hd.wo, hd.gwo, hd.mwo, hd.vwo, 1.0, lr, step_lr, inv_sqrt_bc2, 0.0);
+    for i in 0..len(hd.gwt) { hd.gwt[i] = 0.0; hd.gwo[i] = 0.0; }
+}
+
+fn ace_burst_c1(src: string, mix_path: string, outdir: string, steps: i64, lr: f32, seed: i64, base_step: i64) {
+    m01_require(lr > 0.0 && lr <= 0.0002, "LR must be in (0, 2e-4] (diagnosis stability bound)");
+    m01_require(steps > 0 && steps <= 100000, "steps bound");
+    let parent: string = ace_verify_dir(src);
+    var items: Array<AceItem> = ace_load_items(mix_path);
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = v1_read_model(src + "/model.cinf");
+    var opt: InfAdamW = InfAdamW { step: base_step, m: ace_moment(src + "/m.cinf"), v: ace_moment(src + "/v.cinf") };
+    let D: i64 = mdl.cfg.D;
+    var hd: AceC1Heads = ace_c1_heads_init(D, base_step);
+    var packs: Array<OneTokPack> = [];
+    var ppos: Array<Array<i64>> = [];
+    var ptt: Array<Array<i64>> = [];
+    var pot: Array<Array<i64>> = [];
+    var famidx: Array<i64> = [];
+    var fams: Array<string> = [];
+    var tot_pos: i64 = 0;
+    var max_pos: i64 = 0;
+    var zero_pos: i64 = 0;
+    for i in 0..len(items) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, items[i].prompt, items[i].completion, 255);
+        m01_require(pk.valid, "burst pack invalid");
+        push(packs, pk);
+        var pp: Array<i64> = [];
+        var pt2: Array<i64> = [];
+        var po2: Array<i64> = [];
+        ace_c1_targets(pk.ids, pk.mask_start, pp, pt2, po2);
+        push(ppos, pp);
+        push(ptt, pt2);
+        push(pot, po2);
+        tot_pos = tot_pos + len(pp);
+        if len(pp) > max_pos { max_pos = len(pp); }
+        if len(pp) == 0 { zero_pos = zero_pos + 1; }
+        var fi: i64 = -1;
+        for j in 0..len(fams) { if fams[j] == items[i].kind { fi = j; } }
+        if fi < 0 { push(fams, items[i].kind); fi = len(fams) - 1; }
+        push(famidx, fi);
+    }
+    var w: V1Work = v1_workspace(mdl.cfg, 256);
+    var acc: InfGrads = inf_alloc_grads(mdl.cfg);
+    var order: Array<i64> = [];
+    for i in 0..len(packs) { push(order, i); }
+    var rng: InfRng = inf_rng_make(seed);
+    ace_shuffle(rng, order);
+    var pos: i64 = 0;
+    var tokens: i64 = 0;
+    var fam_loss: Array<f64> = [];
+    var fam_cnt: Array<i64> = [];
+    for j in 0..len(fams) { push(fam_loss, 0.0); push(fam_cnt, 0); }
+    eprint("ACE BURST C1 start src_step=" + str_i64(base_step) + " steps=" + str_i64(steps)
+        + " pool=" + str_i64(len(packs)) + " lr=" + str_f64(lr) + " parent=" + parent
+        + " lambda=0.1 aux_pos_total=" + str_i64(tot_pos) + " aux_pos_max=" + str_i64(max_pos)
+        + " aux_pos_zero_items=" + str_i64(zero_pos));
+    var step: i64 = 0;
+    var win_loss: f64 = 0.0;
+    var win_n: i64 = 0;
+    var win_aux: f64 = 0.0;
+    var win_aux_pos: f64 = 0.0;
+    var win_tc: f64 = 0.0;
+    var win_oc: f64 = 0.0;
+    while step < steps {
+        inf_zero_grads(acc);
+        var mb: i64 = 0;
+        while mb < 8 {
+            var lane: i64 = 0;
+            while lane < 2 {
+                if pos >= len(order) { ace_shuffle(rng, order); pos = 0; }
+                let idx: i64 = order[pos];
+                pos = pos + 1;
+                var pk: OneTokPack = packs[idx];
+                inf_reset_state(w.states[lane]);
+                inf_zero_grads(w.grads[lane]);
+                let n: i64 = len(pk.ids) - 1;
+                inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, w.states[lane], w.bufs[lane]);
+                var ar: Array<f64> = ace_c1_lane(w.bufs[lane], D, ppos[idx], ptt[idx], pot[idx], hd);
+                let loss: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, n, pk.mask_start, w.bufs[lane], w.grads[lane], 0.0625);
+                m01_require(inf_is_finite(loss), "nonfinite lane loss");
+                fam_loss[famidx[idx]] = fam_loss[famidx[idx]] + loss;
+                fam_cnt[famidx[idx]] = fam_cnt[famidx[idx]] + 1;
+                win_loss = win_loss + loss;
+                win_n = win_n + 1;
+                win_aux = win_aux + ar[0];
+                win_aux_pos = win_aux_pos + ar[1];
+                win_tc = win_tc + ar[2];
+                win_oc = win_oc + ar[3];
+                tokens = tokens + n;
+                lane = lane + 1;
+            }
+            inf_add_grads(acc, w.grads[0]);
+            inf_add_grads(acc, w.grads[1]);
+            mb = mb + 1;
+        }
+        var lrt: f32 = lr;
+        if step < 10 { lrt = lr * (step + 1) / 10.0; }
+        let norm: f32 = inf_adamw_step(opt, mdl, acc, lrt, 0.01, 1.0);
+        m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+        ace_c1_heads_step(hd, lrt);
+        step = step + 1;
+        if step % 25 == 0 || step == steps {
+            var line: string = "BURST step=" + str_i64(step) + " loss=" + str_f64(win_loss / win_n) + " tokens=" + str_i64(tokens) + " per-family:";
+            for j in 0..len(fams) {
+                if fam_cnt[j] > 0 { line = line + " " + fams[j] + "=" + str_f64(fam_loss[j] / fam_cnt[j]); }
+            }
+            if win_aux_pos > 0.0 {
+                line = line + " aux=" + str_f64(win_aux / win_aux_pos)
+                    + " tensacc=" + str_f64(win_tc / win_aux_pos)
+                    + " onesacc=" + str_f64(win_oc / win_aux_pos);
+            }
+            eprint(line);
+            win_loss = 0.0; win_n = 0;
+            win_aux = 0.0; win_aux_pos = 0.0; win_tc = 0.0; win_oc = 0.0;
+            for j in 0..len(fams) { fam_loss[j] = 0.0; fam_cnt[j] = 0; }
+        }
+    }
+    // Freeze with house discipline: tmp dir, manifest, verified, cold check.
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "freeze target");
+    ace_save_part(mdl, tmp + "/model.cinf");
+    ace_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    ace_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    let mix_sha: string = sha256(read_file(mix_path));
+    let cursor: string = "cordon-ace-burstc1\n" + str_i64(base_step + steps) + "\n" + str_i64(steps) + "\n"
+        + str_i64(tokens) + "\n" + parent + "\n" + mix_sha + "\n" + str_i64(seed) + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let manifest: string = ace_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "durability");
+    m01_require(ace_manifest(outdir) == manifest && read_file(outdir + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = v1_read_model(outdir + "/model.cinf");
+    var st: InfStreamState = inf_alloc_state(cold.cfg);
+    var buf: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    let closs: f64 = one_masked_loss_only(cold, packs[0].ids, len(packs[0].ids) - 1, packs[0].mask_start, st, buf);
+    m01_require(inf_is_finite(closs), "cold forward");
+    eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
+}
+
 fn main() {
     var a: Array<string> = args();
     m01_require(len(a) >= 1, "subcommand");
@@ -292,6 +587,12 @@ fn main() {
         m01_require(len(a) == 8, "burst SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
         var lrf: f32 = to_f64(a[5]);
         ace_burst(a[1], a[2], a[3], to_i64(a[4]), lrf, to_i64(a[6]), to_i64(a[7]));
+        return;
+    }
+    if a[0] == "burstc1" {
+        m01_require(len(a) == 8, "burstc1 SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
+        var lrf2: f32 = to_f64(a[5]);
+        ace_burst_c1(a[1], a[2], a[3], to_i64(a[4]), lrf2, to_i64(a[6]), to_i64(a[7]));
         return;
     }
     m01_require(false, "unknown subcommand");
