@@ -1,0 +1,183 @@
+// json_proofs.cor — proofs for runtime/json.cor and
+// runtime/base64.cor (Language Programme Phase A library citizens
+// for the Seal port).
+// Build: ./build/cordon build runtime/sha512.cor
+//          runtime/ed25519.cor runtime/json.cor runtime/base64.cor
+//          tests/json_proofs.cor -o build/json_proofs
+// Run from the repo root: ./build/json_proofs tools/seal
+//
+// The fixtures are the programme's real instruments: the three
+// issued seals, the three artefact profiles and the lineage
+// registry. For every seal, the Cordon canonical form of the
+// body must hash (builtin sha256) to the recorded seal_id, the
+// pretty form must reproduce the file byte-for-byte, and the
+// issuer signature must VERIFY under the engine's pinned key
+// using runtime/ed25519.cor — the whole ported stack exercised
+// end to end on real artefacts. Canonical hashes for the
+// profiles and registry were recorded from the reference
+// implementation (Python json) at port time.
+
+fn str_bytes(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        push(out, ord_at(s, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytes_str(b: Array<i64>) -> string {
+    var out: string = "";
+    var i: i64 = 0;
+    while i < len(b) {
+        out = out + chr(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn check(name: string, ok: bool, fails: i64) -> i64 {
+    if ok {
+        print("PASS " + name);
+        return fails;
+    }
+    print("FAIL " + name);
+    return fails + 1;
+}
+
+fn seal_checks(dir: string, fname: string, fails: i64) -> i64 {
+    var f: i64 = fails;
+    let raw: string = read_file(dir + "/seals/" + fname);
+    let parsed: JResult = json_parse(raw);
+    f = check(fname + " parses", parsed.ok, f);
+    if !parsed.ok {
+        return f;
+    }
+    let seal: JVal = parsed.v;
+    let body: JVal = json_get(seal, "body");
+    let canon: JCanon = json_canonical(body);
+    f = check(fname + " canonical ok", canon.ok, f);
+    let sid_v: JVal = json_get(seal, "seal_id");
+    f = check(fname + " canonical(body) hashes to seal_id",
+        canon.ok && sha256(canon.text) == sid_v.raw, f);
+    f = check(fname + " pretty reproduces the file",
+        json_pretty(seal) + "\n" == raw, f);
+    // the signature verifies under the pinned key, Cordon-side
+    let sig_obj: JVal = json_get(seal, "signature");
+    let sig_dec: B64Dec = b64_decode(json_get(sig_obj, "value").raw);
+    f = check(fname + " signature base64 decodes to 64 bytes",
+        sig_dec.ok && len(sig_dec.bytes) == 64, f);
+    f = check(fname + " signature base64 re-encodes identically",
+        sig_dec.ok && b64_encode(sig_dec.bytes) == json_get(sig_obj, "value").raw, f);
+    let pin_dec: B64Dec = b64_decode("quMFOzOejcabCmuYnt28haAu/UiujtIBuYG6ROo5eSo=");
+    f = check(fname + " pinned key is the seal's key_id",
+        pin_dec.ok && sha256(bytes_str(pin_dec.bytes)) == json_get(sig_obj, "key_id").raw, f);
+    f = check(fname + " issuer signature verifies (Cordon Ed25519)",
+        pin_dec.ok && sig_dec.ok && canon.ok
+            && ed25519_verify(pin_dec.bytes, str_bytes(canon.text), sig_dec.bytes), f);
+    return f;
+}
+
+fn canon_hash_checks(path: string, expect: string, fails: i64) -> i64 {
+    var f: i64 = fails;
+    let raw: string = read_file(path);
+    let parsed: JResult = json_parse(raw);
+    f = check(path + " parses", parsed.ok, f);
+    if !parsed.ok {
+        return f;
+    }
+    let canon: JCanon = json_canonical(parsed.v);
+    f = check(path + " canonical hash matches the recorded fixture",
+        canon.ok && sha256(canon.text) == expect, f);
+    return f;
+}
+
+fn syn(input: string, expect: string, fails: i64) -> i64 {
+    let parsed: JResult = json_parse(input);
+    if !parsed.ok {
+        print("FAIL syn parse: " + input);
+        return fails + 1;
+    }
+    let canon: JCanon = json_canonical(parsed.v);
+    if canon.ok && canon.text == expect {
+        print("PASS syn canonical: " + expect);
+        return fails;
+    }
+    print("FAIL syn canonical: got " + canon.text + " want " + expect);
+    return fails + 1;
+}
+
+fn main() {
+    var fails: i64 = 0;
+    let a: Array<string> = args();
+    var dir: string = "tools/seal";
+    if len(a) > 0 {
+        dir = a[0];
+    }
+
+    fails = seal_checks(dir, "s131072.canonical.seal.json", fails);
+    fails = seal_checks(dir, "s2400.experimental.seal.json", fails);
+    fails = seal_checks(dir, "s90163.canonical.seal.json", fails);
+
+    fails = canon_hash_checks(dir + "/profiles/s131072.profile.json",
+        "3dce2027367bcde20e32a0640929e3dcb26543aa4a5cf442a77bce30037707a3", fails);
+    fails = canon_hash_checks(dir + "/profiles/s2400.profile.json",
+        "0e559dbe5141653907f69d05500d1d30567cd4980770979a2c3a1d2ae4750536", fails);
+    fails = canon_hash_checks(dir + "/profiles/s90163.profile.json",
+        "b86088359bb806b04707b692ab41e22cc5c0bec75e5e5123a9f54f2fec7d4eeb", fails);
+    fails = canon_hash_checks(dir + "/lineage_registry.json",
+        "404cfcb35608bb42771a2672297fdeff5f119036564034ec83b09e11f6b428d5", fails);
+
+    // synthetic canonical fixtures (expected values recorded
+    // from the reference implementation)
+    fails = syn("{\"b\":1,\"a\":[true,null,\"x\\ny\"],\"c\":{\"z\":\"é\"}}",
+        "{\"a\":[true,null,\"x\\ny\"],\"b\":1,\"c\":{\"z\":\"é\"}}", fails);
+    fails = syn("{\"s\":\"A\\u00e9\\ud83d\\ude00\"}",
+        "{\"s\":\"Aé😀\"}", fails);
+    fails = syn("{\"s\":\"a\\u0001b\"}",
+        "{\"s\":\"a\\u0001b\"}", fails);
+    fails = syn("{\"a\":1,\"a\":2}", "{\"a\":2}", fails);
+    let syn5: JResult = json_parse("{\"x\":1.5}");
+    fails = check("raw number parses but canonical refuses it",
+        syn5.ok && !json_canonical(syn5.v).ok, fails);
+    let bad1: JResult = json_parse("{\"a\":}");
+    fails = check("malformed object rejected", !bad1.ok, fails);
+    let bad2: JResult = json_parse("[1,2] trailing");
+    fails = check("trailing data rejected", !bad2.ok, fails);
+    let bad3: JResult = json_parse("{\"a\":1,}");
+    fails = check("trailing comma rejected", !bad3.ok, fails);
+
+    // pretty fixture (expected recorded from the reference)
+    let pin: JResult = json_parse("{\"a\":[1,{\"b\":[]},{}],\"c\":\"x\",\"d\":[{\"e\":[true,null]}]}");
+    let expect_pretty: string = "{\n  \"a\": [\n    1,\n    {\n      \"b\": []\n    },\n    {}\n  ],\n  \"c\": \"x\",\n  \"d\": [\n    {\n      \"e\": [\n        true,\n        null\n      ]\n    }\n  ]\n}";
+    fails = check("pretty fixture matches the reference layout",
+        pin.ok && json_pretty(pin.v) == expect_pretty, fails);
+
+    // base64 unit vectors
+    var no_bytes: Array<i64> = [];
+    fails = check("b64 encode empty", b64_encode(no_bytes) == "", fails);
+    fails = check("b64 encode f", b64_encode([102]) == "Zg==", fails);
+    fails = check("b64 encode fo", b64_encode([102, 111]) == "Zm8=", fails);
+    fails = check("b64 encode foo", b64_encode([102, 111, 111]) == "Zm9v", fails);
+    var all_bytes: Array<i64> = [];
+    var bi: i64 = 0;
+    while bi < 256 {
+        push(all_bytes, bi);
+        bi = bi + 1;
+    }
+    let rt: B64Dec = b64_decode(b64_encode(all_bytes));
+    fails = check("b64 roundtrip over all byte values",
+        rt.ok && ed_bytes_eq(rt.bytes, all_bytes), fails);
+    fails = check("b64 decode rejects bad length", !b64_decode("QQ").ok, fails);
+    fails = check("b64 decode rejects discontinuous padding", !b64_decode("QQ==QQ==").ok, fails);
+    let spaced: B64Dec = b64_decode("Zm 9v");
+    fails = check("b64 decode discards non-alphabet characters",
+        spaced.ok && ed_bytes_eq(spaced.bytes, [102, 111, 111]), fails);
+
+    if fails > 0 {
+        print("JSON: FAIL");
+        exit(1);
+    }
+    print("JSON: ALL CHECKS PASS");
+}

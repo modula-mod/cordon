@@ -451,6 +451,10 @@ ok "crypto library: SHA-512 (FIPS vectors + differential byte-array vectors)"
 /tmp/cordon-ed25519-proofs > /tmp/cordon-ed25519.log 2>&1 || { echo "FAIL - ed25519 proofs"; cat /tmp/cordon-ed25519.log; exit 1; }
 grep -q "ED25519: ALL VECTORS PASS" /tmp/cordon-ed25519.log || { echo "FAIL - ed25519 proofs incomplete"; cat /tmp/cordon-ed25519.log; exit 1; }
 ok "crypto library: Ed25519 sign/verify (RFC 8032 + differential fixtures)"
+"$CORDON" build runtime/sha512.cor runtime/ed25519.cor runtime/json.cor runtime/base64.cor tests/json_proofs.cor -o /tmp/cordon-json-proofs > /dev/null || { echo "FAIL - json proofs build"; exit 1; }
+/tmp/cordon-json-proofs tools/seal > /tmp/cordon-json.log 2>&1 || { echo "FAIL - json proofs"; cat /tmp/cordon-json.log; exit 1; }
+grep -q "JSON: ALL CHECKS PASS" /tmp/cordon-json.log || { echo "FAIL - json proofs incomplete"; cat /tmp/cordon-json.log; exit 1; }
+ok "data library: JSON parse/canonical/pretty + Base64 (real Seal artefacts verified end to end)"
 
 # v1.8: the Cordon-Only compliance gate (ADR-004, mission C-02)
 "$CORDON" build runtime/tensor.cor runtime/lm.cor tools/compliance.cor -o /tmp/cordon-compliance > /dev/null || { echo "FAIL - compliance build"; exit 1; }
