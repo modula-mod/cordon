@@ -11,21 +11,34 @@ it would be a file / engine which would add guardrails." Concept note:
 > who can rewrite both the seal and its digest. Until that is
 > implemented, keep Seal labelled as an integrity prototype."*
 >
-> The label comes off **only** when both of these are live and proven:
-> (1) Ed25519 signing with a trusted verification key pinned in the
-> engine (§7), and (2) enforcement of the engine's verdict in the
-> serving path (§11). The status of each is recorded in §10; the label
-> stays until both read *live and proven*.
+> The label comes off **only** when the conditions Andrei set are
+> live and proven. The first pair — (1) Ed25519 signing with a trusted
+> verification key pinned in the engine (§7), and (2) enforcement of
+> the engine's verdict in the serving path (§11) — were met on
+> 2026-12-29 at 23:52 UTC, and this block recorded the label as lifted.
 >
-> **Removal conditions met — 2026-12-29 23:52 UTC.** (1) Signing is
-> live and proven: the signed proof run (§9) lands every case,
-> including the consistent body+digest rewrite, on its expected
-> verdict. (2) Serving-path enforcement is live and proven: the
-> preview's unit starts the artefact only through the Seal guard, the
-> guard's first verdict on the live artefact is SERVE, and the preview
-> answers through the proxy (§11). The INTEGRITY PROTOTYPE label is
-> therefore lifted by its own condition; this block remains as the
-> record of what the label required and when it was satisfied.
+> **Andrei overruled that lift (2026-12-30 00:06) and the label was
+> reinstated.** His reasoning: *"The preview running as root means it
+> can technically access the issuer key despite the intended
+> separation."* A boundary that depends on the guarded process's good
+> behaviour is a mechanism, not a boundary. The label now comes off
+> only when ALL THREE of his v2 conditions are live and proven (§10):
+> (1) serving runs under a dedicated unprivileged account; (2) that
+> account is verified unable to read or replace trust material;
+> (3) the bytes actually loaded by the server are bound to the
+> verified seal.
+>
+> **Removal conditions met — 2026-12-30 00:28 UTC (§12).** All three
+> v2 conditions are live and proven: the preview serves as
+> `cordon-serve` (uid 993); the negative-verification suite records
+> the account failing to read the issuer key and failing to replace
+> the seal, engine, guard, registry, launcher, canonical artefact or
+> released snapshot; and the released, content-addressed snapshot is
+> what the server loads — its own READY line and an independent hash
+> through its mount namespace both equal the seal-bound hash. The
+> INTEGRITY PROTOTYPE label is therefore lifted by the condition
+> Andrei set; this block remains as the record, and the lift is
+> flagged to Andrei explicitly rather than done silently.
 
 ## 0. What a Seal is — and is not
 
@@ -353,10 +366,20 @@ exit code.
 
 ## 10. Status against the INTEGRITY PROTOTYPE removal conditions
 
-| Condition | Status |
-|---|---|
-| (1) Ed25519 signing, trusted key pinned in the engine | **Live and proven** — §7, signed proof run (§9) |
-| (2) Enforcement in the serving path | **Live and proven** — wired 2026-12-29 23:52 UTC (§11); guard verdict SERVE on the live artefact, preview healthy through the proxy |
+Andrei's conditions, as they stand after his 2026-12-30 00:06 ruling
+(the v1 pair — signing and enforcement, met 2026-12-29 23:52 UTC —
+were necessary and are recorded in §§7, 9, 11; they were not
+sufficient, because the serving process ran as root):
+
+| # | Condition (Andrei, 2026-12-30 00:06) | Status |
+|---|---|---|
+| (1) | Serving runs under a dedicated unprivileged account | **Live and proven** — `cordon-one.service` runs as `cordon-serve` (uid 993, nologin) since the v2 switch, 2026-12-30 00:28 UTC (§12) |
+| (2) | The serving account is verified unable to read or replace trust material | **Live and proven** — the negative-verification suite (`tools/seal/evidence/v2-negative-suite.log`): issuer-key read, and replacement attempts against the seal, engine, guard, registry, launcher binary, canonical artefact and released snapshot, all denied as `cordon-serve`; a revoked issuer key refuses the snapshot (`KEY_REVOKED`); a tampered seal body is refused (`SEAL_TAMPERED`) |
+| (3) | The bytes actually loaded by the server are bound to the verified seal | **Live and proven** — the server loads the released, content-addressed snapshot (created root-side by the release process, §12), bind-mounted read-only over the load path; the swap test (`v2-swap-test.log`), the full rehearsal (`v2-rehearsal.log`) and the live post-switch hash through the server's mount namespace all show the loaded bytes equal the seal-bound hash |
+
+All three conditions met at 2026-12-30 00:28 UTC; the label is
+lifted per the status block at the head of this spec, and the lift
+is flagged to Andrei explicitly.
 
 - The Bleed policy is referenced, not implemented, here; Bleed is its
   own engine (docs/v1/CORDON-BLEED.md).
@@ -432,3 +455,148 @@ That restores the pre-seal unit (direct `ExecStart` of the server
 binary). The artefact, its seal and the `/srv/cordon-one/seal/`
 directory are untouched by rollback; removing the wiring removes only
 the check.
+
+## 12. v2 hardening — the genuine boundary (2026-12-30)
+
+Andrei's 00:06 ruling set the bar: root serving made the §11
+separation structural rather than real. His 00:17 refinements fixed
+the design: no global weakening of the platform, snapshots belong to
+the release process (not the serving guard), and the preview stays on
+the v1 wiring until the whole negative suite passes. What follows is
+the v2 record; all evidence is in `tools/seal/evidence/v2-*` and
+`tools/seal/evidence/launcher-profile-audit.md`.
+
+**The serving account.** `cordon-one.service` now runs as
+`cordon-serve` (uid 993, nologin shell, home `/srv/cordon-one`) via
+`User=`/`Group=` in the unit. The issuer private key stays at
+`/root/.cordon-seal/` (0700 directory, key 0600) — the serving
+account cannot traverse to it, and the serving tree holds no key, no
+path to one, and no signing capability (the engine is verify-only).
+
+**The snapshot model (Andrei, 00:17 — supersedes the first v2
+draft, in which the guard created the snapshot).** The snapshot is
+created by the authorised release process, root side, at release
+time: `tools/seal/release_snapshot.sh` verifies the source artefact
+(SERVE), copies it to a staging directory, verifies the copy, freezes
+it (root-owned, dirs 0550 / files 0440, group `cordon-serve`
+read-only) and publishes it at
+`/srv/cordon-one/verified/<manifest_sha256>` — content-addressed by
+the very hash the signed seal binds. The s90163 snapshot
+(`802001d1…83b7`) was published 2026-12-30 00:20 UTC. The serving
+guard (v3, `serve_guard.sh`) is reduced to **verify-then-load**: it
+locates the snapshot by the seal's manifest hash, verifies THE
+SNAPSHOT with the engine, and execs the server with the snapshot
+bind-mounted read-only over the canonical artefact path. The guard
+creates nothing in the serving path; the serving account cannot
+create, replace or modify the snapshot (proven in the suite).
+
+**The namespace problem and its scoped solution.** Binding the
+snapshot requires a mount namespace, and Ubuntu's
+`kernel.apparmor_restrict_unprivileged_userns=1` denies
+unprivileged user-namespace creation. Per Andrei's no-global-
+weakening rule, the sysctl is untouched and there is no broad
+profile. Instead, a single path-scoped AppArmor profile
+(`tools/seal/seal-unshare.apparmor`, deployed at
+`/etc/apparmor.d/seal-unshare`) attaches to one dedicated,
+root-owned copy of `unshare` at `/srv/cordon-one/seal/bin/unshare`
+and carries the `userns` grant for that path only. The profile was
+**independently audited** (a separate reviewer agent; full audit at
+`tools/seal/evidence/launcher-profile-audit.md`). The audit's main
+finding — the profile is path-based and the launcher was
+world-executable, so any local user could have exec'd it — was
+mitigated by filesystem permission: `bin/` is now
+`root:cordon-serve 0710` and the binary `root:cordon-serve 0750`, so
+only root and the serving group can exec it at all (verified: as
+`nobody`, exec and even directory traversal are denied). The
+audit's second finding — a `local/` include line as a silent
+future-widening vector — was closed by removing the line and
+reloading the profile. Scoping checks, all as `cordon-serve`:
+system `unshare` userns → denied; the dedicated launcher → works;
+a byte-identical copy of the launcher at another path → denied
+(the profile is path-bound). The server's own internal namespaces
+(its relay and worker unshares) run inside the guard's user
+namespace, which the serving account owns — proven live in the
+rehearsal and in production after the switch.
+
+**One permission consequence, recorded honestly.** The server's
+startup contract (`m01_require(..., "data directory")` in its
+source) chmods its job-scratch directory `build/one-sandbox` — the
+scratch its jailed compile/run jobs write to. As a non-owner it
+could not, and refused to start in the first rehearsal
+(`MODEL01_STOP data directory`). The directory is server-managed
+runtime scratch, not trust material — the same class as
+`checkpoints/v1/private`, which the account already owns — so
+ownership passed to `cordon-serve:cordon-serve` (0700). The server
+binary, the compiler and everything else under `build/` remain
+root-owned and unwritable by the account.
+
+**The negative suite** (`tools/seal/evidence/v2-negative-suite.log`,
+13 checks, all as `cordon-serve`, write attempts made as
+non-destructive append-opens, with a post-suite engine re-verification
+proving nothing changed): issuer-key read — denied; replacement of
+the seal, engine, guard, registry, launcher, canonical artefact —
+denied; modification of, and file creation in, the released
+snapshot — denied; file creation in the seal directory — denied;
+revoked issuer key — snapshot refused (`KEY_REVOKED`); tampered seal
+body — refused (`SEAL_TAMPERED`; the consistent body+digest rewrite
+remains the §9 `SIGNATURE_INVALID` case); positive control — the
+real snapshot SERVEs. One harness note: the suite's first run
+expected `SIGNATURE_INVALID` for the tampered body; the engine in
+fact refuses earlier, at the body-hash check, with `SEAL_TAMPERED` —
+the expectation was corrected and the standalone re-run's verdict is
+recorded with the log. The failure was the test's, not the engine's,
+and the record says so.
+
+**Swap resistance** (`v2-swap-test.log`): with the snapshot
+bind-mounted over a scratch load path, replacing the underlying
+file — even as root — after verification does not change what is
+read through the mount: the hash stays the seal-bound
+`6cbe9fc7…fe38` before and after the swap.
+
+**Rehearsal before switch** (`v2-rehearsal.log`): the complete v2
+stack ran as `cordon-serve` in an isolated network namespace (the
+live preview untouched): guard locate + verify (SERVE), backend
+`GET /` → 200, the server's own `READY step=90163
+sha256=6cbe9fc7…fe38` line, and the loaded bytes hashed through the
+server's mount namespace equal to the seal-bound hash.
+
+**The switch** (2026-12-30 00:28 UTC, `v2-switch.log`): the unit
+gained `User=cordon-serve`/`Group=cordon-serve`; the restart came up
+with MainPID owned by `cordon-serve`, guard verdict SERVE on the
+released snapshot, backend 200, proxy 200. Post-switch, through the
+workspace's own flow: proxy `POST /open` → **303** (session
+established), and the live server's loaded `model.cinf`, hashed
+through its mount namespace, equals the seal-bound hash; its READY
+line prints the same hash. The preview was never down outside the
+single restart, and the switch script carried an automatic rollback
+that was not needed.
+
+**Rollback (exact) — to the v1 wiring (root service, v1 guard):**
+
+```
+cp /srv/cordon-one/seal/cordon-one.service.pre-v2.bak \
+   /etc/systemd/system/cordon-one.service
+cp /srv/cordon-one/seal/seal_guard.sh.pre-v2.bak \
+   /srv/cordon-one/seal/seal_guard.sh
+systemctl daemon-reload && systemctl restart cordon-one.service
+```
+
+plus the permission restorations recorded in
+`/srv/cordon-one/seal/pre-v2-permissions.txt`, and
+`chown -R root:root /srv/cordon-one/build/one-sandbox` (the v2
+ownership change above). The pre-v3 unit (the v1 unit as it stood
+immediately before the switch) is also kept at
+`/srv/cordon-one/seal/cordon-one.service.pre-v3.bak`. Rollback is
+restore-ready: every artefact it restores from exists and is
+hash-verified; it was not executed, because the switch passed its
+health checks — the record states this rather than claiming a
+rollback test that did not happen.
+
+**Label.** With §10's three conditions live and proven, the
+INTEGRITY PROTOTYPE label is lifted by the condition Andrei set
+(status block, head of this spec), and the lift is flagged to him
+explicitly. What remains true and is not claimed otherwise: the
+boundary protects the serving path of this preview on this host;
+the issuer key's custody is a root filesystem matter; and Seal
+attests and enforces — it does not make the sealed model any better
+than its measured row (§8) says it is.
