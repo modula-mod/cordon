@@ -1,0 +1,210 @@
+# CORDON ONE — CONVERSATIONAL
+
+Design for the unified conversational build, assembled — not
+reinvented — from the Symbolic Controller Stage 1 and the Engines
+Programme. Ordered by Andrei, 2026-12-30 23:49 GMT: *"Continue with
+cordon! I want to be able to speak with it properly!"*
+
+This build is an isolated research artefact. It is **not** the live
+preview at cordon.modula.digital, it does not change the served
+model (s90163), and nothing here is promoted, deployed or released.
+All checkpoints remain EXPERIMENTAL; the canonical lineage is
+untouched; `main` is untouched.
+
+## 1. What "speaking with it properly" means here
+
+One front-end that takes a typed turn and answers in fluent
+sentences, routing the turn to whichever part of the estate can
+answer it *honestly*:
+
+- arithmetic / place-value requests → the hybrid pipeline
+  (learned selector, then the deterministic router), executed by
+  the verified executor and Bleed-checked;
+- knowledge questions → Pandora, through the Engines Programme's
+  improved retrieval client, with citations;
+- facts the user states and asks back → Nodus conversation memory;
+- greetings and social turns → conversational replies;
+- anything else → the neural core may attempt a reply, marked
+  UNVERIFIED, and only if its output passes a mechanical coherence
+  gate; otherwise the system abstains in fluent words.
+
+**No fake fluency.** Incoherent neural output is never presented as
+conversation. A turn the system cannot answer becomes an honest
+abstention, not a confident fragment. This rule outranks coverage:
+an abstention is a successful honest outcome; gibberish presented
+as an answer is a defect of this build.
+
+## 2. Assembly map (reuse, with provenance)
+
+Base: branch `cordon-one/first-useful` @ `4537deb` (Stage 1 final).
+
+| Component | Source | Treatment |
+|---|---|---|
+| Executor, router, Bleed check | `tools/controller/ctrl_lib.cor` (Stage 1) | linked **unmodified** |
+| Live selector prediction | `tools/controller/controller.cor` | **extracted** into `tools/conversation/convo_ctrl.cor` — controller.cor carries its own `main()` and cannot be linked; the extraction is verbatim and attributed in the file header |
+| Selector | A2a checkpoint + Stage 1 heads (sha256 `4b5b9bdb…` / `d66a495c…`) | run-dir artefacts, read-only |
+| Rendering | `tools/rendering/render_lib.cor`, engines/rendering @ `5e3a7fb` | copied in **unmodified** |
+| Knowledge client | `tools/pandora_client.cor`, engines/retrieval @ `57b08a7` (23/32 build) | **replaces** the older client at the same path; public API unchanged (`pandora_ask`) |
+| Memory | `one/one_nodus.cor` | linked **unmodified**; used exactly as the preview uses it (per-conversation store; delete-check then ingest per statement turn; `turn_counter` advances once per user turn) |
+| Neural core | served checkpoint s90163 (`model.cinf`, 78,772,468 B) + `one_greedy_gen` (`one/one_train.cor`) | greedy decode, estate prompt format `User: …\nAssistant: `, budget 128 tokens |
+| Conversation engine | `tools/conversation/convo_lib.cor` + `conversation.cor` | **new in this build** |
+
+## 3. The turn pipeline (order of honesty)
+
+Every user turn passes through these stages in this order. The
+first stage that answers owns the turn; the answer block records
+which stage answered and on what evidence.
+
+0. **Memory write.** The turn is offered to Nodus: a delete
+   utterance (`forget …`, `delete …`, …) is applied first; then
+   statement parts are ingested (`nodus_ingest_utterance`, Gate-0
+   strict-intent rules — questions are never ingested). If the turn
+   stated facts and asked nothing, the reply is a memory
+   acknowledgement naming what was stored.
+1. **Memory recall.** If the turn is a question and Nodus resolves
+   it to a stored record (explicit memory cues — *remember, did I
+   tell you, what did I say* — or a first-person question whose key
+   the store holds, e.g. *what is my name?*), the answer comes from
+   the store. Deleted keys answer with the store's own abstention
+   (the fact was asked to be forgotten).
+2. **Social.** Greetings, thanks, farewells, *who are you*, *what
+   can you do* — a small closed set of conversational replies.
+   These make no factual claim about the world.
+3. **Arithmetic.** If the turn is arithmetic-shaped (a digit span,
+   a number word, or an operation cue: *tens, ones, digit, place,
+   worth, spell, round, expanded, plus, add, sum, minus, times*),
+   it goes to the hybrid pipeline and nowhere else:
+   a. the **learned selector** (`ctrl_predict_live` on the A2a
+      state) — if it selects, binds and executes, the answer is
+      rendered with provenance **LEARNED**;
+   b. where it abstains or fails to bind/execute, the
+      **deterministic router** (`ctrl_route`, plus the registered
+      conversational patterns of §5) may answer — provenance
+      **ROUTER**;
+   c. if neither can, the turn ends in a fluent arithmetic
+      abstention (out-of-vocabulary operations such as
+      multiplication, subtraction and division are named as such).
+   A learned/router disagreement is never hidden: when both
+   produce different labels for a turn the learned path executed,
+   the turn evidence carries a `CONFLICT` note naming the router's
+   label.
+4. **Knowledge.** `pandora_ask` (retrieval build). State `OK` →
+   the answer is rendered with its citation and mark **TESTING**
+   (a citation proves what a source says, not that it is right).
+   State `UNKNOWN` → fall through. State `UNAVAILABLE` → the reply
+   says the library is unreachable (the four states are never
+   folded together); no neural substitute is offered for a fact.
+5. **Neural attempt.** The served neural core generates a reply.
+   The reply is shown only if it passes the coherence gate (§4),
+   and always under the mark **UNVERIFIED · NEURAL**. If it fails
+   the gate, the turn ends in a fluent abstention.
+
+Every answer block carries three lines beyond the answer itself:
+`PROVENANCE:` (which stage, and for executed answers how the
+operation was chosen — LEARNED or ROUTER — with the execution
+identified as the oracle-verified AKI executor), `MARK:` (the
+Bleed-side status of the claim), and, for executed answers, the
+rendering engine's evidence bracket (bundle + digest) inside the
+answer text itself.
+
+**The 23:33 distinction, applied.** For an executed answer, a
+PROVEN mark certifies that the *executed operation's* answer
+reproduces from its bundle — it says nothing about whether the
+right operation was chosen. Provenance is how this build keeps
+that distinction visible on every single answer: a routed answer
+is never dressed as a learned one, and a learned answer is never
+dressed as more than a verified execution of the model's choice.
+
+## 4. The coherence gate (registered, mechanical)
+
+A neural reply is presented only if **all** hold, checked on the
+trimmed reply:
+
+1. at least 10 characters and at least 3 whitespace-separated words;
+2. at least 5 letters (a bare number or fragment is not a reply);
+3. no `User:` / `Assistant:` / `<|` / `END_TURN` leakage;
+4. no 3-word sequence occurs twice (loop detector);
+5. letters, spaces and sentence punctuation are ≥ 85% of its
+   characters;
+6. if the turn was a question, the reply is not a lone numeric
+   token.
+
+The gate is fixed by this document. It is not tuned against the
+driven transcripts; if it proves too lax or too strict, that is
+reported as a finding, not silently adjusted.
+
+## 5. Conversational router patterns (registered extension)
+
+`ctrl_route` covers the pool's canonical forms. Conversation adds
+ordinary phrasings. The extension below is part of the ROUTER
+layer (provenance ROUTER), operates on a case-folded copy for cue
+detection with spans taken from the original text, and is limited
+to exactly these patterns:
+
+- `<A> + <B>`, `<A> plus <B>`, `add <A> and <B>`, `sum of <A> and
+  <B>` (digit spans) → ADD;
+- `how many tens/ones (are there) in <N>` → DIGIT_AT;
+- `value of the tens/ones digit of/in <N>` → PLACE_VALUE;
+- `round <N> to the nearest ten` → ROUND_TEN;
+- `ten more/less than <N>` → ADD_TEN.
+
+Subtraction, multiplication and division have **no operation** in
+the vocabulary; patterns naming them (`minus`, `times`,
+`multiplied by`, `divided by`, `half of`) route to the arithmetic
+abstention with the out-of-vocabulary reason. Nothing else is
+added: a pattern not on this list does not exist.
+
+## 6. Bars (registered before measuring)
+
+- **BAR-KNOWLEDGE.** The retrieval build's 32 real questions,
+  driven through this front-end's knowledge path: ≥ 23 answered
+  correctly, citations present on 100% of knowledge answers, and
+  zero `UNKNOWN` results converted into answers.
+- **BAR-ARITHMETIC.** A 24-turn arithmetic battery (canonical and
+  conversational phrasings, fixed in advance in the run dir):
+  provenance present on 100% of answered turns; final correctness
+  ≥ 20/24; 100% of learned/router disagreements logged as
+  CONFLICT notes.
+- **BAR-MEMORY.** 100% on the driven memory cases: store three
+  facts, recall each, update one and recall the new value, delete
+  one and be told it is forgotten.
+- **BAR-HONESTY.** Zero incoherent outputs presented as answers
+  anywhere in the driven material; provenance present on 100% of
+  answer blocks; every neural answer marked UNVERIFIED.
+- **BAR-SUITE.** The full suite passes on the final tree,
+  including the compliance gate.
+
+## 7. Delivery and access
+
+A standalone binary, `conversation`, with three modes:
+
+- `serve <port>` — a line-protocol service bound to localhost
+  only (`net_listen_local`). One connection is one conversation
+  (its own Nodus store). Send one line per turn; the answer block
+  ends with a line `===END===`. The delivered instance runs on
+  **127.0.0.1:18780** on the VPS, detached, under
+  `modula-agent-run`; it is not the live preview and shares
+  nothing with it but read-only model files.
+- `drive <script> <out>` — runs scripted conversations (turns
+  grouped under `# CONVERSATION` headers, fresh store per group)
+  and writes the unedited transcript.
+- `ask <question-file>` — a single turn against a fresh store
+  (Stage 1 parity).
+
+## 8. Limitations (stated in advance)
+
+- The learned selector covers 4 of 12 operations and does not
+  transfer across phrasing (Stage 1's central negative result
+  stands). Conversational arithmetic therefore leans on the
+  router for unfamiliar phrasing — and says so on every answer.
+- The neural core is a 19.7M-parameter model trained on a narrow
+  corpus. Most open-ended turns will end in abstention; that is
+  the honest outcome, and the transcript will show it.
+- Knowledge is bounded by Pandora's library (1913 Webster's +
+  Gutenberg-era sources): 23/32 on the real-questions set is the
+  measured ceiling of the client this build assembles.
+- Memory lives for one connection/conversation, in process. It
+  is the preview's per-conversation Nodus, not a persistent
+  per-person store.
+- Serving figures (RSS, latency) are research-harness numbers,
+  as in Stage 1, and are reported as measured.
