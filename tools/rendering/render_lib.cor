@@ -1,0 +1,302 @@
+// tools/rendering/render_lib.cor — Answer Rendering Engine (Engines
+// Programme, engine 3): pure rendering logic. Consumes the Stage 1
+// controller's execution records and reproduction bundles
+// (tools/controller/ctrl_lib.cor, unmodified) and produces the
+// user-surface answer in the preview's established register, with
+// the Bleed mark and the citation attached. Rendering never alters
+// the factual content: the executed value, its mark and its
+// provenance pass through exactly, or the engine falls back to the
+// plain executed form and records that it did.
+//
+// Design + pre-registered bars: docs/v1/RENDERING-ENGINE.md.
+// Everything here is exact string work — no floats, no model state.
+
+struct RRender {
+    ok: bool;      // false only when REFUSED (no text may be emitted)
+    text: string;  // the user-surface answer ("" when refused)
+    via: i64;      // 0 TEMPLATE, 1 FALLBACK, 2 REFUSED
+}
+
+struct RParse {
+    found: bool;
+    value: i64;
+    text: string;
+}
+
+struct RSent {
+    ok: bool;
+    text: string;
+}
+
+fn rnd_mod(x: i64, n: i64) -> i64 { return x - (x / n) * n; }
+
+fn rnd_is_digit(b: i64) -> bool { return b >= 48 && b <= 57; }
+
+fn rnd_via_name(via: i64) -> string {
+    if via == 0 { return "TEMPLATE"; }
+    if via == 1 { return "FALLBACK"; }
+    return "REFUSED";
+}
+
+fn rnd_place_name(p: i64) -> string {
+    if p == 0 { return "ones"; }
+    if p == 1 { return "tens"; }
+    if p == 2 { return "hundreds"; }
+    if p == 3 { return "thousands"; }
+    if p == 4 { return "ten-thousands"; }
+    return "";
+}
+
+// The claim sentence for an execution; ok=false when the shape is
+// outside the template's faithful domain (the caller falls back to
+// the plain executed form). Template discipline: the executed value
+// is always the last numeric token of the sentence (NUMBER_TO_WORDS:
+// the trailing word phrase; EXPAND: the trailing "T + O") — that is
+// what makes rnd_parse a real check rather than a courtesy.
+fn rnd_sentence(op: i64, a1: i64, a2: i64, phrase: string, ex: CExec) -> RSent {
+    var s: RSent = RSent { ok: false, text: "" };
+    let v: string = str_i64(ex.value);
+    if op == 0 || op == 1 {
+        let pn: string = rnd_place_name(a2);
+        if len(pn) == 0 { return s; }
+        if op == 0 {
+            s.text = "In " + str_i64(a1) + ", the " + pn + " digit is " + v + ".";
+        } else {
+            s.text = "In " + str_i64(a1) + ", the " + pn + " digit is worth " + v + ".";
+        }
+        s.ok = true; return s;
+    }
+    if op == 2 {
+        s.text = "In " + str_i64(a1) + ", the digit " + str_i64(a2) + " is worth " + v + ".";
+        s.ok = true; return s;
+    }
+    if op == 3 {
+        if a2 == 0 { s.text = "The number is " + v + "."; }
+        else { s.text = str_i64(a1) + " and " + str_i64(a2) + " make " + v + "."; }
+        s.ok = true; return s;
+    }
+    if op == 4 {
+        if a1 < 0 || a1 > 999 || a2 < 0 || a2 > 9 { return s; }
+        s.text = str_i64(a1) + " tens and " + str_i64(a2) + " ones make " + v + ".";
+        s.ok = true; return s;
+    }
+    if op == 5 {
+        s.text = str_i64(a1) + " take away " + str_i64(a2) + " leaves " + v + ".";
+        s.ok = true; return s;
+    }
+    if op == 6 {
+        s.text = str_i64(a1) + " in expanded form is " + ex.text + ".";
+        s.ok = true; return s;
+    }
+    if op == 7 {
+        s.text = phrase + " in digits is " + v + ".";
+        s.ok = true; return s;
+    }
+    if op == 8 {
+        s.text = str_i64(a1) + " in words is " + ex.text + ".";
+        s.ok = true; return s;
+    }
+    if op == 9 {
+        if a2 == 1 {
+            s.text = "Ten more than " + str_i64(a1) + " is " + v + ".";
+            s.ok = true; return s;
+        }
+        if a2 == 0 - 1 {
+            s.text = "Ten less than " + str_i64(a1) + " is " + v + ".";
+            s.ok = true; return s;
+        }
+        return s;
+    }
+    if op == 10 {
+        s.text = str_i64(a1) + " rounded to the nearest ten is " + v + ".";
+        s.ok = true; return s;
+    }
+    if op == 11 {
+        s.text = str_i64(a1) + " + " + str_i64(a2) + " = " + v + ".";
+        s.ok = true; return s;
+    }
+    return s;
+}
+
+// Render one executed claim. Only a PROVEN execution renders:
+// CONTRADICTED (or any other mark) is refused — it may never reach
+// the user surface; a failed or out-of-vocabulary execution is a
+// NO-CLAIM for the caller (rnd_render_noclaim), not a claim.
+fn rnd_render(op: i64, a1: i64, a2: i64, phrase: string, ex: CExec, mark: string) -> RRender {
+    var r: RRender = RRender { ok: false, text: "", via: 2 };
+    if mark != "PROVEN" { return r; }
+    if !ex.ok { return r; }
+    if op < 0 || op > 11 { return r; }
+    let bundle: string = ctrl_bundle(op, a1, a2, phrase, ex.text);
+    let tail: string = " [evidence: " + bundle + " · digest " + str_i64(ctrl_fnv(bundle)) + "]";
+    let s: RSent = rnd_sentence(op, a1, a2, phrase, ex);
+    if s.ok {
+        r.ok = true; r.via = 0;
+        r.text = "PROVEN · AKI execution — " + s.text + tail;
+        return r;
+    }
+    r.ok = true; r.via = 1;
+    r.text = "PROVEN · AKI execution — " + ex.text + tail;
+    return r;
+}
+
+// ---------- NO-CLAIM rendering ----------
+
+// Reason codes: 0 selector abstained, 1 out of vocabulary,
+// 2 binding failed, 3 execution failed. The phrases are a closed
+// set and digit-free by construction: an abstention cannot state
+// a value, and rnd_audit_noclaim checks that mechanically.
+fn rnd_reason_phrase(reason: i64) -> string {
+    if reason == 0 { return "the selector abstained rather than guess"; }
+    if reason == 1 { return "the question is outside the operations I know"; }
+    if reason == 2 { return "a needed number could not be read from the question"; }
+    if reason == 3 { return "the operation could not be carried out on those numbers"; }
+    return "no operation was selected";
+}
+
+fn rnd_render_noclaim(reason: i64) -> string {
+    return "NO-CLAIM — I can't do that one yet: " + rnd_reason_phrase(reason)
+        + ". Nothing was executed, so there is no answer to show.";
+}
+
+fn rnd_audit_noclaim(text: string) -> bool {
+    if !ctrl_contains(text, "NO-CLAIM") { return false; }
+    if !ctrl_contains(text, "I can't do that one yet") { return false; }
+    if ctrl_contains(text, "PROVEN") { return false; }
+    for i in 0..len(text) {
+        if rnd_is_digit(ord_at(text, i)) { return false; }
+    }
+    return true;
+}
+
+// ---------- round-trip parsing (the Bleed-facing hook) ----------
+
+// The claim sentence: between the register prefix " — " and the
+// evidence bracket. Empty when the text is not an engine rendering.
+fn rnd_claim_sentence(text: string) -> string {
+    let dash: string = " — ";
+    let i: i64 = ctrl_find(text, dash);
+    if i < 0 { return ""; }
+    let start: i64 = i + len(dash);
+    let j: i64 = ctrl_find(text, " [evidence:");
+    if j < 0 { return ""; }
+    if j <= start { return ""; }
+    return substring(text, start, j - start);
+}
+
+// Strict unsigned-integer parse of the whole string.
+fn rnd_parse_uint(s: string) -> RParse {
+    var p: RParse = RParse { found: false, value: 0, text: "" };
+    if len(s) == 0 { return p; }
+    var v: i64 = 0;
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        if !rnd_is_digit(b) { return p; }
+        v = v * 10 + (b - 48);
+    }
+    p.found = true; p.value = v; p.text = str_i64(v);
+    return p;
+}
+
+// The last unsigned integer token in s.
+fn rnd_last_int(s: string) -> RParse {
+    var p: RParse = RParse { found: false, value: 0, text: "" };
+    var cur: i64 = 0 - 1;
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        if rnd_is_digit(b) {
+            if cur < 0 { cur = 0; }
+            cur = cur * 10 + (b - 48);
+        } else {
+            if cur >= 0 { p.found = true; p.value = cur; p.text = str_i64(cur); cur = 0 - 1; }
+        }
+    }
+    if cur >= 0 { p.found = true; p.value = cur; p.text = str_i64(cur); }
+    return p;
+}
+
+// Recover the claimed value (and canonical claimed text) from a
+// rendered answer's claim sentence alone. This is the reader Bleed's
+// re-render-and-compare extends through: a rendering that does not
+// round-trip to the executed value fails the claim.
+fn rnd_parse(text: string, op: i64) -> RParse {
+    var p: RParse = RParse { found: false, value: 0, text: "" };
+    let sent: string = rnd_claim_sentence(text);
+    if len(sent) == 0 { return p; }
+    // Tail: after the last " is ", when present (template discipline
+    // puts the value there); otherwise the whole sentence (fallback
+    // form, and the ADD template which has no " is ").
+    var tail: string = sent;
+    var idx: i64 = 0 - 1;
+    var i: i64 = 0;
+    while i + 4 <= len(sent) {
+        if substring(sent, i, 4) == " is " { idx = i; }
+        i = i + 1;
+    }
+    if idx >= 0 { tail = substring(sent, idx + 4, len(sent) - (idx + 4)); }
+    if len(tail) > 0 && ord_at(tail, len(tail) - 1) == 46 {
+        tail = substring(tail, 0, len(tail) - 1);
+    }
+    if op == 6 {
+        // EXPAND: tail is "T + O".
+        let plus: i64 = ctrl_find(tail, " + ");
+        if plus < 0 { return p; }
+        let tv: RParse = rnd_parse_uint(substring(tail, 0, plus));
+        let ov: RParse = rnd_parse_uint(substring(tail, plus + 3, len(tail) - (plus + 3)));
+        if !tv.found || !ov.found { return p; }
+        p.found = true; p.value = tv.value + ov.value; p.text = tail;
+        return p;
+    }
+    if op == 8 {
+        // NUMBER_TO_WORDS: tail is the word phrase.
+        let wv: i64 = ctrl_parse_words(tail);
+        if wv < 0 { return p; }
+        p.found = true; p.value = wv; p.text = tail;
+        return p;
+    }
+    return rnd_last_int(tail);
+}
+
+// ---------- the faithfulness audit ----------
+
+// Mechanical check of one rendered answer against its execution
+// record. Returns a failure bitmask (0 = faithful):
+//   1 render refused unexpectedly    2 mark token wrong/missing
+//   4 bundle not verbatim            8 digest wrong/missing
+//  16 round-trip parse not found    32 parsed value != executed value
+//  64 parsed text != executed text 128 re-render not deterministic
+fn rnd_audit_claim(op: i64, a1: i64, a2: i64, phrase: string, ex: CExec, mark: string, rr: RRender) -> i64 {
+    var f: i64 = 0;
+    if !rr.ok { return 1; }
+    if substring(rr.text, 0, len(mark)) != mark { f = f + 2; }
+    let bundle: string = ctrl_bundle(op, a1, a2, phrase, ex.text);
+    if !ctrl_contains(rr.text, bundle) { f = f + 4; }
+    if !ctrl_contains(rr.text, "digest " + str_i64(ctrl_fnv(bundle))) { f = f + 8; }
+    let p: RParse = rnd_parse(rr.text, op);
+    if !p.found { f = f + 16; }
+    else {
+        if p.value != ex.value { f = f + 32; }
+        if p.text != ex.text { f = f + 64; }
+    }
+    let rr2: RRender = rnd_render(op, a1, a2, phrase, ex, mark);
+    if !rr2.ok || rr2.text != rr.text { f = f + 128; }
+    return f;
+}
+
+// Deterministic LCG (same constants as the controller's gencomp).
+fn rnd_lcg(state: i64) -> i64 {
+    var s: i64 = state - (state / 2147483648) * 2147483648;
+    s = s * 1103515245 + 12345;
+    return s - (s / 2147483648) * 2147483648;
+}
+
+// The bare question text from an item prompt ("User: ...\n
+// Assistant: " wrapper stripped) — presentation for samples/demos.
+fn rnd_question(prompt: string) -> string {
+    var s: string = prompt;
+    let u: i64 = ctrl_find(s, "User: ");
+    if u >= 0 { s = substring(s, u + 6, len(s) - (u + 6)); }
+    let a: i64 = ctrl_find(s, "\nAssistant:");
+    if a >= 0 { s = substring(s, 0, a); }
+    return s;
+}

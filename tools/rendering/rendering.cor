@@ -1,0 +1,335 @@
+// tools/rendering/rendering.cor — Answer Rendering Engine driver.
+// Subcommands:
+//
+//   cases
+//       Generated-case audit: for every operation, generated cases
+//       over its domain (mirroring the Stage 1 ops harness: >= 10,000
+//       per operation; the two word operations over their full
+//       100-value domain) are executed, Bleed-checked, rendered, and
+//       mechanically audited (faithfulness + round-trip + determinism).
+//   eval SETNAME ITEMS.tsv MODE OUT.tsv     MODE in {oracle, router}
+//       Sealed-set evaluation on one selection path: derive (oracle)
+//       or route (router) -> execute -> Bleed-check -> render ->
+//       audit. Reports bare vs rendered FINAL CORRECTNESS
+//       item-for-item, rendering losses by name, mark distribution,
+//       NO-CLAIM handling (OOV / execution failure).
+//   sample PAIRS.txt KEY.tsv
+//       The blind fluency sample (design B5): paired bare/rendered
+//       answers on the same oracle executions, stratified across the
+//       sealed sets' families, A/B order randomised (LCG seed
+//       501001); the key is written separately, to be opened only
+//       after scores are recorded.
+//   demo
+//       Before/after examples from real sealed items (plus one
+//       generated fallback case), printed for the results record.
+//
+// Design + bars: docs/v1/RENDERING-ENGINE.md. Library:
+// tools/rendering/render_lib.cor. Stage 1 interfaces:
+// tools/controller/ctrl_lib.cor (unmodified).
+
+fn rnd_require(ok: bool, what: string) {
+    if !ok { eprint("rendering: " + what + "\n"); exit(2); }
+}
+
+// ---------- generated cases ----------
+
+// Deterministic case generator per operation (index i in
+// 0..rnd_case_count(op)). Mirrors the Stage 1 ops harness domains.
+fn rnd_case_count(op: i64) -> i64 {
+    if op == 7 || op == 8 { return 100; }
+    return 10000;
+}
+
+fn rnd_gen_case(op: i64, i: i64) -> CLabel {
+    var lab: CLabel = CLabel { op: op, a1: 0, a2: 0, phrase: "" };
+    if op == 0 || op == 1 { lab.a1 = i; lab.a2 = rnd_mod(i, 6); return lab; }
+    if op == 2 {
+        // WORTH with the digit present: the most significant digit.
+        let d: Array<i64> = ctrl_digits(i);
+        lab.a1 = i; lab.a2 = d[len(d) - 1]; return lab;
+    }
+    if op == 3 { lab.a1 = i / 100; lab.a2 = rnd_mod(i, 100); return lab; }
+    if op == 4 { lab.a1 = i / 10; lab.a2 = rnd_mod(i, 10); return lab; }
+    if op == 5 { lab.a1 = i; lab.a2 = rnd_mod(i * 7, i + 1); return lab; }
+    if op == 6 { lab.a1 = i; return lab; }
+    if op == 7 { lab.phrase = ctrl_render_words(i); return lab; }
+    if op == 8 { lab.a1 = i; return lab; }
+    if op == 9 {
+        lab.a1 = i;
+        if rnd_mod(i, 2) == 0 { lab.a2 = 1; } else { lab.a2 = 0 - 1; }
+        return lab;
+    }
+    if op == 10 { lab.a1 = i; return lab; }
+    if op == 11 { lab.a1 = i / 100; lab.a2 = rnd_mod(i, 100); return lab; }
+    return lab;
+}
+
+// Returns [cases, exec_ok, template, fallback, audit_fails,
+// bleed_fails, exec_fails].
+fn rnd_cases_op(op: i64) -> Array<i64> {
+    var c: Array<i64> = [0, 0, 0, 0, 0, 0, 0];
+    let n: i64 = rnd_case_count(op);
+    var shown: i64 = 0;
+    for i in 0..n {
+        let lab: CLabel = rnd_gen_case(op, i);
+        c[0] = c[0] + 1;
+        let ex: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+        if !ex.ok { c[6] = c[6] + 1; continue; }
+        c[1] = c[1] + 1;
+        let mark: string = ctrl_bleed_check(lab.op, lab.a1, lab.a2, lab.phrase, ex.text);
+        if mark != "PROVEN" { c[5] = c[5] + 1; continue; }
+        let rr: RRender = rnd_render(lab.op, lab.a1, lab.a2, lab.phrase, ex, mark);
+        if rr.via == 0 { c[2] = c[2] + 1; }
+        if rr.via == 1 { c[3] = c[3] + 1; }
+        let f: i64 = rnd_audit_claim(lab.op, lab.a1, lab.a2, lab.phrase, ex, mark, rr);
+        if f != 0 {
+            c[4] = c[4] + 1;
+            if shown < 5 {
+                shown = shown + 1;
+                print("CASEFAIL " + ctrl_op_name(op) + " i=" + str_i64(i)
+                    + " a1=" + str_i64(lab.a1) + " a2=" + str_i64(lab.a2)
+                    + " mask=" + str_i64(f) + " rendered=" + rr.text + "\n");
+            }
+        }
+    }
+    return c;
+}
+
+fn rnd_cases() -> i64 {
+    var fails: i64 = 0;
+    var tot: Array<i64> = [0, 0, 0, 0, 0, 0, 0];
+    for op in 0..12 {
+        let c: Array<i64> = rnd_cases_op(op);
+        for k in 0..7 { tot[k] = tot[k] + c[k]; }
+        print("CASES " + ctrl_op_name(op) + " cases=" + str_i64(c[0])
+            + " exec=" + str_i64(c[1]) + " template=" + str_i64(c[2])
+            + " fallback=" + str_i64(c[3]) + " audit_fails=" + str_i64(c[4])
+            + " bleed_fails=" + str_i64(c[5]) + " exec_fails=" + str_i64(c[6]) + "\n");
+        fails = fails + c[4] + c[5];
+    }
+    print("CASES-ALL cases=" + str_i64(tot[0]) + " exec=" + str_i64(tot[1])
+        + " template=" + str_i64(tot[2]) + " fallback=" + str_i64(tot[3])
+        + " audit_fails=" + str_i64(tot[4]) + " bleed_fails=" + str_i64(tot[5])
+        + " exec_fails=" + str_i64(tot[6]) + "\n");
+    return fails;
+}
+
+// ---------- sealed-set evaluation ----------
+
+// One selection path over one sealed set. Writes per-item rows and
+// prints the summary. Returns the defect count (audit failures +
+// rendering losses + CONTRADICTED-on-own-execution).
+fn rnd_eval(setname: string, items_path: string, mode: string, out_path: string) -> i64 {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    var rows: string = "";
+    var claims: i64 = 0;
+    var noclaims: i64 = 0;
+    var bare_ok: i64 = 0;
+    var rend_ok: i64 = 0;
+    var lost: i64 = 0;
+    var audit_fails: i64 = 0;
+    var contrad: i64 = 0;
+    var nc_fails: i64 = 0;
+    var templ: i64 = 0;
+    var fallb: i64 = 0;
+    for i in 0..len(items) {
+        let it: CItem = items[i];
+        var lab: CLabel = CLabel { op: 12, a1: 0, a2: 0, phrase: "" };
+        if mode == "oracle" { lab = ctrl_derive_label(it); }
+        else { lab = ctrl_route(it.prompt); }
+        var rendered: string = "";
+        var mark: string = "NO-CLAIM";
+        var via: string = "-";
+        var this_bare: i64 = 0;
+        var this_rend: i64 = 0;
+        var bare: string = "";
+        if lab.op == 12 {
+            rendered = rnd_render_noclaim(1);
+            if !rnd_audit_noclaim(rendered) { nc_fails = nc_fails + 1; }
+            noclaims = noclaims + 1;
+        } else {
+            let ex: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+            bare = ex.text;
+            if !ex.ok {
+                rendered = rnd_render_noclaim(3);
+                if !rnd_audit_noclaim(rendered) { nc_fails = nc_fails + 1; }
+                noclaims = noclaims + 1;
+            } else {
+                let mk: string = ctrl_bleed_check(lab.op, lab.a1, lab.a2, lab.phrase, ex.text);
+                if mk != "PROVEN" {
+                    // CONTRADICTED on the system's own execution is a
+                    // defect (Stage 1 BAR-BLEED); never rendered.
+                    contrad = contrad + 1;
+                    mark = mk;
+                    rendered = "";
+                    via = "REFUSED";
+                } else {
+                    mark = "PROVEN";
+                    claims = claims + 1;
+                    let rr: RRender = rnd_render(lab.op, lab.a1, lab.a2, lab.phrase, ex, mk);
+                    rendered = rr.text;
+                    via = rnd_via_name(rr.via);
+                    if rr.via == 0 { templ = templ + 1; }
+                    if rr.via == 1 { fallb = fallb + 1; }
+                    let f: i64 = rnd_audit_claim(lab.op, lab.a1, lab.a2, lab.phrase, ex, mk, rr);
+                    if f != 0 {
+                        audit_fails = audit_fails + 1;
+                        print("AUDITFAIL " + setname + " idx=" + str_i64(i) + " fam=" + it.structure
+                            + " mask=" + str_i64(f) + " rendered=" + rr.text + "\n");
+                    }
+                    if ex.text == it.expected { this_bare = 1; }
+                    let p: RParse = rnd_parse(rr.text, lab.op);
+                    if p.found && p.text == it.expected { this_rend = 1; }
+                    if this_bare == 1 && this_rend == 0 {
+                        lost = lost + 1;
+                        print("LOST " + setname + " idx=" + str_i64(i) + " fam=" + it.structure
+                            + " expected=" + it.expected + " rendered=" + rr.text + "\n");
+                    }
+                }
+            }
+        }
+        bare_ok = bare_ok + this_bare;
+        rend_ok = rend_ok + this_rend;
+        rows = rows + str_i64(i) + "\t" + it.structure + "\t" + ctrl_op_name(lab.op)
+            + "\t" + bare + "\t" + rendered + "\t" + via + "\t" + str_i64(this_bare)
+            + "\t" + str_i64(this_rend) + "\t" + mark + "\n";
+    }
+    rnd_require(write_file(out_path, rows), "write eval rows");
+    print("EVAL " + setname + " mode=" + mode + " items=" + str_i64(len(items))
+        + " claims=" + str_i64(claims) + " noclaims=" + str_i64(noclaims)
+        + " template=" + str_i64(templ) + " fallback=" + str_i64(fallb)
+        + " bare_correct=" + str_i64(bare_ok) + " rendered_correct=" + str_i64(rend_ok)
+        + " lost=" + str_i64(lost) + " audit_fails=" + str_i64(audit_fails)
+        + " contradicted=" + str_i64(contrad) + " noclaim_fails=" + str_i64(nc_fails) + "\n");
+    return audit_fails + lost + contrad + nc_fails;
+}
+
+// ---------- blind fluency sample ----------
+
+fn rnd_sample(pairs_path: string, key_path: string) -> i64 {
+    let sets: Array<string> = ["fit", "gen", "phr1", "phr2"];
+    var fams: Array<string> = [];
+    var counts: Array<i64> = [];
+    var pairs: string = "";
+    var key: string = "";
+    var st: i64 = 501001;
+    var npairs: i64 = 0;
+    for si in 0..len(sets) {
+        if npairs >= 48 { continue; }
+        var items: Array<CItem> = ctrl_load_items("/root/mind-runs/repr/" + sets[si] + "-r0.tsv");
+        for i in 0..len(items) {
+            if npairs >= 48 { continue; }
+            let it: CItem = items[i];
+            // Stratify: at most 4 pairs per family.
+            var fi: i64 = 0 - 1;
+            for k in 0..len(fams) { if fams[k] == it.structure { fi = k; } }
+            if fi < 0 { push(fams, it.structure); push(counts, 0); fi = len(fams) - 1; }
+            if counts[fi] >= 4 { continue; }
+            let lab: CLabel = ctrl_derive_label(it);
+            if lab.op == 12 { continue; }
+            let ex: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+            if !ex.ok { continue; }
+            let mk: string = ctrl_bleed_check(lab.op, lab.a1, lab.a2, lab.phrase, ex.text);
+            if mk != "PROVEN" { continue; }
+            let rr: RRender = rnd_render(lab.op, lab.a1, lab.a2, lab.phrase, ex, mk);
+            if !rr.ok { continue; }
+            counts[fi] = counts[fi] + 1;
+            npairs = npairs + 1;
+            st = rnd_lcg(st);
+            var a_txt: string = ex.text;
+            var b_txt: string = rr.text;
+            var rendered_is: string = "B";
+            if rnd_mod(st, 2) == 0 {
+                a_txt = rr.text; b_txt = ex.text; rendered_is = "A";
+            }
+            pairs = pairs + "PAIR " + str_i64(npairs) + "\n"
+                + "QUESTION: " + rnd_question(it.prompt) + "\n"
+                + "A: " + a_txt + "\n"
+                + "B: " + b_txt + "\n\n";
+            key = key + str_i64(npairs) + "\t" + rendered_is + "\t" + sets[si]
+                + "\t" + it.structure + "\t" + ctrl_op_name(lab.op) + "\n";
+        }
+    }
+    rnd_require(write_file(pairs_path, pairs), "write pairs");
+    rnd_require(write_file(key_path, key), "write key");
+    print("SAMPLE pairs=" + str_i64(npairs) + " families=" + str_i64(len(fams)) + "\n");
+    return 0;
+}
+
+// ---------- demo ----------
+
+fn rnd_demo_block(q: string, bare: string, rendered: string) {
+    print("QUESTION: " + q + "\n");
+    print("BARE:     " + bare + "\n");
+    print("RENDERED: " + rendered + "\n\n");
+}
+
+fn rnd_demo() -> i64 {
+    let want: Array<string> = ["phr_worth", "phr_words", "ph2_spell", "ph2_round",
+        "ph2_ten_more", "phr_expand", "pv_l1_digit_at", "phr_compose"];
+    var done: Array<string> = [];
+    let sets: Array<string> = ["phr1", "phr2", "fit"];
+    for si in 0..len(sets) {
+        var items: Array<CItem> = ctrl_load_items("/root/mind-runs/repr/" + sets[si] + "-r0.tsv");
+        for i in 0..len(items) {
+            let it: CItem = items[i];
+            var wanted: bool = false;
+            for k in 0..len(want) { if want[k] == it.structure { wanted = true; } }
+            if !wanted { continue; }
+            var already: bool = false;
+            for k in 0..len(done) { if done[k] == it.structure { already = true; } }
+            if already { continue; }
+            let lab: CLabel = ctrl_derive_label(it);
+            if lab.op == 12 { continue; }
+            let ex: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+            if !ex.ok { continue; }
+            let mk: string = ctrl_bleed_check(lab.op, lab.a1, lab.a2, lab.phrase, ex.text);
+            let rr: RRender = rnd_render(lab.op, lab.a1, lab.a2, lab.phrase, ex, mk);
+            push(done, it.structure);
+            rnd_demo_block(rnd_question(it.prompt), ex.text, rr.text);
+        }
+    }
+    // One NO-CLAIM (a code item: out of vocabulary by design).
+    var code: Array<CItem> = ctrl_load_items("/root/cordon-diagnosis/runs/atomic/sets/code-fit.txt");
+    if len(code) > 0 {
+        rnd_demo_block(rnd_question(code[0].prompt), "(no executed answer)", rnd_render_noclaim(1));
+    }
+    // One FALLBACK (generated): COMPOSE with a ones-count above the
+    // template's faithful domain renders the plain executed form.
+    let ex2: CExec = ctrl_exec(4, 3, 15, "");
+    if ex2.ok {
+        let mk2: string = ctrl_bleed_check(4, 3, 15, "", ex2.text);
+        let rr2: RRender = rnd_render(4, 3, 15, "", ex2, mk2);
+        rnd_demo_block("A number has 3 tens and 15 ones. What number is it? (generated fallback case)",
+            ex2.text, rr2.text);
+    }
+    return 0;
+}
+
+// ---------- main ----------
+
+fn main() {
+    let a: Array<string> = args();
+    rnd_require(len(a) >= 1, "usage: rendering <cases|eval|sample|demo> ...");
+    if a[0] == "cases" {
+        let f: i64 = rnd_cases();
+        if f > 0 { exit(1); }
+        return;
+    }
+    if a[0] == "eval" {
+        rnd_require(len(a) == 5, "eval SETNAME ITEMS MODE OUT");
+        let f: i64 = rnd_eval(a[1], a[2], a[3], a[4]);
+        if f > 0 { exit(1); }
+        return;
+    }
+    if a[0] == "sample" {
+        rnd_require(len(a) == 3, "sample PAIRS KEY");
+        rnd_sample(a[1], a[2]);
+        return;
+    }
+    if a[0] == "demo" {
+        rnd_demo();
+        return;
+    }
+    rnd_require(false, "unknown subcommand " + a[0]);
+}
