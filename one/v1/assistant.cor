@@ -27,16 +27,36 @@ fn v1_memory(var s: V1Session,q: string) -> V1Turn {
         var facts: Array<string> = [];
         for i in 0..len(s.memory.recs) {
             let r: NodusRecord = s.memory.recs[i];
-            if r.status == 0 { push(facts,r.key + " = " + r.val + " (v" + str_i64(r.version) + ")"); }
+            if r.status == 0 {
+                var line: string = r.key + " = " + r.val + " (v" + str_i64(r.version) + ")";
+                if len(r.affect_tag) > 0 { line = line + " [formed under: " + r.affect_tag + "]"; }
+                push(facts,line);
+            }
         }
         if len(facts) == 0 { push(facts,"There are no active memories in this conversation."); }
         return v1_turn(q,join(facts,"\n"),"memory","Nodus · current session","active records");
     }
     if intent {
+        var before: Array<string> = [];
+        for b in 0..len(s.memory.recs) {
+            let br: NodusRecord = s.memory.recs[b];
+            push(before,br.key + "|" + str_i64(br.version) + "|" + str_i64(br.status));
+        }
         var ns: NodusStore = s.memory;
         let r: OneTurnResult = m01_assist(ns,q,"");
         if r.verified && ns.epoch > epoch && len(ns.recs) <= 128 {
             s.memory = ns;
+            var tag_event: string = "owner.statement";
+            if r.route == "nodus_delete" { tag_event = "owner.deletion"; }
+            if nodus_starts_with(low,"correct ") || nodus_starts_with(low,"correction: ") || nodus_starts_with(low,"actually") { tag_event = "owner.correction"; }
+            let tag: string = affect_tag(s.affect,tag_event);
+            for n in 0..len(s.memory.recs) {
+                let nr: NodusRecord = s.memory.recs[n];
+                let triple: string = nr.key + "|" + str_i64(nr.version) + "|" + str_i64(nr.status);
+                var seen: bool = false;
+                for b2 in 0..len(before) { if before[b2] == triple { seen = true; } }
+                if !seen { s.memory.recs[n].affect_tag = tag; }
+            }
             if r.route == "nodus_delete" {
                 for j in 0..len(s.memory.recs) {
                     if nodus_was_deleted(s.memory,s.memory.recs[j].key) { s.memory.recs[j].val = ""; }
@@ -134,7 +154,7 @@ fn v1_neural(var mdl: InfModel,q: string,think: bool,limit: i64,fd: i64,html: bo
     return result;
 }
 
-fn v1_assist(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V1Turn {
+fn v1_assist_core(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V1Turn {
     let low: string = ep_trim_lower(q);
     if mode == "assistant" && nodus_starts_with(low,"/reference ") { return v1_reference(q,depth,limit); }
     if mode == "retrieval" || v1_summary(low) || cds_contains(low,"according to the document") || nodus_starts_with(low,"search ") {
@@ -171,6 +191,10 @@ fn v1_assist(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V
             if doc_turn.status != "insufficient evidence" { return doc_turn; }
             let pan: V1Turn = v1_pandora(q);
             if pan.route == "pandora" { return pan; }
+            if pan.route == "pandora-unknown" && v1_affect_wide(s) {
+                let wide: V1Turn = v1_pandora_terms(q);
+                if wide.route == "pandora" { return wide; }
+            }
             if pan.route == "pandora-unknown" {
                 // Docs and the verified estate both hold nothing:
                 // the web gateway may still answer, under TESTING.
@@ -183,6 +207,10 @@ fn v1_assist(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V
         }
         let pan2: V1Turn = v1_pandora(q);
         if pan2.route != "pandora-unknown" { return pan2; }
+        if v1_affect_wide(s) {
+            let wide2: V1Turn = v1_pandora_terms(q);
+            if wide2.route == "pandora" { return wide2; }
+        }
         // Pandora answered UNKNOWN — the verified estate holds
         // nothing for this question. The web gateway is the last
         // consult before the abstain: TESTING evidence only, cited,
@@ -193,4 +221,38 @@ fn v1_assist(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V
     }
     if len(s.docs) > 0 { return v1_lookup(s,q,depth,limit); }
     return v1_turn(q,"I don't have enough information to answer that. You can attach a source or tell me a fact to remember.","assistant","No supporting evidence","abstained");
+}
+
+// The appraised entry point (CORDON-AFFECT.md §3.2/§5.1): appraisal
+// runs at the head of the turn, over logged events only; the core
+// answers under the resulting state; the turn carries the state line
+// that governed it into its evidence detail. One textual register
+// consequence: while the loss variable is high, an abstention is
+// phrased subdued — a consequence of state, never a tactic (§4).
+// Neural modes do not pass through here (the server calls v1_neural
+// directly); the model-only lane is outside the appraised loop in
+// this build, and the /affect page says so.
+fn v1_assist(var s: V1Session,q: string,mode: string,depth: i64,limit: i64) -> V1Turn {
+    v1_affect_appraise(s,q);
+    var t: V1Turn = v1_assist_core(s,q,mode,depth,limit);
+    if v1_evidence_mark(t) == "UNKNOWN" && v1_affect_register(s.affect) == "subdued"
+        && t.reply == "I don't have enough information to answer that. You can attach a source or tell me a fact to remember." {
+        // The subdued register softens the generic abstention: same
+        // content, no cheerful upsell. Specific abstentions (the
+        // document-insufficient text) already carry their context
+        // and are never replaced by a generic line — the first
+        // blind-evaluation run caught exactly that loss, and the
+        // second caught a terser variant reading as colder, not
+        // quieter; softening here is an apology for the failed
+        // lookup, not a claim about feelings.
+        t.reply = "I'm sorry, I don't have enough information to answer that yet.";
+    }
+    if v1_evidence_mark(t) == "UNKNOWN" && v1_affect_register(s.affect) == "subdued"
+        && t.reply == "I couldn't find that in the attached sources." {
+        // The document abstention's subdued form: same content,
+        // softened, specificity preserved — nothing is generalised.
+        t.reply = "I'm sorry, I couldn't find that in the attached sources.";
+    }
+    t.note = v1_affect_line(s);
+    return t;
 }

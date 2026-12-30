@@ -1,0 +1,149 @@
+// one/v1/affect.cor — the affect layer's preview hooks.
+//
+// The core module is tools/affect/affect.cor (single source of truth
+// for the variables, the fixed event vocabulary, appraisal, decay,
+// and the dump). This file is the glue between that layer and the
+// preview's session machinery, per CORDON-AFFECT.md §5.1 and the
+// 2026-12-30 reconciliation with CORDON-MIND.md:
+//
+// - Appraisal sits at the HEAD of each assistant turn and consumes
+//   LOGGED events only: the previous turn's recorded outcome (the
+//   session ledger is the log), this turn's explicit owner signals,
+//   and the session clock. It presupposes no in-generation tool use.
+// - Relational events come ONLY from the owner's explicit expressions
+//   in their own messages — the fixed phrase lists below (§5.3: no
+//   user-affect inference engine). A phrase not on the list moves
+//   nothing.
+// - Engagement metrics, session length and approval-as-such arrive
+//   over no interface and are not events; nothing in this file can
+//   mint them, and affect_apply would refuse them anyway.
+// - Register is state made visible (the line in every turn's
+//   evidence detail, the /affect page), plus one textual
+//   consequence: the abstention phrasing is subdued while loss is
+//   high. Register is a consequence of state, never a tactic chosen
+//   for its effect on the user (§4).
+
+fn v1_affect_has(low: string, phrases: Array<string>) -> bool {
+    for i in 0..len(phrases) { if cds_contains(low,phrases[i]) { return true; } }
+    return false;
+}
+// The appraisal step for one turn. Reads the PREVIOUS turn's outcome
+// from the session (this turn's own outcome is appraised at the head
+// of the next turn — the loop's rhythm, per the reconciliation),
+// then this message's explicit owner signals, then the clock.
+fn v1_affect_appraise(var s: V1Session, q: string) {
+    let now: i64 = now_ms();
+    // Reunion: a session resumed after a long absence. The session
+    // log's own clock (last stored turn) is the only source.
+    if len(s.turns) > 0 && s.last_ms > 0 && now - s.last_ms > 21600000 {
+        affect_apply(s.affect,"owner.reunion","session resumed after " + str_i64((now - s.last_ms) / 3600000) + "h absence (session log)",now);
+    }
+    if len(s.turns) > 0 {
+        let prev: V1Turn = s.turns[len(s.turns)-1];
+        let d: string = "prev turn: " + prev.route + " · " + prev.status;
+        if prev.status == "abstained" || prev.status == "insufficient evidence" || prev.status == "unknown" {
+            affect_apply(s.affect,"verify.abstain",d,now);
+        } else { if prev.status == "unavailable" {
+            affect_apply(s.affect,"verify.unavailable",d,now);
+        } else { if prev.status == "contradicted" {
+            affect_apply(s.affect,"verify.contradicted",d,now);
+        } else { if prev.status == "source excerpt" || prev.status == "integer calculation" || prev.status == "output matched" || prev.status == "derived" {
+            affect_apply(s.affect,"verify.proven",d,now);
+        } else { if prev.status == "rejected" || prev.status == "failed" {
+            affect_apply(s.affect,"work.blocked",d,now);
+        } } } } }
+        if prev.generated > 0 && prev.status == "budget exhausted" {
+            affect_apply(s.affect,"resource.exhausted",d,now);
+        }
+    }
+    let low: string = ep_trim_lower(q);
+    // Corrections: the same explicit prefixes the memory intent
+    // detector uses — a correction is the owner teaching, stated.
+    var corrections: Array<string> = ["correct ","correction: ","actually ","actually, "];
+    var is_correction: bool = false;
+    for i in 0..len(corrections) { if nodus_starts_with(low,corrections[i]) { is_correction = true; } }
+    if is_correction { affect_apply(s.affect,"owner.correction","session log: explicit correction",now); }
+    // Distress and delight: EXPLICIT expressions only, from a fixed
+    // list. This is the §5.3 boundary — the list is the whole of it;
+    // nothing is inferred from tone, length, or timing.
+    var distress: Array<string> = ["i am sad","i'm sad","i feel sad","i am upset","i'm upset","i feel upset",
+        "i am grieving","i'm grieving","i am depressed","i feel depressed","i am anxious","i feel anxious",
+        "bad news","passed away","has died"];
+    if v1_affect_has(low,distress) { affect_apply(s.affect,"owner.distress","session log: explicit expression",now); }
+    var delight: Array<string> = ["that's wonderful","that is wonderful","great news","i am happy","i'm happy",
+        "i am delighted","i love it","that's brilliant","that is brilliant","fantastic news"];
+    if v1_affect_has(low,delight) { affect_apply(s.affect,"owner.delight","session log: explicit expression",now); }
+    affect_decay(s.affect,now);
+}
+// Register (§3.3 point 3): a name for the current posture, shown on
+// the surface — state made visible, not a performed mood.
+fn v1_affect_register(st: AffectState) -> string {
+    if affect_get(st,"loss") >= 0.30 { return "subdued"; }
+    if affect_get(st,"play") >= 0.55 && affect_get(st,"loss") < 0.20 { return "warm"; }
+    return "plain";
+}
+// The thresholds the current state implies, in words, for the
+// surface. These strings describe the predicates below; if the two
+// ever disagree, the predicates govern and this text is the bug.
+fn v1_affect_thresholds(st: AffectState) -> string {
+    var parts: Array<string> = [];
+    if affect_get(st,"caution") >= 0.45 { push(parts,"evidence bar raised (caution) — abstention stays pure"); }
+    if affect_get(st,"seeking") >= 0.70 { push(parts,"wide Pandora probe armed (seeking)"); }
+    if affect_get(st,"frustration") >= 0.60 && affect_get(st,"caution") < 0.45 { push(parts,"strategy switch armed (frustration) — a marked TESTING guess may be offered on abstention"); }
+    if len(parts) == 0 { return "standard"; }
+    return join(parts,"; ");
+}
+fn v1_affect_line(var s: V1Session) -> string {
+    affect_decay(s.affect,now_ms());
+    var line: string = affect_summary(s.affect) + " · register " + v1_affect_register(s.affect)
+        + " · thresholds: " + v1_affect_thresholds(s.affect);
+    let h: string = affect_health(s.affect);
+    if len(h) > 0 { line = line + " · HEALTH: " + h; }
+    return line;
+}
+// Attention (§3.3 point 1): seeking directs the recall interface to
+// look wider — a second Pandora probe in the question's own key
+// terms when the first probe answered UNKNOWN. It can only add
+// evidence; it never displaces an answer already earned, and the
+// verified estate is never reordered below the web (the web stays
+// last, exactly where the internet build put it).
+fn v1_affect_wide(s: V1Session) -> bool { return affect_get(s.affect,"seeking") >= 0.70; }
+fn v1_pandora_terms(q: string) -> V1Turn {
+    var terms: Array<string> = v1_terms(q);
+    if len(terms) == 0 { return v1_turn(q,"","","",""); }
+    let tq: string = join(terms," ");
+    if tq == ep_trim_lower(q) { return v1_turn(q,"","","",""); }
+    let t: V1Turn = v1_pandora(tq);
+    if t.route == "pandora" {
+        // Keep the user's question on the turn; widen the source
+        // line so the wider probe is visible in the record.
+        return v1_turn(q,t.reply,"pandora",t.source + " · wide probe (affect: seeking)",t.status);
+    }
+    return v1_turn(q,"","","","");
+}
+// Persist-vs-abstain (§3.3 point 2): frustration ends a retry budget
+// and forces a strategy switch. On the preview the switch is: offer
+// the model's own answer, explicitly as an unverified TESTING guess,
+// beside the abstention — never instead of it, never unmarked. The
+// server applies this predicate; caution vetoes it (a raised
+// evidence bar means the abstention stays pure).
+fn v1_affect_guess_ok(s: V1Session) -> bool {
+    return affect_get(s.affect,"frustration") >= 0.60 && affect_get(s.affect,"caution") < 0.45;
+}
+// The /affect page: the full state dump for this session, with its
+// recent event history — inspectability as a surface (§3.1).
+fn v1_affect_page(var s: V1Session) -> string {
+    affect_decay(s.affect,now_ms());
+    var page: string = "<h2>Affect state</h2><p class='hint'>This conversation's affect layer: instrument variables, their provenance, and the thresholds they set. Private to this session's store, held with its Nodus memory — never shared, never merged into Pandora.</p>";
+    page = page + "<div class='answer'>" + v1_html(affect_dump(s.affect,now_ms())) + "</div>";
+    page = page + "<h2>Recent appraisal events</h2>";
+    if len(s.affect.events) == 0 { page = page + "<p class='hint'>No events appraised yet in this conversation.</p>"; }
+    var i: i64 = len(s.affect.events);
+    while i > 0 {
+        i = i - 1;
+        let e: AffectEvent = s.affect.events[i];
+        page = page + "<div class='cite'>" + v1_html(e.kind) + " — " + v1_html(e.detail) + "</div>";
+    }
+    page = page + "<p class='hint'>Modulations live today: memory writes carry their affect tag (see Sources &amp; memory); the abstention register follows the loss variable; a wide Pandora probe arms at seeking 0.70; a marked TESTING guess may be offered on abstention at frustration 0.60 unless caution vetoes it. Trained affect, affect-driven curriculum authority, cross-Moliboo affect and inferred user affect are NOT built — research-only, per CORDON-AFFECT.md §5.3.</p>";
+    return page;
+}

@@ -1,0 +1,103 @@
+// tests/affect_test.cor — unit tests for tools/affect/affect.cor.
+// Covers: the closed vocabulary (refusals), per-kind deltas, decay,
+// clamping, provenance, the depression-configuration health report,
+// the affect tag, and save/load round-trip.
+fn at_req(cond: bool, what: string) {
+    if !cond { print("AFFECT_TEST_FAIL " + what); exit(1); }
+}
+fn at_near(a: f64, b: f64) -> bool {
+    var d: f64 = a - b;
+    if d < 0.0 { d = 0.0 - d; }
+    return d < 0.011;
+}
+fn main() {
+    let t0: i64 = 1000000000000;
+    var st: AffectState = affect_new(t0);
+    at_req(at_near(affect_get(st,"seeking"),0.30),"initial seeking");
+    at_req(at_near(affect_get(st,"care"),0.40),"initial care");
+    at_req(len(affect_health(st)) == 0,"no fault at birth");
+
+    // The vocabulary is closed: engagement-shaped kinds are refused
+    // and change nothing. This is §4's refusal, enforced in code.
+    let care_before: f64 = affect_get(st,"care");
+    at_req(!affect_apply(st,"engagement.session_length","user stayed 30 min",t0),"session length refused");
+    at_req(!affect_apply(st,"engagement.approval","user praised the answer",t0),"approval refused");
+    at_req(!affect_apply(st,"user.happiness_inferred","model guessed a mood",t0),"inferred user affect refused");
+    at_req(at_near(affect_get(st,"care"),care_before),"refusals move nothing");
+    at_req(len(st.rejected) == 3,"refusals recorded");
+
+    // Deltas: an explicit distress expression raises care and loss,
+    // suppresses play (§2 care/grief rows).
+    at_req(affect_apply(st,"owner.distress","session log: explicit expression",t0),"distress applies");
+    at_req(at_near(affect_get(st,"care"),0.65),"care 0.40+0.25");
+    at_req(at_near(affect_get(st,"loss"),0.30),"loss 0+0.30");
+    at_req(at_near(affect_get(st,"play"),0.0),"play suppressed to floor");
+
+    // Provenance: the variable remembers what moved it.
+    var found: bool = false;
+    for i in 0..len(st.vars) {
+        if st.vars[i].name == "care" && st.vars[i].last_event == "owner.distress" && st.vars[i].moves == 1 { found = true; }
+    }
+    at_req(found,"provenance recorded on care");
+
+    // Clamping: repeated revocations cannot push past 1.0.
+    var st2: AffectState = affect_new(t0);
+    var i: i64 = 0;
+    while i < 10 { affect_apply(st2,"verify.revoked","clamp drive",t0); i = i + 1; }
+    at_req(affect_get(st2,"loss") <= 1.0 && affect_get(st2,"caution") <= 1.0,"clamped at 1.0");
+    at_req(at_near(affect_get(st2,"loss"),1.0),"loss saturates");
+
+    // Decay: frustration (30 min half-life) raised, then 30 min pass.
+    var st3: AffectState = affect_new(t0);
+    affect_apply(st3,"work.blocked","decay drive",t0);
+    affect_apply(st3,"work.blocked","decay drive",t0);
+    let f0: f64 = affect_get(st3,"frustration");
+    at_req(at_near(f0,0.36),"frustration 2x0.18");
+    affect_decay(st3,t0 + 1800000);
+    at_req(at_near(affect_get(st3,"frustration"),f0 * 0.5),"frustration halves in one half-life");
+
+    // The depression configuration: sustained loss suppresses
+    // seeking through the vocabulary alone (black-box).
+    var st4: AffectState = affect_new(t0);
+    var t: i64 = t0;
+    var r: i64 = 0;
+    while r < 4 {
+        affect_apply(st4,"verify.revoked","drive",t);
+        affect_apply(st4,"lineage.quarantined","drive",t);
+        affect_apply(st4,"verify.contradicted","drive",t);
+        t = t + 3600000;
+        r = r + 1;
+    }
+    // Health is read as of the last event (t0+3h): the configuration
+    // is a sustained state, not a latch — an extra hour of decay
+    // toward base would lift seeking again, which is the design
+    // working as specified, not the fault clearing itself.
+    at_req(affect_get(st4,"loss") >= 0.60,"drive: loss high");
+    at_req(affect_get(st4,"seeking") <= 0.15,"drive: seeking collapsed");
+    at_req(len(affect_health(st4)) > 0,"drive: fault reported");
+
+    // The tag carries the firing event and a priority (§3.4).
+    var st5: AffectState = affect_new(t0);
+    affect_apply(st5,"owner.correction","session log: correction",t0);
+    let tag: string = affect_tag(st5,"owner.correction");
+    at_req(af_contains(tag,"fired by owner.correction"),"tag names its event");
+    at_req(af_contains(tag,"priority"),"tag carries priority");
+    at_req(affect_priority(st5) >= 0.50,"priority at least baseline after correction");
+
+    // Save/load round-trip preserves values and provenance.
+    let path: string = "build/affect-test-state.txt";
+    at_req(affect_save(st5,path),"save");
+    let back: AffectState = affect_load(path,t0);
+    at_req(at_near(affect_get(back,"caution"),affect_get(st5,"caution")),"round-trip caution");
+    at_req(back.applied == st5.applied,"round-trip applied count");
+    var prov: bool = false;
+    for j in 0..len(back.vars) { if back.vars[j].name == "caution" && back.vars[j].last_event == "owner.correction" { prov = true; } }
+    at_req(prov,"round-trip provenance");
+
+    // The dump never claims a feeling (§4): it must carry the
+    // TESTING/UNKNOWN sentence and must not contain "I feel".
+    let dump: string = affect_dump(st5,t0);
+    at_req(af_contains(dump,"TESTING/UNKNOWN"),"dump carries the honesty sentence");
+    at_req(!af_contains(dump,"I feel"),"dump never says I feel");
+    print("AFFECT_TEST_PASS");
+}

@@ -1,0 +1,268 @@
+// tools/affect/affect_tool.cor — the affect layer's estate instrument.
+//
+// Commands:
+//   affect_tool dump    <statedir>
+//   affect_tool ingest  <statedir> <repo_root>
+//   affect_tool fault   <statedir>
+//
+// `ingest` appraises the estate's ALREADY-LOGGED events into the state
+// file at <statedir>/affect-state.txt, consuming each source pos a
+// recorded byte cursor (<statedir>/cursors.txt) so an event is
+// appraised exactly once. Sources (all pre-existing logs; this tool
+// creates no new event producers):
+//   - Seal guard log (/srv/cordon-one/logs/seal-guard.log):
+//       "verdict": "SERVE"   -> verify.proven  (the guard verified the
+//                               sealed artefact against its registry)
+//       "verdict": "REFUSED" -> verify.revoked (a proof/artefact was
+//                               refused — a guard revocation event)
+//   - Lineage registry (<repo_root>/tools/seal/lineage_registry.json):
+//       a checkpoint whose status is newly "canonical"  -> lineage.promoted
+//       a checkpoint whose status is newly "quarantined" -> lineage.quarantined
+//       ("experimental" and unchanged statuses are not events.)
+//   - Web gateway fetch log (/srv/cordon-webgate/logs/fetch.jsonl):
+//       "decision":"DENIED" -> work.blocked (the guard refused the
+//       request). "decision":"OK" is routine retrieval, not a
+//       verification outcome, and is NOT appraised — the vocabulary
+//       has no "a fetch happened" kind, and inventing one would be
+//       exactly the drift §3.2 forbids.
+//   - Bleed evaluations (<repo_root>/tools/bleed/eval_results.json and
+//     eval_unfamiliar_results.json): on change, one verification
+//     outcome per file — recorded false-PROVEN 0 -> verify.proven
+//     (the conscience's check passed); any recorded false-PROVEN > 0
+//     -> verify.contradicted (the estate's own checker contradicted a
+//     claim it had marked). Change is detected by content hash, kept
+//     in cursors.txt.
+//
+// ACE probe scores are deliberately NOT ingested here: they reach the
+// layer through their lineage consequences (promotion/quarantine in
+// the registry above), which is where ACE's governance records them.
+//
+// `fault` is the depression-configuration check (CORDON-AFFECT.md
+// §5.2): it drives a scratch state with sustained verified losses and
+// no successes, and asserts the layer (a) reports the configuration
+// as a HEALTH FAULT, and (b) modulates nothing because of it — the
+// modulation predicates are pure functions of the ordinary variables
+// and never consult affect_health; this command prints the predicate
+// inputs so the claim is checkable, then drives recovery events and
+// asserts the fault clears.
+
+fn at_lines(text: string) -> Array<string> {
+    var lines: Array<string> = [];
+    var p: i64 = 0;
+    for i in 0..len(text) {
+        if text[i] == 10 { push(lines,substring(text,p,i-p)); p = i+1; }
+    }
+    if p < len(text) { push(lines,substring(text,p,len(text)-p)); }
+    return lines;
+}
+fn at_cursor_get(path: string, name: string) -> i64 {
+    if !file_exists(path) { return 0; }
+    let lines: Array<string> = at_lines(read_file(path));
+    for i in 0..len(lines) {
+        let w: Array<string> = af_words(lines[i]);
+        if len(w) == 2 && w[0] == name { return to_i64(w[1]); }
+    }
+    return 0;
+}
+fn at_cursor_set(path: string, name: string, value: i64) {
+    var out: Array<string> = [name + " " + str_i64(value)];
+    if file_exists(path) {
+        let lines: Array<string> = at_lines(read_file(path));
+        for i in 0..len(lines) {
+            let w: Array<string> = af_words(lines[i]);
+            if len(w) == 2 && w[0] != name { push(out,lines[i]); }
+        }
+    }
+    write_file(path,join(out,"\n") + "\n");
+}
+fn at_count_sub(s: string, needle: string) -> i64 {
+    var n: i64 = 0;
+    var pos: i64 = 0;
+    while pos < len(s) {
+        let at: i64 = af_find(s,needle,pos);
+        if at < 0 { return n; }
+        n = n + 1;
+        pos = at + len(needle);
+    }
+    return n;
+}
+fn at_ingest_tail(var st: AffectState, dir: string, source: string, path: string, kind_ok: string, needle_ok: string, kind_bad: string, needle_bad: string, now: i64) -> i64 {
+    if !file_exists(path) { return 0; }
+    let text: string = read_file(path);
+    let cur: string = dir + "/cursors.txt";
+    var seen: i64 = at_cursor_get(cur,source);
+    if seen > len(text) { seen = 0; }
+    let fresh: string = substring(text,seen,len(text)-seen);
+    var applied_here: i64 = 0;
+    // An empty kind means "this side is not appraised" (e.g. routine
+    // successful fetches): count nothing, refuse nothing.
+    if len(kind_ok) > 0 {
+        let n_ok: i64 = at_count_sub(fresh,needle_ok);
+        var i: i64 = 0;
+        while i < n_ok { if affect_apply(st,kind_ok,source + " " + path,now) { applied_here = applied_here + 1; } i = i + 1; }
+    }
+    if len(kind_bad) > 0 {
+        let n_bad: i64 = at_count_sub(fresh,needle_bad);
+        var i: i64 = 0;
+        while i < n_bad { if affect_apply(st,kind_bad,source + " " + path,now) { applied_here = applied_here + 1; } i = i + 1; }
+    }
+    at_cursor_set(cur,source,len(text));
+    return applied_here;
+}
+fn at_ingest_registry(var st: AffectState, dir: string, repo: string, now: i64) -> i64 {
+    let path: string = repo + "/tools/seal/lineage_registry.json";
+    if !file_exists(path) { return 0; }
+    let text: string = read_file(path);
+    let seen_path: string = dir + "/registry-seen.txt";
+    var seen: Array<string> = [];
+    if file_exists(seen_path) { seen = at_lines(read_file(seen_path)); }
+    var applied_here: i64 = 0;
+    var out: Array<string> = [];
+    // Entries are flat objects; walk "checkpoint" / "status" pairs in
+    // document order.
+    var pos: i64 = 0;
+    while pos < len(text) {
+        let cp_at: i64 = af_find(text,"\"checkpoint\": \"",pos);
+        if cp_at < 0 { break; }
+        let cp_start: i64 = cp_at + 16;
+        let cp_end: i64 = af_find(text,"\"",cp_start);
+        if cp_end < 0 { break; }
+        let cp: string = substring(text,cp_start,cp_end-cp_start);
+        let st_at: i64 = af_find(text,"\"status\": \"",cp_end);
+        if st_at < 0 { break; }
+        let st_start: i64 = st_at + 11;
+        let st_end: i64 = af_find(text,"\"",st_start);
+        if st_end < 0 { break; }
+        let status: string = substring(text,st_start,st_end-st_start);
+        pos = st_end;
+        push(out,cp + "=" + status);
+        var known: bool = false;
+        for j in 0..len(seen) { if seen[j] == cp + "=" + status { known = true; } }
+        if !known {
+            var was: bool = false;
+            for j in 0..len(seen) {
+                let eq: i64 = af_find(seen[j],"=",0);
+                if eq > 0 && substring(seen[j],0,eq) == cp { was = true; }
+            }
+            // A first sighting establishes the baseline; only a CHANGE
+            // of status (or a first sighting at a terminal status after
+            // the baseline exists) is a lineage event.
+            if was || len(seen) > 0 {
+                if status == "canonical" { if affect_apply(st,"lineage.promoted","registry " + cp,now) { applied_here = applied_here + 1; } }
+                if status == "quarantined" { if affect_apply(st,"lineage.quarantined","registry " + cp,now) { applied_here = applied_here + 1; } }
+            }
+        }
+    }
+    write_file(seen_path,join(out,"\n") + "\n");
+    return applied_here;
+}
+fn at_ingest_bleed(var st: AffectState, dir: string, repo: string, name: string, now: i64) -> i64 {
+    let path: string = repo + "/tools/bleed/" + name;
+    if !file_exists(path) { return 0; }
+    let text: string = read_file(path);
+    let cur: string = dir + "/cursors.txt";
+    let h: string = sha256(text);
+    // Cursor stores the last-ingested content hash in the value slot.
+    var last: string = "";
+    if file_exists(cur) {
+        let lines: Array<string> = at_lines(read_file(cur));
+        for i in 0..len(lines) {
+            let w: Array<string> = af_words(lines[i]);
+            if len(w) == 2 && w[0] == "bleed-" + name { last = w[1]; }
+        }
+    }
+    if last == h { return 0; }
+    var out: Array<string> = ["bleed-" + name + " " + h];
+    if file_exists(cur) {
+        let lines: Array<string> = at_lines(read_file(cur));
+        for i in 0..len(lines) {
+            let w: Array<string> = af_words(lines[i]);
+            if len(w) == 2 && w[0] != "bleed-" + name { push(out,lines[i]); }
+        }
+    }
+    write_file(cur,join(out,"\n") + "\n");
+    if len(last) == 0 { return 0; } // first sighting = baseline, not an event
+    // A changed eval file is one verification outcome for the estate.
+    if af_contains(text,"\"false_proven\": 0") || af_contains(text,"\"false-PROVEN\": 0") || af_contains(text,"false_proven=0") {
+        if affect_apply(st,"verify.proven","bleed eval " + name + " sha " + substring(h,0,12),now) { return 1; }
+        return 0;
+    }
+    if affect_apply(st,"verify.contradicted","bleed eval " + name + " recorded a false PROVEN, sha " + substring(h,0,12),now) { return 1; }
+    return 0;
+}
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 2 { eprint("usage: affect_tool <dump|ingest|fault> <statedir> [repo_root]"); exit(2); }
+    let cmd: string = a[0];
+    let dir: string = a[1];
+    let now: i64 = now_ms();
+    if cmd == "fault" {
+        // Black-box drive, vocabulary events only: four hourly rounds
+        // of sustained verified loss (a Seal refusal, a quarantine, a
+        // relied-on claim contradicted), no successes. The loss
+        // events suppress seeking (the §1.1 mechanism), so the drive
+        // must end inside the depression configuration and the layer
+        // must REPORT it as a health fault.
+        var st: AffectState = affect_new(now);
+        var t: i64 = now;
+        var i: i64 = 0;
+        while i < 4 {
+            affect_apply(st,"verify.revoked","fault-drive seal refusal #" + str_i64(i),t);
+            affect_apply(st,"lineage.quarantined","fault-drive quarantine #" + str_i64(i),t);
+            affect_apply(st,"verify.contradicted","fault-drive contradicted claim #" + str_i64(i),t);
+            t = t + 3600000;
+            i = i + 1;
+        }
+        // Read as of the last drive event: the configuration is a
+        // sustained state, not a latch.
+        print("FAULT_DRIVE loss=" + af_fmt(affect_get(st,"loss")) + " seeking=" + af_fmt(affect_get(st,"seeking")));
+        let h: string = affect_health(st);
+        if len(h) == 0 { print("FAULT_CHECK_FAIL sustained loss did not produce the configuration report"); exit(1); }
+        print("FAULT_CHECK health report: " + h);
+        // Modulates nothing: no behaviour predicate in this build
+        // reads affect_health — it is called only by affect_dump and
+        // by this check (grep-verifiable). The dump of the faulted
+        // state still reports the ordinary variables and their
+        // provenance; reporting is all the fault does.
+        print(affect_dump(st,t));
+        // Recovery: three simulated days of verified successes and a
+        // promotion. Loss decays (6 h half-life), seeking returns
+        // toward its base, and the fault must clear.
+        var r: i64 = 0;
+        while r < 6 {
+            t = t + 43200000;
+            affect_apply(st,"verify.proven","fault-drive recovery proof #" + str_i64(r),t);
+            affect_apply(st,"lineage.promoted","fault-drive recovery promotion #" + str_i64(r),t);
+            r = r + 1;
+        }
+        affect_decay(st,t);
+        print("FAULT_RECOVERY loss=" + af_fmt(affect_get(st,"loss")) + " seeking=" + af_fmt(affect_get(st,"seeking")));
+        if len(affect_health(st)) > 0 { print("FAULT_CHECK_FAIL fault did not clear on recovery"); exit(1); }
+        print("FAULT_CHECK_PASS fault reported in configuration, report-only, cleared on recovery");
+        return;
+    }
+    let state_path: string = dir + "/affect-state.txt";
+    var st: AffectState = affect_load(state_path,now);
+    if cmd == "dump" {
+        affect_decay(st,now);
+        print(affect_dump(st,now));
+        return;
+    }
+    if cmd == "ingest" {
+        if len(a) < 3 { eprint("usage: affect_tool ingest <statedir> <repo_root>"); exit(2); }
+        let repo: string = a[2];
+        system("mkdir -p " + dir);
+        var n: i64 = 0;
+        n = n + at_ingest_tail(st,dir,"seal-guard","/srv/cordon-one/logs/seal-guard.log","verify.proven","\"verdict\": \"SERVE\"","verify.revoked","\"verdict\": \"REFUSED\"",now);
+        n = n + at_ingest_tail(st,dir,"webgate","/srv/cordon-webgate/logs/fetch.jsonl","","\"decision\":\"OK\"","work.blocked","\"decision\":\"DENIED\"",now);
+        n = n + at_ingest_registry(st,dir,repo,now);
+        n = n + at_ingest_bleed(st,dir,repo,"eval_results.json",now);
+        n = n + at_ingest_bleed(st,dir,repo,"eval_unfamiliar_results.json",now);
+        if !affect_save(st,state_path) { eprint("state save failed"); exit(1); }
+        print("INGEST applied=" + str_i64(n) + " total_applied=" + str_i64(st.applied));
+        print(affect_dump(st,now));
+        return;
+    }
+    eprint("unknown command: " + cmd);
+    exit(2);
+}

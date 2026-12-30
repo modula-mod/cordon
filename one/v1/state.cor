@@ -14,6 +14,12 @@ struct V1Turn {
     source: string;
     status: string;
     generated: i64;
+    // Affect note (2026-12-30): the instrument-state line that
+    // governed this turn, set by the affect appraisal in v1_assist.
+    // "" for turns produced outside the appraised path. Presentation
+    // only — it never feeds the ledger event (v1_event is unchanged,
+    // so payload hashes verify identically across format versions).
+    note: string;
 }
 struct V1Session {
     path: string;
@@ -23,12 +29,19 @@ struct V1Session {
     focus: string;
     prior: string;
     revision: i64;
+    // Affect state layer (tools/affect/affect.cor): this session's
+    // own variables — private state held with Nodus, never shared,
+    // never merged into Pandora (CORDON-AFFECT.md §3.4 as
+    // reconciled). last_ms is the wall time of the last stored turn,
+    // the session log's only clock, used for the reunion event.
+    affect: AffectState;
+    last_ms: i64;
 }
 fn v1_empty(path: string) -> V1Session {
-    return V1Session {path:path,turns:[],memory:nodus_new(),docs:[],focus:"",prior:"",revision:0};
+    return V1Session {path:path,turns:[],memory:nodus_new(),docs:[],focus:"",prior:"",revision:0,affect:affect_new(0),last_ms:0};
 }
 fn v1_turn(q: string, r: string, route: string, source: string, status: string) -> V1Turn {
-    return V1Turn {prompt:q,reply:r,route:route,source:source,status:status,generated:0};
+    return V1Turn {prompt:q,reply:r,route:route,source:source,status:status,generated:0,note:""};
 }
 fn v1_raw_lines(s: string) -> Array<string> {
     var lines: Array<string> = [];
@@ -85,18 +98,37 @@ fn v1_store(var s: V1Session, key: string, turn: V1Turn) -> bool {
     if len(mac) == 0 || led_verify(lp,key) != "" { return false; }
     push(s.turns,turn);
     s.revision = s.revision+1;
-    var parts: Array<string> = [v1_field(str_i64(s.revision)),v1_field(s.focus),v1_field(s.prior),
+    s.last_ms = now_ms();
+    // Format A2 (2026-12-30): adds, over the original layout, the
+    // session clock, each record's affect tag, the affect state
+    // block, and each turn's affect note. v1_restore reads BOTH
+    // layouts; stores written before A2 keep restoring, and are
+    // upgraded to A2 on their next store. The first field is the
+    // version marker — a v1 file's first field is a decimal
+    // revision, which can never equal "A2".
+    var parts: Array<string> = [v1_field("A2"),v1_field(str_i64(s.revision)),v1_field(s.focus),v1_field(s.prior),v1_field(str_i64(s.last_ms)),
         v1_field(str_i64(s.memory.turn_counter)),v1_field(str_i64(s.memory.epoch)),v1_field(str_i64(len(s.memory.recs)))];
     for i in 0..len(s.memory.recs) {
         let r: NodusRecord = s.memory.recs[i];
-        push(parts,v1_field(r.key)+v1_field(r.val)+v1_field(r.source)+v1_field(str_i64(r.turn))+v1_field(str_i64(r.version))+v1_field(str_i64(r.status))+v1_field(str_f64(r.confidence)));
+        push(parts,v1_field(r.key)+v1_field(r.val)+v1_field(r.source)+v1_field(str_i64(r.turn))+v1_field(str_i64(r.version))+v1_field(str_i64(r.status))+v1_field(str_f64(r.confidence))+v1_field(r.affect_tag));
+    }
+    push(parts,v1_field(str_i64(len(s.affect.vars))));
+    for i in 0..len(s.affect.vars) {
+        let v: AffectVar = s.affect.vars[i];
+        push(parts,v1_field(v.name)+v1_field(str_i64(ftrunc(v.value * 1000.0 + 0.5)))+v1_field(str_i64(ftrunc(v.base * 1000.0 + 0.5)))
+            +v1_field(str_i64(v.half_life_ms))+v1_field(str_i64(v.last_ms))+v1_field(str_i64(v.moves))+v1_field(v.last_event)+v1_field(v.last_detail));
+    }
+    push(parts,v1_field(str_i64(s.affect.applied))+v1_field(str_i64(s.affect.updated_ms))+v1_field(str_i64(len(s.affect.events))));
+    for i in 0..len(s.affect.events) {
+        let e: AffectEvent = s.affect.events[i];
+        push(parts,v1_field(e.kind)+v1_field(e.detail)+v1_field(str_i64(e.at_ms)));
     }
     push(parts,v1_field(str_i64(len(s.docs))));
     for j in 0..len(s.docs) { push(parts,v1_field(s.docs[j].name)+v1_field(s.docs[j].body)); }
     push(parts,v1_field(str_i64(len(s.turns))));
     for k in 0..len(s.turns) {
         let t: V1Turn = s.turns[k];
-        push(parts,v1_field(t.prompt)+v1_field(t.reply)+v1_field(t.route)+v1_field(t.source)+v1_field(t.status)+v1_field(str_i64(t.generated)));
+        push(parts,v1_field(t.prompt)+v1_field(t.reply)+v1_field(t.route)+v1_field(t.source)+v1_field(t.status)+v1_field(str_i64(t.generated))+v1_field(t.note));
     }
     let data: string = join(parts,"");
     if !write_file(d + "/pending",hmac_led(key,s.path + "|" + data) + data) { return false; }
@@ -114,7 +146,9 @@ fn v1_restore(var s: V1Session,key: string) -> bool {
     let data: string = substring(raw,64,len(raw)-64);
     if substring(raw,0,64) != hmac_led(key,s.path + "|" + data) { return false; }
     var p: Array<i64> = [0];
-    s.revision = to_i64(v1_get(data,p));
+    let first: string = v1_get(data,p);
+    if first == "A2" { return v1_parse2(s,data,p,events); }
+    s.revision = to_i64(first);
     if s.revision != len(events) || s.revision > 128 { return false; }
     s.focus = v1_get(data,p);
     s.prior = v1_get(data,p);
@@ -129,7 +163,7 @@ fn v1_restore(var s: V1Session,key: string) -> bool {
         let ver: i64 = to_i64(v1_get(data,p));
         let status: i64 = to_i64(v1_get(data,p));
         let conf: f64 = to_f64(v1_get(data,p));
-        push(s.memory.recs,NodusRecord {key:k,key_norm:nodus_norm_key(k),val:value,source:src,turn:at,version:ver,status:status,confidence:conf});
+        push(s.memory.recs,NodusRecord {key:k,key_norm:nodus_norm_key(k),val:value,source:src,turn:at,version:ver,status:status,confidence:conf,affect_tag:""});
     }
     let nd: i64 = to_i64(v1_get(data,p));
     for i in 0..nd {
@@ -147,6 +181,80 @@ fn v1_restore(var s: V1Session,key: string) -> bool {
         let status: string = v1_get(data,p);
         var t: V1Turn = v1_turn(q,r,route,source,status);
         t.generated = to_i64(v1_get(data,p));
+        let cols: Array<string> = words_of(events[i]);
+        if len(cols) < 3 || cols[1] != str_i64(i+1) || cols[2] != t.route
+            || field_of(events[i],"payload_sha") != sha256(v1_event(t)) { return false; }
+        push(s.turns,t);
+    }
+    return len(data) == p[0] && s.revision == nt;
+}
+// Format A2 parse (see v1_store): same fail-closed invariants as the
+// original layout — revision must equal the ledger length, the turn
+// count must equal it too, every turn's payload hash must match its
+// ledger event, and the cursor must end exactly at the data's end.
+// A2 adds the session clock, per-record affect tags, the affect
+// state block, and per-turn affect notes.
+fn v1_parse2(var s: V1Session, data: string, var p: Array<i64>, events: Array<string>) -> bool {
+    s.revision = to_i64(v1_get(data,p));
+    if s.revision != len(events) || s.revision > 128 { return false; }
+    s.focus = v1_get(data,p);
+    s.prior = v1_get(data,p);
+    s.last_ms = to_i64(v1_get(data,p));
+    s.memory.turn_counter = to_i64(v1_get(data,p));
+    s.memory.epoch = to_i64(v1_get(data,p));
+    let n: i64 = to_i64(v1_get(data,p));
+    for i in 0..n {
+        let k: string = v1_get(data,p);
+        let value: string = v1_get(data,p);
+        let src: string = v1_get(data,p);
+        let at: i64 = to_i64(v1_get(data,p));
+        let ver: i64 = to_i64(v1_get(data,p));
+        let status: i64 = to_i64(v1_get(data,p));
+        let conf: f64 = to_f64(v1_get(data,p));
+        let tag: string = v1_get(data,p);
+        push(s.memory.recs,NodusRecord {key:k,key_norm:nodus_norm_key(k),val:value,source:src,turn:at,version:ver,status:status,confidence:conf,affect_tag:tag});
+    }
+    let nv: i64 = to_i64(v1_get(data,p));
+    if nv != 7 { return false; }
+    s.affect.vars = [];
+    for i in 0..nv {
+        let nm: string = v1_get(data,p);
+        let val: f64 = (to_i64(v1_get(data,p)) * 1.0) / 1000.0;
+        let bs: f64 = (to_i64(v1_get(data,p)) * 1.0) / 1000.0;
+        let hl: i64 = to_i64(v1_get(data,p));
+        let lm: i64 = to_i64(v1_get(data,p));
+        let mv: i64 = to_i64(v1_get(data,p));
+        let le: string = v1_get(data,p);
+        let ld: string = v1_get(data,p);
+        push(s.affect.vars,AffectVar {name:nm,value:val,base:bs,half_life_ms:hl,last_ms:lm,moves:mv,last_event:le,last_detail:ld});
+    }
+    s.affect.applied = to_i64(v1_get(data,p));
+    s.affect.updated_ms = to_i64(v1_get(data,p));
+    let ne: i64 = to_i64(v1_get(data,p));
+    s.affect.events = [];
+    for i in 0..ne {
+        let kd: string = v1_get(data,p);
+        let dt: string = v1_get(data,p);
+        let am: i64 = to_i64(v1_get(data,p));
+        push(s.affect.events,AffectEvent {kind:kd,detail:dt,at_ms:am});
+    }
+    let nd: i64 = to_i64(v1_get(data,p));
+    for i in 0..nd {
+        let name: string = v1_get(data,p);
+        let body: string = v1_get(data,p);
+        push(s.docs,v1_index(name,body));
+    }
+    let nt: i64 = to_i64(v1_get(data,p));
+    if nt != len(events) { return false; }
+    for i in 0..nt {
+        let q: string = v1_get(data,p);
+        let r: string = v1_get(data,p);
+        let route: string = v1_get(data,p);
+        let source: string = v1_get(data,p);
+        let status: string = v1_get(data,p);
+        var t: V1Turn = v1_turn(q,r,route,source,status);
+        t.generated = to_i64(v1_get(data,p));
+        t.note = v1_get(data,p);
         let cols: Array<string> = words_of(events[i]);
         if len(cols) < 3 || cols[1] != str_i64(i+1) || cols[2] != t.route
             || field_of(events[i],"payload_sha") != sha256(v1_event(t)) { return false; }

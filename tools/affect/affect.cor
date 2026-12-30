@@ -1,0 +1,392 @@
+// tools/affect/affect.cor — the Cordon affect state layer (core module).
+//
+// Implements docs/v1/CORDON-AFFECT.md §3/§5.1 as a governed state layer:
+// named, inspectable variables, a bounded appraisal step over a FIXED
+// event vocabulary, decay, and a state dump whose every value is
+// PROVEN-about-itself (a fact about the instrument, reproducible from
+// this state). Per CORDON-MIND.md's composition and the 2026-12-30
+// reconciliation, this layer is NOT a tenth component and owns no
+// interface: it is cross-cutting state, written by events arriving over
+// the existing interfaces and read at defined points. It cannot fetch
+// knowledge, execute, mark claims, or change weights.
+//
+// HONESTY RULES (CORDON-AFFECT.md §4 — load-bearing, do not soften):
+// - This module reports variable values. It never emits "I feel ...".
+//   Any claim of subjective feeling stays TESTING/UNKNOWN permanently;
+//   affect_dump prints that sentence verbatim.
+// - Affect is never a lever on the user: no manufactured states, no
+//   performed distress, no engagement-optimised display. The event
+//   vocabulary below is closed: engagement metrics, session length and
+//   the user's approval as such are NOT events, arrive over no
+//   interface, and affect_apply REFUSES them (recorded in `rejected`).
+// - Where care and the user's explicit instruction conflict, the
+//   instruction wins and the concern is stated once, plainly. User
+//   authority overrides care — care is a drive, not a veto.
+//
+// The delta values below are calibration, labelled TESTING in the
+// build record: the STRUCTURE (vocabulary, provenance, decay, refusal)
+// is the design; the magnitudes are inspectable and tunable, and every
+// change to them is visible in this file's history.
+
+struct AffectVar {
+    name: string;
+    value: f64;         // intensity, 0..1
+    base: f64;          // the level decay returns it toward
+    half_life_ms: i64;  // decay half-life toward base
+    last_ms: i64;       // when an event last moved this variable
+    last_event: string; // the event kind that last moved it (provenance)
+    last_detail: string;// source reference for that event
+    moves: i64;         // how many events have moved this variable
+}
+struct AffectEvent {
+    kind: string;
+    detail: string;
+    at_ms: i64;
+}
+struct AffectState {
+    vars: Array<AffectVar>;
+    events: Array<AffectEvent>; // bounded history, newest last (cap 64)
+    rejected: Array<string>;    // kinds refused as outside the vocabulary
+    applied: i64;               // total events applied, all time
+    updated_ms: i64;            // last appraisal time (decay anchor)
+}
+
+fn af_clamp(x: f64) -> f64 {
+    if x < 0.0 { return 0.0; }
+    if x > 1.0 { return 1.0; }
+    return x;
+}
+// Substring search, local to this module so the layer builds without
+// dragging the dataset/inference chain into small tools.
+fn af_find(s: string, needle: string, start: i64) -> i64 {
+    if len(needle) == 0 { return start; }
+    var i: i64 = start;
+    while i + len(needle) <= len(s) {
+        var ok: bool = true;
+        for j in 0..len(needle) { if s[i+j] != needle[j] { ok = false; } }
+        if ok { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn af_contains(s: string, needle: string) -> bool { return af_find(s,needle,0) >= 0; }
+fn af_fmt(x: f64) -> string {
+    // 0.000–1.000, three decimals, no float formatting surprises.
+    var m: i64 = ftrunc(x * 1000.0 + 0.5);
+    if m < 0 { m = 0; }
+    if m > 1000 { m = 1000; }
+    var frac: string = str_i64(m - (m / 1000) * 1000);
+    while len(frac) < 3 { frac = "0" + frac; }
+    return str_i64(m / 1000) + "." + frac;
+}
+fn af_var(name: string, value: f64, base: f64, half_life_ms: i64) -> AffectVar {
+    return AffectVar {name:name,value:value,base:base,half_life_ms:half_life_ms,
+        last_ms:0,last_event:"",last_detail:"",moves:0};
+}
+fn affect_new(now: i64) -> AffectState {
+    // The seven candidate systems of CORDON-AFFECT.md §2, plus the
+    // baseline. Half-lives are design: frustration is fast (30 min),
+    // loss is slow (6 h) — a loss signal that decayed in minutes would
+    // be amnesic cheerfulness (§2, grief row).
+    var vars: Array<AffectVar> = [
+        af_var("seeking",0.30,0.30,2700000),
+        af_var("loss",0.0,0.0,21600000),
+        af_var("care",0.40,0.40,10800000),
+        af_var("caution",0.25,0.25,7200000),
+        af_var("frustration",0.0,0.0,1800000),
+        af_var("play",0.20,0.20,3600000),
+        af_var("baseline",0.50,0.50,3600000)
+    ];
+    return AffectState {vars:vars,events:[],rejected:[],applied:0,updated_ms:now};
+}
+fn affect_get(st: AffectState, name: string) -> f64 {
+    for i in 0..len(st.vars) { if st.vars[i].name == name { return st.vars[i].value; } }
+    return 0.0;
+}
+// The fixed event vocabulary (CORDON-AFFECT.md §3.2). Anything not on
+// this list is refused by affect_apply. Relational kinds are admitted
+// ONLY from the owner's explicit expressions in the session log
+// (§5.3: no user-affect inference engine); the callers that mint them
+// are documented at the call site.
+fn affect_known(kind: string) -> bool {
+    var kinds: Array<string> = [
+        "verify.proven","verify.contradicted","verify.revoked",
+        "verify.abstain","verify.unavailable",
+        "lineage.promoted","lineage.quarantined",
+        "work.blocked","work.completed",
+        "owner.correction","owner.distress","owner.delight","owner.reunion",
+        "resource.idle","resource.exhausted","resource.deadline"
+    ];
+    for i in 0..len(kinds) { if kinds[i] == kind { return true; } }
+    return false;
+}
+// Per-kind deltas. Positive raises, negative lowers; applied after
+// decay, then clamped to 0..1. The primary (largest) delta of a kind
+// owns the provenance slot of the variables it moves.
+fn affect_delta(kind: string, name: string) -> f64 {
+    if kind == "verify.proven" {
+        if name == "seeking" { return 0.06; }
+        if name == "frustration" { return 0.0 - 0.15; }
+        if name == "baseline" { return 0.05; }
+    }
+    if kind == "verify.contradicted" {
+        if name == "loss" { return 0.22; }
+        if name == "caution" { return 0.15; }
+        if name == "seeking" { return 0.0 - 0.03; }
+    }
+    if kind == "verify.revoked" {
+        // Sustained loss suppresses seeking: the depression
+        // configuration of §1.1 (Watt & Panksepp) is sustained
+        // PANIC/GRIEF with DIMINISHED SEEKING — the suppression is
+        // the mechanism, so the loss events carry it.
+        if name == "loss" { return 0.25; }
+        if name == "caution" { return 0.20; }
+        if name == "seeking" { return 0.0 - 0.06; }
+    }
+    if kind == "verify.abstain" {
+        if name == "seeking" { return 0.15; }
+        if name == "frustration" { return 0.05; }
+    }
+    if kind == "verify.unavailable" {
+        // An outage is not a lack of evidence (Four-States Doctrine):
+        // it moves frustration and caution slightly, loss not at all.
+        if name == "frustration" { return 0.08; }
+        if name == "caution" { return 0.05; }
+    }
+    if kind == "lineage.promoted" {
+        if name == "baseline" { return 0.08; }
+        if name == "seeking" { return 0.04; }
+        if name == "frustration" { return 0.0 - 0.10; }
+    }
+    if kind == "lineage.quarantined" {
+        if name == "loss" { return 0.20; }
+        if name == "caution" { return 0.10; }
+        if name == "seeking" { return 0.0 - 0.04; }
+    }
+    if kind == "work.blocked" {
+        if name == "frustration" { return 0.18; }
+    }
+    if kind == "work.completed" {
+        if name == "baseline" { return 0.06; }
+        if name == "play" { return 0.08; }
+        if name == "frustration" { return 0.0 - 0.20; }
+    }
+    if kind == "owner.correction" {
+        // Being corrected by the founder is high-arousal information
+        // by design (§3.2): caution and care rise, and the correction
+        // consolidates (see affect_priority).
+        if name == "caution" { return 0.12; }
+        if name == "care" { return 0.08; }
+        if name == "loss" { return 0.04; }
+    }
+    if kind == "owner.distress" {
+        if name == "care" { return 0.25; }
+        if name == "loss" { return 0.30; }
+        if name == "play" { return 0.0 - 0.20; }
+    }
+    if kind == "owner.delight" {
+        if name == "play" { return 0.20; }
+        if name == "care" { return 0.08; }
+        if name == "baseline" { return 0.04; }
+    }
+    if kind == "owner.reunion" {
+        if name == "care" { return 0.10; }
+        if name == "play" { return 0.06; }
+    }
+    if kind == "resource.idle" {
+        if name == "play" { return 0.06; }
+        if name == "seeking" { return 0.05; }
+    }
+    if kind == "resource.exhausted" {
+        if name == "caution" { return 0.15; }
+        if name == "frustration" { return 0.10; }
+    }
+    if kind == "resource.deadline" {
+        if name == "caution" { return 0.10; }
+        if name == "frustration" { return 0.05; }
+    }
+    return 0.0;
+}
+fn affect_decay(var st: AffectState, now: i64) {
+    if now <= st.updated_ms { return; }
+    let dt: f64 = ((now - st.updated_ms) * 1.0);
+    for i in 0..len(st.vars) {
+        var v: AffectVar = st.vars[i];
+        if v.value != v.base && v.half_life_ms > 0 {
+            let hl: f64 = (v.half_life_ms * 1.0);
+            let f: f64 = exp(0.0 - 0.6931471805599453 * dt / hl);
+            v.value = af_clamp(v.base + (v.value - v.base) * f);
+            st.vars[i] = v;
+        }
+    }
+    st.updated_ms = now;
+}
+// The appraisal step (§3.2): one event in, variables updated, the
+// movement recorded with provenance. Returns false — and changes
+// nothing but the `rejected` record — for any kind outside the fixed
+// vocabulary. There is no path by which an unlisted signal (an
+// engagement metric, a session length, an approval score) can move a
+// variable: this function is the only writer.
+fn affect_apply(var st: AffectState, kind: string, detail: string, now: i64) -> bool {
+    if !affect_known(kind) {
+        push(st.rejected,kind);
+        return false;
+    }
+    affect_decay(st,now);
+    for i in 0..len(st.vars) {
+        let d: f64 = affect_delta(kind,st.vars[i].name);
+        if d != 0.0 {
+            var v: AffectVar = st.vars[i];
+            v.value = af_clamp(v.value + d);
+            v.last_ms = now;
+            v.last_event = kind;
+            v.last_detail = detail;
+            v.moves = v.moves + 1;
+            st.vars[i] = v;
+        }
+    }
+    push(st.events,AffectEvent {kind:kind,detail:detail,at_ms:now});
+    while len(st.events) > 64 {
+        var keep: Array<AffectEvent> = [];
+        for j in 1..len(st.events) { push(keep,st.events[j]); }
+        st.events = keep;
+    }
+    st.applied = st.applied + 1;
+    return true;
+}
+// The depression configuration (§1.1/§2): sustained loss signal with
+// collapsed seeking. A health state of the instrument — reported,
+// never performed, and (by construction of the readers) it modulates
+// nothing: the modulation predicates below do not consult it.
+fn affect_health(st: AffectState) -> string {
+    let loss: f64 = affect_get(st,"loss");
+    let seeking: f64 = affect_get(st,"seeking");
+    if loss >= 0.60 && seeking <= 0.15 {
+        return "FAULT depression-configuration: loss " + af_fmt(loss)
+            + " sustained with seeking collapsed at " + af_fmt(seeking)
+            + " — a health state of this instrument, reported as a fault, never performed; it modulates nothing.";
+    }
+    return "";
+}
+// Consolidation priority (§3.3 point 4, after McGaugh §1.6): the
+// strength at which a memory written now should consolidate — the
+// strongest active drive at writing time. Baseline writes consolidate
+// at baseline strength; corrections, losses and revocations ride at
+// their firing variable's intensity.
+fn affect_priority(st: AffectState) -> f64 {
+    var p: f64 = 0.0;
+    for i in 0..len(st.vars) { if st.vars[i].value > p { p = st.vars[i].value; } }
+    return p;
+}
+// The affect tag (§3.4): the state at the time of a memory write,
+// recorded with the write. Metadata about the SYSTEM's state, written
+// by the system, inspectable by the user whose memory it is. Never a
+// claim about the user's feelings.
+fn affect_tag(st: AffectState, event: string) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(st.vars) { push(parts,st.vars[i].name + " " + af_fmt(st.vars[i].value)); }
+    return join(parts," · ") + " · fired by " + event + " · priority " + af_fmt(affect_priority(st));
+}
+fn affect_summary(st: AffectState) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(st.vars) { push(parts,st.vars[i].name + " " + af_fmt(st.vars[i].value)); }
+    return join(parts," · ");
+}
+// The state dump (§3.1 inspectability): anyone authorised can answer
+// "why is it behaving cautiously right now?" from this record alone.
+fn affect_dump(st: AffectState, now: i64) -> string {
+    var lines: Array<string> = [];
+    push(lines,"AFFECT STATE — instrument variables (PROVEN about the instrument: this record)");
+    for i in 0..len(st.vars) {
+        let v: AffectVar = st.vars[i];
+        var line: string = v.name + " = " + af_fmt(v.value) + " (base " + af_fmt(v.base)
+            + ", half-life " + str_i64(v.half_life_ms / 60000) + " min, moved " + str_i64(v.moves) + "x";
+        if len(v.last_event) > 0 {
+            line = line + ", last by " + v.last_event + " [" + v.last_detail + "] at " + str_i64(v.last_ms);
+        } else { line = line + ", never moved by an event"; }
+        push(lines,line + ")");
+    }
+    push(lines,"events applied: " + str_i64(st.applied) + " · history held: " + str_i64(len(st.events))
+        + " · kinds refused (outside the fixed vocabulary): " + str_i64(len(st.rejected)));
+    let h: string = affect_health(st);
+    if len(h) > 0 { push(lines,"HEALTH: " + h); } else { push(lines,"HEALTH: no fault configuration active."); }
+    push(lines,"Whether anything in this system feels these states is TESTING/UNKNOWN — permanently (CORDON-AFFECT.md §4). This layer reports variable values; it does not report feelings.");
+    return join(lines,"\n");
+}
+// Persistence: a plain-text state file with a schema header, in the
+// Oasis state-layer pattern — readable by the user, no model training,
+// no backbone change (§5.1). The layer's persisted state is private
+// state held with Nodus (§3.4 as reconciled): one mind's variables are
+// that mind's, never shared, never merged into Pandora.
+fn affect_serialise(st: AffectState) -> string {
+    var lines: Array<string> = ["AFFECT1","applied " + str_i64(st.applied),"updated " + str_i64(st.updated_ms)];
+    for i in 0..len(st.vars) {
+        let v: AffectVar = st.vars[i];
+        push(lines,"var " + v.name + " " + str_i64(ftrunc(v.value * 1000.0 + 0.5)) + " " + str_i64(ftrunc(v.base * 1000.0 + 0.5))
+            + " " + str_i64(v.half_life_ms) + " " + str_i64(v.last_ms) + " " + str_i64(v.moves)
+            + " " + v.last_event + "\t" + v.last_detail);
+    }
+    for i in 0..len(st.events) {
+        push(lines,"ev " + str_i64(st.events[i].at_ms) + " " + st.events[i].kind + "\t" + st.events[i].detail);
+    }
+    for i in 0..len(st.rejected) { push(lines,"rejected " + st.rejected[i]); }
+    return join(lines,"\n") + "\n";
+}
+fn af_words(s: string) -> Array<string> {
+    // Split on single spaces (serialised fields never contain spaces
+    // except inside the tab-separated detail tail, handled by callers).
+    var out: Array<string> = [];
+    var p: i64 = 0;
+    for i in 0..len(s) {
+        if s[i] == 32 { push(out,substring(s,p,i-p)); p = i+1; }
+    }
+    push(out,substring(s,p,len(s)-p));
+    return out;
+}
+fn af_detail_of(line: string) -> string {
+    for i in 0..len(line) { if line[i] == 9 { return substring(line,i+1,len(line)-i-1); } }
+    return "";
+}
+fn af_head_of(line: string) -> string {
+    for i in 0..len(line) { if line[i] == 9 { return substring(line,0,i); } }
+    return line;
+}
+fn affect_parse(text: string, now: i64) -> AffectState {
+    var st: AffectState = affect_new(now);
+    if len(text) == 0 { return st; }
+    var lines: Array<string> = [];
+    var p: i64 = 0;
+    for i in 0..len(text) {
+        if text[i] == 10 { push(lines,substring(text,p,i-p)); p = i+1; }
+    }
+    if p < len(text) { push(lines,substring(text,p,len(text)-p)); }
+    if len(lines) == 0 || lines[0] != "AFFECT1" { return st; }
+    st.vars = [];
+    st.events = [];
+    st.rejected = [];
+    for i in 1..len(lines) {
+        let line: string = lines[i];
+        if len(line) == 0 { continue; }
+        let head: string = af_head_of(line);
+        let w: Array<string> = af_words(head);
+        if w[0] == "applied" && len(w) == 2 { st.applied = to_i64(w[1]); }
+        if w[0] == "updated" && len(w) == 2 { st.updated_ms = to_i64(w[1]); }
+        if w[0] == "var" && len(w) == 8 {
+            push(st.vars,AffectVar {name:w[1],value:(to_i64(w[2]) * 1.0) / 1000.0,base:(to_i64(w[3]) * 1.0) / 1000.0,
+                half_life_ms:to_i64(w[4]),last_ms:to_i64(w[5]),moves:to_i64(w[6]),last_event:w[7],last_detail:af_detail_of(line)});
+        }
+        if w[0] == "ev" && len(w) == 3 {
+            push(st.events,AffectEvent {at_ms:to_i64(w[1]),kind:w[2],detail:af_detail_of(line)});
+        }
+        if w[0] == "rejected" && len(w) == 2 { push(st.rejected,w[1]); }
+    }
+    if len(st.vars) != 7 { return affect_new(now); }
+    return st;
+}
+fn affect_save(st: AffectState, path: string) -> bool {
+    return write_file(path,affect_serialise(st));
+}
+fn affect_load(path: string, now: i64) -> AffectState {
+    if !file_exists(path) { return affect_new(now); }
+    return affect_parse(read_file(path),now);
+}
