@@ -329,6 +329,31 @@ code inside its bars — and only then becomes eligible for the §1.4
 approval. Carrying will start only from the approved checkpoint that
 results.
 
+**Attempt 2 (a2) — FULL MATRIX verdict (2026-12-30 ~01:05):**
+
+| Axis | Bar | a1 | a2 | Holds? |
+|---|---|---|---|---|
+| Fit (trained items) | ≥ 95% | 59/60 | **60/60** | ✓ |
+| Unseen operands (gen) | ≥ 95% | 54/60 | **58/60 (96.7%)** | ✓ |
+| Phrasing, probe 1 | ≥ 90% | 6/60 | 10/60 | ✗ |
+| Phrasing, probe 2 (genuinely unfamiliar) | ≥ 90% | — | 11/60 | ✗ |
+| Code (fit / unseen / full) | 13/15, 6/16 | 13/15, 8/16, 21/31 | 13/15, 8/16, 21/31 | ✓ stable |
+
+**The binding axis is phrasing, by a wide margin.** The operand axis
+responded fully to stress (assemble 21/21, digit_value 16/16 on unseen
+operands — at L1, the operation over operands is effectively learned).
+Phrasing barely moved (6 → 10/60; compose and expand still 0/12) despite
+240 supplement items: the model binds the operation to trained surface
+forms and treats new wordings as foreign — on probe-2 families it
+scores 11/60, the same band. Code is item-stable across both attempts.
+Per §1.6 the Forge attempt (a3: 960 phrasing-diverse items across 12
+families, code replay doubled, 1,200 steps) is now training from the
+canonical head. If it also fails the phrasing axis, the stop rule fires
+in full — and a phrasing-specific failure alongside operand mastery is
+itself the first exhibit for the representation investigation (a model
+that has the operation but cannot recognise it under new wording is a
+representation finding, not a data-volume finding).
+
 ## 4. Budget accounting
 
 _To be filled at completion._
