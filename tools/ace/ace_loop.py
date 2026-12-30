@@ -41,6 +41,9 @@ BIN = os.environ.get("ACE_BIN", "/root/cordon-ace/build/ace-model")
 # ace_diff was ported to Cordon in Language Programme Phase A
 # (tools/ace/ace_diff.cor); the loop now calls the built binary.
 ACE_DIFF_BIN = os.environ.get("ACE_DIFF_BIN", "/root/cordon-ace/build/ace_diff")
+# ace_gen was ported to Cordon in Language Programme Phase B
+# (tools/ace/ace_gen.cor); the loop calls the built binary.
+ACE_GEN_BIN = os.environ.get("ACE_GEN_BIN", "/root/cordon-ace/build/ace_gen")
 CWD = os.environ.get("ACE_CWD", "/workspace/cordon-one-v1")
 GATE_DIR = os.environ.get("ACE_GATE_DIR", "/root/cordon-diagnosis/runs/v2gate")
 CERT_DIR = os.environ.get("ACE_CERT_DIR", "/root/cordon-ace/tools/certification/forms")
@@ -124,14 +127,14 @@ def cmd_iterate(args):
     seed_mix = 800000 + idx * 137
 
     probes = os.path.join(itdir, "probes.tsv")
-    run([sys.executable, os.path.join(HERE, "ace_gen.py"), "probe",
+    run([ACE_GEN_BIN, "probe",
          "--per-level", str(args.per_level), "--seed", str(seed_probe), "--out", probes])
     pre_scores = os.path.join(itdir, "scores-pre.tsv")
     run([BIN, "probe", os.path.join(head, "model.cinf"), probes, pre_scores], cwd=CWD)
     pre, plan = profile_acc(pre_scores, itdir, "pre")
 
     mix = os.path.join(itdir, "mix.tsv")
-    run([sys.executable, os.path.join(HERE, "ace_gen.py"), "mix",
+    run([ACE_GEN_BIN, "mix",
          "--plan", plan, "--total", str(args.mix_total),
          "--seed", str(seed_mix), "--out", mix, "--exclude", probes])
     if args.teacher:

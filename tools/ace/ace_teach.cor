@@ -1,0 +1,300 @@
+// ace_teach.cor — external-teacher admission gate, ported from
+// tools/ace/ace_teach.py (Language Programme Phase B). Every
+// JSONL candidate trace is mechanically re-verified before
+// admission (closed form, equation audit, derivation presence,
+// no-leak, conclusion checks — verify_candidate mirrors the
+// Python function of the same name, including its reason
+// strings). Admitted rows carry provenance in the params field:
+// "<closed-form>;src=teacher-matei;verified=ace_teach-1.0;
+// date=2026-12-29". Exit 0 always, as in the Python — yield is
+// data, not an error. Divergence class (Phase A pattern):
+// argparse text is this port's own (exit 2 preserved); a
+// candidate line with a missing key aborts with exit 1 where
+// Python raises KeyError (traceback, exit 1).
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/ace/ace_teach.cor -o build/ace_teach
+
+struct AtCand {
+    family: string;
+    question: string;
+    trace: string;
+    ans: string;
+    params: string;
+}
+
+fn at_flag(a: Array<string>, name: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+// str(c["answer"]): int -> decimal, string -> itself, float ->
+// CPython repr (py_repr_f64), bool -> True/False
+fn at_ans_str(v: JVal) -> string {
+    if v.kind == 2 {
+        return str_i64(v.i);
+    }
+    if v.kind == 4 {
+        return v.raw;
+    }
+    if v.kind == 3 {
+        return py_repr_f64(to_f64(v.raw));
+    }
+    if v.kind == 1 {
+        if v.b {
+            return "True";
+        }
+        return "False";
+    }
+    return "None";
+}
+
+fn at_jstr(o: JVal, key: string) -> string {
+    let v: JVal = json_get(o, key);
+    if v.kind == 4 {
+        return v.raw;
+    }
+    if v.kind == 2 {
+        return str_i64(v.i);
+    }
+    if v.kind == 3 {
+        return py_repr_f64(to_f64(v.raw));
+    }
+    return "";
+}
+
+// rstrip(". ") — strip trailing '.' and ' ' characters
+fn at_rstrip_dots(s: string) -> string {
+    var e: i64 = len(s);
+    while e > 0 {
+        let ch: string = substring(s, e - 1, 1);
+        if ch == "." || ch == " " {
+            e = e - 1;
+        } else {
+            break;
+        }
+    }
+    return substring(s, 0, e);
+}
+
+// split on ". " and take the last piece (Python .split(". ")[-1])
+fn at_last_sentence(s: string) -> string {
+    var last: string = "";
+    var pos: i64 = 0;
+    var cur: string = "";
+    while pos < len(s) {
+        if pos + 2 <= len(s) && substring(s, pos, 2) == ". " {
+            last = cur;
+            cur = "";
+            pos = pos + 2;
+        } else {
+            cur = cur + substring(s, pos, 1);
+            pos = pos + 1;
+        }
+    }
+    return cur;
+}
+
+// all maximal digit runs (re.findall(r"(?<!\d)(\d+)(?!\d)"))
+fn at_digit_runs(s: string) -> Array<string> {
+    var out: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        if ag_is_digit_at(s, i) {
+            var j: i64 = i;
+            while ag_is_digit_at(s, j) {
+                j = j + 1;
+            }
+            push(out, substring(s, i, j - i));
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+struct AtVer {
+    ok: bool;
+    why: string;
+}
+
+fn at_verify_candidate(c: AtCand) -> AtVer {
+    let cf: AgCF = ag_closed_form(c.params);
+    if !cf.ok {
+        return AtVer {ok: false, why: "params: " + cf.err};
+    }
+    if cf.val != c.ans {
+        return AtVer {ok: false, why: "closed-form " + cf.val + " != claimed answer " + c.ans};
+    }
+    var neq: i64 = 0;
+    var pos: i64 = 0;
+    while pos < len(c.trace) {
+        let m: AgEq = ag_eq_find(c.trace, pos);
+        if !m.found {
+            break;
+        }
+        var got_ok: bool = true;
+        var got: i64 = 0;
+        if m.op == "+" { got = m.a + m.b; }
+        if m.op == "-" { got = m.a - m.b; }
+        if m.op == "*" { got = m.a * m.b; }
+        if m.op == "/" {
+            if m.b != 0 && ag_fmod(m.a, m.b) == 0 {
+                got = ag_fdiv(m.a, m.b);
+            } else {
+                got_ok = false;
+            }
+        }
+        if !got_ok || got != m.c {
+            return AtVer {ok: false, why: "bad equation: " + m.text};
+        }
+        neq = neq + 1;
+        pos = m.end;
+    }
+    if neq == 0 {
+        return AtVer {ok: false, why: "no auditable equation (trace does not compute)"};
+    }
+    if ag_factorisation_present(c.trace) {
+        return AtVer {ok: false, why: "factorisation identity states the answer's ingredients"};
+    }
+    if ag_leak_check(c.trace, c.ans) {
+        return AtVer {ok: false, why: "answer given before it is derived"};
+    }
+    let last: string = at_last_sentence(at_rstrip_dots(c.trace));
+    if ag_find_bounded(last, c.ans, 0) < 0 {
+        return AtVer {ok: false, why: "conclusion does not state the answer"};
+    }
+    let nums: Array<string> = at_digit_runs(c.trace);
+    if len(nums) == 0 || nums[len(nums) - 1] != c.ans {
+        return AtVer {ok: false, why: "trace's last number is not the answer"};
+    }
+    return AtVer {ok: true, why: ""};
+}
+
+fn at_row(c: AtCand) -> string {
+    let completion: string = "<|think|>" + c.trace + "<|answer|>" + c.ans;
+    let params: string = c.params + ";src=teacher-matei;verified=ace_teach-1.0;date=2026-12-29";
+    return ag_esc(c.family) + "\t" + ag_esc("ace") + "\t" + ag_esc("ace_teacher_" + c.family) + "\t"
+        + ag_esc("User: " + c.question + "\nAssistant: ") + "\t"
+        + ag_esc(completion) + "\t" + ag_esc(c.ans) + "\t" + ag_esc(params) + "\n";
+}
+
+fn main() {
+    let a: Array<string> = args();
+    var cand_path: string = "";
+    var out_path: string = "";
+    var report_path: string = "";
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] == "--out" && i + 1 < len(a) {
+            out_path = a[i + 1];
+            i = i + 2;
+        } else {
+            if a[i] == "--report" && i + 1 < len(a) {
+                report_path = a[i + 1];
+                i = i + 2;
+            } else {
+                if len(cand_path) == 0 {
+                    cand_path = a[i];
+                }
+                i = i + 1;
+            }
+        }
+    }
+    if len(cand_path) == 0 || len(out_path) == 0 || len(report_path) == 0 {
+        eprint("usage: ace_teach CANDIDATES.jsonl --out ADMITTED.tsv --report REPORT.txt");
+        exit(2);
+    }
+    let text: string = read_file(cand_path);
+    var cands: Array<AtCand> = [];
+    var li: i64 = 0;
+    let lines: Array<string> = as_split_char(text, 10);
+    while li < len(lines) {
+        var line: string = lines[li];
+        // strip a trailing \r (universal-newline reading in Python)
+        if len(line) > 0 && substring(line, len(line) - 1, 1) == "\r" {
+            line = substring(line, 0, len(line) - 1);
+        }
+        if len(as_strip_ws(line)) > 0 {
+            let pj: JResult = json_parse(line);
+            if !pj.ok {
+                eprint("error: bad JSON line in " + cand_path);
+                exit(1);
+            }
+            let o: JVal = pj.v;
+            if !json_has(o, "family") || !json_has(o, "question") || !json_has(o, "trace")
+                || !json_has(o, "answer") || !json_has(o, "params") {
+                eprint("error: candidate missing a required key");
+                exit(1);
+            }
+            push(cands, AtCand {family: at_jstr(o, "family"), question: at_jstr(o, "question"),
+                                trace: at_jstr(o, "trace"), ans: at_ans_str(json_get(o, "answer")),
+                                params: at_jstr(o, "params")});
+        }
+        li = li + 1;
+    }
+    var admitted: Array<AtCand> = [];
+    var rej_idx: Array<i64> = [];
+    var rej_why: Array<string> = [];
+    var ci: i64 = 0;
+    while ci < len(cands) {
+        let v: AtVer = at_verify_candidate(cands[ci]);
+        if v.ok {
+            push(admitted, cands[ci]);
+        } else {
+            push(rej_idx, ci);
+            push(rej_why, v.why);
+        }
+        ci = ci + 1;
+    }
+    var out_text: string = "";
+    var ai: i64 = 0;
+    while ai < len(admitted) {
+        out_text = out_text + at_row(admitted[ai]);
+        ai = ai + 1;
+    }
+    if !write_file(out_path, out_text) {
+        eprint("error: could not write " + out_path);
+        exit(1);
+    }
+    var rep: string = "teacher-trace yield: generated=" + str_i64(len(cands))
+        + " admitted=" + str_i64(len(admitted)) + " rejected=" + str_i64(len(rej_idx)) + "\n";
+    var ri: i64 = 0;
+    while ri < len(rej_idx) {
+        let c: AtCand = cands[rej_idx[ri]];
+        var q100: string = c.question;
+        if len(q100) > 100 {
+            q100 = substring(q100, 0, 100);
+        }
+        rep = rep + "REJECT " + c.family + " [" + c.params + "]: " + rej_why[ri] + "\n  Q: " + q100 + "\n";
+        ri = ri + 1;
+    }
+    if !write_file(report_path, rep) {
+        eprint("error: could not write " + report_path);
+        exit(1);
+    }
+    print("teacher yield: generated=" + str_i64(len(cands)) + " admitted=" + str_i64(len(admitted))
+        + " rejected=" + str_i64(len(rej_idx)) + " -> " + out_path);
+}
+
+fn as_strip_ws(s: string) -> string {
+    var a0: i64 = 0;
+    var b0: i64 = len(s);
+    while a0 < b0 && ag_is_py_space(substring(s, a0, 1)) {
+        a0 = a0 + 1;
+    }
+    while b0 > a0 && ag_is_py_space(substring(s, b0 - 1, 1)) {
+        b0 = b0 - 1;
+    }
+    return substring(s, a0, b0 - a0);
+}

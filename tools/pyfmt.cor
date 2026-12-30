@@ -1,0 +1,413 @@
+// pyfmt.cor — CPython float formatting for the Language
+// Programme Phase B ports. The Python originals print and
+// serialise floats with CPython's rules (repr = shortest
+// round-trip decimal; %.*f = correctly rounded fixed notation
+// on the EXACT binary value; round() = round-half-even on the
+// exact binary value). Cordon's str_f64 already produces the
+// shortest round-trip decimal (std::to_chars), which agrees
+// with CPython repr on the value ranges these tools handle —
+// the fixtures of the ports that use this file exercise that
+// agreement. Fixed notation and round() need the exact decimal
+// expansion of the binary value; that is what lives here.
+//
+// Method: decompose x = N * 2^E2 exactly from the IEEE bits
+// (f64_bits), then produce the exact decimal digits of
+// N * 2^E2 (E2 >= 0) or N * 5^(-E2) * 10^E2 (E2 < 0) by
+// small-int multiplication on a digit array. Rounding at any
+// decimal place is then exact, ties to even on the true value,
+// as CPython does.
+//
+// Stated bounds: finite doubles; py_round_i64 results must fit
+// in i64 (all callers' domains do).
+
+struct PfDec {
+    neg: bool;
+    digits: Array<i64>;   // most significant first, no leading/trailing zero (value 0 -> [0])
+    point: i64;           // value = 0.d1 d2 d3 ... * 10^point
+}
+
+// multiply a most-significant-first digit array by a small int
+fn pf_mul_small(dig0: Array<i64>, m: i64) -> Array<i64> {
+    var dig: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(dig0) {
+        push(dig, dig0[i]);
+        i = i + 1;
+    }
+    var carry: i64 = 0;
+    i = len(dig) - 1;
+    while i >= 0 {
+        let v: i64 = dig[i] * m + carry;
+        dig[i] = v % 10;
+        carry = v / 10;
+        i = i - 1;
+    }
+    while carry > 0 {
+        var nd: Array<i64> = [carry % 10];
+        var j: i64 = 0;
+        while j < len(dig) {
+            push(nd, dig[j]);
+            j = j + 1;
+        }
+        dig = nd;
+        carry = carry / 10;
+    }
+    return dig;
+}
+
+fn pf_decompose(x: f64) -> PfDec {
+    let bits: i64 = f64_bits(x);
+    let neg: bool = bits < 0;
+    let exp: i64 = (bits >> 52) & 2047;
+    let frac: i64 = bits & 4503599627370495;
+    if exp == 0 && frac == 0 {
+        return PfDec {neg: neg, digits: [0], point: 1};
+    }
+    var n: i64 = frac;
+    var e: i64 = 0 - 1074;
+    if exp > 0 {
+        n = frac + 4503599627370496;
+        e = exp - 1075;
+    }
+    // decimal digits of N, most significant first
+    var rev: Array<i64> = [];
+    var t: i64 = n;
+    while t > 0 {
+        push(rev, t % 10);
+        t = t / 10;
+    }
+    var dig: Array<i64> = [];
+    var ri: i64 = len(rev) - 1;
+    while ri >= 0 {
+        push(dig, rev[ri]);
+        ri = ri - 1;
+    }
+    var point: i64 = len(dig) + e;
+    if e >= 0 {
+        var k: i64 = 0;
+        while k < e {
+            dig = pf_mul_small(dig, 2);
+            k = k + 1;
+        }
+        point = len(dig);
+    } else {
+        var k2: i64 = 0;
+        while k2 < 0 - e {
+            dig = pf_mul_small(dig, 5);
+            k2 = k2 + 1;
+        }
+        point = len(dig) + e;
+    }
+    // strip trailing zeros (keep at least one digit)
+    while len(dig) > 1 && dig[len(dig) - 1] == 0 {
+        truncate(dig, len(dig) - 1);
+    }
+    return PfDec {neg: neg, digits: dig, point: point};
+}
+
+struct PfRound {
+    digits: Array<i64>;
+    point: i64;
+}
+
+// round a decomposed value at decimal place `place` (10^place
+// is the last kept position), half-even on the exact digits
+fn pf_round_place(d: PfDec, place: i64) -> PfRound {
+    var keep: i64 = d.point - place;
+    var dig: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(d.digits) && i < keep {
+        push(dig, d.digits[i]);
+        i = i + 1;
+    }
+    var roundup: bool = false;
+    if keep >= 0 && keep < len(d.digits) {
+        let first: i64 = d.digits[keep];
+        var rest_nonzero: bool = false;
+        var j: i64 = keep + 1;
+        while j < len(d.digits) {
+            if d.digits[j] != 0 {
+                rest_nonzero = true;
+            }
+            j = j + 1;
+        }
+        if first > 5 || (first == 5 && rest_nonzero) {
+            roundup = true;
+        } else {
+            if first == 5 {
+                var last: i64 = 0;
+                if keep > 0 {
+                    last = d.digits[keep - 1];
+                }
+                if last % 2 == 1 {
+                    roundup = true;
+                }
+            }
+        }
+    }
+    var point: i64 = d.point;
+    if roundup {
+        if keep <= 0 {
+            dig = [1];
+            point = place + 1;
+        } else {
+            var k: i64 = len(dig) - 1;
+            var carry: bool = true;
+            while k >= 0 && carry {
+                if dig[k] == 9 {
+                    dig[k] = 0;
+                    k = k - 1;
+                } else {
+                    dig[k] = dig[k] + 1;
+                    carry = false;
+                }
+            }
+            if carry {
+                var nd: Array<i64> = [1];
+                var q: i64 = 0;
+                while q < len(dig) {
+                    push(nd, dig[q]);
+                    q = q + 1;
+                }
+                dig = nd;
+                point = point + 1;
+            }
+        }
+    }
+    if len(dig) == 0 {
+        dig = [0];
+        point = 1;
+    }
+    return PfRound {digits: dig, point: point};
+}
+
+fn pf_digit_char(d: i64) -> string {
+    let ds: string = "0123456789";
+    return substring(ds, d, 1);
+}
+
+// CPython "%.*f" fixed notation (no width padding; callers pad)
+fn py_fixed(x: f64, prec: i64) -> string {
+    let d: PfDec = pf_decompose(x);
+    let r: PfRound = pf_round_place(d, 0 - prec);
+    var out: string = "";
+    if d.neg {
+        out = "-";
+    }
+    var i: i64 = 0;
+    if r.point <= 0 {
+        out = out + "0";
+    } else {
+        while i < r.point {
+            if i < len(r.digits) {
+                out = out + pf_digit_char(r.digits[i]);
+            } else {
+                out = out + "0";
+            }
+            i = i + 1;
+        }
+    }
+    if prec > 0 {
+        out = out + ".";
+        var k: i64 = 0;
+        while k < prec {
+            let pos: i64 = r.point + k;
+            if pos >= 0 && pos < len(r.digits) {
+                out = out + pf_digit_char(r.digits[pos]);
+            } else {
+                out = out + "0";
+            }
+            k = k + 1;
+        }
+    }
+    return out;
+}
+
+// CPython int(round(x)) — round-half-even at the units place
+fn py_round_i64(x: f64) -> i64 {
+    let d: PfDec = pf_decompose(x);
+    let r: PfRound = pf_round_place(d, 0);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < r.point && i < len(r.digits) {
+        v = v * 10 + r.digits[i];
+        i = i + 1;
+    }
+    while i < r.point {
+        v = v * 10;
+        i = i + 1;
+    }
+    if d.neg {
+        return 0 - v;
+    }
+    return v;
+}
+
+// CPython round(x, nd) as an f64: round the exact value at the
+// 10^-nd place, then read the decimal back (to_f64 is strtod —
+// correctly rounded, as is CPython's round)
+fn py_round_f64(x: f64, nd: i64) -> f64 {
+    let d: PfDec = pf_decompose(x);
+    let r: PfRound = pf_round_place(d, 0 - nd);
+    var s: string = "";
+    if d.neg {
+        s = "-";
+    }
+    var i: i64 = 0;
+    if r.point <= 0 {
+        s = s + "0";
+    } else {
+        while i < r.point {
+            if i < len(r.digits) {
+                s = s + pf_digit_char(r.digits[i]);
+            } else {
+                s = s + "0";
+            }
+            i = i + 1;
+        }
+    }
+    var frac: string = "";
+    var q: i64 = 0 - 1;
+    while true {
+        let idx: i64 = r.point - 1 - q;
+        if idx >= len(r.digits) {
+            break;
+        }
+        if idx < 0 {
+            frac = frac + "0";
+        } else {
+            frac = frac + pf_digit_char(r.digits[idx]);
+        }
+        q = q - 1;
+    }
+    if len(frac) > 0 {
+        s = s + "." + frac;
+    }
+    return to_f64(s);
+}
+
+// CPython repr/str of a float (shortest round-trip digits,
+// CPython's notation choice). Cordon's str_f64 (std::to_chars)
+// produces the same shortest DIGITS but chooses notation by
+// the %g rule, which differs from CPython at the boundaries
+// (0.0001 -> to_chars "1e-04" but CPython "0.0001"). So: take
+// str_f64's digits, re-render with CPython's rule — scientific
+// iff decpt <= -4 or decpt > 16, where the value is
+// 0.digits * 10^decpt; scientific form is d[.ddd]e±XX with at
+// least two exponent digits; fixed form always carries a
+// decimal point (".0" for integral values).
+fn py_repr_f64(x: f64) -> string {
+    if x == 0.0 {
+        if f64_bits(x) < 0 {
+            return "-0.0";
+        }
+        return "0.0";
+    }
+    var s: string = str_f64(x);
+    var neg: bool = false;
+    if substring(s, 0, 1) == "-" {
+        neg = true;
+        s = substring(s, 1, len(s) - 1);
+    }
+    // split exponent
+    var exp10: i64 = 0;
+    var mant: string = s;
+    var ei: i64 = 0;
+    while ei < len(s) {
+        if substring(s, ei, 1) == "e" {
+            mant = substring(s, 0, ei);
+            exp10 = to_i64(substring(s, ei + 1, len(s) - ei - 1));
+            break;
+        }
+        ei = ei + 1;
+    }
+    // split mantissa at the point
+    var intlen: i64 = len(mant);
+    var digits: string = "";
+    var di: i64 = 0;
+    var seen_dot: bool = false;
+    while di < len(mant) {
+        let ch: string = substring(mant, di, 1);
+        if ch == "." {
+            intlen = di;
+            seen_dot = true;
+        } else {
+            digits = digits + ch;
+        }
+        di = di + 1;
+    }
+    if !seen_dot {
+        intlen = len(mant);
+    }
+    var decpt: i64 = intlen + exp10;
+    // strip leading zeros (each lowers decpt), then trailing
+    while len(digits) > 0 && substring(digits, 0, 1) == "0" {
+        digits = substring(digits, 1, len(digits) - 1);
+        decpt = decpt - 1;
+    }
+    while len(digits) > 1 && substring(digits, len(digits) - 1, 1) == "0" {
+        digits = substring(digits, 0, len(digits) - 1);
+    }
+    var out: string = "";
+    if neg {
+        out = "-";
+    }
+    if decpt <= -4 || decpt > 16 {
+        // scientific
+        out = out + substring(digits, 0, 1);
+        if len(digits) > 1 {
+            out = out + "." + substring(digits, 1, len(digits) - 1);
+        }
+        let e: i64 = decpt - 1;
+        if e < 0 {
+            out = out + "e-";
+            if 0 - e < 10 {
+                out = out + "0";
+            }
+            out = out + str_i64(0 - e);
+        } else {
+            out = out + "e+";
+            if e < 10 {
+                out = out + "0";
+            }
+            out = out + str_i64(e);
+        }
+        return out;
+    }
+    if decpt <= 0 {
+        out = out + "0.";
+        var z: i64 = 0;
+        while z < 0 - decpt {
+            out = out + "0";
+            z = z + 1;
+        }
+        return out + digits;
+    }
+    if decpt >= len(digits) {
+        out = out + digits;
+        var z2: i64 = 0;
+        while z2 < decpt - len(digits) {
+            out = out + "0";
+            z2 = z2 + 1;
+        }
+        return out + ".0";
+    }
+    return out + substring(digits, 0, decpt) + "." + substring(digits, decpt, len(digits) - decpt);
+}
+
+// space padding to width (CPython %Ns / %-Ns, ASCII content)
+fn py_pad_left(s: string, width: i64) -> string {
+    var out: string = s;
+    while len(out) < width {
+        out = " " + out;
+    }
+    return out;
+}
+
+fn py_pad_right(s: string, width: i64) -> string {
+    var out: string = s;
+    while len(out) < width {
+        out = out + " ";
+    }
+    return out;
+}

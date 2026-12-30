@@ -1,0 +1,237 @@
+// ace_gen.cor — ACE item generator CLI, ported from
+// tools/ace/ace_gen.py (Language Programme Phase B). Subcommands
+// probe / mix / verify with the same flags, outputs and exit
+// codes as the Python; generated files are byte-identical from
+// the same seed because every draw goes through the CPython-exact
+// pyrandom port. Divergence class (recorded, Phase A pattern):
+// argparse usage/error text is this port's own (exit code 2
+// preserved); flags take the space form only.
+//
+// Build:
+//   ./build/cordon build runtime/json.cor \
+//     tools/certification/pyrandom.cor tools/pyfmt.cor \
+//     tools/ace/ace_shape.cor tools/ace/ace_genlib.cor \
+//     tools/ace/ace_gen.cor -o build/ace_gen
+
+fn agf_flag(a: Array<string>, name: string, dflt: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn agf_usage() {
+    eprint("usage: ace_gen {probe|mix|verify} ...");
+    exit(2);
+}
+
+fn agf_jnum(o: JVal, key: string) -> f64 {
+    let v: JVal = json_get(o, key);
+    if v.kind == 2 {
+        return v.i * 1.0;
+    }
+    if v.kind == 3 {
+        return to_f64(v.raw);
+    }
+    return 0.0;
+}
+
+fn cmd_probe(a: Array<string>) {
+    let per: i64 = to_i64(agf_flag(a, "--per-level", "8"));
+    let seed_s: string = agf_flag(a, "--seed", "");
+    let out: string = agf_flag(a, "--out", "");
+    if len(seed_s) == 0 || len(out) == 0 {
+        agf_usage();
+    }
+    let excl_path: string = agf_flag(a, "--exclude", "");
+    var rng: PyRng = py_random_new(to_i64(seed_s));
+    var exclude: Array<string> = ag_load_exclude(excl_path);
+    var items: Array<AceItem> = [];
+    let fams: Array<string> = ag_families();
+    var fi: i64 = 0;
+    while fi < len(fams) {
+        var level: i64 = 1;
+        while level <= 5 {
+            var got: i64 = 0;
+            var tries: i64 = 0;
+            while got < per && tries < per * 30 {
+                tries = tries + 1;
+                let it: AceItem = ag_gen(fams[fi], rng, level, got % 2 == 0);
+                let key: string = ag_item_key(it);
+                if !ag_str_in(exclude, key) {
+                    push(exclude, key);
+                    push(items, it);
+                    got = got + 1;
+                }
+            }
+            level = level + 1;
+        }
+        fi = fi + 1;
+    }
+    items = ag_shuffle_items(rng, items);
+    exit(ag_emit(items, out, "ace-1.0.0"));
+}
+
+struct AgMixFam {
+    fam: string;
+    weight: f64;
+    count: i64;
+    shares: Array<f64>;   // index 1..5 (index 0 unused)
+}
+
+fn cmd_mix(a: Array<string>) {
+    let total_s: string = agf_flag(a, "--total", "512");
+    let seed_s: string = agf_flag(a, "--seed", "");
+    let plan_path: string = agf_flag(a, "--plan", "");
+    let out: string = agf_flag(a, "--out", "");
+    if len(seed_s) == 0 || len(plan_path) == 0 || len(out) == 0 {
+        agf_usage();
+    }
+    let total: i64 = to_i64(total_s);
+    let excl_path: string = agf_flag(a, "--exclude", "");
+    let ptext: string = read_file(plan_path);
+    let pj: JResult = json_parse(ptext);
+    if !pj.ok {
+        eprint("error: plan is not valid JSON");
+        exit(1);
+    }
+    let pfams: JVal = json_get(pj.v, "families");
+    var fams: Array<AgMixFam> = [];
+    let all: Array<string> = ag_families();
+    var fi: i64 = 0;
+    while fi < len(all) {
+        if json_has(pfams, all[fi]) {
+            let fo: JVal = json_get(pfams, all[fi]);
+            let shares_o: JVal = json_get(fo, "level_shares");
+            var shares: Array<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            var lv: i64 = 1;
+            while lv <= 5 {
+                if json_has(shares_o, str_i64(lv)) {
+                    let sv: JVal = json_get(shares_o, str_i64(lv));
+                    if sv.kind == 2 {
+                        shares[lv] = sv.i * 1.0;
+                    } else {
+                        if sv.kind == 3 {
+                            shares[lv] = to_f64(sv.raw);
+                        }
+                    }
+                }
+                lv = lv + 1;
+            }
+            push(fams, AgMixFam {fam: all[fi], weight: agf_jnum(fo, "weight"),
+                                 count: 0, shares: shares});
+        }
+        fi = fi + 1;
+    }
+    var wsum: f64 = 0.0;
+    fi = 0;
+    while fi < len(fams) {
+        wsum = wsum + fams[fi].weight;
+        fi = fi + 1;
+    }
+    if wsum == 0.0 {
+        wsum = 1.0;
+    }
+    var used: i64 = 0;
+    fi = 0;
+    while fi < len(fams) {
+        fams[fi].count = py_round_i64(total * 1.0 * fams[fi].weight / wsum);
+        used = used + fams[fi].count;
+        fi = fi + 1;
+    }
+    if len(fams) > 0 {
+        var big: i64 = 0;
+        fi = 1;
+        while fi < len(fams) {
+            if fams[fi].weight > fams[big].weight {
+                big = fi;
+            }
+            fi = fi + 1;
+        }
+        fams[big].count = fams[big].count + (total - used);
+    }
+    var rng: PyRng = py_random_new(to_i64(seed_s));
+    var items: Array<AceItem> = [];
+    fi = 0;
+    while fi < len(fams) {
+        var i: i64 = 0;
+        while i < fams[fi].count {
+            let u: f64 = pr_random_f64(rng);
+            var acc: f64 = 0.0;
+            var level: i64 = 5;
+            var lv2: i64 = 1;
+            var broke: bool = false;
+            while lv2 <= 5 {
+                acc = acc + fams[fi].shares[lv2];
+                if u <= acc {
+                    level = lv2;
+                    broke = true;
+                    break;
+                }
+                lv2 = lv2 + 1;
+            }
+            if !broke {
+                level = 5;
+            }
+            push(items, ag_gen(fams[fi].fam, rng, level, i % 2 == 0));
+            i = i + 1;
+        }
+        fi = fi + 1;
+    }
+    let exclude: Array<string> = ag_load_exclude(excl_path);
+    items = ag_dedupe(items, exclude);
+    items = ag_shuffle_items(rng, items);
+    exit(ag_emit(items, out, "ace-1.0.0"));
+}
+
+fn cmd_verify(a: Array<string>) {
+    if len(a) < 2 {
+        agf_usage();
+    }
+    let ld: AsLoad = as_load_tsv(a[1]);
+    if !ld.ok {
+        eprint("error: bad row in " + a[1]);
+        exit(1);
+    }
+    let rows: Array<AceItem> = ld.items;
+    var bad: i64 = 0;
+    var i: i64 = 0;
+    while i < len(rows) {
+        let v: AgVer = ag_verify_item(rows[i]);
+        if !v.ok {
+            print("FAIL " + rows[i].kind + " " + rows[i].structure + ": " + v.why);
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    print("verified " + str_i64(len(rows)) + " items, " + str_i64(bad) + " bad");
+    var code: i64 = 0;
+    if bad > 0 {
+        code = 1;
+    }
+    exit(code);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 0 {
+        agf_usage();
+    }
+    if a[0] == "probe" {
+        cmd_probe(a);
+        return;
+    }
+    if a[0] == "mix" {
+        cmd_mix(a);
+        return;
+    }
+    if a[0] == "verify" {
+        cmd_verify(a);
+        return;
+    }
+    agf_usage();
+}
