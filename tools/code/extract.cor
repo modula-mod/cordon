@@ -1,0 +1,125 @@
+// extract.cor — mechanical function/struct extractor for Cordon Code
+// test translation units.
+//
+// Reads a .cor source file and writes the named top-level definitions
+// (fn and struct) to an output file as byte-identical slices of the
+// original text, in the order requested. The code a test exercises is
+// therefore the candidate file's own code — never a hand copy.
+//
+// Definition boundaries are found by scanning from the definition's
+// opening brace with a string- and comment-aware brace counter, so
+// braces inside string literals (e.g. "{\"ts\":") and line comments
+// do not disturb the match.
+//
+// Job parameters arrive by environment (the Cordon runtime exposes
+// getenv; there is no argv in the v1.10 surface):
+//   EXTRACT_SRC    input .cor file
+//   EXTRACT_OUT    output file
+//   EXTRACT_NAMES  comma-separated definition names, in output order
+//   EXTRACT_OMIT   optional single name to skip (mutant assembly)
+//
+// Exit codes: 0 ok; 2 a requested definition was not found.
+
+fn ex_find_def(src: string, pat: string) -> i64 {
+    // index of pat at a line start, or -1
+    var i: i64 = 0;
+    if len(src) >= len(pat) && substring(src, 0, len(pat)) == pat { return 0; }
+    while i + len(pat) + 1 <= len(src) {
+        if substring(src, i, 1) == "\n" && substring(src, i + 1, len(pat)) == pat {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ex_slice(src: string, start: i64) -> string {
+    // from the definition start, find its opening brace, then scan to
+    // the matching close brace (string/comment aware).
+    var j: i64 = start;
+    while j < len(src) && substring(src, j, 1) != "{" { j = j + 1; }
+    var depth: i64 = 0;
+    var in_str: bool = false;
+    var in_comment: bool = false;
+    var esc: bool = false;
+    while j < len(src) {
+        let c: i64 = ord_at(src, j);
+        if in_comment {
+            if c == 10 { in_comment = false; }
+        } else {
+            if in_str {
+                if esc { esc = false; } else {
+                    if c == 92 { esc = true; } else {
+                        if c == 34 { in_str = false; }
+                    }
+                }
+            } else {
+                if c == 34 { in_str = true; } else {
+                    if c == 47 && j + 1 < len(src) && ord_at(src, j + 1) == 47 {
+                        in_comment = true;
+                    } else {
+                        if c == 123 { depth = depth + 1; } else {
+                            if c == 125 {
+                                depth = depth - 1;
+                                if depth == 0 {
+                                    return substring(src, start, j - start + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        j = j + 1;
+    }
+    return "";
+}
+
+fn ex_get(src: string, name: string) -> string {
+    var at: i64 = ex_find_def(src, "fn " + name + "(");
+    if at >= 0 { return ex_slice(src, at); }
+    at = ex_find_def(src, "fn " + name + " ");
+    if at >= 0 { return ex_slice(src, at); }
+    at = ex_find_def(src, "struct " + name + " {");
+    if at >= 0 { return ex_slice(src, at); }
+    return "";
+}
+
+fn main() {
+    let src_path: string = getenv("EXTRACT_SRC");
+    let out_path: string = getenv("EXTRACT_OUT");
+    let names_csv: string = getenv("EXTRACT_NAMES");
+    let omit: string = getenv("EXTRACT_OMIT");
+    let src: string = read_file(src_path);
+    var parts: Array<string> = [];
+    push(parts, "// extracted mechanically by tools/code/extract.cor from "
+        + src_path + " - byte-identical slices; do not edit.\n");
+    var names: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(names_csv) {
+        if i == len(names_csv) || substring(names_csv, i, 1) == "," {
+            push(names, cur);
+            cur = "";
+        } else {
+            cur = cur + substring(names_csv, i, 1);
+        }
+        i = i + 1;
+    }
+    var failed: bool = false;
+    for k in 0..len(names) {
+        let nm: string = names[k];
+        if len(nm) == 0 || nm == omit { continue; }
+        let body: string = ex_get(src, nm);
+        if len(body) == 0 {
+            eprint("extract: definition not found: " + nm);
+            failed = true;
+        } else {
+            push(parts, body);
+            push(parts, "\n");
+        }
+    }
+    if failed { exit(2); }
+    let _w: bool = write_file(out_path, join(parts, "\n"));
+    print("extracted " + str_i64(len(names)) + " definition(s) -> " + out_path);
+}

@@ -1,0 +1,90 @@
+// wgclock_c2.cor — Tier C2 (property checks) for the webgate
+// wall-clock spec, tools/code/specs/webgate-wallclock.md.
+//
+// Properties stated from the spec, checked over generated inputs:
+//   P-1 (S-1)  in every environment, an emitted ts is either the -1
+//              sentinel or a plausible epoch-ms (>= 1e12) — never a
+//              value in [0, 1e12), the monotonic clock's range.
+//   P-2 (S-3)  ts == -1  <=>  iso == "UNAVAILABLE"  <=>  day key ==
+//              "UNAVAILABLE"; the three move together or not at all.
+//   P-3 (S-5)  the epoch->ISO renderer agrees with the independent
+//              `date` oracle on a generated sweep of epoch values
+//              (deterministic LCG, fixed seed) plus boundary values:
+//              epoch 0, leap days (2000, 2024), a non-leap century
+//              boundary (2100), and the audit date (2026-12-30).
+//   P-4 (S-6)  under a persistent read failure the sentinel and the
+//              day key are stable across repeated calls.
+// The sweep expectations come from the `date` oracle, an independent
+// implementation — never from the code under test.
+
+global NCHK: i64 = 0;
+global NFAIL: i64 = 0;
+
+fn tcheck(name: string, cond: bool) {
+    NCHK = NCHK + 1;
+    if !cond {
+        NFAIL = NFAIL + 1;
+        print("FAIL - " + name);
+    } else {
+        print("ok - " + name);
+    }
+}
+
+fn oracle_iso(ms: i64) -> string {
+    let f: string = getenv("WG_TMP") + "/oracle2.txt";
+    let _rc: i64 = system("date -u -d @" + str_i64(ms / 1000)
+        + " +%Y-%m-%dT%H:%M:%SZ > " + f + " 2>/dev/null");
+    return wg_trim(read_file(f));
+}
+
+fn main() {
+    let scenario: string = getenv("WG_SCENARIO");
+    // P-1 / P-2 / P-4 in the driver's prepared environment.
+    var stable: bool = true;
+    var first_ts: i64 = wg_wall_ms();
+    var i: i64 = 0;
+    while i < 5 {
+        let t: i64 = wg_wall_ms();
+        if t != first_ts { stable = false; }
+        i = i + 1;
+    }
+    let iso: string = wg_now_iso();
+    let today: string = wg_today();
+    print("EVIDENCE c2 scenario=" + scenario + " ts=" + str_i64(first_ts)
+        + " iso=" + iso + " today=" + today);
+    tcheck("P-1 ts is -1 or >= 1e12, never in [0, 1e12)",
+        first_ts == -1 || first_ts >= 1000000000000);
+    tcheck("P-2 sentinel, iso marker and day key agree",
+        (first_ts == -1 && iso == "UNAVAILABLE" && today == "UNAVAILABLE")
+        || (first_ts >= 1000000000000 && iso != "UNAVAILABLE" && today != "UNAVAILABLE"));
+    if scenario != "healthy" {
+        tcheck("P-4 failure state is stable across repeated calls", stable && first_ts == -1);
+    }
+    // P-3 renderer sweep against the independent oracle.
+    var sweep_fail: i64 = 0;
+    var vals: Array<i64> = [0, 951782400000, 1709164800000, 1798588800000,
+        4102444800000, 4107542400000, 1000000000000, 1767225600000];
+    var x: i64 = 424243;
+    var n: i64 = 0;
+    while n < 120 {
+        x = (x * 1103515245 + 12345) % 2147483648;
+        push(vals, x * 1900 + (x % 1000));
+        n = n + 1;
+    }
+    for k in 0..len(vals) {
+        let got: string = wg_iso(vals[k]);
+        let want: string = oracle_iso(vals[k]);
+        if got != want {
+            sweep_fail = sweep_fail + 1;
+            if sweep_fail <= 3 {
+                print("EVIDENCE sweep mismatch ms=" + str_i64(vals[k])
+                    + " got=" + got + " want=" + want);
+            }
+        }
+    }
+    tcheck("P-3 renderer agrees with date oracle on 128 generated+boundary values",
+        sweep_fail == 0);
+    print("C2 scenario=" + scenario + " checks=" + str_i64(NCHK)
+        + " failures=" + str_i64(NFAIL));
+    if NFAIL > 0 { exit(1); }
+}

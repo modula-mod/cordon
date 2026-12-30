@@ -1,0 +1,171 @@
+// extracted mechanically by tools/code/extract.cor from /root/cordon-code-runs/m1/proposal/candidate/tools/webgate.cor - byte-identical slices; do not edit.
+
+struct WgAllow {
+    host: string;
+    licence: string;
+    purpose: string;
+}
+
+
+struct WgState {
+    allow: Array<WgAllow>;
+    log_lines: Array<string>;
+    day: string;
+    day_count: i64;
+    last_host: Array<string>;
+    last_ms: Array<i64>;
+    kill_seen: bool;
+    req_n: i64;
+}
+
+
+fn wg_dir() -> string {
+    let d: string = getenv("WEBGATE_DIR");
+    if len(d) > 0 { return d; }
+    return "/srv/cordon-webgate";
+}
+
+
+fn wg_trim(s: string) -> string {
+    var lo: i64 = 0;
+    var hi: i64 = len(s);
+    while lo < hi && (s[lo] == 32 || s[lo] == 9 || s[lo] == 10 || s[lo] == 13) { lo = lo + 1; }
+    while hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9 || s[hi - 1] == 10 || s[hi - 1] == 13) { hi = hi - 1; }
+    return substring(s, lo, hi - lo);
+}
+
+
+fn wg_split(s: string, sep: i64) -> Array<string> {
+    var out: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(s) + 1) {
+        if i == len(s) || ord_at(s, i) == sep {
+            push(out, substring(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+
+fn wg_escape(s: string) -> string {
+    var out: Array<string> = [];
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 34 { push(out, "\\\""); }
+        else { if c == 92 { push(out, "\\\\"); }
+        else { if c == 10 { push(out, "\\n"); }
+        else { if c == 13 { push(out, "\\r"); }
+        else { if c == 9 { push(out, "\\t"); }
+        else { if c < 32 { push(out, " "); }
+        else { push(out, chr(c)); } } } } } }
+    }
+    return join(out, "");
+}
+
+
+fn wg_pad2(n: i64) -> string {
+    if n < 10 { return "0" + str_i64(n); }
+    return str_i64(n);
+}
+
+
+fn wg_pad4(n: i64) -> string {
+    var s: string = str_i64(n);
+    while len(s) < 4 { s = "0" + s; }
+    return s;
+}
+
+
+fn wg_iso(ms: i64) -> string {
+    if ms < 0 { return "UNAVAILABLE"; }
+    let days: i64 = ms / 86400000;
+    var rem: i64 = ms - days * 86400000;
+    let hh: i64 = rem / 3600000;
+    rem = rem - hh * 3600000;
+    let mm: i64 = rem / 60000;
+    rem = rem - mm * 60000;
+    let ss: i64 = rem / 1000;
+    var z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    var mo: i64 = mp + 3;
+    if mp >= 10 { mo = mp - 9; }
+    if mo <= 2 { y = y + 1; }
+    return wg_pad4(y) + "-" + wg_pad2(mo) + "-" + wg_pad2(d) + "T"
+        + wg_pad2(hh) + ":" + wg_pad2(mm) + ":" + wg_pad2(ss) + "Z";
+}
+
+
+fn wg_wall_ms() -> i64 {
+    let f: string = wg_dir() + "/tmp/wall.txt";
+    let _rc: i64 = system("date -u +%s%3N > " + f + " 2>/dev/null");
+    if !file_exists(f) { return -1; }
+    let v: i64 = to_i64(wg_trim(read_file(f)));
+    if v < 1000000000000 { return -1; }
+    return v;
+}
+
+
+fn wg_now_iso() -> string { return wg_iso(wg_wall_ms()); }
+
+
+fn wg_today() -> string {
+    let ms: i64 = wg_wall_ms();
+    if ms < 0 { return "UNAVAILABLE"; }
+    return substring(wg_iso(ms), 0, 10);
+}
+
+
+fn wg_new_state() -> WgState {
+    return WgState {allow: [], log_lines: [], day: "", day_count: 0,
+        last_host: [], last_ms: [], kill_seen: false, req_n: 0};
+}
+
+
+fn wg_state_path() -> string { return wg_dir() + "/state.txt"; }
+
+
+fn wg_load_state(var st: WgState) {
+    st.day = wg_today();
+    st.day_count = 0;
+    if !file_exists(wg_state_path()) { return; }
+    var parts: Array<string> = wg_split(wg_trim(read_file(wg_state_path())), 32);
+    if len(parts) >= 2 && parts[0] == st.day { st.day_count = to_i64(parts[1]); }
+}
+
+
+fn wg_save_state(st: WgState) {
+    let _w: bool = write_file(wg_state_path(), st.day + " " + str_i64(st.day_count) + "\n");
+}
+
+
+fn wg_log_flush(var st: WgState) {
+    var lines: Array<string> = st.log_lines;
+    while len(lines) > 4000 {
+        var keep: Array<string> = [];
+        var k: i64 = 1;
+        while k < len(lines) { push(keep, lines[k]); k = k + 1; }
+        lines = keep;
+    }
+    let _w: bool = write_file(wg_dir() + "/logs/fetch.jsonl", join(lines, "\n") + "\n");
+}
+
+
+fn wg_log(var st: WgState, line: string) {
+    push(st.log_lines, line);
+    wg_log_flush(st);
+}
+
+
+fn wg_log_event(var st: WgState, event: string, detail: string) {
+    let line: string = "{\"ts\":" + str_i64(wg_wall_ms()) + ",\"iso\":\"" + wg_now_iso()
+        + "\",\"event\":\"" + event + "\",\"detail\":\"" + wg_escape(detail) + "\"}";
+    wg_log(st, line);
+}
+
