@@ -212,11 +212,187 @@ handoff is a document, not a discussion.
 
 ## 9. Results
 
-[TO BE FILLED PER ARM AS THE RUNS LAND — full matrix, per-structure
-notes, the neuron-probe follow-up on R1, and the decision-rule
-verdict.]
+All arms ran the §5 protocol exactly: s2400 base, the 180-item pv
+pool, 800 steps, LR 1.5e-4, seed 501001. Scoring was validated before
+the first arm by re-probing pv-l1-a1 on the fit set through this
+pipeline, reproducing the atomic programme's recorded 59/60 exactly.
+Every checkpoint is EXPERIMENTAL; the canonical lineage never moved.
+
+| Axis (atomic bar) | R0 control | R1 markers | R3 padding | R2 LSD traces |
+|---|---|---|---|---|
+| Fit (≥95%) | 60/60 | 60/60 | 60/60 | 60/60 |
+| Unseen operands (≥95%) | 57/60 | 57/60 | **59/60** | 58/60 |
+| Phrasing 1 (≥90%) | 7/60 | 8/60 | 7/60 | 5/60 |
+| Phrasing 2, unfamiliar (≥90%) | 5/60 | **16/60** | 13/60 | 9/60 |
+| Carry spot-probe | 0/60 | 0/60 | 0/60 | 0/60 |
+| Code spot-check (fit/var) | 0/15, 0/16 | 0/15, 0/16 | 0/15, 0/16 | 0/15, 0/16 |
+
+Checkpoint manifests: R0 `c2a8215c…` (cold loss 0.00032), R1
+`60c69e81…` (0.00013), R3 `cc9b4803…` (0.00036), R2 `bc5d56a1…`
+(0.00005).
+
+### 9.1 The control is honest
+
+R0 — the pure pv pool with no replay — reproduces the a1 profile
+closely (a1, with code replay and maintenance rows: fit 59/60, gen
+54/60, phr1 6/60). Pure training is slightly stronger on operands
+(57/60) and identically weak on phrasing (7/60, 5/60). The arms are
+therefore compared against a control that measures the same model
+the atomic programme measured, with notation as the only difference.
+
+Two protocol constants, recorded so they are not misread as arm
+effects: **code is 0/15 and 0/16 in every arm** — 800 steps of pure
+place value at this LR erase the gate-era code behaviour entirely
+(a1, with mandatory replay, held 13/15). This independently confirms
+the atomic programme's replay rule from the other side, and it is a
+property of the shared protocol, not of any notation. **Carry is
+0/60 in every arm** — the s2400 base level; no notation created
+carry ability from a pv-only pool, and the decision rule's carry
+guard (no arm below R0) is satisfied trivially throughout.
+
+### 9.2 R1 — explicit markers are a lever, on one axis
+
+R1 vs R0: fit identical, **unseen operands item-identical** (55 items
+correct in both, 2 flips each way, per-structure fractions equal to
+the third decimal) — and **phrasing probe 2 up 5/60 → 16/60
+(+18.3 points)**, while probe 1 is flat (7 → 8/60).
+
+Per family (probe 2, /10): trade 2→5, left_over 2→6, round 1→3,
+first_digit 0→2 — every gain in a family whose procedure decomposes
+into *locating a digit by its place*. The two families that require
+a NEW sub-procedure built from place value stayed at zero under
+markers exactly as under plain digits: **ten_more 0/10, spell 0/10**.
+Probe 1's families (linguistically novel surfaces over simple
+procedures) did not move: worth 4→5, how-many 2→3, compose 1→0,
+expand 0, words 0 (of 12).
+
+Unedited R1 outputs show both halves. Success, left_over: *"The
+blank is the ones part of 5t8o, which is 8o."* — the unfamiliar
+wording mapped onto the trained parts procedure, the marked place
+making the lookup reliable. Failure, ten_more: *"Add the parts:
+2t0o + 8o = 2t8o.. The number is 2t8o."* — the model reaches for the
+nearest trained procedure and assembles parts that were never asked
+for; the markers are read fluently and the operation is still not
+there to be composed.
+
+**By the decision rule stated in §6, R1 is a representation lever**:
+≥15 points on a phrasing axis, fit non-inferior, carry non-inferior.
+The lever is specific, and its specificity is the information:
+explicit place features help the model FIND a place inside an
+unfamiliar procedure; they do not give it the operation as a
+composable object, and they do nothing for novel language surfaces.
+
+### 9.3 R3 — alignment captures most of it, and pays its own tax
+
+R3 vs R0: **gen 59/60 — the best operand score of any arm**
+(parts_missing 6/6, the a1-era residual weakness gone; digit_at and
+digit_value perfect), phrasing probe 2 up 5 → 13/60 (+13.3 points,
+below the 15-point lever threshold), probe 1 flat (7/60).
+
+Per family (probe 2): left_over 7/10 — the best single-family score
+of any arm — trade 3/10, round 3/10, **first_digit 0/10** (R1: 2/10;
+the leading zero occupies the hundreds slot and the "first digit"
+of `095` is genuinely ambiguous in the padded surface — alignment's
+own tax, paid in exactly the family that reads from the left),
+ten_more and spell again 0/10.
+
+Read against R1: positional alignment supplies most of the
+unfamiliar-procedure gain; explicit labels add the remainder and
+avoid the left-edge ambiguity. The shared active ingredient is
+**place addressability** — a fixed, findable location for each
+digit's place — not the marker alphabet itself.
+
+### 9.4 R2 — trace computation order is inert here
+
+R2 (digits reversed inside think-traces only; prompts and answers
+natural) vs R0: fit 60/60, gen 58/60 (assemble, digit_at and
+digit_value all perfect; parts_missing 4/6), phrasing probe 2 up
+5 → 9/60 (+6.7 points — below the lever threshold), **probe 1 down
+7 → 5/60** (only the worth family survives at all, 5/12; how-many
+and compose fall to zero). Probe 2 per family: trade 4/10,
+left_over 3/10, first_digit 1/10, round 1/10, ten_more and spell 0.
+
+Not a lever, and slightly worse than control on the trained-family
+phrasing axis. The arm's hypothesised mechanism — aligning trace
+order with carry/borrow propagation — reads out on carry, a family
+this pv-only pool never trains (carry spot-probe 0/60, as in every
+arm); on place value itself, computation order in traces is not
+the binding constraint. The notation map is complete: of the three
+renderings tested against the control, exactly one crosses the
+pre-stated threshold, and it is the one that makes place an
+explicit, addressable feature of the surface.
+
+### 9.5 The neuron-probe follow-up — the prediction failed as stated
+
+WS1's falsifiable prediction (§4): if notation is the binding
+constraint, R1's markers should produce a factorised tens readout at
+the number's last position. Measured on the R1 checkpoint with the
+identical method and grid (270 items, R1 rendering, skipped=0):
+
+| numlast, xin | pv-l1-a1 | R1 |
+|---|---|---|
+| value decodability (L1–L3) | 0.89–0.98 | **0.000 at every layer** |
+| tens marginal | 0.20–0.28 | 0.17–0.20 — unmoved |
+| ones | 1.000 | 0.42–0.49 |
+| tens-selective units (F>10) | 3–13/layer | 2–9/layer |
+
+The pair code did not factorise — **it dissolved**. At the end of
+the marked span the residual stream carries no linearly decodable
+value code at all; the tens marginal did not rise. What the markers
+changed is WHERE the readout happens: at the answer-decision
+position (promptlast, xin L2–L5) R1's tens decodability is
+0.61–0.66, in the same band as a1's pooled readout — consistent
+with an **address-and-read mechanism**: the digits stay at their
+labelled positions and are queried when the answer is formed,
+instead of being compressed into a place variable at the number.
+That mechanism predicts the behavioural pattern exactly — gains
+where a procedure is a place lookup (trade, left_over), nothing
+where a variable must be carried into a new operation (ten_more).
+
+Caveats, stated with the result: nearest-centroid is a weak probe
+(absence of linear decodability is not absence of information);
+the numlast token itself differs across arms (the `o` marker vs the
+ones digit — R1's L0 row is trivially empty for that reason, but
+L1–L5 were free to consolidate a code and did not); one burst, one
+seed, n=270, as in WS1.
+
+### 9.6 Verdict — two-sided, per the pre-stated rule
+
+1. **A representation lever exists and is identified.** Explicit
+   place markers cross the §6 threshold (+18.3 on genuinely
+   unfamiliar phrasing), and R3 shows most of the effect is place
+   addressability, with explicit labels adding the rest. Notation
+   is A binding constraint — on unfamiliar-procedure transfer.
+2. **Notation is not THE binding constraint on the full matrix.**
+   The best arm reaches 27% on the axis it improved; probe 1 does
+   not move under any notation; the composition sub-procedures
+   (ten_more, spell) are at zero under every rendering; and the
+   internal measurement shows why: no notation produced a
+   composable place variable. The model can be given addressable
+   places and still not form the object that composition needs.
+3. **Therefore both branches of §6 fire.** The R1 finding goes to
+   Andrei as a decision input (a notation with a measured +18-point
+   effect on unfamiliar-procedure transfer is a real asset — for
+   the next from-scratch configuration, R4's number-aware design,
+   and any future curriculum decision he reopens). AND the
+   investigation hands over to the §8 phase — state capacity and
+   architecture — whose first exhibit is now precise: *addressable
+   places, no place variable; lookup without composition.* Whether
+   that is a capacity limit (§8's margin test) or an objective
+   limit is the next experiment, and it is an architecture
+   question, not a dataset question. No dataset work reopens on
+   this evidence alone.
 
 ## 10. Budget accounting
 
-[TO BE FILLED AT CLOSE — steps, tokens, wall-clock and contention
-state per burst, in the atomic programme's accounting style.]
+Four bursts from the canonical head (800 steps each at 16
+sequences/step, LR 1.5e-4, seed 501001): R0 651,101 tokens; R1
+709,328 tokens; R3 717,150 tokens; R2 651,101 tokens — each
+inside the V2 gate run's class and far below any scale run. Full
+matrix judging after every arm (240 sealed pv items + 60 carry +
+31 code per checkpoint), one actdump (270 items) plus analysis on
+the R1 checkpoint, and one validation re-probe (a1 fit, 59/60
+reproduced). Wall-clock was again contention-dominated (shared box,
+load 3–15 across the runs); step and token counts are the auditable
+budget numbers. All checkpoints preserved under `runs/repr/ckpt/`,
+all EXPERIMENTAL; the canonical lineage stands at s2400.
