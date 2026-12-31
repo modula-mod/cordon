@@ -153,3 +153,17 @@ which files deserve which outcome.
   Fixpoint sha256 ee3aa676d098f7e644dcf25de4fb2e39f499e13bcee3f5d551f108907f5be316.
   Logs: /root/cordon-maincheck/suite-main-4631a02.log,
   /root/cordon-maincheck/suite-diag-4631a02.log.
+- 2026-12-31 — candidate tip f025f82 (fix/pandora-client-atom:
+  PandoraHit.atom field restored in tools/pandora_client.cor, three
+  hunks from the cordon-one/first-useful reference; suite gains a
+  tests/v1_eval.cor harness build check). Suite: ALL 131 TESTS
+  PASSED (exit 0), including the new harness-build check (ok 99) and
+  the compliance gate (ok 76). Compliance standalone:
+  COMPLIANCE: PASS - no foreign implementations beyond 29
+  inventoried migration blocker(s). v1_eval build on the fixed tree
+  PASS; the same bundle with the pre-fix client FAILS with
+  "struct PandoraHit has no member named atom" (the defect class
+  the new check exists to catch). Fast-forwarded: main
+  89bb165 -> f025f82. Logs: /root/cordon-diagnosis/runs/
+  suite-mainfix.log. Run under modula-agent-run nice -n 10
+  alongside mission wave-2 dump/eval work; contention noted.
