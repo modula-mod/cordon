@@ -1,0 +1,321 @@
+// tools/controller/stage2_gen.cor — Learned Symbolic Controller,
+// Stage 2 corpus generator. Design: docs/v1/SYMBOLIC-CONTROLLER-S2.md.
+//
+//   stage2gen TRAIN.tsv HELDOUT.tsv
+//
+// Generates the widened selector training material and the
+// held-out variant set programmatically from the frozen pool's
+// own structures. Two disjoint template banks per operation
+// (bank A trains, bank B is held out) and disjoint operand
+// streams (LCG seeds 602311 / 917431). Every item's expected
+// answer is computed by the Stage 1 symbolic executor
+// (ctrl_exec) at generation time — no answer is hand-written.
+// Selection labels are NOT written here: they are derived
+// afterwards by the controller's labels subcommand and verified
+// by execution, exactly as in Stage 1.
+//
+// Build: ./build/cordon build <v1 bundle files>
+//   tools/controller/ctrl_lib.cor tools/controller/stage2_gen.cor
+//   -o build/stage2gen   (bundle as for the controller driver)
+
+fn s2_lcg(state: i64) -> i64 {
+    var s: i64 = state - (state / 2147483648) * 2147483648;
+    s = s * 1103515245 + 12345;
+    return s - (s / 2147483648) * 2147483648;
+}
+
+// Draw in [lo, hi] from the state cell (a one-element array used
+// as a mutable stream).
+fn s2_draw(var cell: Array<i64>, lo: i64, hi: i64) -> i64 {
+    cell[0] = s2_lcg(cell[0]);
+    let m: i64 = hi - lo + 1;
+    return lo + (cell[0] - (cell[0] / m) * m);
+}
+
+fn s2_sub(s: string, tok: string, val: string) -> string {
+    let at: i64 = ctrl_find(s, tok);
+    if at < 0 { return s; }
+    return substring(s, 0, at) + val + substring(s, at + len(tok), len(s) - at - len(tok));
+}
+
+fn s2_emit(var lines: Array<string>, subtype: string, structure: string,
+           question: string, expected: string, params: string) {
+    let tab: string = chr(9);
+    // The prompt field carries the estate's escaped newline
+    // (backslash + n) before "Assistant:", as in the pool files.
+    let prompt: string = "User: " + question + chr(92) + "nAssistant: ";
+    push(lines, "s2" + tab + subtype + tab + structure + tab + prompt
+        + tab + expected + tab + expected + tab + params);
+}
+
+fn s2_place_word(place: i64) -> string {
+    if place == 1 { return "tens"; }
+    return "ones";
+}
+
+// One operation's items. bank 0 = training templates, 1 = held-out.
+fn s2_gen_op(var lines: Array<string>, var cell: Array<i64>, bank: i64, count: i64, op: i64, subtype: string) {
+    var k: i64 = 0;
+    while k < count {
+        var q: string = "";
+        var structure: string = "";
+        var params: string = "";
+        var a1: i64 = 0;
+        var a2: i64 = 0;
+        var phrase: string = "";
+        if op == 0 || op == 1 {
+            let n: i64 = s2_draw(cell, 10, 99);
+            let place: i64 = s2_draw(cell, 0, 1);
+            let pw: string = s2_place_word(place);
+            var ta: Array<string> = [];
+            var tb: Array<string> = [];
+            if op == 0 {
+                structure = "pv_l1_digit_at";
+                ta = ["Look at {N}. Tell me the digit sitting in the {P} position.",
+                      "For the value {N}, identify the {P}-place digit.",
+                      "Take the number {N}; what digit occupies the {P} column?",
+                      "In {N}, name the digit found in the {P} position."];
+                tb = ["Consider {N} carefully: which figure stands in the {P} place?",
+                      "With {N} written out, point to the digit in the {P} column.",
+                      "The numeral is {N}. Report the digit positioned in the {P} slot."];
+            } else {
+                structure = "pv_l1_digit_value";
+                ta = ["For {N}, how much does the {P} digit contribute?",
+                      "State the positional worth of the {P} digit in {N}.",
+                      "Look at {N}: give the amount represented by its {P} digit.",
+                      "In the value {N}, what amount does the {P}-place figure stand for?"];
+                tb = ["Consider the numeral {N}; report the contribution of the {P} figure.",
+                      "How many units is the {P} digit in {N} actually worth?",
+                      "For {N}, express the place-based amount of the {P} digit."];
+            }
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            q = s2_sub(q, "{P}", pw);
+            a1 = n; a2 = place;
+            params = "pv:" + str_i64(n) + "," + str_i64(place);
+        }
+        if op == 2 {
+            let n: i64 = s2_draw(cell, 10, 99);
+            let which: i64 = s2_draw(cell, 0, 1);
+            var d: i64 = n - (n / 10) * 10;
+            if which == 1 { d = n / 10; }
+            let ta: Array<string> = ["In {N}, the figure {D} represents how many units?",
+                "Look at {N}: what amount is carried by the digit {D}?",
+                "For the numeral {N}, state the worth of the figure {D}.",
+                "Within {N}, how much does the digit {D} count for?"];
+            let tb: Array<string> = ["Consider {N} and focus on the figure {D}: what is its positional amount?",
+                "In {N}, the digit {D} appears; report the value attached to that appearance.",
+                "In the written number {N}, the {D} stands for how much?"];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            q = s2_sub(q, "{D}", str_i64(d));
+            structure = "phr_worth";
+            a1 = n; a2 = d;
+            params = "phr:" + str_i64(n);
+        }
+        if op == 3 {
+            let t: i64 = s2_draw(cell, 1, 9) * 10;
+            let o: i64 = s2_draw(cell, 0, 9);
+            let ta: Array<string> = ["Combine the parts {T} and {O}. What total do they make?",
+                "Join {O} onto {T}; name the resulting number.",
+                "A total is formed from {T} plus {O}. What is it?",
+                "Make one number from the pieces {O} and {T}."];
+            let tb: Array<string> = ["The two parts are {T} and {O}; state the whole they form.",
+                "Merge {T} with {O} and report the number produced.",
+                "What whole is made by the parts {O} and {T}?"];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{T}", str_i64(t));
+            q = s2_sub(q, "{O}", str_i64(o));
+            structure = "pv_l1_assemble";
+            a1 = t; a2 = o;
+            params = "pv:" + str_i64(t + o) + ",asm";
+        }
+        if op == 4 {
+            let t: i64 = s2_draw(cell, 1, 9);
+            let o: i64 = s2_draw(cell, 0, 9);
+            let ta: Array<string> = ["A quantity is built from {T} groups of ten and {O} single units. What quantity is it?",
+                "Take {T} tens together with {O} ones; name the result.",
+                "Build a number using {T} ten-blocks and {O} unit-blocks. What is it?",
+                "There are {T} bundles of ten and {O} loose ones; what total is shown?"];
+            let tb: Array<string> = ["From {T} ten-rods and {O} single counters, what number is formed?",
+                "A display shows {T} tens followed by {O} ones. State the number.",
+                "Use {T} groups of ten plus {O} individual ones to form a value; what value results?"];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{T}", str_i64(t));
+            q = s2_sub(q, "{O}", str_i64(o));
+            structure = "phr_compose";
+            a1 = t; a2 = o;
+            params = "phr:" + str_i64(t * 10 + o);
+        }
+        if op == 5 {
+            let t: i64 = s2_draw(cell, 1, 9) * 10;
+            let o: i64 = s2_draw(cell, 1, 9);
+            let n: i64 = t + o;
+            let which: i64 = s2_draw(cell, 0, 1);
+            var known: i64 = t;
+            var missplace: i64 = 0;
+            if which == 1 { known = o; missplace = 1; }
+            let ta: Array<string> = ["{N} is split into {K} and a missing part. Find the missing part.",
+                "From {N}, one part is {K}; what is the other part?",
+                "The whole is {N}. If one component is {K}, what is the remaining component?",
+                "{N} is split into a missing part and {K}. Find the missing part."];
+            let tb: Array<string> = ["{N} consists of {K} plus an unknown addend. Determine the unknown addend.",
+                "Starting from the whole {N}, an unknown part joins {K}. What is that part?",
+                "{N} can be partitioned into {K} and another value; state the other value."];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            q = s2_sub(q, "{K}", str_i64(known));
+            structure = "pv_l1_parts_missing";
+            a1 = n; a2 = known;
+            params = "pv:" + str_i64(n) + "," + str_i64(missplace);
+        }
+        if op == 6 {
+            let n: i64 = s2_draw(cell, 10, 99);
+            let ta: Array<string> = ["Break {N} into its tens component and ones component, written as a sum.",
+                "Show {N} as tens plus ones.",
+                "Partition {N} by place value and write the resulting addition.",
+                "Express the value {N} in place-value parts."];
+            let tb: Array<string> = ["Decompose {N} into the amount in the tens place plus the amount in the ones place.",
+                "Write out the two place-value pieces of {N} added together.",
+                "For {N}, give the expanded place-value sum."];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            structure = "phr_expand";
+            a1 = n;
+            params = "phr:" + str_i64(n);
+        }
+        if op == 7 {
+            let n: i64 = s2_draw(cell, 10, 99);
+            let w: string = ctrl_render_words(n);
+            let qu: string = chr(34);
+            let ta: Array<string> = ["Turn the written number {Q} into digits.",
+                "Convert {Q} from words to a numeral.",
+                "The phrase {Q} names a number; write that number using digits.",
+                "Express {Q} in numeric form."];
+            let tb: Array<string> = ["Rewrite {Q} as a digit string.",
+                "What numeral corresponds to the words {Q}?",
+                "Change the word-form number {Q} into ordinary digits."];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{Q}", qu + w + qu);
+            structure = "s2_words";
+            phrase = w;
+            a1 = n;
+            params = "s2:" + str_i64(n);
+        }
+        if op == 8 {
+            let n: i64 = s2_draw(cell, 10, 99);
+            let ta: Array<string> = ["Write the value {N} using number words.",
+                "Convert {N} into its word form.",
+                "Name the number {N} in English words.",
+                "Express {N} as a written-out number."];
+            let tb: Array<string> = ["Spell out the value {N}.",
+                "Give the English word form of the numeral {N}.",
+                "How is {N} written when numbers are written as words?"];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            structure = "ph2_spell";
+            a1 = n;
+            params = "ph2:" + str_i64(n);
+        }
+        if op == 9 {
+            let n: i64 = s2_draw(cell, 15, 99);
+            let dir: i64 = s2_draw(cell, 0, 1);
+            var dv: i64 = 1;
+            if dir == 1 { dv = 0 - 1; }
+            var ta: Array<string> = [];
+            var tb: Array<string> = [];
+            if dv == 1 {
+                ta = ["Start with {N} and move up by ten. What value results?",
+                      "Increase {N} by ten; state the new value.",
+                      "Add ten to {N}. What is the sum?",
+                      "Count onward by ten from {N} and report where you land."];
+                tb = ["Take {N}, then count upward by ten; report the landing value.",
+                      "What number do you reach by adding ten to {N}?",
+                      "Raise {N} by ten and give the resulting value."];
+            } else {
+                ta = ["Find the value that is ten less than {N}.",
+                      "Start with {N} and move downward by ten. What value results?",
+                      "Subtract ten from {N}; state the new value.",
+                      "Take away ten from {N}. What remains?"];
+                tb = ["Take {N}, then count downward by ten; report the landing value.",
+                      "What value is ten less than {N} when you step back by ten?",
+                      "Decrease {N} by ten and give the resulting value."];
+            }
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            structure = "s2_ten_shift";
+            a1 = n; a2 = dv;
+            params = "s2:" + str_i64(n) + "," + str_i64(dv);
+        }
+        if op == 10 {
+            let n: i64 = s2_draw(cell, 10, 99);
+            let ta: Array<string> = ["What is {N} when adjusted to the closest ten?",
+                "Give the ten that {N} is nearest to.",
+                "Change {N} to the closest multiple of ten.",
+                "State the nearest-ten value for {N}."];
+            let tb: Array<string> = ["Approximate {N} by the ten it lies closest to.",
+                "For {N}, report the closest whole ten.",
+                "Which multiple of ten is nearest to {N}?"];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{N}", str_i64(n));
+            structure = "ph2_round";
+            a1 = n;
+            params = "ph2:" + str_i64(n);
+        }
+        if op == 11 {
+            let a: i64 = s2_draw(cell, 11, 99);
+            let b: i64 = s2_draw(cell, 11, 99);
+            let ta: Array<string> = ["Add together {A} and {B}; what total results?",
+                "Find the sum when {A} joins {B}.",
+                "Calculate the combined value of {A} and {B}.",
+                "Work out {A} plus {B}."];
+            let tb: Array<string> = ["Determine {A} plus {B} as a single total.",
+                "The values {A} and {B} are combined by addition; state their sum.",
+                "Work out the total amount represented by {A} + {B}."];
+            if bank == 0 { q = ta[k - (k / len(ta)) * len(ta)]; } else { q = tb[k - (k / len(tb)) * len(tb)]; }
+            q = s2_sub(q, "{A}", str_i64(a));
+            q = s2_sub(q, "{B}", str_i64(b));
+            structure = "carry_l1_col";
+            a1 = a; a2 = b;
+            params = "carry:" + str_i64(a) + "," + str_i64(b);
+        }
+        let r: CExec = ctrl_exec(op, a1, a2, phrase);
+        if !r.ok {
+            eprint("stage2gen: exec failed for op " + str_i64(op) + " at item " + str_i64(k) + "\n");
+            exit(2);
+        }
+        s2_emit(lines, subtype, structure, q, r.text, params);
+        k = k + 1;
+    }
+}
+
+fn s2_write(path: string, lines: Array<string>) {
+    var out: string = "";
+    for i in 0..len(lines) { out = out + lines[i] + "\n"; }
+    if !write_file(path, out) {
+        eprint("stage2gen: cannot write " + path + "\n");
+        exit(2);
+    }
+    print("WROTE " + path + " items=" + str_i64(len(lines)) + "\n");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) != 2 {
+        eprint("usage: stage2gen TRAIN.tsv HELDOUT.tsv\n");
+        exit(2);
+    }
+    // Training corpus: bank A, 48 items per operation, seed 602311.
+    // (The identifier "train" is a Cordon keyword; the corpus
+    // variable is named wide.)
+    var wide: Array<string> = [];
+    var cell_t: Array<i64> = [602311];
+    for op in 0..12 { s2_gen_op(wide, cell_t, 0, 48, op, "train"); }
+    s2_write(a[0], wide);
+    // Held-out variant set: bank B, 20 items per operation,
+    // seed 917431. Never trained on; sealed by the manifest hash.
+    var held: Array<string> = [];
+    var cell_h: Array<i64> = [917431];
+    for op in 0..12 { s2_gen_op(held, cell_h, 1, 20, op, "heldout"); }
+    s2_write(a[1], held);
+}

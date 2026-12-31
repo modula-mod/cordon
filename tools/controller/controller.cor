@@ -1,5 +1,7 @@
 // tools/controller/controller.cor — Learned Symbolic Controller,
-// Stage 1 driver. Subcommands:
+// Stage 1 driver, extended for Stage 2 (12-class OP head, binder
+// for all twelve operations; docs/v1/SYMBOLIC-CONTROLLER-S2.md).
+// Subcommands:
 //
 //   labels  ITEMS.tsv OUT.tsv
 //       Derive selection labels mechanically from item structures
@@ -718,18 +720,16 @@ fn ctrl_load_heads(path: string) -> CHeads {
 // ---------- train ----------
 
 fn ctrl_op_class(op: i64) -> i64 {
-    if op == 0 { return 0; }
-    if op == 1 { return 1; }
-    if op == 3 { return 2; }
-    if op == 5 { return 3; }
+    // Stage 2: the OP head is a 12-class head; class index is the
+    // operation index itself. Stage 1 mapped its four trained
+    // operations onto classes 0..3.
+    if op >= 0 && op <= 11 { return op; }
     return -1;
 }
 
 fn ctrl_class_op(c: i64) -> i64 {
-    if c == 0 { return 0; }
-    if c == 1 { return 1; }
-    if c == 2 { return 3; }
-    return 5;
+    if c >= 0 && c <= 11 { return c; }
+    return 12;
 }
 
 fn ctrl_train(items_path: string, dump_path: string, idx_path: string,
@@ -749,16 +749,24 @@ fn ctrl_train(items_path: string, dump_path: string, idx_path: string,
         ctrl_require(c >= 0, "pool label op outside trained classes at idx " + str_i64(i));
         push(yop, c);
     }
-    let lam_op: f64 = ctrl_cv_lambda(feats.pf, yop, F, 4, "OP");
-    // PLACE dataset (digit_at / digit_value / parts_missing items)
+    let lam_op: f64 = ctrl_cv_lambda(feats.pf, yop, F, 12, "OP");
+    // PLACE dataset: for DIGIT_AT / PLACE_VALUE items the derived
+    // label's a2 IS the place. For MISSING_PART items of the pool
+    // family, the metadata's second field is the missing part's
+    // place (Stage 1's auxiliary signal, kept).
     var pl_rows: Array<i64> = [];
     var pl_y: Array<i64> = [];
     for i in 0..n {
-        if labels[i].op == 0 || labels[i].op == 1 || labels[i].op == 5 {
-            let parts: Array<string> = ctrl_split_byte(ctrl_meta(items[i]), 44);
-            ctrl_require(len(parts) >= 2, "place meta missing at idx " + str_i64(i));
+        if labels[i].op == 0 || labels[i].op == 1 {
             push(pl_rows, i);
-            push(pl_y, ctrl_parse_i64(parts[1]));
+            push(pl_y, labels[i].a2);
+        } else {
+            if labels[i].op == 5 && items[i].structure == "pv_l1_parts_missing" {
+                let parts: Array<string> = ctrl_split_byte(ctrl_meta(items[i]), 44);
+                ctrl_require(len(parts) >= 2, "place meta missing at idx " + str_i64(i));
+                push(pl_rows, i);
+                push(pl_y, ctrl_parse_i64(parts[1]));
+            }
         }
     }
     // PLACE CV works on a compacted matrix of the selected rows.
@@ -768,7 +776,7 @@ fn ctrl_train(items_path: string, dump_path: string, idx_path: string,
     }
     let lam_pl: f64 = ctrl_cv_lambda(plx, pl_y, F, 2, "PLACE");
     // Tau from out-of-fold OP probabilities.
-    let oof: Array<f64> = ctrl_oof_maxprob(feats.pf, yop, F, 4, lam_op);
+    let oof: Array<f64> = ctrl_oof_maxprob(feats.pf, yop, F, 12, lam_op);
     var tau: f64 = 0.30;
     let taus: Array<f64> = [0.30, 0.40, 0.50, 0.60, 0.70];
     for ti in 0..len(taus) {
@@ -783,7 +791,7 @@ fn ctrl_train(items_path: string, dump_path: string, idx_path: string,
     var all_rows: Array<i64> = [];
     for i in 0..n { push(all_rows, i); }
     let op_shell: CHead = ctrl_std_fit(feats.pf, all_rows, F);
-    let op_head: CHead = ctrl_lr_train(feats.pf, all_rows, yop, F, 4, lam_op, 1000, 0.02, op_shell.mean, op_shell.std);
+    let op_head: CHead = ctrl_lr_train(feats.pf, all_rows, yop, F, 12, lam_op, 1000, 0.02, op_shell.mean, op_shell.std);
     print("TRAINACC OP=" + str_f64(ctrl_head_acc(op_head, feats.pf, all_rows, yop)) + "\n");
     var pl_rows_local: Array<i64> = [];
     for r in 0..len(pl_rows) { push(pl_rows_local, r); }
@@ -844,6 +852,40 @@ struct CPred {
     prob: f64;
 }
 
+// Stage 2 binder helpers: the two EXTRACTED argument kinds.
+// The number-word phrase for WORDS_TO_NUMBER: quoted in Stage 2
+// generated prompts; the Stage 1 canonical form carries it
+// between "Write " and " in digits".
+fn ctrl_extract_phrase(prompt: string) -> string {
+    let q1: i64 = ctrl_find(prompt, "\"");
+    if q1 >= 0 {
+        var q2: i64 = -1;
+        var j: i64 = q1 + 1;
+        while j < len(prompt) {
+            if ord_at(prompt, j) == 34 && q2 < 0 { q2 = j; }
+            j = j + 1;
+        }
+        if q2 > q1 + 1 { return substring(prompt, q1 + 1, q2 - q1 - 1); }
+    }
+    let w: i64 = ctrl_find(prompt, "Write ");
+    let d: i64 = ctrl_find(prompt, " in digits");
+    if w >= 0 && d > w + 6 { return substring(prompt, w + 6, d - (w + 6)); }
+    return "";
+}
+
+// The direction word for ADD_TEN: -1 for the downward forms,
+// +1 otherwise (the operation's prompts all name a ten-shift;
+// the downward vocabulary is enumerated here).
+fn ctrl_ten_dir(prompt: string) -> i64 {
+    if ctrl_contains(prompt, "less") || ctrl_contains(prompt, "fewer")
+        || ctrl_contains(prompt, "downward") || ctrl_contains(prompt, "subtract")
+        || ctrl_contains(prompt, "take away") || ctrl_contains(prompt, "decrease")
+        || ctrl_contains(prompt, "drop by ten") || ctrl_contains(prompt, "reduced by ten") {
+        return 0 - 1;
+    }
+    return 1;
+}
+
 fn ctrl_predict(heads: CHeads, feats: CFeats, i: i64, prompt: string) -> CPred {
     var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
     if feats.present[i] != 1 { return p; }
@@ -857,6 +899,13 @@ fn ctrl_predict(heads: CHeads, feats: CFeats, i: i64, prompt: string) -> CPred {
         if feats.span0val[i] < 0 { p.bindfail = true; return p; }
         p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
         p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, ctrl_row(feats.pf, i)));
+        return p;
+    }
+    if p.op == 2 || p.op == 4 || p.op == 11 {
+        // WORTH (N, D) / COMPOSE (t, o) / ADD (A, B): two spans.
+        if feats.span0val[i] < 0 || feats.has1[i] != 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
+        p.a2 = ctrl_num_decode(heads, 1, ctrl_row(feats.s1, i));
         return p;
     }
     if p.op == 3 {
@@ -874,8 +923,29 @@ fn ctrl_predict(heads: CHeads, feats: CFeats, i: i64, prompt: string) -> CPred {
         if feats.span0val[i] < 0 || feats.has1[i] != 1 { p.bindfail = true; return p; }
         p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
         var known: i64 = ctrl_num_decode(heads, 1, ctrl_row(feats.s1, i));
-        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        if ctrl_contains(prompt, "groups of ten") || ctrl_contains(prompt, "bundles of ten") { known = known * 10; }
         p.a2 = known;
+        return p;
+    }
+    if p.op == 6 || p.op == 8 || p.op == 10 {
+        // EXPAND / NUMBER_TO_WORDS / ROUND_TEN: the number alone.
+        if feats.span0val[i] < 0 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
+        p.a2 = 0;
+        return p;
+    }
+    if p.op == 7 {
+        // WORDS_TO_NUMBER: the phrase is EXTRACTED from the text.
+        let ph: string = ctrl_extract_phrase(prompt);
+        if len(ph) == 0 { p.bindfail = true; return p; }
+        p.phrase = ph;
+        return p;
+    }
+    if p.op == 9 {
+        // ADD_TEN: the number decoded, the direction EXTRACTED.
+        if feats.span0val[i] < 0 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, ctrl_row(feats.s0, i));
+        p.a2 = ctrl_ten_dir(prompt);
         return p;
     }
     return p;
@@ -897,6 +967,12 @@ fn ctrl_predict_live(heads: CHeads, f: CFeat3, prompt: string) -> CPred {
         p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
         return p;
     }
+    if p.op == 2 || p.op == 4 || p.op == 11 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
     if p.op == 3 {
         if f.nspans < 1 { p.bindfail = true; return p; }
         p.a1 = ctrl_num_decode(heads, 0, f.span0);
@@ -912,8 +988,26 @@ fn ctrl_predict_live(heads: CHeads, f: CFeat3, prompt: string) -> CPred {
         if f.nspans < 2 { p.bindfail = true; return p; }
         p.a1 = ctrl_num_decode(heads, 0, f.span0);
         var known: i64 = ctrl_num_decode(heads, 1, f.span1);
-        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        if ctrl_contains(prompt, "groups of ten") || ctrl_contains(prompt, "bundles of ten") { known = known * 10; }
         p.a2 = known;
+        return p;
+    }
+    if p.op == 6 || p.op == 8 || p.op == 10 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = 0;
+        return p;
+    }
+    if p.op == 7 {
+        let ph: string = ctrl_extract_phrase(prompt);
+        if len(ph) == 0 { p.bindfail = true; return p; }
+        p.phrase = ph;
+        return p;
+    }
+    if p.op == 9 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_ten_dir(prompt);
         return p;
     }
     return p;
