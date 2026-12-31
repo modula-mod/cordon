@@ -374,61 +374,43 @@ fn vp_deq_row(var pm: VPModel, idx: i64, row: i64, cols: i64, var out: Array<f32
         eprint("vp: read of non-resident tensor refused: " + pm.tensors[idx].name);
         exit(1);
     }
-    // Word-wise extraction of the same codes, same (q * 1.0) * s
-    // arithmetic as bc_dequantise — identical values, fewer divisions.
-    // The arrays are bound to locals once per row: walking the
-    // pm.tensors[idx].t chain per element cost ~200x the resident
-    // path's per-element time in generated code (measured).
-    let codes: Array<i64> = pm.tensors[idx].t.codes;
-    let scales: Array<f32> = pm.tensors[idx].t.scales;
-    let base: i64 = row * cols;
-    var i: i64 = 0;
-    var s: f64 = 0.0;
-    while i < cols {
-        let gi: i64 = base + i;
-        if i == 0 || gi % 512 == 0 {
-            let bi2: i64 = gi / 512;
-            let ns: f64 = scales[bi2] * 1.0;
-            s = ns;
-        }
-        let word: i64 = codes[gi / 8];
-        let sub: i64 = gi % 8;
-        var take: i64 = 8 - sub;
-        if take > cols - i { take = cols - i; }
-        let room: i64 = 512 - (gi % 512);
-        if take > room { take = room; }
-        var u: i64 = 0;
-        while u < take {
-            let code: i64 = ((word >> ((sub + u) * 8)) & 255) - 128;
-            out[i + u] = (code * 1.0) * s;
-            u = u + 1;
-        }
-        i = i + take;
-    }
+    // Extraction itself lives in the Discharge Engine
+    // (tools/vp/discharge.cor): the same codes, the same
+    // (q * 1.0) * s arithmetic as bc_dequantise -- identical
+    // values. Residency is enforced here, at the battery's
+    // boundary, before the engine sees the chunk.
+    disch_row_into(pm.tensors[idx].t.codes, pm.tensors[idx].t.scales, row, cols, out);
 }
 
 // y[N] = x[K] @ W[K, N] with W paged: inf_gemv's exact loop and
 // accumulation order, dequantising one weight row at a time into
 // the row buffer (Mission-03's residency contract).
 fn vp_gemv(var pm: VPModel, idx: i64, var x: Array<f32>, var y: Array<f32>, K: i64, N: i64, var rowbuf: Array<f32>) {
-    var j: i64 = 0;
-    while j < N {
-        y[j] = 0.0;
-        j = j + 1;
+    if !pm.tensors[idx].resident {
+        eprint("vp: read of non-resident tensor refused: " + pm.tensors[idx].name);
+        exit(1);
     }
-    var k: i64 = 0;
-    while k < K {
-        let xv: f32 = x[k];
-        if xv != 0.0 {
-            vp_deq_row(pm, idx, k, N, rowbuf);
-            var jj: i64 = 0;
-            while jj < N {
-                y[jj] = y[jj] + xv * rowbuf[jj];
-                jj = jj + 1;
-            }
-        }
-        k = k + 1;
+    // The fused discharge (Discharge Engine): each weight is
+    // extracted once and accumulated immediately instead of
+    // dequantising a row into rowbuf and re-walking it. Same
+    // per-output accumulation order (ascending k), same
+    // product shape (xv * the f32 dequantised weight) -- the
+    // values are the reference path's, element for element.
+    // rowbuf stays in the signature for the call sites; the
+    // fused path does not use it.
+    disch_gemv(pm.tensors[idx].t.codes, pm.tensors[idx].t.scales, x, y, K, N);
+}
+
+// The tied head's discharge, guarded here and fused in the
+// Discharge Engine: one pass over the row, accumulated in
+// ascending j -- the values of the dequantise-then-dot loop
+// it replaces.
+fn vp_head_dot(var pm: VPModel, row: i64, cols: i64, var x: Array<f32>) -> f32 {
+    if !pm.tensors[0].resident {
+        eprint("vp: read of non-resident tensor refused: " + pm.tensors[0].name);
+        exit(1);
     }
+    return disch_dot(pm.tensors[0].t.codes, pm.tensors[0].t.scales, row, cols, x);
 }
 
 // The paged single-token forward: inf_step_stream with weight
@@ -667,14 +649,7 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
     }
     var vv: i64 = 0;
     while vv < V {
-        vp_deq_row(pm, 0, vv, D, vs.rowbuf);
-        var dot2: f32 = 0.0;
-        var dd11: i64 = 0;
-        while dd11 < D {
-            dot2 = dot2 + sc.xn[dd11] * vs.rowbuf[dd11];
-            dd11 = dd11 + 1;
-        }
-        sc.logits[vv] = dot2;
+        sc.logits[vv] = vp_head_dot(pm, vv, D, sc.xn);
         vv = vv + 1;
     }
     st.stream_pos = pos + 1;

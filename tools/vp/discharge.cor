@@ -1,0 +1,175 @@
+// discharge.cor — the DISCHARGE ENGINE.
+//
+// A battery stores params; the Discharge Engine is the one
+// path that gets them back out into arithmetic. Every paged
+// forward in the VP battery discharges through here, and any
+// future battery (generative, expert) discharges through the
+// same interface: hand the engine a validated chunk's codes
+// and scales, and it returns values — block-extracted, fused
+// into the accumulation, never through a per-element detour.
+//
+// Interface contract:
+//   - The caller (the battery) owns validation and residency:
+//     a chunk reaches the engine only after its bytes hashed
+//     to the manifest digest and the chunk is resident. The
+//     engine enforces the tail of that contract itself: an
+//     empty chunk is refused loudly, never discharged into
+//     silent zeros.
+//   - The arithmetic is the estate's, unchanged: each weight
+//     is (q * 1.0) * (scale * 1.0) computed in f64 and rounded
+//     to f32 — bc_dequantise's own arithmetic — and every
+//     accumulation runs in the reference order (ascending k
+//     for gemv, ascending j for dot). The engine may change
+//     extraction order, pass structure and parallelism; it
+//     may never change a value. Fidelity is bit-identity or
+//     the technique is rejected (see DENSITY-VIRTUAL-RESULTS).
+//
+// The extraction walk is word-at-a-time: codes are packed
+// eight to an i64 word, scales turn over every 512 elements;
+// the walker tracks both incrementally instead of dividing
+// per element (the reference vp_deq_row walk, restructured).
+// (Legacy note: vp_deq_at in vp_lib.cor is an unused
+// single-element reference accessor and is not a discharge
+// path; all live discharge goes through this module.)
+
+fn disch_refuse_empty(codes: Array<i64>) {
+    if len(codes) == 0 {
+        eprint("discharge: empty chunk refused (a battery discharges only validated, resident chunks)");
+        exit(1);
+    }
+}
+
+// Block dequantise of one row into out: the reference values,
+// word-at-a-time.
+fn disch_row_into(codes: Array<i64>, scales: Array<f32>, row: i64, cols: i64, var out: Array<f32>) {
+    disch_refuse_empty(codes);
+    let base: i64 = row * cols;
+    var i: i64 = 0;
+    var s: f64 = scales[base / 512] * 1.0;
+    var widx: i64 = base / 8;
+    var sub: i64 = base % 8;
+    var word: i64 = codes[widx];
+    var blk_left: i64 = 512 - (base % 512);
+    while i < cols {
+        if blk_left == 0 {
+            s = scales[(base + i) / 512] * 1.0;
+            blk_left = 512;
+        }
+        let code: i64 = ((word >> (sub * 8)) & 255) - 128;
+        out[i] = (code * 1.0) * s;
+        i = i + 1;
+        sub = sub + 1;
+        blk_left = blk_left - 1;
+        if sub == 8 {
+            sub = 0;
+            widx = widx + 1;
+            if i < cols {
+                word = codes[widx];
+            }
+        }
+    }
+}
+
+// Fused gemv: y[N] = x[K] @ W[K, N] with W discharged from
+// codes on the fly. One pass — each weight is extracted once
+// and accumulated immediately, no row-buffer round trip. Per
+// output element the accumulation order is ascending k and
+// each product is xv * (the f32 dequantised weight), exactly
+// the reference path's arithmetic (vp_deq_row into a buffer,
+// then y[jj] = y[jj] + xv * buf[jj]).
+fn disch_gemv(codes: Array<i64>, scales: Array<f32>, var x: Array<f32>, var y: Array<f32>, K: i64, N: i64) {
+    disch_refuse_empty(codes);
+    // Column blocks, discharged in parallel (the bc_dequantise
+    // block pattern): each block owns a disjoint segment of y
+    // and accumulates it in ascending k with the same product
+    // shape, so every output element's value is the serial
+    // path's, bit for bit; blocks share only reads (x, codes,
+    // scales). Block width 64 was chosen by measurement on the
+    // real model (40-item subset, same sitting): serial fused
+    // 203,079 ms; CB=128 118,966 ms; CB=64 45,714 ms; CB=32
+    // outputs identical (its timing run was load-contaminated
+    // and is not comparable). Width changes no values: outputs
+    // at 32 / 64 / 128 are pairwise identical.
+    let CB: i64 = 64;
+    let nb: i64 = (N + CB - 1) / CB;
+    parallel for b in 0..nb {
+        let j0: i64 = b * CB;
+        var j1: i64 = j0 + CB;
+        if j1 > N {
+            j1 = N;
+        }
+        let cnt: i64 = j1 - j0;
+        var j: i64 = j0;
+        while j < j1 {
+            y[j] = 0.0;
+            j = j + 1;
+        }
+        var k: i64 = 0;
+        while k < K {
+            let xv: f32 = x[k];
+            if xv != 0.0 {
+                let base: i64 = k * N + j0;
+                var i: i64 = 0;
+                var s: f64 = scales[base / 512] * 1.0;
+                var widx: i64 = base / 8;
+                var sub: i64 = base % 8;
+                var word: i64 = codes[widx];
+                var blk_left: i64 = 512 - (base % 512);
+                while i < cnt {
+                    if blk_left == 0 {
+                        s = scales[(base + i) / 512] * 1.0;
+                        blk_left = 512;
+                    }
+                    let code: i64 = ((word >> (sub * 8)) & 255) - 128;
+                    var t: f32 = (code * 1.0) * s;
+                    y[j0 + i] = y[j0 + i] + xv * t;
+                    i = i + 1;
+                    sub = sub + 1;
+                    blk_left = blk_left - 1;
+                    if sub == 8 {
+                        sub = 0;
+                        widx = widx + 1;
+                        if i < cnt {
+                            word = codes[widx];
+                        }
+                    }
+                }
+            }
+            k = k + 1;
+        }
+    }
+}
+
+// Fused dot: sum_j x[j] * W[row, j], discharged on the fly,
+// accumulated in ascending j — the tied head's discharge.
+fn disch_dot(codes: Array<i64>, scales: Array<f32>, row: i64, cols: i64, var x: Array<f32>) -> f32 {
+    disch_refuse_empty(codes);
+    let base: i64 = row * cols;
+    var acc: f32 = 0.0;
+    var i: i64 = 0;
+    var s: f64 = scales[base / 512] * 1.0;
+    var widx: i64 = base / 8;
+    var sub: i64 = base % 8;
+    var word: i64 = codes[widx];
+    var blk_left: i64 = 512 - (base % 512);
+    while i < cols {
+        if blk_left == 0 {
+            s = scales[(base + i) / 512] * 1.0;
+            blk_left = 512;
+        }
+        let code: i64 = ((word >> (sub * 8)) & 255) - 128;
+        var t: f32 = (code * 1.0) * s;
+        acc = acc + x[i] * t;
+        i = i + 1;
+        sub = sub + 1;
+        blk_left = blk_left - 1;
+        if sub == 8 {
+            sub = 0;
+            widx = widx + 1;
+            if i < cols {
+                word = codes[widx];
+            }
+        }
+    }
+    return acc;
+}
