@@ -140,6 +140,12 @@ residency claim.
   quantise row 0's values; it was caught because DEFLATE sizes were
   implausibly small, fixed, and all artefacts re-measured. The
   byte-accounting table above is from the fixed tool.
+- This branch was first built on a stale local ref (6f0dc34, pre-
+  language-programme); the suite's compliance gate failed there on
+  the base tree's own 41 violations — none of them this engine's.
+  The branch was rebased onto the true branch tip (4537deb) and the
+  suite re-run; the compliance result in this engine's final record
+  is from the rebased tree.
 - The eval driver twice waited on a completion marker that the
   scale programme's driver had echoed to its own stdout instead of
   its progress log (then on a pgrep pattern that matched the driver's
