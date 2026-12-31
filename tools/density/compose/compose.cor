@@ -1,0 +1,189 @@
+// compose.cor — composition driver CLI (Density Programme, G-D4 prep).
+//
+//   compose dryrun --in <quantised-stream> --outdir <dir>
+//                  --mode byte|nibble --rule <quantise-scale-rule>
+//                  [--topk N] [--params N] [--chunk N] --date <iso-date>
+//
+// A DRY RUN threads the stages that exist today over a sample stream:
+// the head stages (factorise / sparsity / outlier-split / dictionary)
+// are recorded QUEUED with their parameters and pass bytes through
+// unchanged; quantise is recorded UPSTREAM with its scale RULE as a
+// parameter (the rule is a variable — clip-p99.9 failed capability on
+// the real checkpoint on 2026-12-31 while maxabs is still to be
+// diagnosed; a driver that hard-codes the rule hard-codes the
+// failure); entropy runs for real (ENT1). The output is a stage table
+// plus ONE mechanically produced ledger line marked
+// DRY-RUN-NOT-SUBMITTED. Nothing here is a result: results exist only
+// as Guardian acceptances (programme spec section 8).
+
+fn cmp_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn cmp_parse_i64(s: string) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    var neg: bool = false;
+    if len(s) > 0 && ord_at(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    }
+    while i < len(s) {
+        let d: i64 = ord_at(s, i) - 48;
+        if d < 0 || d > 9 {
+            cmp_fail("bad integer: " + s);
+        }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        v = 0 - v;
+    }
+    return v;
+}
+
+fn cmp_to_i64(b: Array<u8>) -> Array<i64> {
+    var a: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(b) {
+        push(a, b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn cmp_to_u8(a: Array<i64>) -> Array<u8> {
+    var b: Array<u8> = [];
+    var i: i64 = 0;
+    while i < len(a) {
+        push(b, a[i] % 256);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn cmp_read(path: string) -> Array<i64> {
+    if !file_exists(path) {
+        cmp_fail("no such file: " + path);
+    }
+    return cmp_to_i64(read_bytes(path));
+}
+
+fn cmp_write(path: string, a: Array<i64>) {
+    if !write_bytes(path, cmp_to_u8(a)) {
+        cmp_fail("cannot write: " + path);
+    }
+}
+
+fn cmp_cmd_dryrun(a: Array<string>) {
+    let in_path: string = cmp_flag(a, "--in");
+    let outdir: string = cmp_flag(a, "--outdir");
+    let mode_s: string = cmp_flag(a, "--mode");
+    let rule: string = cmp_flag(a, "--rule");
+    let date: string = cmp_flag(a, "--date");
+    if in_path == "" || outdir == "" || rule == "" || date == "" {
+        cmp_fail("dryrun needs --in --outdir --rule --date");
+    }
+    var mode: i64 = 0;
+    if mode_s == "nibble" {
+        mode = 1;
+    } else {
+        if mode_s != "byte" {
+            cmp_fail("--mode must be byte or nibble");
+        }
+    }
+    var chunk: i64 = 1048576;
+    if cmp_flag(a, "--chunk") != "" {
+        chunk = cmp_parse_i64(cmp_flag(a, "--chunk"));
+    }
+    var topk: i64 = 0;
+    if cmp_flag(a, "--topk") != "" {
+        topk = cmp_parse_i64(cmp_flag(a, "--topk"));
+    }
+    var params: i64 = 0;
+    if cmp_flag(a, "--params") != "" {
+        params = cmp_parse_i64(cmp_flag(a, "--params"));
+    }
+
+    let src: Array<i64> = cmp_read(in_path);
+    let in_sha: string = sha256(read_file(in_path));
+    let n: i64 = len(src);
+    var stages: Array<CmpStage> = [];
+
+    // Pipeline head: structural stages. Curves not landed -> QUEUED,
+    // bytes pass through unchanged, and the record says so.
+    push(stages, cmp_stage("factorise", "rank=unselected", "QUEUED", "(b)", n, n, in_sha, in_sha, "curve not landed; interface only, bytes unchanged"));
+    push(stages, cmp_stage("sparsity", "structure=unselected", "QUEUED", "(b)", n, n, in_sha, in_sha, "curve not landed; interface only, bytes unchanged"));
+
+    // Outlier split (design stage, this programme): QUEUED-DESIGN with
+    // the byte model computed and recorded; transform not run.
+    if topk > 0 {
+        let omodel: Array<i64> = cmp_outlier_side_bytes(topk);
+        push(stages, cmp_stage("outlier-split", "topk=" + str_i64(topk), "QUEUED-DESIGN", "(b)", n, n, in_sha, in_sha, "side file modelled, not built: " + str_i64(omodel[0]) + " B (u32 idx) / " + str_i64(omodel[1]) + " B (varint idx), values exact f32; queues behind the int4maxabs diagnostic"));
+    } else {
+        push(stages, cmp_stage("outlier-split", "topk=0", "QUEUED-DESIGN", "(b)", n, n, in_sha, in_sha, "disabled in this run (topk=0); design in docs/v1/DENSITY-COMPOSITION.md"));
+    }
+
+    // Quantise: the input to a dry run is already a quantised stream,
+    // so the stage is UPSTREAM — but its RULE is recorded verbatim,
+    // because the rule is a programme variable, not a constant.
+    push(stages, cmp_stage("quantise", "rule=" + rule, "UPSTREAM", "(b)", n, n, in_sha, in_sha, "applied by the scale programme upstream of this dry run; rule recorded, not assumed"));
+
+    // Dictionary: no artefact exists yet -> QUEUED interface.
+    push(stages, cmp_stage("dictionary", "mode=exact;block=unselected", "QUEUED", "(a)", n, n, in_sha, in_sha, "no Dictionary artefact exists yet; interface only, bytes unchanged"));
+
+    // Entropy: runs for real (ENT1, order-0). Claim (a) over its input.
+    let coded: Array<i64> = ent_encode_bytes(src, mode, chunk, in_sha);
+    let coded_path: string = outdir + "/stage-entropy.bin";
+    cmp_write(coded_path, coded);
+    let coded_sha: string = sha256(read_file(coded_path));
+    // Round-trip proof on the spot: decode and compare length + sha.
+    let back: Array<i64> = ent_decode_bytes(coded);
+    if len(back) != n {
+        cmp_fail("entropy round-trip length mismatch in dry run");
+    }
+    let dec_path: string = outdir + "/stage-entropy.decoded.bin";
+    cmp_write(dec_path, back);
+    if sha256(read_file(dec_path)) != in_sha {
+        cmp_fail("entropy round-trip sha mismatch in dry run");
+    }
+    push(stages, cmp_stage("entropy", "codec=ENT1;mode=" + mode_s + ";chunk=" + str_i64(chunk), "APPLIED", "(a)", n, len(coded), in_sha, coded_sha, "bit-exact round-trip verified in-driver (sha256)"));
+
+    // Guardian: a dry run submits nothing.
+    push(stages, cmp_stage("guardian", "submit=withheld", "DRY-RUN", "none", len(coded), len(coded), coded_sha, coded_sha, "no submission made; acceptance is the Guardian's, on the full artefact, with battery + loss"));
+
+    var i: i64 = 0;
+    while i < len(stages) {
+        print(cmp_stage_line(stages[i]));
+        i = i + 1;
+    }
+    let line: string = cmp_ledger_line(date, in_sha, stages, params, len(coded), "SAMPLE");
+    print(line);
+    var lf: Array<i64> = [];
+    i = 0;
+    while i < len(line) {
+        push(lf, ord_at(line, i));
+        i = i + 1;
+    }
+    push(lf, 10);
+    cmp_write(outdir + "/ledger-line.txt", lf);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        cmp_fail("usage: compose <dryrun> ...");
+    }
+    if a[0] == "dryrun" {
+        cmp_cmd_dryrun(a);
+        return;
+    }
+    cmp_fail("unknown subcommand: " + a[0]);
+}

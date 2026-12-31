@@ -1,0 +1,115 @@
+// compose_lib.cor — composition driver library, Density Programme gate
+// G-D4 (preparation). The driver stacks stage artefacts in the spec's
+// fixed order (DENSITY-ENGINES-PROGRAMME.md section 3):
+//
+//   FACTORISE/SPARSIFY -> [OUTLIER-SPLIT] -> QUANTISE -> DICTIONARY
+//     -> ENTROPY -> [VIRTUAL PARAMETERS] -> GUARDIAN
+//
+// Every stage produces a manifest record: parameters (the quantise
+// stage's scale RULE is a recorded parameter, never a constant —
+// evidence 2026-12-31: the p99.9 clip rule failed capability on the
+// real checkpoint while the width did not), claim label, byte counts
+// in and out, and sha256 of both sides. Each stage's output bytes
+// become the next stage's input; the ledger line is produced
+// mechanically from the records. A stage that has not run is recorded
+// QUEUED or UPSTREAM and passes bytes through UNCHANGED — the record
+// says so, so a dry run can never be misread as a composed artefact.
+//
+// Claim discipline (spec sections 1/3): the composed artefact inherits
+// the WEAKEST claim of any applied stage. Entropy is (a) over its
+// input only; it never launders an upstream (b). The ledger line
+// carries the composition's own claim, computed here, not asserted.
+
+fn cmp_fail(msg: string) {
+    eprint("compose: " + msg);
+    exit(1);
+}
+
+struct CmpStage {
+    name: string;
+    params: string;
+    state: string;
+    claim: string;
+    in_bytes: i64;
+    out_bytes: i64;
+    in_sha: string;
+    out_sha: string;
+    note: string;
+}
+
+fn cmp_stage(name: string, params: string, state: string, claim: string, inb: i64, outb: i64, insha: string, outsha: string, note: string) -> CmpStage {
+    return CmpStage { name: name, params: params, state: state, claim: claim, in_bytes: inb, out_bytes: outb, in_sha: insha, out_sha: outsha, note: note };
+}
+
+fn cmp_stage_line(s: CmpStage) -> string {
+    return "STAGE " + s.name + " | params=" + s.params + " | state=" + s.state + " | claim=" + s.claim + " | in=" + str_i64(s.in_bytes) + " out=" + str_i64(s.out_bytes) + " | sha " + s.in_sha + " -> " + s.out_sha + " | " + s.note;
+}
+
+// The composition claim: (b) if any APPLIED/UPSTREAM stage is (b);
+// (a) only if every applied stage is (a). QUEUED stages do not vote —
+// they did not touch the artefact — but their presence is recorded in
+// the ledger line itself, so the absence is visible.
+fn cmp_composition_claim(stages: Array<CmpStage>) -> string {
+    var saw_b: bool = false;
+    var saw_a: bool = false;
+    var i: i64 = 0;
+    while i < len(stages) {
+        let s: CmpStage = stages[i];
+        if s.state == "APPLIED" || s.state == "UPSTREAM" {
+            if s.claim == "(b)" {
+                saw_b = true;
+            }
+            if s.claim == "(a)" {
+                saw_a = true;
+            }
+        }
+        i = i + 1;
+    }
+    if saw_b {
+        return "(b)";
+    }
+    if saw_a {
+        return "(a)";
+    }
+    return "none";
+}
+
+// ---- OUTLIER-SPLIT byte model -------------------------------------
+// Side file for the top-k largest-|w| weights, stored exactly:
+//   header (fixed 32 B: k, threshold, N, format version)
+//   index stream: sorted indices — raw u32 (4 B each) or delta-varint
+//     (modelled 2 B each at the gaps this checkpoint produces)
+//   values: k x f32 exact (4 B each; exactness forbids lossy coding)
+// Returns [side_bytes_u32idx, side_bytes_varintidx].
+fn cmp_outlier_side_bytes(k: i64) -> Array<i64> {
+    let hdr: i64 = 32;
+    var r: Array<i64> = [];
+    push(r, hdr + k * 4 + k * 4);
+    push(r, hdr + k * 2 + k * 4);
+    return r;
+}
+
+// The Guardian ledger line, produced mechanically from stage records.
+// battery/loss are fields the driver cannot fill — a dry run prints
+// UNMEASURED and verdict DRY-RUN-NOT-SUBMITTED. Only a Guardian
+// acceptance turns a line like this into a result (spec section 8).
+fn cmp_ledger_line(date: string, parent_sha: string, stages: Array<CmpStage>, total_params: i64, stored_bytes: i64, scope: string) -> string {
+    var line: string = "LEDGER|" + date + "|engine=composition|scope=" + scope + "|parent=" + parent_sha;
+    line = line + "|claim=" + cmp_composition_claim(stages);
+    var i: i64 = 0;
+    while i < len(stages) {
+        let s: CmpStage = stages[i];
+        line = line + "|" + s.name + "[" + s.state + "," + s.params + "," + str_i64(s.in_bytes) + "->" + str_i64(s.out_bytes) + "]";
+        i = i + 1;
+    }
+    line = line + "|params=" + str_i64(total_params) + "|stored_bytes=" + str_i64(stored_bytes);
+    if scope == "FULL" && total_params > 0 && stored_bytes > 0 {
+        line = line + "|stored_density=" + str_f64((total_params * 1.0) / (stored_bytes * 1.0));
+    } else {
+        // On a SAMPLE run, full-model params over sample bytes would be
+        // a fictitious density. The field says so instead of lying.
+        line = line + "|stored_density=n/a(sample)";
+    }
+    line = line + "|battery=UNMEASURED|loss_delta=UNMEASURED|verdict=DRY-RUN-NOT-SUBMITTED";
+    return line;
+}
