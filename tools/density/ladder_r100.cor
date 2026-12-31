@@ -1,0 +1,298 @@
+// ladder_r100.cor — E-R100 (Pandora 100K Ladder, rung 100, Track A):
+// Cordon-native reconstructor for the shared-basis attention artefact.
+//
+//   ladder_r100 <out.cinf> <master.cinf> <att4.corr>
+//               <wq.gns> <wk.gns> <wv.gns> <wo.gns>
+//
+// Each .gns is a GNS1 seed in genfit shared mode for one attention class
+// (wq/wk/wv/wo): a shared right basis Vb (512 x r) from the stacked Gram
+// sum_l W^T W, plus per-layer coefficients Cf_l = W_l * Vb (512 x r),
+// all stored int8 group-512 maxabs with f32 scales. Reconstruction:
+//   W_l[i][j] = sum_t Cf_l[i][t] * Vb[j][t]
+// accumulated in f64 from the dequantised f32 factors, cast to f32 —
+// the same arithmetic as the fit tool, so the output is byte-identical
+// to the fit pipeline's reconstructed checkpoint.
+// The .corr artefact is ATT4: 32B header {"ATT4", family_id 9, K,
+// recon_fnv, recon_size, reserved x2} + K x {u32 family-flat index,
+// f32 value bits}; family-flat index = ((layer*4)+class)*262144 + i.
+// Application semantics: SET W[idx] = value (bit-exact by construction).
+// Output: full CINF with FNV-1a checksum recomputed.
+//
+// Counting discipline: the four GNS1 files + the ATT4 file + the 64B
+// ER100M manifest are the rung artefact (62,912 B at the registered
+// sweep points, budget <= 62,914 B for 6,291,456 family params =
+// 100.0035 logical params/byte). This program is generic: it carries
+// no model-specific state; all learned content lives in the counted
+// artefact files.
+
+fn rd_u32(b: Array<u8>, off: i64) -> i64 {
+    return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216;
+}
+
+fn wr_u8_32(var b: Array<u8>, off: i64, bits: i64) {
+    b[off] = (bits & 255);
+    b[off + 1] = ((bits >> 8) & 255);
+    b[off + 2] = ((bits >> 16) & 255);
+    b[off + 3] = ((bits >> 24) & 255);
+}
+
+fn pow2i(k: i64) -> i64 {
+    var r: i64 = 1;
+    var i: i64 = 0;
+    while i < k { r = r * 2; i = i + 1; }
+    return r;
+}
+
+fn as_f32(x: f64) -> f64 {
+    let f: f32 = x;
+    return f;
+}
+
+// f32 bits of a value that is exactly an f32 stored in f64
+fn f32_bits(x: f64) -> i64 {
+    let bits: i64 = f64_bits(x);
+    var sign: i64 = 0;
+    var ubits: i64 = bits;
+    if bits < 0 {
+        sign = 1;
+        ubits = bits + 9223372036854775807 + 1;
+    }
+    let exp64: i64 = (ubits / pow2i(52)) % 2048;
+    let mant64: i64 = ubits % pow2i(52);
+    if exp64 == 0 && mant64 == 0 { return sign * 2147483648; }
+    if exp64 == 2047 {
+        return sign * 2147483648 + 255 * 8388608 + mant64 / pow2i(29);
+    }
+    if exp64 == 0 { return sign * 2147483648; }
+    let exp32: i64 = exp64 - 1023 + 127;
+    if exp32 <= 0 {
+        var mant: i64 = mant64 / pow2i(29) + 8388608;
+        let shift: i64 = 1 - exp32;
+        if shift > 24 { return sign * 2147483648; }
+        mant = mant / pow2i(shift);
+        return sign * 2147483648 + mant;
+    }
+    if exp32 >= 255 { return sign * 2147483648 + 255 * 8388608; }
+    return sign * 2147483648 + exp32 * 8388608 + mant64 / pow2i(29);
+}
+
+// f64 value of the f32 whose 32-bit pattern is given
+fn bits_f32(bits: i64) -> f64 {
+    let sign: i64 = bits / 2147483648;
+    let rest: i64 = bits % 2147483648;
+    let exp32: i64 = rest / 8388608;
+    let mant32: i64 = rest % 8388608;
+    if exp32 == 0 && mant32 == 0 {
+        if sign != 0 { return bits_f64(0 - 9223372036854775807 - 1); }
+        return 0.0;
+    }
+    if exp32 == 255 {
+        // inf/nan — not expected in scales; map to 0
+        return 0.0;
+    }
+    if exp32 == 0 {
+        // f32 denormal: value = mant32 * 2^-149
+        var v: f64 = mant32 * 1.0;
+        var k: i64 = 0;
+        while k < 149 { v = v / 2.0; k = k + 1; }
+        if sign != 0 { return 0.0 - v; }
+        return v;
+    }
+    let exp64: i64 = exp32 - 127 + 1023;
+    let mant64: i64 = mant32 * pow2i(29);
+    var ubits: i64 = exp64 * pow2i(52) + mant64;
+    if sign != 0 { ubits = ubits - 9223372036854775807 - 1; }
+    return bits_f64(ubits);
+}
+
+fn rd_f32(b: Array<u8>, off: i64) -> f64 {
+    return bits_f32(rd_u32(b, off));
+}
+
+// ---- CINF layout -------------------------------------------------------
+// header 44B (+ nm*8 merge bytes); then wte; per layer: rms_mix,
+// wq wk wv wo, [kind0 (even l): w_decay b_decay w_beta b_beta],
+// rms_ffn, w1, w3, w2; then rms_final. Class ids 0 wq 1 wk 2 wv 3 wo.
+
+fn class_off(cls: i64, l: i64, V: i64, L: i64, D: i64, H: i64, MLP: i64) -> i64 {
+    var p: i64 = V * D;
+    var ll: i64 = 0;
+    while ll < L {
+        var q: i64 = p + D;
+        let oq: i64 = q; q = q + D * D;
+        let ok: i64 = q; q = q + D * D;
+        let ov: i64 = q; q = q + D * D;
+        let oo: i64 = q; q = q + D * D;
+        if (ll % 2) == 0 { q = q + 2 * D * H + 2 * H; }
+        q = q + D;
+        q = q + D * MLP;
+        q = q + D * MLP;
+        q = q + MLP * D;
+        if ll == l {
+            if cls == 0 { return oq; }
+            if cls == 1 { return ok; }
+            if cls == 2 { return ov; }
+            return oo;
+        }
+        p = q;
+        ll = ll + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- GNS1 shared-mode reader ------------------------------------------
+// 128B header: "GNS1", cls u32, shared u32, rank u32, storebits u32,
+// nf u32, R u32, C u32, L u32. Then per array: 8B count; if int8:
+// 8B ngroups, ngroups x f32 scales, count x u8 codes (code = q + 128,
+// value = (code - 128) * scale[i/512], f32-rounded on store).
+
+struct GnsArr {
+    n: i64;
+    vals: Array<f32>;
+}
+
+fn gns_read_arr(b: Array<u8>, var pos: Array<i64>, store8: i64) -> GnsArr {
+    var p: i64 = pos[0];
+    let n: i64 = rd_u32(b, p) + rd_u32(b, p + 4) * 4294967296;
+    p = p + 8;
+    var vals: Array<f32> = [];
+    if store8 != 0 {
+        let ng: i64 = rd_u32(b, p) + rd_u32(b, p + 4) * 4294967296;
+        p = p + 8;
+        var scales: Array<f64> = [];
+        var g: i64 = 0;
+        while g < ng {
+            push(scales, rd_f32(b, p));
+            p = p + 4;
+            g = g + 1;
+        }
+        var i: i64 = 0;
+        while i < n {
+            let code: i64 = b[p] - 128;
+            let grp: i64 = i / 512;
+            push(vals, (code * 1.0 * scales[grp]) * 1.0);
+            p = p + 1;
+            i = i + 1;
+        }
+    } else {
+        var i: i64 = 0;
+        while i < n {
+            push(vals, rd_f32(b, p));
+            p = p + 4;
+            i = i + 1;
+        }
+    }
+    pos[0] = p;
+    return GnsArr { n: n, vals: vals };
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 7 {
+        eprint("usage: ladder_r100 <out.cinf> <master.cinf> <att4.corr> <wq.gns> <wk.gns> <wv.gns> <wo.gns>");
+        exit(2);
+    }
+    var out: Array<u8> = read_bytes(a[1]);
+    if len(out) < 44 || out[0] != 67 || out[1] != 73 || out[2] != 78 || out[3] != 70 {
+        eprint("not a CINF master");
+        exit(1);
+    }
+    let V: i64 = rd_u32(out, 8);
+    let L: i64 = rd_u32(out, 12);
+    let D: i64 = rd_u32(out, 16);
+    let H: i64 = rd_u32(out, 20);
+    let MLP: i64 = rd_u32(out, 24);
+    let nm: i64 = rd_u32(out, 32);
+    let woff: i64 = 44 + nm * 8;
+    let N: i64 = D * D;
+
+    var cls: i64 = 0;
+    while cls < 4 {
+        let gb: Array<u8> = read_bytes(a[3 + cls]);
+        if len(gb) < 128 || gb[0] != 71 || gb[1] != 78 || gb[2] != 83 || gb[3] != 49 {
+            eprint("not a GNS1 seed");
+            exit(1);
+        }
+        let g_cls: i64 = rd_u32(gb, 8);
+        let g_shared: i64 = rd_u32(gb, 12);
+        let rank: i64 = rd_u32(gb, 16);
+        let storebits: i64 = rd_u32(gb, 20);
+        let nf: i64 = rd_u32(gb, 24);
+        if g_cls != cls || g_shared != 1 || nf != L + 1 {
+            eprint("GNS1 header mismatch (class/shared/nf)");
+            exit(1);
+        }
+        var store8: i64 = 0;
+        if storebits == 8 { store8 = 1; }
+        var pos: Array<i64> = [0];
+        pos[0] = 128;
+        let basis: GnsArr = gns_read_arr(gb, pos, store8);
+        var l: i64 = 0;
+        while l < L {
+            let cf: GnsArr = gns_read_arr(gb, pos, store8);
+            let foff: i64 = woff + class_off(cls, l, V, L, D, H, MLP) * 4;
+            var i: i64 = 0;
+            while i < D {
+                var j: i64 = 0;
+                while j < D {
+                    var s: f64 = 0.0;
+                    var t: i64 = 0;
+                    while t < rank {
+                        s = s + (cf.vals[i * rank + t] * 1.0) * (basis.vals[j * rank + t] * 1.0);
+                        t = t + 1;
+                    }
+                    wr_u8_32(out, foff + (i * D + j) * 4, f32_bits(as_f32(s)));
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            l = l + 1;
+        }
+        cls = cls + 1;
+    }
+
+    // ATT4 corrections
+    let cb: Array<u8> = read_bytes(a[2]);
+    if len(cb) < 32 || cb[0] != 65 || cb[1] != 84 || cb[2] != 84 || cb[3] != 52 {
+        eprint("not an ATT4 artefact");
+        exit(1);
+    }
+    let fam: i64 = rd_u32(cb, 4);
+    let K: i64 = rd_u32(cb, 8);
+    if fam != 9 || len(cb) != 32 + 8 * K {
+        eprint("ATT4 size/family mismatch");
+        exit(1);
+    }
+    var i2: i64 = 0;
+    while i2 < K {
+        let eoff: i64 = 32 + 8 * i2;
+        let idx: i64 = rd_u32(cb, eoff);
+        let bits: i64 = rd_u32(cb, eoff + 4);
+        let lc: i64 = idx / N;
+        let within: i64 = idx - lc * N;
+        let layer: i64 = lc / 4;
+        let c2: i64 = lc - layer * 4;
+        let foff: i64 = woff + (class_off(c2, layer, V, L, D, H, MLP) + within) * 4;
+        wr_u8_32(out, foff, bits);
+        i2 = i2 + 1;
+    }
+
+    // FNV-1a 64 over all but the last 8 bytes; store little-endian
+    var h: i64 = 1469598103934665603;
+    var j2: i64 = 0;
+    let n: i64 = len(out);
+    while j2 < n - 8 {
+        h = (h ^ out[j2]) * 1099511628211;
+        j2 = j2 + 1;
+    }
+    var m: i64 = 0;
+    while m < 8 {
+        out[n - 8 + m] = ((h >> (8 * m)) & 255);
+        m = m + 1;
+    }
+    write_bytes(a[0], out);
+    print("RECONSTRUCTED attention family from 4 GNS1 seeds; corrections applied:");
+    print(K);
+    print("WROTE:");
+    print(a[0]);
+}
