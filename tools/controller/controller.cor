@@ -1109,7 +1109,7 @@ fn ctrl_eval(items_path: string, dump_path: string, idx_path: string,
                 noclaim = noclaim + 1;
             }
         }
-        if mark == "PROVEN" { proven = proven + 1; }
+        if mark == "REPRODUCED" { proven = proven + 1; }
         if mark == "CONTRADICTED" { contradicted = contradicted + 1; }
         op_ok = op_ok + this_op_ok;
         if this_op_ok == 1 {
@@ -1148,7 +1148,7 @@ fn ctrl_eval(items_path: string, dump_path: string, idx_path: string,
         + " final=" + str_i64(final_ok) + "/" + str_i64(n)
         + " abstain=" + str_i64(abst) + " correct_abstain=" + str_i64(corr_abst)
         + " over_abstain=" + str_i64(over_abst)
-        + " proven=" + str_i64(proven) + " contradicted=" + str_i64(contradicted)
+        + " reproduced=" + str_i64(proven) + " contradicted=" + str_i64(contradicted)
         + " noclaim=" + str_i64(noclaim)
         + " covered_n=" + str_i64(cov_n) + " covered_final=" + str_i64(cov_final) + "\n");
     for k in 0..len(fam_names) {
@@ -1459,6 +1459,341 @@ fn ctrl_ask(model_path: string, heads_path: string, q_path: string) {
         + " exec_ms=" + str_i64(t3 - t2) + "\n");
 }
 
+// ---------- multi-step chaining (wave 2 item 4) ----------
+// The single-step selector decides once on the whole prompt, so a
+// two-clause prompt is answered as its first clause (demo T1 failure).
+// The chain path decides step 1 on the FULL prompt (exactly the comp1
+// training distribution), executes it, rewrites clause 2 by
+// substituting the step-1 value for its referential phrase
+// (reconstructing the comp2 training distribution), then decides
+// step 2 on the rewritten clause. A chain that cannot complete BOTH
+// steps is NO-CLAIM: the step-1 result is never presented as final.
+
+struct CStep {
+    decided: bool;
+    execok: bool;
+    op: i64; a1: i64; a2: i64; phrase: string; prob: f64;
+    value: i64; text: string; mark: string;
+}
+
+fn ctrl_chain_step(var mdl: InfModel, var tok: InfTok, heads: CHeads, raw: string) -> CStep {
+    var st: CStep = CStep { decided: false, execok: false, op: 12, a1: 0, a2: 0,
+        phrase: "", prob: 0.0, value: 0, text: "", mark: "NO-CLAIM" };
+    var prompt: string = raw;
+    if !ctrl_contains(raw, "User:") { prompt = "User: " + raw + "\nAssistant: "; }
+    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "0");
+    if !f.ok { return st; }
+    let pr: CPred = ctrl_predict_live(heads, f, prompt);
+    st.op = pr.op; st.a1 = pr.a1; st.a2 = pr.a2; st.phrase = pr.phrase; st.prob = pr.prob;
+    if pr.abstain || pr.bindfail { return st; }
+    st.decided = true;
+    let r: CExec = ctrl_exec(pr.op, pr.a1, pr.a2, pr.phrase);
+    if !r.ok { return st; }
+    st.execok = true; st.value = r.value; st.text = r.text;
+    st.mark = ctrl_bleed_check(pr.op, pr.a1, pr.a2, pr.phrase, r.text);
+    return st;
+}
+
+// Split at the first sentence boundary ("? " or ". ") that leaves a
+// non-empty tail. Returns [head, tail] or [q] when single-clause.
+fn ctrl_split_clauses(q: string) -> Array<string> {
+    var best: i64 = -1;
+    let p1: i64 = ctrl_find(q, "? ");
+    let p2: i64 = ctrl_find(q, ". ");
+    if p1 >= 0 { best = p1; }
+    if p2 >= 0 && (best < 0 || p2 < best) { best = p2; }
+    if best < 0 { return [q]; }
+    let head: string = substring(q, 0, best + 1);
+    let tail: string = substring(q, best + 2, len(q) - (best + 2));
+    if len(tail) == 0 { return [q]; }
+    return [head, tail];
+}
+
+// Substitute the step-1 value for clause 2 referential phrase.
+// Priority order, first occurrence only. "the number" is guarded: it
+// is a reference only when NOT followed by a digit (otherwise it
+// names the operand itself, e.g. "the number 47").
+fn ctrl_bind_reference(clause: string, value: i64) -> string {
+    let phrases: Array<string> = ["the missing number", "the answer", "the total",
+        "the result", "the sum", "that value", "that number", "that digit"];
+    for pi in 0..len(phrases) {
+        let at: i64 = ctrl_find(clause, phrases[pi]);
+        if at >= 0 {
+            return substring(clause, 0, at) + str_i64(value)
+                + substring(clause, at + len(phrases[pi]), len(clause) - (at + len(phrases[pi])));
+        }
+    }
+    let phn: string = "the number";
+    let at2: i64 = ctrl_find(clause, phn);
+    if at2 >= 0 {
+        let after: i64 = at2 + len(phn);
+        var isref: bool = true;
+        if after + 1 < len(clause) {
+            let c: i64 = ord_at(clause, after + 1);
+            if c >= 48 && c <= 57 { isref = false; }
+        }
+        if isref {
+            return substring(clause, 0, at2) + str_i64(value)
+                + substring(clause, after, len(clause) - after);
+        }
+    }
+    return clause;
+}
+
+fn ctrl_askchain(model_path: string, heads_path: string, q_path: string) {
+    var q: string = read_file(q_path);
+    var qe: i64 = len(q);
+    while qe > 0 && (ord_at(q, qe - 1) == 10 || ord_at(q, qe - 1) == 13 || ord_at(q, qe - 1) == 32) { qe = qe - 1; }
+    q = substring(q, 0, qe);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    print("QUESTION: " + q + "\n");
+    let clauses: Array<string> = ctrl_split_clauses(q);
+    let s1: CStep = ctrl_chain_step(mdl, tok, heads, q);
+    if !s1.decided {
+        print("STEP 1: selector abstains or binding failed (NO-CLAIM)\n");
+        print("ANSWER: none. The hybrid abstains rather than guess (NO-CLAIM).\n");
+        return;
+    }
+    if !s1.execok {
+        print("STEP 1: " + ctrl_op_name(s1.op) + " selected but execution failed\n");
+        print("ANSWER: none (NO-CLAIM).\n");
+        return;
+    }
+    print("STEP 1: " + ctrl_op_name(s1.op) + "(" + str_i64(s1.a1) + ", " + str_i64(s1.a2) + ") = " + s1.text + " [" + s1.mark + "]\n");
+    if len(clauses) < 2 {
+        print("ANSWER: " + s1.text + "\n");
+        print("BLEED: " + s1.mark + "\n");
+        return;
+    }
+    let q2: string = ctrl_bind_reference(clauses[1], s1.value);
+    print("STEP 2 PROMPT: " + q2 + "\n");
+    let s2: CStep = ctrl_chain_step(mdl, tok, heads, q2);
+    if !s2.decided || !s2.execok {
+        print("STEP 2: selector abstains, binding failed, or execution failed\n");
+        print("ANSWER: none. The chain does not present the step-1 result as the answer (NO-CLAIM).\n");
+        return;
+    }
+    print("STEP 2: " + ctrl_op_name(s2.op) + "(" + str_i64(s2.a1) + ", " + str_i64(s2.a2) + ") = " + s2.text + " [" + s2.mark + "]\n");
+    print("ANSWER: " + s2.text + "\n");
+    print("BLEED: " + s2.mark + "\n");
+}
+
+fn ctrl_evalchain(model_path: string, comp_path: string, heads_path: string, out_path: string) {
+    var comps: Array<CComp> = ctrl_load_comp(comp_path);
+    let n: i64 = len(comps);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    var out: string = "";
+    var final_ok: i64 = 0;
+    var c1_op: i64 = 0; var c1_bind: i64 = 0; var c2_op: i64 = 0; var c2_bind: i64 = 0;
+    var abst: i64 = 0; var proven: i64 = 0; var wrong_proven: i64 = 0; var answered: i64 = 0;
+    for i in 0..n {
+        let c: CComp = comps[i];
+        var this_final: i64 = 0; var t1op: i64 = 0; var t1bind: i64 = 0; var t2op: i64 = 0; var t2bind: i64 = 0;
+        var mark: string = "NO-CLAIM"; var rendered: string = ""; var stage: string = "s1-abstain";
+        let s1: CStep = ctrl_chain_step(mdl, tok, heads, c.prompt);
+        if s1.decided {
+            stage = "s1-execfail";
+            if s1.op == c.op1 {
+                t1op = 1;
+                var pl: CLabel = CLabel { op: s1.op, a1: s1.a1, a2: s1.a2, phrase: s1.phrase };
+                var gl: CLabel = CLabel { op: c.op1, a1: c.a1, a2: c.a2, phrase: "" };
+                if ctrl_args_eq(c.op1, pl, gl) { t1bind = 1; }
+            }
+            if s1.execok {
+                let clauses: Array<string> = ctrl_split_clauses(c.prompt);
+                if len(clauses) >= 2 {
+                    stage = "s2-abstain";
+                    let q2: string = ctrl_bind_reference(clauses[1], s1.value);
+                    let s2: CStep = ctrl_chain_step(mdl, tok, heads, q2);
+                    if s2.decided {
+                        stage = "s2-execfail";
+                        let gr1: CExec = ctrl_exec(c.op1, c.a1, c.a2, "");
+                        var y1: i64 = c.b1; if y1 == -999 { y1 = gr1.value; }
+                        var y2: i64 = c.b2; if y2 == -999 { y2 = gr1.value; }
+                        if s2.op == c.op2 {
+                            t2op = 1;
+                            var p2: CLabel = CLabel { op: s2.op, a1: s2.a1, a2: s2.a2, phrase: s2.phrase };
+                            var g2: CLabel = CLabel { op: c.op2, a1: y1, a2: y2, phrase: "" };
+                            if ctrl_args_eq(c.op2, p2, g2) { t2bind = 1; }
+                        }
+                        if s2.execok {
+                            stage = "answered";
+                            rendered = s2.text; mark = s2.mark;
+                            if rendered == c.expected { this_final = 1; }
+                        }
+                    }
+                }
+            }
+        }
+        if stage == "answered" {
+            answered = answered + 1;
+            if mark == "REPRODUCED" { proven = proven + 1; if this_final == 0 { wrong_proven = wrong_proven + 1; } }
+        } else { abst = abst + 1; }
+        final_ok = final_ok + this_final; c1_op = c1_op + t1op; c1_bind = c1_bind + t1bind; c2_op = c2_op + t2op; c2_bind = c2_bind + t2bind;
+        out = out + str_i64(i) + "\t" + c.tmpl + "\t" + ctrl_op_name(c.op1) + "\t" + ctrl_op_name(c.op2)
+            + "\t" + str_i64(t1op) + "\t" + str_i64(t1bind) + "\t" + str_i64(t2op) + "\t" + str_i64(t2bind)
+            + "\t" + str_i64(this_final) + "\t" + mark + "\t" + rendered + "\t" + stage + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write evalchain rows");
+    print("EVALCHAIN n=" + str_i64(n) + " final=" + str_i64(final_ok) + "/" + str_i64(n)
+        + " c1_op=" + str_i64(c1_op) + " c1_bind=" + str_i64(c1_bind)
+        + " c2_op=" + str_i64(c2_op) + " c2_bind=" + str_i64(c2_bind)
+        + " answered=" + str_i64(answered) + " abstain=" + str_i64(abst)
+        + " reproduced=" + str_i64(proven) + " wrong_reproduced=" + str_i64(wrong_proven) + "\n");
+}
+// ---------- oracle chain (registered oracle test) ----------
+fn ctrl_predict_oracle(heads: CHeads, f: CFeat3, prompt: string, forced_op: i64) -> CPred {
+    var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if !f.ok { return p; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    var fc: i64 = 0;
+    for k in 0..len(probs) { if ctrl_class_op(k) == forced_op { fc = k; } }
+    p.prob = probs[fc];
+    p.op = forced_op;
+    p.abstain = false;
+    if p.op == 0 || p.op == 1 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        return p;
+    }
+    if p.op == 2 || p.op == 4 || p.op == 11 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 3 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 {
+            // Single-part assemble form: the second part is 0.
+            p.a2 = 0;
+            return p;
+        }
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 5 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(prompt, "groups of ten") || ctrl_contains(prompt, "bundles of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    if p.op == 6 || p.op == 8 || p.op == 10 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = 0;
+        return p;
+    }
+    if p.op == 7 {
+        let ph: string = ctrl_extract_phrase(prompt);
+        if len(ph) == 0 { p.bindfail = true; return p; }
+        p.phrase = ph;
+        return p;
+    }
+    if p.op == 9 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_ten_dir(prompt);
+        return p;
+    }
+    return p;
+}
+
+// ---------- eval ----------
+
+fn ctrl_chain_step_oracle(var mdl: InfModel, var tok: InfTok, heads: CHeads, raw: string, forced_op: i64) -> CStep {
+    var st: CStep = CStep { decided: false, execok: false, op: 12, a1: 0, a2: 0,
+        phrase: "", prob: 0.0, value: 0, text: "", mark: "NO-CLAIM" };
+    var prompt: string = raw;
+    if !ctrl_contains(raw, "User:") { prompt = "User: " + raw + "\nAssistant: "; }
+    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "0");
+    if !f.ok { return st; }
+    let pr: CPred = ctrl_predict_oracle(heads, f, prompt, forced_op);
+    st.op = pr.op; st.a1 = pr.a1; st.a2 = pr.a2; st.phrase = pr.phrase; st.prob = pr.prob;
+    if pr.abstain || pr.bindfail { return st; }
+    st.decided = true;
+    let r: CExec = ctrl_exec(pr.op, pr.a1, pr.a2, pr.phrase);
+    if !r.ok { return st; }
+    st.execok = true; st.value = r.value; st.text = r.text;
+    st.mark = ctrl_bleed_check(pr.op, pr.a1, pr.a2, pr.phrase, r.text);
+    return st;
+}
+
+// Split at the first sentence boundary ("? " or ". ") that leaves a
+// non-empty tail. Returns [head, tail] or [q] when single-clause.
+fn ctrl_evalchain_oracle(model_path: string, comp_path: string, heads_path: string, out_path: string) {
+    var comps: Array<CComp> = ctrl_load_comp(comp_path);
+    let n: i64 = len(comps);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    var out: string = "";
+    var final_ok: i64 = 0;
+    var c1_op: i64 = 0; var c1_bind: i64 = 0; var c2_op: i64 = 0; var c2_bind: i64 = 0;
+    var abst: i64 = 0; var proven: i64 = 0; var wrong_proven: i64 = 0; var answered: i64 = 0;
+    for i in 0..n {
+        let c: CComp = comps[i];
+        var this_final: i64 = 0; var t1op: i64 = 0; var t1bind: i64 = 0; var t2op: i64 = 0; var t2bind: i64 = 0;
+        var mark: string = "NO-CLAIM"; var rendered: string = ""; var stage: string = "s1-abstain";
+        let s1: CStep = ctrl_chain_step_oracle(mdl, tok, heads, c.prompt, c.op1);
+        if s1.decided {
+            stage = "s1-execfail";
+            if s1.op == c.op1 {
+                t1op = 1;
+                var pl: CLabel = CLabel { op: s1.op, a1: s1.a1, a2: s1.a2, phrase: s1.phrase };
+                var gl: CLabel = CLabel { op: c.op1, a1: c.a1, a2: c.a2, phrase: "" };
+                if ctrl_args_eq(c.op1, pl, gl) { t1bind = 1; }
+            }
+            if s1.execok {
+                let clauses: Array<string> = ctrl_split_clauses(c.prompt);
+                if len(clauses) >= 2 {
+                    stage = "s2-abstain";
+                    let q2: string = ctrl_bind_reference(clauses[1], s1.value);
+                    let s2: CStep = ctrl_chain_step(mdl, tok, heads, q2);
+                    if s2.decided {
+                        stage = "s2-execfail";
+                        let gr1: CExec = ctrl_exec(c.op1, c.a1, c.a2, "");
+                        var y1: i64 = c.b1; if y1 == -999 { y1 = gr1.value; }
+                        var y2: i64 = c.b2; if y2 == -999 { y2 = gr1.value; }
+                        if s2.op == c.op2 {
+                            t2op = 1;
+                            var p2: CLabel = CLabel { op: s2.op, a1: s2.a1, a2: s2.a2, phrase: s2.phrase };
+                            var g2: CLabel = CLabel { op: c.op2, a1: y1, a2: y2, phrase: "" };
+                            if ctrl_args_eq(c.op2, p2, g2) { t2bind = 1; }
+                        }
+                        if s2.execok {
+                            stage = "answered";
+                            rendered = s2.text; mark = s2.mark;
+                            if rendered == c.expected { this_final = 1; }
+                        }
+                    }
+                }
+            }
+        }
+        if stage == "answered" {
+            answered = answered + 1;
+            if mark == "REPRODUCED" { proven = proven + 1; if this_final == 0 { wrong_proven = wrong_proven + 1; } }
+        } else { abst = abst + 1; }
+        final_ok = final_ok + this_final; c1_op = c1_op + t1op; c1_bind = c1_bind + t1bind; c2_op = c2_op + t2op; c2_bind = c2_bind + t2bind;
+        out = out + str_i64(i) + "\t" + c.tmpl + "\t" + ctrl_op_name(c.op1) + "\t" + ctrl_op_name(c.op2)
+            + "\t" + str_i64(t1op) + "\t" + str_i64(t1bind) + "\t" + str_i64(t2op) + "\t" + str_i64(t2bind)
+            + "\t" + str_i64(this_final) + "\t" + mark + "\t" + rendered + "\t" + stage + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write evalchain rows");
+    print("EVALCHAIN-ORACLE n=" + str_i64(n) + " final=" + str_i64(final_ok) + "/" + str_i64(n)
+        + " c1_op=" + str_i64(c1_op) + " c1_bind=" + str_i64(c1_bind)
+        + " c2_op=" + str_i64(c2_op) + " c2_bind=" + str_i64(c2_bind)
+        + " answered=" + str_i64(answered) + " abstain=" + str_i64(abst)
+        + " reproduced=" + str_i64(proven) + " wrong_reproduced=" + str_i64(wrong_proven) + "\n");
+}
 // ---------- main ----------
 
 fn main() {
@@ -1499,6 +1834,21 @@ fn main() {
     if a[0] == "evalcomp" {
         ctrl_require(len(a) == 5, "evalcomp MODEL COMP HEADS OUT");
         ctrl_evalcomp(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    if a[0] == "askchain" {
+        ctrl_require(len(a) == 4, "askchain MODEL HEADS QFILE");
+        ctrl_askchain(a[1], a[2], a[3]);
+        return;
+    }
+    if a[0] == "evalchain" {
+        ctrl_require(len(a) == 5, "evalchain MODEL COMP HEADS OUT");
+        ctrl_evalchain(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    if a[0] == "oraclechain" {
+        ctrl_require(len(a) == 5, "oraclechain MODEL COMP HEADS OUT");
+        ctrl_evalchain_oracle(a[1], a[2], a[3], a[4]);
         return;
     }
     if a[0] == "ask" {
