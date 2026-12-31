@@ -28,3 +28,25 @@ these sets and nothing else at seal time; the Stage 3 TRAINING
 generator mode is added in a later commit, after this seal.
 Any change to a sealed file invalidates every measurement taken
 against it; the hashes above are the reference.
+
+## AMENDMENT 1 (2026-12-31, before any measurement on S3-ABS)
+
+Defect found at first use: abstention items carried an EMPTY
+completion, and the controller feature dump tokeniser
+(one_tokenize_ex_eos) rejects empty completions — all 120
+S3-ABS items were skipped by the dump, and the 144 abstention
+training items would have been skipped the same way.
+Fix (representational only): abstention items in S3-ABS and
+S3-TRAIN now carry the estate NO-CLAIM marker as their
+completion/expected text. PROMPTS ARE BYTE-IDENTICAL before
+and after (verified mechanically, 120/120 and 1188/1188); the
+sealed questions, categories and counts did not change.
+S3-SEL and S3-COMP hashes are UNCHANGED by this amendment.
+Generator sha256 is now
+3659ed32cbdb2fc7156e60e2ed4968e491e97344664ed973a09bb8872464cf54
+and S3-ABS.tsv sha256 is now
+4fc3cbbc864cb7fabd73b14663b0fdc46878fb681eb9e1d9487983bb95ffff57
+(pre-amendment copy preserved at
+/root/cordon-diagnosis/runs/mission-d1/S3-ABS-preseal-amendment.tsv).
+No measurement had been taken on S3-ABS before this amendment;
+no training run had consumed either file.
