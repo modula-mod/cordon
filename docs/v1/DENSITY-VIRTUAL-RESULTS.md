@@ -170,3 +170,81 @@ is on the resident axis (RSS 44,000 KB vs 180,072 KB at equal outputs),
 which the Guardian's acceptance rule does not price. The numbers —
 including the check-9 caveat, which is stated in the submission
 manifest itself — are in the ledger, which is what the ledger is for.
+
+## Addendum (2026-12-31): Check 9 FIXED — eviction is now safe
+
+Branch `density/virtual-eviction-fix` (from `dc830e8`), commit
+`34bd6d6`. Full record:
+`/root/cordon-diagnosis/runs/RECOVERY-VP-FIX-1231.md`.
+
+**Root cause (proven, not suspected).** `vp_step_stream`
+batch-ensured all 13 chunks of a layer, then read them with no
+residency re-check. One layer of chunks is 3,393,639 B — more
+than the 2 MiB test capacity — so the ensure loop itself evicted
+earlier chunks of the same layer before their first use. A
+tripwire build (residency asserts on every read path, logic
+otherwise unmodified) fired on the very first read of layer 0:
+`TRIPWIRE dequantise on NON-RESIDENT tensor l0.rms_mix`, inside
+the first token step. Traced deterministically: ensuring w1
+evicts wte; ensuring w3 evicts rms_mix, wq, wk; ensuring w2
+evicts wv, wo, w_decay, b_decay, w_beta, b_beta, rms_ffn, w1 —
+only w3+w2 are still resident when the reads begin, so 11 of the
+layer's 13 tensors are consumed after eviction.
+`bc_dequantise` of an emptied tensor writes nothing (stale
+scratch); `vp_deq_row` indexes an empty codes array (garbage
+weights). No read path checked residency, so the corruption was
+silent — and invisible at working-set capacity, where
+evictions = 0. It was not a held-reference use-after-evict; it
+was ensure-batch-then-read with no residency guarantee at read
+time. Gate mode's 2 MB sweep passed because admission is not
+generation under eviction.
+
+**The fix.** Residency is now a point-of-use property in
+`tools/vp/vp_lib.cor`: every tensor is ensured immediately
+before its read (`vp_must`, ensure-or-die), and every read path
+refuses a non-resident tensor loudly — `vp_deq_row` /
+`vp_deq_at` guard on entry, and whole-tensor dequantisation goes
+through `vp_deq_whole`, which exits instead of leaving stale
+scratch. Eviction can now only cost re-loads, or refuse loudly
+when a chunk cannot be admitted; it cannot change an output
+silently.
+
+**Check 9 re-run (full battery, 2 MiB, eviction active): PASS.**
+100/100 ITEM lines bit-identical to the resident arm (cmp
+clean), SCORE neural 1/50, neural-think 1/50, under
+loads = 660,241 and evictions = 660,237, rejected = 0,
+cache_high = 2,078,985 ≤ capacity. Before the fix this run
+produced garbage from ITEM line 1. The lossless claim is no
+longer capacity-caveated: it holds at every capacity that can
+admit the largest chunk (759,901 B); below that, admission
+refusal is loud (gate check 1).
+
+### Battery grade sheet — before / after the fix
+
+- **CAPACITY (unchanged):** store 20,629,033 B (80 chunks
+  20,615,953 + manifest 13,080) for 19,692,080 unique params =
+  0.9546 stored params/B; source artefact 20,616,001 B.
+- **FIDELITY:** at working-set capacity (100 MB): bit-identical
+  100/100 before and after (after: loads = 80, evictions = 0,
+  hits = 668,413 — the identical access count to the original
+  run). Under eviction (2 MiB): BEFORE — silent corruption,
+  FAILED; AFTER — bit-identical 100/100 under 660,237
+  evictions. Fidelity is now unconditional.
+- **RESIDENT:** paged peak RSS 43,252 KB (100 MB) / 44,496 KB
+  (2 MiB) vs resident 179,888 KB, same-day pair (original pair:
+  44,000 vs 180,072 KB) — the ~4.1× resident shrink stands.
+- **DISCHARGE (unchanged by this fix — the remaining failing
+  grade):** paged per-answer latency vs resident, full battery:
+  original-day pair mean 75,215 ms vs 661.64 ms (~114×, heavy
+  contention); eviction-fix-day pair mean 52,459 ms vs
+  236.55 ms (~222×, quiet box; total gen 5,245,904 vs
+  23,655 ms). The ratio moves with box conditions because the
+  resident arm speeds up when the box is quiet and the paged
+  arm's per-element dequantisation does not. The fix added no
+  discharge cost (identical hit counts, same accumulation
+  paths). This grade is now owned by the Discharge Engine
+  follow-on (branch `density/virtual-discharge`): block /
+  vectorised discharge under the same bit-identity lock.
+
+Suite on the branch tip (fresh clone): ALL 130 TESTS PASSED;
+COMPLIANCE: PASS. Gate mode: ALL 6 CHECKS PASSED.
