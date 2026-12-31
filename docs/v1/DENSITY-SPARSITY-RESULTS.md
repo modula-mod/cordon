@@ -131,6 +131,19 @@ stored / generated=0) and both capability lines. Resident density is
 FP32); this engine claims stored density only and makes no speed or
 residency claim.
 
+## Verification on the landed tree
+
+Full conformance suite on branch `density/sparsity` (base 4537deb +
+this engine's four commits): **ALL 131 TESTS PASSED** (the base
+suite's 130 plus the SPARSE-FORMAT test), including the compliance
+gate's verbatim line: `COMPLIANCE: PASS - no foreign implementations
+beyond 29 inventoried migration blocker(s)`. Two earlier suite
+attempts on this tree stopped on the suite's known /tmp
+idempotency defect (stale /tmp/cordon-* directories from prior runs
+blocking binary links — the same defect recorded in the main
+integration package); the stale directories were removed and the
+third attempt ran clean end-to-end.
+
 ## Process notes (recorded, not hidden)
 
 - The estate FNV-1a offset basis is 1469598103934665603, not the
