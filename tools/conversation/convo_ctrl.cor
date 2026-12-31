@@ -1,0 +1,259 @@
+// tools/conversation/convo_ctrl.cor — the Symbolic Controller's LIVE
+// prediction path, extracted verbatim from
+// tools/controller/controller.cor (Stage 1, branch
+// cordon-one/first-useful @ 4537deb) for the conversational build
+// (docs/v1/CONVERSATION.md section 2). controller.cor carries its
+// own main() and cannot be linked into another binary; the
+// functions below are byte-for-byte the Stage 1 code — model
+// reading, forward features, head loading, live prediction — with
+// only this header added. Training, dump and eval machinery is not
+// extracted. If Stage 1's controller changes, this file must be
+// re-extracted, never silently diverged.
+
+fn ctrl_f64i(x: i64) -> f64 { return to_f64(str_i64(x)); }
+
+fn ctrl_require(ok: bool, what: string) {
+    if !ok { eprint("controller: " + what + "\n"); exit(2); }
+}
+
+// ---------- model loading (cfg-tolerant reader, after mind_probe) --
+
+fn ctrl_read_model(path: string) -> InfModel {
+    var x: InfLoaded = inf_load_cinf(path);
+    let c: InfConfig = x.mdl.cfg;
+    ctrl_require(x.ok && c.L == 6 && c.D == 512 && c.V == 768 && (c.H == 4 || c.H == 8) && c.W == 128 && c.MLP == 1408
+        && cds_tok_merges_sha(x.mdl.tok) == "0fda5a1b079480553fbb6bb5ed57ccd1e6a2685d260ce6f6932fd20333ef9abc", "incompatible CINF");
+    return x.mdl;
+}
+
+fn ctrl_span_ranges(s: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(s) {
+        let b: i64 = ord_at(s, i);
+        if b >= 48 && b <= 57 {
+            let st: i64 = i;
+            while i < len(s) && ord_at(s, i) >= 48 && ord_at(s, i) <= 57 { i = i + 1; }
+            push(out, st);
+            push(out, i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Forward one item; returns feature rows for the three positions.
+
+struct CFeat3 {
+    ok: bool;
+    promptlast: Array<f64>;
+    span0: Array<f64>;
+    span1: Array<f64>;
+    nspans: i64;
+    span0val: i64;
+    span1val: i64;
+}
+
+fn ctrl_forward_feats(var mdl: InfModel, var tok: InfTok, prompt: string, completion: string) -> CFeat3 {
+    var r: CFeat3 = CFeat3 { ok: false, promptlast: [], span0: [], span1: [],
+        nspans: 0, span0val: 0 - 1, span1val: 0 - 1 };
+    var pk: OneTokPack = one_tokenize_ex_eos(tok, prompt, completion, 255);
+    if !pk.valid { return r; }
+    let L: i64 = mdl.cfg.L;
+    let D: i64 = mdl.cfg.D;
+    var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    var st: InfStreamState = inf_alloc_state(mdl.cfg);
+    inf_reset_state(st);
+    let n: i64 = len(pk.ids) - 1;
+    inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, st, buf);
+    var p_ids: Array<i64> = inf_tok_encode(tok, prompt);
+    let promptlast: i64 = len(p_ids) - 1;
+    if promptlast < 0 || promptlast >= n { return r; }
+    // Span last-token positions via prefix encodes.
+    let ranges: Array<i64> = ctrl_span_ranges(prompt);
+    var spanlast: Array<i64> = [];
+    var spanvals: Array<i64> = [];
+    var spans: Array<i64> = ctrl_text_spans(prompt);
+    for k in 0..len(spans) {
+        let cs: i64 = ranges[2 * k];
+        let ce: i64 = ranges[2 * k + 1];
+        var thru: Array<i64> = inf_tok_encode(tok, substring(prompt, 0, ce));
+        var pre: Array<i64> = inf_tok_encode(tok, substring(prompt, 0, cs));
+        if len(thru) <= len(pre) || len(thru) - 1 >= n { return r; }
+        push(spanlast, len(thru) - 1);
+        push(spanvals, spans[k]);
+    }
+    r.nspans = len(spans);
+    if len(spans) > 0 { r.span0val = spans[0]; }
+    if len(spans) > 1 { r.span1val = spans[1]; }
+    r.promptlast = ctrl_pos_feats(buf, promptlast, L, D);
+    if len(spans) > 0 { r.span0 = ctrl_pos_feats(buf, spanlast[0], L, D); }
+    if len(spans) > 1 { r.span1 = ctrl_pos_feats(buf, spanlast[1], L, D); }
+    r.ok = true;
+    return r;
+}
+
+fn ctrl_pos_feats(buf: InfBuf, pos: i64, L: i64, D: i64) -> Array<f64> {
+    var out: Array<f64> = [];
+    for l in 0..L {
+        for j in 0..D { push(out, buf.layers[l].x_in[pos * D + j]); }
+    }
+    for j in 0..D { push(out, buf.x_final[pos * D + j]); }
+    return out;
+}
+
+// ---------- dump subcommand ----------
+
+struct CHead {
+    nc: i64;
+    w: Array<f64>;
+    b: Array<f64>;
+    mean: Array<f64>;
+    std: Array<f64>;
+}
+
+fn ctrl_head_probs(h: CHead, xrow: Array<f64>) -> Array<f64> {
+    let F: i64 = 3584;
+    var out: Array<f64> = [];
+    var mx: f64 = 0.0 - 1.0e30;
+    for c in 0..h.nc {
+        var z: f64 = h.b[c];
+        for j in 0..F { z = z + h.w[c * F + j] * ((xrow[j] - h.mean[j]) / h.std[j]); }
+        push(out, z);
+        if z > mx { mx = z; }
+    }
+    var sum: f64 = 0.0;
+    for c in 0..h.nc {
+        let e: f64 = exp(out[c] - mx);
+        out[c] = e;
+        sum = sum + e;
+    }
+    for c in 0..h.nc { out[c] = out[c] / sum; }
+    return out;
+}
+
+fn ctrl_argmax(v: Array<f64>) -> i64 {
+    var bi: i64 = 0;
+    for i in 1..len(v) { if v[i] > v[bi] { bi = i; } }
+    return bi;
+}
+
+
+struct CHeads {
+    tau: f64;
+    op: CHead;
+    pl: CHead;
+    n0t: CHead;
+    n0o: CHead;
+    n1t: CHead;
+    n1o: CHead;
+}
+
+fn ctrl_parse_csv_f64(s: string) -> Array<f64> {
+    var parts: Array<string> = ctrl_split_byte(s, 44);
+    var out: Array<f64> = [];
+    for i in 0..len(parts) { push(out, to_f64(parts[i])); }
+    return out;
+}
+
+fn ctrl_load_heads(path: string) -> CHeads {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    ctrl_require(len(lines) > 2 && lines[0] == "CTRLHEADS1", "heads magic");
+    var tau: f64 = 0.5;
+    var heads: Array<CHead> = [];
+    var cur: i64 = 1;
+    if ctrl_contains(lines[1], "TAU ") { tau = to_f64(substring(lines[1], 4, len(lines[1]) - 4)); cur = 2; }
+    while cur < len(lines) {
+        if !ctrl_contains(lines[cur], "HEAD ") { cur = cur + 1; continue; }
+        cur = cur + 1;
+        var h: CHead = CHead { nc: 0, w: [], b: [], mean: [], std: [] };
+        // NC line
+        h.nc = ctrl_parse_i64(substring(lines[cur], 3, len(lines[cur]) - 3));
+        cur = cur + 1;
+        h.mean = ctrl_parse_csv_f64(substring(lines[cur], 5, len(lines[cur]) - 5));
+        cur = cur + 1;
+        h.std = ctrl_parse_csv_f64(substring(lines[cur], 4, len(lines[cur]) - 4));
+        cur = cur + 1;
+        for c in 0..h.nc {
+            var row: Array<f64> = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+            for j in 0..len(row) { push(h.w, row[j]); }
+            cur = cur + 1;
+        }
+        h.b = ctrl_parse_csv_f64(substring(lines[cur], 2, len(lines[cur]) - 2));
+        cur = cur + 1;
+        push(heads, h);
+    }
+    ctrl_require(len(heads) == 6, "heads count");
+    return CHeads { tau: tau, op: heads[0], pl: heads[1], n0t: heads[2],
+        n0o: heads[3], n1t: heads[4], n1o: heads[5] };
+}
+
+// ---------- train ----------
+
+fn ctrl_class_op(c: i64) -> i64 {
+    if c == 0 { return 0; }
+    if c == 1 { return 1; }
+    if c == 2 { return 3; }
+    return 5;
+}
+
+fn ctrl_num_decode(heads: CHeads, slot: i64, feat: Array<f64>) -> i64 {
+    var ht: CHead = heads.n0t;
+    var ho: CHead = heads.n0o;
+    if slot == 1 { ht = heads.n1t; ho = heads.n1o; }
+    let t: i64 = ctrl_argmax(ctrl_head_probs(ht, feat));
+    let o: i64 = ctrl_argmax(ctrl_head_probs(ho, feat));
+    return t * 10 + o;
+}
+
+struct CPred {
+    abstain: bool;
+    bindfail: bool;
+    op: i64;
+    a1: i64;
+    a2: i64;
+    phrase: string;
+    prob: f64;
+}
+
+fn ctrl_predict_live(heads: CHeads, f: CFeat3, prompt: string) -> CPred {
+    var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if !f.ok { return p; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    let c: i64 = ctrl_argmax(probs);
+    p.prob = probs[c];
+    if probs[c] < heads.tau { return p; }
+    p.abstain = false;
+    p.op = ctrl_class_op(c);
+    if p.op == 0 || p.op == 1 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        return p;
+    }
+    if p.op == 3 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 {
+            // Single-part assemble form: the second part is 0.
+            p.a2 = 0;
+            return p;
+        }
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 5 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(prompt, "groups of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    return p;
+}
+
+// ---------- eval ----------
+
