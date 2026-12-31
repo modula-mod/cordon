@@ -29,6 +29,13 @@ struct ConvoCtx {
     tok: InfTok;
     heads: CHeads;
     ns: NodusStore;
+    // I/O boundary state (design sections 11-12): how this turn's
+    // input arrived, and a consequential action awaiting
+    // confirmation. "typed" is the default; a future device
+    // speech adapter sets "transcribed" — transcribed input is a
+    // correctable draft, never silently trusted.
+    input_kind: string;
+    pending_confirm: string;
 }
 
 struct TurnOut {
@@ -40,7 +47,7 @@ struct TurnOut {
 }
 
 fn convo_ctx_new(a2a: InfModel, neural: InfModel, tok: InfTok, heads: CHeads) -> ConvoCtx {
-    return ConvoCtx { a2a: a2a, neural: neural, tok: tok, heads: heads, ns: nodus_new() };
+    return ConvoCtx { a2a: a2a, neural: neural, tok: tok, heads: heads, ns: nodus_new(), input_kind: "typed", pending_confirm: "" };
 }
 
 fn convo_out(answer: string, provenance: string, mark: string, note: string, route: string) -> TurnOut {
@@ -168,7 +175,11 @@ fn convo_memory_answer(var ctx: ConvoCtx, text: string, low: string) -> string {
         || ctrl_contains(low, "did i tell")
         || ctrl_contains(low, "what did i say")
         || ctrl_contains(low, "do you know my")
-        || ctrl_contains(low, " my ");
+        || ctrl_contains(low, " my ")
+        || ctrl_contains(low, "where do i")
+        || ctrl_contains(low, "what do i")
+        || ctrl_contains(low, "what am i")
+        || ctrl_contains(low, "where am i");
     if !cue { return ""; }
     let idxs: Array<i64> = nodus_query_relevant(ctx.ns, text, 3);
     if len(idxs) == 0 { return ""; }
@@ -395,6 +406,12 @@ fn convo_coherent(s: string, is_q: bool) -> bool {
     if good * 100 < len(s) * 85 { return false; }
     if ctrl_contains(s, "User:") || ctrl_contains(s, "Assistant:")
         || ctrl_contains(s, "<|") || ctrl_contains(s, "END_TURN") { return false; }
+    // Code-shape leakage (design section 14): the neural stage's
+    // contract is conversational prose; code is never a reply.
+    if ctrl_contains(s, "{") || ctrl_contains(s, "}") || ctrl_contains(s, "->")
+        || ctrl_contains(s, "fn ") || ctrl_contains(s, "i64") || ctrl_contains(s, "::")
+        || ctrl_contains(s, "==") || ctrl_contains(s, "```") || ctrl_contains(s, "std::")
+        || ctrl_contains(s, "#include") { return false; }
     // Loop detector: no 3-word sequence twice.
     if len(words) >= 6 {
         for i in 0..(len(words) - 2) {
@@ -440,6 +457,99 @@ fn convo_neural(var ctx: ConvoCtx, text: string, is_q: bool) -> TurnOut {
 
 // ---------- the turn ----------
 
+// ---------- stage 0b bridge: plainly stated first-person facts ----------
+//
+// Nodus Gate-0 stores only explicit-intent utterances. A
+// conversational front-end must also keep plainly stated facts
+// ("I live in ...", "I moved to ...") — stating a fact to an
+// assistant with memory IS the intent to have it remembered.
+// This closed extractor recognises a small set of first-person
+// declarative forms and writes them through nodus_put itself
+// (the store's own validation, versioning and supersede
+// semantics); every write is announced by the stage-0b
+// acknowledgement, never silent. Anything outside these forms
+// still needs Nodus's own explicit-intent path. Design s.13.
+
+fn convo_strip_final_period(s: string) -> string {
+    var t: string = convo_trim(s);
+    if len(t) > 0 && substring(t, len(t) - 1, 1) == "." {
+        t = convo_trim(substring(t, 0, len(t) - 1));
+    }
+    return t;
+}
+
+fn convo_put_fact(var ctx: ConvoCtx, key: string, val_raw: string, upd: bool) -> i64 {
+    let v: string = convo_strip_final_period(val_raw);
+    if len(v) == 0 || len(v) > 120 { return 0; }
+    let idx: i64 = nodus_put(ctx.ns, key, v, "user", 0.95, upd);
+    if idx >= 0 { return 1; }
+    return 0;
+}
+
+fn convo_stated_facts(var ctx: ConvoCtx, text: string) -> i64 {
+    var n: i64 = 0;
+    let clauses: Array<string> = collab_split_by(text, ", and ");
+    for ci in 0..len(clauses) {
+        let cl: string = convo_trim(clauses[ci]);
+        let clow: string = convo_lower(cl);
+        if len(cl) < 3 { continue; }
+        var done: bool = false;
+        if !done {
+            // "my name is X" anywhere in the clause — including
+            // greeting-first turns ("Hello, my name is Sarah.").
+            let p_nm: i64 = ep_find_sub(clow, "my name is ");
+            if p_nm >= 0 {
+                n = n + convo_put_fact(ctx, "name", substring(cl, p_nm + 11, len(cl) - p_nm - 11), false);
+                done = true;
+            }
+        }
+        if !done && nodus_starts_with(clow, "i live in ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 10, len(cl) - 10), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am living in ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 15, len(cl) - 15), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i moved to ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 11, len(cl) - 11), true);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i have moved to ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 16, len(cl) - 16), true);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i've moved to ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 14, len(cl) - 14), true);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am building ") {
+            n = n + convo_put_fact(ctx, "what i am building", substring(cl, 14, len(cl) - 14), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am working on ") {
+            n = n + convo_put_fact(ctx, "what i am working on", substring(cl, 16, len(cl) - 16), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i work on ") {
+            n = n + convo_put_fact(ctx, "what i am working on", substring(cl, 10, len(cl) - 10), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am ") {
+            // "I am <Name>" — a single capitalised word only.
+            let rest: string = convo_strip_final_period(substring(cl, 5, len(cl) - 5));
+            if len(rest) > 0 && ep_find_sub(rest, " ") < 0 {
+                let c0: i64 = ord_at(rest, 0) & 255;
+                if c0 >= 65 && c0 <= 90 {
+                    n = n + convo_put_fact(ctx, "name", rest, false);
+                    done = true;
+                }
+            }
+        }
+    }
+    return n;
+}
+
 fn convo_turn(var ctx: ConvoCtx, raw: string) -> TurnOut {
     let text: string = convo_trim(raw);
     if len(text) == 0 {
@@ -450,6 +560,22 @@ fn convo_turn(var ctx: ConvoCtx, raw: string) -> TurnOut {
     let is_q: bool = convo_is_question(text, low);
     ctx.ns.turn_counter = ctx.ns.turn_counter + 1;
 
+    // Boundary safeguard (design section 12): a consequential
+    // action pended from transcribed input is resolved first —
+    // confirmed verbatim or by "yes", it runs; anything else
+    // drops it and the new turn proceeds on its own.
+    if len(ctx.pending_confirm) > 0 {
+        let pend: string = ctx.pending_confirm;
+        ctx.pending_confirm = "";
+        if low == "yes" || low == "confirm" || low == "yes, do it" || low == convo_lower(pend) {
+            let saved_kind: string = ctx.input_kind;
+            ctx.input_kind = "typed";
+            let done: TurnOut = convo_turn(ctx, pend);
+            ctx.input_kind = saved_kind;
+            return done;
+        }
+    }
+
     // Stage 0a: delete utterances.
     let del: string = nodus_try_delete_utterance(ctx.ns, text);
     if len(del) > 0 {
@@ -458,13 +584,29 @@ fn convo_turn(var ctx: ConvoCtx, raw: string) -> TurnOut {
             return convo_out("I couldn't find that in my memory — there's nothing stored under '" + what + "' to forget.",
                 "MEMORY — Nodus, this conversation", "NO-CLAIM", "", "MEMORY");
         }
+        if ctx.input_kind == "transcribed" {
+            // A delete is consequential: from transcribed input
+            // it is a draft instruction, never silently trusted.
+            ctx.pending_confirm = text;
+            return convo_out("That instruction arrived as transcribed speech, so I won't act on it until you confirm: you asked me to forget your " + del + ". Say 'yes' to confirm — anything else and I'll drop it.",
+                "MEMORY — confirmation required (transcribed input)", "NO-CLAIM", "", "CONFIRM");
+        }
         return convo_out("Done — I've forgotten your " + del + ". I won't recall it again in this conversation.",
             "MEMORY — Nodus, this conversation", "MEMORY (user-stated, now deleted)", "", "MEMORY");
     }
 
     // Stage 0b: ingest stated facts.
     let n_before: i64 = len(ctx.ns.recs);
-    let n_ing: i64 = nodus_ingest_utterance(ctx.ns, text, "user");
+    var n_ing: i64 = nodus_ingest_utterance(ctx.ns, text, "user");
+    if n_ing == 0 && !is_q && nodus_starts_with(low, "my ") {
+        // Bridge (design section 13): a plainly stated "my ..."
+        // fact is re-presented in Nodus's explicit form; its own
+        // extractor still decides what is kept.
+        n_ing = nodus_ingest_utterance(ctx.ns, "Remember that " + text, "user");
+    }
+    if n_ing == 0 && !is_q {
+        n_ing = convo_stated_facts(ctx, text);
+    }
     if n_ing > 0 && !is_q {
         var parts: Array<string> = [];
         for i in n_before..len(ctx.ns.recs) {
@@ -508,20 +650,30 @@ fn convo_turn(var ctx: ConvoCtx, raw: string) -> TurnOut {
     // Stage 3b: a first-person memory question the store could not
     // answer ends as a memory abstention — it must not fall through
     // to the library (which might answer a different question, e.g.
-    // the dictionary definition of "name").
-    if is_q && (ctrl_contains(low, " my ") || ctrl_contains(low, "my name") || ctrl_contains(low, "about me")) {
+    // the dictionary definition of "name"). The triggers are
+    // possessive/interrogative forms only (design section 13): a
+    // bare " my " substring also fires on unrelated questions
+    // ("How do I charge my smartphone...?"), which are not memory
+    // questions and must reach the knowledge stage.
+    if is_q && (ctrl_contains(low, "my name") || ctrl_contains(low, "about me")
+        || nodus_starts_with(low, "what is my ") || nodus_starts_with(low, "where is my ")
+        || nodus_starts_with(low, "what are my ") || nodus_starts_with(low, "where do i ")
+        || nodus_starts_with(low, "what do i ") || nodus_starts_with(low, "who am i")) {
         return convo_out("You haven't told me that in this conversation — I can only recall what you tell me here.",
             "MEMORY — Nodus, this conversation", "NO-CLAIM", "", "MEMORY");
     }
 
-    // Stage 4: knowledge.
-    let kn: TurnOut = convo_knowledge(text);
-    if kn.route == "UNAVAILABLE" {
-        // A factual question gets the honest state, never a neural
-        // substitute. A non-question turn may still fall through.
-        if is_q { return kn; }
-    } else {
-        if len(kn.route) > 0 { return kn; }
+    // Stage 4: knowledge — questions and definition requests only.
+    // A statement is never answered with a library passage.
+    if is_q || nodus_starts_with(low, "define ") {
+        let kn: TurnOut = convo_knowledge(text);
+        if kn.route == "UNAVAILABLE" {
+            // A factual question gets the honest state, never a neural
+            // substitute. A non-question turn may still fall through.
+            if is_q { return kn; }
+        } else {
+            if len(kn.route) > 0 { return kn; }
+        }
     }
 
     // Stage 5: neural attempt.

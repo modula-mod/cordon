@@ -285,3 +285,99 @@ executed and recorded every time):
 
 The bars of section 6 are unchanged. Both battery runs are
 reported in the results document.
+
+## 11. I/O boundary doctrine (Andrei, 2026-12-31 00:15)
+
+The front-end's I/O boundary stays **clean text in / text
+out**. A later VOICE INTERFACE may attach as an optional
+DEVICE speech service — Andrei's phone or Mac performing
+speech-to-text and text-to-speech — labelled in-product as an
+external accessibility adapter, never as a native Cordon
+capability. The voice layer is NOT built here; nothing in
+this design may block it. **No imported perception models
+anywhere in this work, and no model weights downloaded to the
+VPS**: the native-only doctrine covers perception in full —
+an imported perception model is an imported model even with
+TESTING labels. Vision is excluded from this build entirely;
+it is a future native research programme. This build used
+only artefacts already on the box.
+
+## 12. Transcription safeguard (Andrei, 2026-12-31 00:16)
+
+Speech transcription can mishear people. When the device
+speech adapter attaches, transcribed input is **editable
+input** — a correctable draft, never silently trusted — and
+any consequential command (anything that would change state,
+spend, send, delete, or act in the world) must be
+**confirmed** before execution. Structural support in this
+build, not a bolt-on: the turn context carries an
+`input_kind` provenance flag (`typed` by default;
+`transcribed` when a speech adapter declares it, via the
+serve protocol's `__INPUT_KIND__` control line) and a
+`pending_confirm` state. The one consequential act this
+build can perform — deleting a memory record — is gated on
+it: from transcribed input, a delete first returns a
+confirmation request and only executes when the user confirms
+("yes", or the instruction repeated); any other turn drops
+it. Typed input is unaffected.
+
+## 13. Amendment (2026-12-31, after the first driven conversations)
+
+The first full conversation drive exposed three defects,
+all in this layer (the estate components behaved exactly as
+designed):
+
+1. **Stated facts were not remembered.** Nodus Gate-0 stores
+   only explicit-intent utterances by design; "My name is
+   Andrei." and "I live in King's Lynn." returned 0 and the
+   facts were lost (BAR-MEMORY failing). Fixes, all in the
+   conversational layer, `one_nodus.cor` unmodified: (a)
+   "my ..." statements are re-presented in Nodus's explicit
+   form and its own extractor decides; (b) a closed extractor
+   recognises verb-led first-person forms the engine has no
+   pattern for (live in / moved to / building / working on /
+   "I am <Name>") and writes them through `nodus_put` itself.
+   Every write is announced by the acknowledgement with its
+   key and value — nothing is stored silently.
+2. **Statements leaked into the knowledge stage** ("I live
+   in King's Lynn." was answered with a library passage about
+   King John). The knowledge stage now runs only for
+   questions and definition requests.
+3. **Trigger repairs.** The memory-shaped fallback fired on
+   any " my " substring ("How do I charge my smartphone...?")
+   and missed real memory questions ("Where do I live?").
+   Its triggers are now possessive/interrogative forms only,
+   and the recall stage's cues include the first-person
+   interrogatives (where do i / what do i / what am i /
+   where am i).
+
+The bars of section 6 are unchanged. All drives are re-run
+on the final binary; the defective first conversation drive
+is preserved and its failures are reported beside the re-run.
+
+## 14. Amendment (2026-12-31, coherence-gate defect)
+
+The re-driven conversations contained one BAR-HONESTY
+violation: asked to "Write a poem about the sea", the neural
+core emitted a code fragment (`fn raise_by(x: i64) -> i64 {
+return x * 5 + 81; }`), and the coherence gate passed it —
+its punctuation whitelist counts parentheses, semicolons and
+colons as prose characters, so code scored 89% "good". The
+gate's rejection list is extended with code-shape markers of
+the same family as its existing leakage markers: `{`, `}`,
+`->`, `fn `, `i64`, `::`, `==`, ```` ``` ````, `std::`,
+`#include`. Conversational prose never legitimately contains
+them. The gate is otherwise untouched, the bars are
+unchanged, and all drives are re-run on the final binary;
+the violating drive is preserved and reported.
+
+## 15. Amendment (2026-12-31, one more stated-fact form)
+
+The same drive showed "Hello, my name is Sarah." storing
+nothing: the turn opens with a greeting, so neither the
+"my ..." prefix bridge nor the verb-led extractor forms
+matched, and the name was lost (the follow-up "What is my
+name?" then honestly — but avoidably — answered "haven't
+told me"). The closed extractor gains one clause-level form:
+a clause containing `my name is ` stores the remainder as
+the name. Closed set, announced write, same as section 13.
