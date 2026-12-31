@@ -19,6 +19,13 @@
 // Claim type (programme §1): (a) LOSSLESS — the chunk store
 // reassembles into the artefact byte-for-byte (sha256-verified at
 // store time), and every decoded tensor equals the artefact's.
+//
+// Eviction safety (fix, density/virtual-eviction-fix): residency
+// is a point-of-use property. See vp_must / vp_deq_whole below —
+// no read path proceeds on a non-resident tensor, so eviction
+// under capacity pressure can slow the forward (re-loads) or
+// refuse loudly (a chunk that cannot be admitted), but can
+// never change its outputs silently.
 
 struct VPTensor {
     name: string;
@@ -298,6 +305,38 @@ fn vp_pin(var pm: VPModel, name: string) {
     }
 }
 
+// Residency contract (the eviction fix): a tensor is read ONLY
+// while resident, and residency is established at the point of
+// use — never assumed from an earlier vp_ensure. Eviction
+// happens inside vp_ensure, so any read separated from its
+// ensure by another ensure can silently consume an evicted
+// (emptied) tensor; at capacities below one layer's chunk bytes
+// the old ensure-all-then-read layer loop did exactly that
+// (l0.rms_mix was already evicted when first read — proven by
+// a tripwire build, 2026-12-31). Every read path therefore
+// either ensures immediately before reading (vp_must at the
+// call site) or refuses loudly: reading a non-resident tensor
+// is exit(1), never silent.
+fn vp_must(var pm: VPModel, idx: i64) {
+    if !vp_ensure(pm, idx) {
+        eprint("vp: chunk unavailable (invalid or cache cannot admit): " + pm.tensors[idx].name);
+        exit(1);
+    }
+}
+
+// bc_dequantise of a whole small tensor, under the residency
+// contract: the tensor must be resident NOW. bc_dequantise of
+// an emptied tensor would write nothing and leave stale
+// scratch — the silent half of the eviction defect — so a
+// non-resident tensor here is refused loudly, not read.
+fn vp_deq_whole(var pm: VPModel, idx: i64, var out: Array<f32>) {
+    if !pm.tensors[idx].resident {
+        eprint("vp: read of non-resident tensor refused: " + pm.tensors[idx].name);
+        exit(1);
+    }
+    bc_dequantise(pm.tensors[idx].t, out);
+}
+
 fn vp_alloc_scratch(c: InfConfig) -> VPScratch {
     var mx: i64 = c.MLP;
     if c.D > mx { mx = c.D; }
@@ -320,6 +359,10 @@ fn vp_alloc_scratch(c: InfConfig) -> VPScratch {
 // per-row copy of a 90K-word codes array was the paged path's
 // dominant cost before this discipline was applied.
 fn vp_deq_at(var pm: VPModel, idx: i64, i: i64) -> f32 {
+    if !pm.tensors[idx].resident {
+        eprint("vp: read of non-resident tensor refused: " + pm.tensors[idx].name);
+        exit(1);
+    }
     let w: i64 = pm.tensors[idx].t.codes[i / 8];
     let q: i64 = ((w >> ((i % 8) * 8)) & 255) - 128;
     let s: f64 = pm.tensors[idx].t.scales[i / 512] * 1.0;
@@ -327,6 +370,10 @@ fn vp_deq_at(var pm: VPModel, idx: i64, i: i64) -> f32 {
 }
 
 fn vp_deq_row(var pm: VPModel, idx: i64, row: i64, cols: i64, var out: Array<f32>) {
+    if !pm.tensors[idx].resident {
+        eprint("vp: read of non-resident tensor refused: " + pm.tensors[idx].name);
+        exit(1);
+    }
     // Word-wise extraction of the same codes, same (q * 1.0) * s
     // arithmetic as bc_dequantise — identical values, fewer divisions.
     // The arrays are bound to locals once per row: walking the
@@ -400,10 +447,7 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
     let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
 
     // Token embedding (ZERO pos_emb!)
-    if !vp_ensure(pm, 0) {
-        eprint("vp: embedding chunk unavailable (invalid or cache cannot admit)");
-        exit(1);
-    }
+    vp_must(pm, 0);
     vp_deq_row(pm, 0, tok_id, D, vs.rowbuf);
     var d: i64 = 0;
     while d < D {
@@ -414,22 +458,27 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
     var l: i64 = 0;
     while l < pm.cfg.L {
         let base: i64 = 1 + l * 13;
-        var ii: i64 = 0;
-        while ii < 13 {
-            if !vp_ensure(pm, base + ii) {
-                eprint("vp: layer chunk unavailable: " + pm.tensors[base + ii].name);
-                exit(1);
-            }
-            ii = ii + 1;
-        }
+        // No batch ensure here: the layer's 13 chunks total
+        // ~3.39 MB, so at any capacity below that, ensuring them
+        // all up front evicts the earliest of them before their
+        // first use (the Check-9 defect). Each tensor below is
+        // ensured at its point of use instead (vp_must), and
+        // read under the residency contract (vp_deq_whole /
+        // vp_deq_row refuse a non-resident tensor loudly).
         let kind: i64 = inf_layer_kind(l);
         // Small tensors dequantised whole, by bc_dequantise itself.
-        bc_dequantise(pm.tensors[base + 0].t, vs.s_rms_mix);
-        bc_dequantise(pm.tensors[base + 5].t, vs.s_w_decay);
-        bc_dequantise(pm.tensors[base + 6].t, vs.s_b_decay);
-        bc_dequantise(pm.tensors[base + 7].t, vs.s_w_beta);
-        bc_dequantise(pm.tensors[base + 8].t, vs.s_b_beta);
-        bc_dequantise(pm.tensors[base + 9].t, vs.s_rms_ffn);
+        vp_must(pm, base + 0);
+        vp_deq_whole(pm, base + 0, vs.s_rms_mix);
+        vp_must(pm, base + 5);
+        vp_deq_whole(pm, base + 5, vs.s_w_decay);
+        vp_must(pm, base + 6);
+        vp_deq_whole(pm, base + 6, vs.s_b_decay);
+        vp_must(pm, base + 7);
+        vp_deq_whole(pm, base + 7, vs.s_w_beta);
+        vp_must(pm, base + 8);
+        vp_deq_whole(pm, base + 8, vs.s_b_beta);
+        vp_must(pm, base + 9);
+        vp_deq_whole(pm, base + 9, vs.s_rms_ffn);
 
         // Pre-RMSNorm 1
         var ss1: f32 = 0.0;
@@ -444,8 +493,10 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
 
         // Q, K, V projections
         let kv_only: bool = !emit && l + 1 == pm.cfg.L && kind == 1;
-        if !kv_only { vp_gemv(pm, base + 1, sc.xn, sc.q, D, D, vs.rowbuf); }
+        if !kv_only { vp_must(pm, base + 1); vp_gemv(pm, base + 1, sc.xn, sc.q, D, D, vs.rowbuf); }
+        vp_must(pm, base + 2);
         vp_gemv(pm, base + 2, sc.xn, sc.k, D, D, vs.rowbuf);
+        vp_must(pm, base + 3);
         vp_gemv(pm, base + 3, sc.xn, sc.v, D, D, vs.rowbuf);
 
         if kind == 0 {
@@ -564,6 +615,7 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
         }
 
         // Output projection + residual
+        vp_must(pm, base + 4);
         vp_gemv(pm, base + 4, sc.y, sc.out, D, D, vs.rowbuf);
         for dd5 in 0..D {
             sc.x[dd5] = sc.x[dd5] + sc.out[dd5];
@@ -581,13 +633,16 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
         }
 
         // SwiGLU FFN
+        vp_must(pm, base + 10);
         vp_gemv(pm, base + 10, sc.xn, sc.h1, D, MLP, vs.rowbuf);
+        vp_must(pm, base + 11);
         vp_gemv(pm, base + 11, sc.xn, sc.h3, D, MLP, vs.rowbuf);
         for j5 in 0..MLP {
             let g: f32 = sc.h1[j5];
             let sig: f32 = inf_sigmoid(g);
             sc.h1[j5] = (g * sig) * sc.h3[j5];
         }
+        vp_must(pm, base + 12);
         vp_gemv(pm, base + 12, sc.h1, sc.out, MLP, D, vs.rowbuf);
         for dd8 in 0..D {
             sc.x[dd8] = sc.x[dd8] + sc.out[dd8];
@@ -598,15 +653,9 @@ fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: 
     if !emit { st.stream_pos = pos + 1; return; }
     // Final RMSNorm + tied LM head logits
     let rf_idx: i64 = 1 + pm.cfg.L * 13;
-    if !vp_ensure(pm, rf_idx) {
-        eprint("vp: rms_final chunk unavailable");
-        exit(1);
-    }
-    bc_dequantise(pm.tensors[rf_idx].t, vs.s_rms_final);
-    if !vp_ensure(pm, 0) {
-        eprint("vp: embedding chunk unavailable for tied head");
-        exit(1);
-    }
+    vp_must(pm, rf_idx);
+    vp_deq_whole(pm, rf_idx, vs.s_rms_final);
+    vp_must(pm, 0);
     var ssf: f32 = 0.0;
     for dd9 in 0..D {
         let v3: f32 = sc.x[dd9];
