@@ -208,3 +208,34 @@ A standalone binary, `conversation`, with three modes:
   per-person store.
 - Serving figures (RSS, latency) are research-harness numbers,
   as in Stage 1, and are reported as measured.
+
+## 9. Addendum (2026-12-31, before any bar was measured)
+
+A smoke test — debugging, not measurement — showed the pooled
+search returning a non-responsive passage for *"What is the
+capital of France?"* (a passage about saltpetre that incidentally
+mentions France). The retrieval client's contract is "best
+evidence found"; the December protocol judged responsiveness
+externally. A conversational front-end may not present a passage
+that does not address the question as if it were an answer.
+
+Registered rule (conversational layer only; the client is
+unmodified): a **search-kind** result is presented only if the
+top hit, title included, contains the question's longest content
+term (per the client's own `pandora_terms`) **or** at least two
+of its content terms. Otherwise the turn is treated as `UNKNOWN`
+and falls through. Atom (definition) results are inherently
+responsive and unaffected. The bars of section 6 are unchanged;
+the battery will show what this rule costs and buys.
+
+Follow-up from the same smoke session: the France passage in
+fact *passes* the coverage rule — the word "capital" occurs
+incidentally near its end ("Arequipa, which though the capital
+of this…"). No stronger mechanical filter was added: a position
+or density rule risks silently discarding genuine hits, and the
+December 23/32 leaves no margin for that. Instead, search-kind
+answers are framed exactly — *"the best-matching passage my
+search found"* — marked TESTING, and the results document scores
+responsiveness question by question, in the open. The library's
+limits stay the library's limits, disclosed rather than
+filtered into a prettier number.

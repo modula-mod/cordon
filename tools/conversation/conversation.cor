@@ -1,0 +1,151 @@
+// tools/conversation/conversation.cor — Cordon One CONVERSATIONAL:
+// standalone binary. Modes:
+//
+//   serve <port> <a2a.cinf> <heads> <neural.cinf>
+//       Line-protocol service on localhost only (net_listen_local).
+//       One connection is one conversation with its own Nodus
+//       store. Send one line per turn; each answer block ends with
+//       a line "===END===". Control lines: __RESET__ (fresh
+//       memory), __QUIT__ (close the connection).
+//   drive <a2a.cinf> <heads> <neural.cinf> <script> <out>
+//       Runs scripted conversations and writes the unedited
+//       transcript. Script format: a line starting with
+//       "# CONVERSATION" opens a new conversation (fresh store);
+//       other "#" lines are comments; every other non-empty line
+//       is one user turn.
+//   ask <a2a.cinf> <heads> <neural.cinf> <question-file>
+//       One turn against a fresh store; the answer block goes to
+//       stdout (Stage 1 parity).
+//
+// Design: docs/v1/CONVERSATION.md. Isolated research artefact —
+// not the live preview; shares nothing with it but read-only
+// model files.
+
+fn convo_require(ok: bool, what: string) {
+    if !ok { eprint("conversation: " + what + "\n"); exit(2); }
+}
+
+fn convo_load(a2a_path: string, heads_path: string, neural_path: string) -> ConvoCtx {
+    let a2a: InfModel = ctrl_read_model(a2a_path);
+    let neural: InfModel = ctrl_read_model(neural_path);
+    let tok: InfTok = m01_tok();
+    let heads: CHeads = ctrl_load_heads(heads_path);
+    return convo_ctx_new(a2a, neural, tok, heads);
+}
+
+fn convo_serve(port: i64, base: ConvoCtx) {
+    let lfd: i64 = net_listen_local(port);
+    if lfd < 0 {
+        eprint("conversation: failed to bind localhost port " + str_i64(port) + "\n");
+        exit(1);
+    }
+    print("CONVERSATION READY port=" + str_i64(port) + "\n");
+    var conns: i64 = 0;
+    while conns < 1000 {
+        let cfd: i64 = net_accept(lfd);
+        if cfd < 0 { continue; }
+        conns = conns + 1;
+        var ctx: ConvoCtx = base;
+        ctx.ns = nodus_new();
+        let _g: i64 = net_write(cfd, "CORDON ONE - CONVERSATIONAL (isolated research build, not the live preview). One line per turn. __RESET__ starts a fresh memory; __QUIT__ ends.\n===END===\n");
+        var buf: string = "";
+        var open: bool = true;
+        var turns: i64 = 0;
+        while open && turns < 10000 {
+            let chunk: string = net_read(cfd, 8192);
+            if len(chunk) == 0 { open = false; break; }
+            buf = buf + chunk;
+            var nl: i64 = ep_find_sub(buf, "\n");
+            while nl >= 0 && open {
+                let line: string = convo_trim(substring(buf, 0, nl));
+                buf = substring(buf, nl + 1, len(buf) - (nl + 1));
+                if line == "__QUIT__" {
+                    open = false;
+                } else {
+                    if line == "__RESET__" {
+                        ctx.ns = nodus_new();
+                        let _r: i64 = net_write(cfd, "ANSWER: Memory cleared - this connection starts fresh.\nPROVENANCE: MEMORY\nMARK: NONE - no claim\n===END===\n");
+                    } else {
+                        if len(line) > 0 {
+                            turns = turns + 1;
+                            let t: TurnOut = convo_turn(ctx, line);
+                            let _w: i64 = net_write(cfd, convo_block(t) + "===END===\n");
+                        }
+                    }
+                }
+                nl = ep_find_sub(buf, "\n");
+            }
+        }
+        let _c: i64 = net_close(cfd);
+    }
+}
+
+fn convo_drive(base: ConvoCtx, script_path: string, out_path: string) {
+    let script: string = read_file(script_path);
+    var lines: Array<string> = ctrl_split_byte(script, 10);
+    var out: Array<string> = [];
+    push(out, "CORDON ONE - CONVERSATIONAL: driven transcript (unedited)");
+    push(out, "build: conversation/build-1230; selector: A2a + Stage 1 heads; neural: s90163; knowledge: Pandora via engines/retrieval client");
+    push(out, "");
+    var ctx: ConvoCtx = base;
+    var conv_no: i64 = 0;
+    var started: bool = false;
+    for li in 0..len(lines) {
+        var line: string = convo_trim(lines[li]);
+        if nodus_starts_with(line, "# CONVERSATION") {
+            conv_no = conv_no + 1;
+            ctx = base;
+            ctx.ns = nodus_new();
+            started = true;
+            push(out, "");
+            push(out, "===== " + line + " =====");
+            continue;
+        }
+        if nodus_starts_with(line, "#") { continue; }
+        if len(line) == 0 { continue; }
+        if !started {
+            conv_no = conv_no + 1;
+            ctx = base;
+            ctx.ns = nodus_new();
+            started = true;
+            push(out, "");
+            push(out, "===== # CONVERSATION " + str_i64(conv_no) + " =====");
+        }
+        if nodus_starts_with(line, "USER: ") { line = substring(line, 6, len(line) - 6); }
+        push(out, "");
+        push(out, "USER: " + line);
+        let t: TurnOut = convo_turn(ctx, line);
+        push(out, convo_block(t));
+    }
+    push(out, "");
+    push(out, "TRANSCRIPT-DONE conversations=" + str_i64(conv_no));
+    convo_require(write_file(out_path, join(out, "\n")), "write transcript");
+    print("DRIVE-DONE conversations=" + str_i64(conv_no) + " out=" + out_path + "\n");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    convo_require(len(a) >= 1, "usage: conversation <serve|drive|ask> ...");
+    if a[0] == "serve" {
+        convo_require(len(a) == 5, "serve PORT A2A HEADS NEURAL");
+        let base: ConvoCtx = convo_load(a[2], a[3], a[4]);
+        convo_serve(to_i64(a[1]), base);
+        return;
+    }
+    if a[0] == "drive" {
+        convo_require(len(a) == 6, "drive A2A HEADS NEURAL SCRIPT OUT");
+        let base: ConvoCtx = convo_load(a[1], a[2], a[3]);
+        convo_drive(base, a[4], a[5]);
+        return;
+    }
+    if a[0] == "ask" {
+        convo_require(len(a) == 5, "ask A2A HEADS NEURAL QUESTIONFILE");
+        var base: ConvoCtx = convo_load(a[1], a[2], a[3]);
+        var q: string = read_file(a[4]);
+        q = convo_trim(q);
+        let t: TurnOut = convo_turn(base, q);
+        print(convo_block(t));
+        return;
+    }
+    convo_require(false, "unknown mode " + a[0]);
+}
