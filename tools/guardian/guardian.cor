@@ -1,0 +1,551 @@
+// guardian.cor — the Ratchet Guardian (Density Engines Programme, Engine 1).
+//
+// The "won't lose anything" enforcer. Every density engine's output is a
+// CANDIDATE until the Guardian accepts it. Candidates never overwrite the
+// accepted artefact: acceptance moves a pointer in accepted.txt; rejection
+// leaves it standing. Rollback is structural, not a procedure.
+//
+// Design + registered tolerances: docs/v1/RATCHET-GUARDIAN.md (committed
+// before the first run; tolerances are NOT tuned after results are seen).
+//   battery : candidate SCORE neural >= accepted artefact's, same harness
+//   loss    : candidate held-out NLL - accepted NLL <= +0.05 per chunk
+//   samples : sampler output must exist and is recorded unedited
+//   claim a : decoded bytes must hash to the claimed source artefact
+//
+// Usage:
+//   guardian register --state <dir> --ledger <ledger.md> --manifest <candidate.txt>
+//   guardian submit   --state <dir> --ledger <ledger.md> --manifest <candidate.txt>
+//   guardian status   --state <dir>
+//   guardian ledger   --ledger <ledger.md>
+//
+// Exit codes: 0 = accepted / ok, 3 = rejected, 1 = error.
+// Run under modula-agent-run: the Guardian shells out to the pinned
+// evaluation harness (v1-eval, bc-train probe, v1-sampler).
+
+global G_STATE: string = "/root/cordon-diagnosis/runs/density-guardian";
+global G_LEDGER: string = "";
+global G_SRC: string = "/root/cordon-seal-v2-backup/s90163.pristine";
+global G_EVAL_BIN: string = "/root/qa-eval-s90163/build/v1-eval";
+global G_SAMPLER_BIN: string = "/root/qa-eval-s90163/build/v1-sampler";
+global G_PROBE_BIN: string = "/root/borncomp/build/bc-train";
+global G_PROBE_CWD: string = "/root/borncomp-ws";
+global G_LOSS_TOL: f64 = 0.05;
+
+// Evaluation results (set by g_evaluate).
+global R_BATTERY: i64 = -1;
+global R_NLL: f64 = 0.0;
+global R_GATE0: string = "";
+global R_SAMPLES: string = "";
+global R_EVAL_SHA: string = "";
+global R_LAT_S: f64 = -1.0;
+global R_RSS_KB: i64 = -1;
+global R_AGREE: string = "PENDING-ADAPTIVE-INSTRUMENT";
+global R_UNFAM: string = "PENDING-ADAPTIVE-INSTRUMENT";
+
+// ---------- small helpers ----------
+
+fn g_find(s: string, needle: string, start: i64) -> i64 {
+    var i: i64 = start;
+    while i + len(needle) <= len(s) {
+        if substring(s, i, len(needle)) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn g_trim(s: string) -> string {
+    var e: i64 = len(s);
+    while e > 0 {
+        let c: string = substring(s, e - 1, 1);
+        if c == "\n" || c == "\r" || c == " " || c == "\t" {
+            e = e - 1;
+        } else {
+            return substring(s, 0, e);
+        }
+    }
+    return "";
+}
+
+// Run cmd, capture combined output to <state>/sh-<tag>.out; return exit code.
+fn g_sh(cmd: string, tag: string) -> i64 {
+    let out: string = G_STATE + "/sh-" + tag + ".out";
+    let rc: string = G_STATE + "/sh-" + tag + ".rc";
+    // Subshell wrap: a trailing redirection inside cmd (e.g. the freeze
+    // step's "> verified", the ledger's ">>") must not be hijacked by
+    // this capture redirection — the last redirect would win and the
+    // inner file would be created empty. (Found the hard way: genesis
+    // battery stopped on an empty verified marker.)
+    let rcx: i64 = system("( " + cmd + " ) > " + out + " 2>&1; echo $? > " + rc);
+    if !file_exists(rc) {
+        return -1;
+    }
+    return to_i64(g_trim(read_file(rc)));
+}
+
+fn g_sh_out(tag: string) -> string {
+    let p: string = G_STATE + "/sh-" + tag + ".out";
+    if file_exists(p) {
+        return read_file(p);
+    }
+    return "";
+}
+
+fn g_die(msg: string) {
+    print("GUARDIAN ERROR: " + msg);
+    exit(1);
+}
+
+// Value of `key` in a key=value text (first match at a line start); "" if absent.
+fn g_kv(text: string, key: string) -> string {
+    let pat: string = key + "=";
+    var pos: i64 = 0;
+    if len(text) >= len(pat) && substring(text, 0, len(pat)) == pat {
+        pos = 0;
+    } else {
+        let idx: i64 = g_find(text, "\n" + pat, 0);
+        if idx < 0 {
+            return "";
+        }
+        pos = idx + 1;
+    }
+    let vstart: i64 = pos + len(pat);
+    var vend: i64 = g_find(text, "\n", vstart);
+    if vend < 0 {
+        vend = len(text);
+    }
+    return g_trim(substring(text, vstart, vend - vstart));
+}
+
+fn g_file_size(path: string) -> i64 {
+    let rc: i64 = g_sh("stat -c %s " + path, "size");
+    if rc != 0 {
+        return -1;
+    }
+    return to_i64(g_trim(g_sh_out("size")));
+}
+
+fn g_file_size_f(path: string) -> f64 {
+    let rc: i64 = g_sh("stat -c %s " + path, "sizef");
+    if rc != 0 {
+        return -1.0;
+    }
+    return to_f64(g_trim(g_sh_out("sizef")));
+}
+
+fn g_file_sha256(path: string) -> string {
+    let rc: i64 = g_sh("sha256sum " + path, "sha");
+    if rc != 0 {
+        return "";
+    }
+    let out: string = g_sh_out("sha");
+    if len(out) < 64 {
+        return "";
+    }
+    return substring(out, 0, 64);
+}
+
+fn g_now() -> string {
+    let rc: i64 = g_sh("date -u +%Y-%m-%dT%H:%M:%SZ", "now");
+    if rc != 0 {
+        return "unknown-time";
+    }
+    return g_trim(g_sh_out("now"));
+}
+
+// Numerator of the "SCORE neural N/50" line; -1 if absent.
+fn g_parse_battery(log: string) -> i64 {
+    let pat: string = "SCORE neural ";
+    let idx: i64 = g_find(log, pat, 0);
+    if idx < 0 {
+        return -1;
+    }
+    var i: i64 = idx + len(pat);
+    var num: string = "";
+    while i < len(log) {
+        let c: string = substring(log, i, 1);
+        if c == "/" {
+            return to_i64(num);
+        }
+        num = num + c;
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn g_parse_gate0(log: string) -> string {
+    let pat: string = "sha256=";
+    let idx: i64 = g_find(log, pat, 0);
+    if idx < 0 {
+        return "";
+    }
+    let start: i64 = idx + len(pat);
+    if start + 64 > len(log) {
+        return "";
+    }
+    return substring(log, start, 64);
+}
+
+// Held-out NLL after "heldout_nll_per_chunk="; -1.0 if absent.
+fn g_parse_nll(log: string) -> f64 {
+    let pat: string = "heldout_nll_per_chunk=";
+    let idx: i64 = g_find(log, pat, 0);
+    if idx < 0 {
+        return -1.0;
+    }
+    var i: i64 = idx + len(pat);
+    var num: string = "";
+    while i < len(log) {
+        let c: string = substring(log, i, 1);
+        if c == " " || c == "\n" || c == "\r" || c == "\t" {
+            return to_f64(num);
+        }
+        num = num + c;
+        i = i + 1;
+    }
+    return to_f64(num);
+}
+
+// Elapsed seconds from /usr/bin/time -v text ("Elapsed (wall clock) time
+// (h:mm:ss or m:ss): M:SS.ss"); -1.0 if absent.
+fn g_parse_elapsed(log: string) -> f64 {
+    let pat: string = "): ";
+    var idx: i64 = g_find(log, "Elapsed (wall clock) time", 0);
+    if idx < 0 {
+        return -1.0;
+    }
+    idx = g_find(log, pat, idx);
+    if idx < 0 {
+        return -1.0;
+    }
+    var i: i64 = idx + len(pat);
+    var tok: string = "";
+    while i < len(log) {
+        let c: string = substring(log, i, 1);
+        if c == "\n" || c == "\r" {
+            // split M:SS.ss (or H:MM:SS.ss) on colons
+            var total: f64 = 0.0;
+            var part: string = "";
+            var j: i64 = 0;
+            while j <= len(tok) {
+                var cc: string = "";
+                if j < len(tok) {
+                    cc = substring(tok, j, 1);
+                }
+                if cc == ":" || j == len(tok) {
+                    total = total * 60.0 + to_f64(part);
+                    part = "";
+                } else {
+                    part = part + cc;
+                }
+                j = j + 1;
+            }
+            return total;
+        }
+        tok = tok + c;
+        i = i + 1;
+    }
+    return -1.0;
+}
+
+// Peak RSS (KB) from /usr/bin/time -v text; -1 if absent.
+fn g_parse_rss(log: string) -> i64 {
+    let pat: string = "Maximum resident set size (kbytes): ";
+    let idx: i64 = g_find(log, pat, 0);
+    if idx < 0 {
+        return -1;
+    }
+    var i: i64 = idx + len(pat);
+    var num: string = "";
+    while i < len(log) {
+        let c: string = substring(log, i, 1);
+        if c == "\n" || c == "\r" || c == " " {
+            return to_i64(num);
+        }
+        num = num + c;
+        i = i + 1;
+    }
+    return to_i64(num);
+}
+
+// ---------- evaluation on the pinned harness ----------
+
+// Evaluates eval_cinf (battery + sampler, in a frozen workspace) and the
+// probe (probe_mode over probe_base). Sets R_* globals. Returns true iff
+// every instrument produced its number.
+fn g_evaluate(id: string, eval_cinf: string, probe_mode: string, probe_base: string) -> bool {
+    let edir: string = G_STATE + "/eval-" + id;
+    let ws: string = edir + "/ws";
+    let ckpt: string = ws + "/checkpoints/v1/s90163";
+    var rc: i64 = g_sh("mkdir -p " + ckpt, "mk");
+    if rc != 0 {
+        return false;
+    }
+    rc = g_sh("cp " + eval_cinf + " " + ckpt + "/model.cinf && cp " + G_SRC + "/m.cinf " + G_SRC + "/v.cinf " + G_SRC + "/cursor.txt " + ckpt + "/", "cp");
+    if rc != 0 {
+        return false;
+    }
+    rc = g_sh("cd " + ckpt + " && sha256sum model.cinf m.cinf v.cinf cursor.txt > SHA256SUMS.txt && sha256sum SHA256SUMS.txt | cut -c1-64 > verified", "freeze");
+    if rc != 0 {
+        return false;
+    }
+    // Battery.
+    rc = g_sh("cd " + ws + " && " + G_EVAL_BIN + " 90163", "battery");
+    let blog: string = g_sh_out("battery");
+    write_file(edir + "/battery.log", blog);
+    R_BATTERY = g_parse_battery(blog);
+    R_GATE0 = g_parse_gate0(blog);
+    // Sampler (same frozen workspace), under /usr/bin/time -v: the
+    // broadened bar (2026-12-31 01:29) requires latency + peak RAM
+    // beside the samples themselves.
+    let scmd: string = "cd " + ws + " && /usr/bin/time -v " + G_SAMPLER_BIN + " 90163 > "
+        + G_STATE + "/sh-sampler.out 2> " + G_STATE + "/sh-sampler.err; echo $? > " + G_STATE + "/sh-sampler.rc";
+    let _sx: i64 = system(scmd);
+    R_SAMPLES = g_sh_out("sampler");
+    write_file(edir + "/samples.txt", R_SAMPLES);
+    if file_exists(G_STATE + "/sh-sampler.err") {
+        let terr: string = read_file(G_STATE + "/sh-sampler.err");
+        write_file(edir + "/sampler-time.txt", terr);
+        R_LAT_S = g_parse_elapsed(terr);
+        R_RSS_KB = g_parse_rss(terr);
+    }
+    // Held-out loss probe.
+    rc = g_sh("cd " + G_PROBE_CWD + " && " + G_PROBE_BIN + " probe " + probe_mode + " " + probe_base + " 90163", "probe");
+    let plog: string = g_sh_out("probe");
+    write_file(edir + "/probe.log", plog);
+    R_NLL = g_parse_nll(plog);
+    // Free the disk: the frozen workspace is ~236 MB of copies.
+    rc = g_sh("rm -rf " + ws, "clean");
+    if R_BATTERY < 0 || R_NLL < 0.0 {
+        return false;
+    }
+    return true;
+}
+
+// ---------- records, ledger, pointer ----------
+
+fn g_append_ledger(line: string) {
+    write_file(G_STATE + "/ledger-line.tmp", line + "\n");
+    var rc: i64 = g_sh("cat " + G_STATE + "/ledger-line.tmp >> " + G_STATE + "/ledger.md", "led1");
+    if len(G_LEDGER) > 0 {
+        rc = g_sh("cat " + G_STATE + "/ledger-line.tmp >> " + G_LEDGER, "led2");
+    }
+}
+
+fn g_read_accepted() -> string {
+    let p: string = G_STATE + "/accepted.txt";
+    if !file_exists(p) {
+        return "";
+    }
+    return read_file(p);
+}
+
+fn g_write_accepted(id: string, engine: string, claim: string, stored_path: string,
+                     stored_bytes: i64, sha: string, battery: i64, nll: f64) {
+    let body: string = "id=" + id + "\n"
+        + "engine=" + engine + "\n"
+        + "claim=" + claim + "\n"
+        + "stored_path=" + stored_path + "\n"
+        + "stored_bytes=" + str_i64(stored_bytes) + "\n"
+        + "sha256=" + sha + "\n"
+        + "battery_neural=" + str_i64(battery) + "\n"
+        + "heldout_nll=" + str_f64(nll) + "\n";
+    write_file(G_STATE + "/accepted.txt", body);
+}
+
+fn g_record(id: string, verdict: string, reasons: string, manifest: string,
+            stored_bytes: i64, sha: string, ppb: f64, parent_id: string,
+            parent_battery: i64, parent_nll: f64, delta: f64) {
+    var body: string = "RATCHET GUARDIAN RECORD\n";
+    body = body + "id=" + id + "\n";
+    body = body + "date=" + g_now() + "\n";
+    body = body + "verdict=" + verdict + "\n";
+    body = body + "parent_id=" + parent_id + "\n";
+    body = body + "stored_bytes=" + str_i64(stored_bytes) + "\n";
+    body = body + "stored_sha256=" + sha + "\n";
+    body = body + "params_per_byte=" + str_f64(ppb) + "\n";
+    body = body + "battery_neural=" + str_i64(R_BATTERY) + "\n";
+    body = body + "parent_battery_neural=" + str_i64(parent_battery) + "\n";
+    body = body + "heldout_nll=" + str_f64(R_NLL) + "\n";
+    body = body + "parent_heldout_nll=" + str_f64(parent_nll) + "\n";
+    body = body + "loss_delta_vs_accepted=" + str_f64(delta) + "\n";
+    body = body + "eval_model_sha256=" + R_EVAL_SHA + "\n";
+    body = body + "gate0_model_sha256=" + R_GATE0 + "\n";
+    body = body + "sampler_elapsed_s=" + str_f64(R_LAT_S) + "\n";
+    body = body + "sampler_peak_rss_kb=" + str_i64(R_RSS_KB) + "\n";
+    body = body + "output_agreement_with_fp32=" + R_AGREE + "\n";
+    body = body + "unfamiliar_question_correctness=" + R_UNFAM + "\n";
+    body = body + "loss_tolerance=+0.05 (registered, docs/v1/RATCHET-GUARDIAN.md)\n";
+    body = body + "battery_resolution_note=battery baseline is coarse (1/50 class); loss is the sensitive instrument\n";
+    body = body + "reasons:\n" + reasons + "\n";
+    body = body + "--- submission manifest ---\n" + manifest + "\n";
+    body = body + "--- unedited sampler output ---\n" + R_SAMPLES + "\n";
+    write_file(G_STATE + "/record-" + id + ".txt", body);
+}
+
+// ---------- commands ----------
+
+fn g_run(genesis: bool, manifest_path: string) -> i64 {
+    if !file_exists(manifest_path) {
+        g_die("manifest not found: " + manifest_path);
+    }
+    let manifest: string = read_file(manifest_path);
+    let id: string = g_kv(manifest, "id");
+    let engine: string = g_kv(manifest, "engine");
+    let claim: string = g_kv(manifest, "claim");
+    let stored_path: string = g_kv(manifest, "stored_path");
+    let eval_cinf: string = g_kv(manifest, "eval_cinf");
+    let probe_mode: string = g_kv(manifest, "probe_mode");
+    let probe_base: string = g_kv(manifest, "probe_base");
+    let source_sha: string = g_kv(manifest, "source_sha256");
+    let unique_s: string = g_kv(manifest, "unique_params");
+    if len(id) == 0 || len(stored_path) == 0 || len(eval_cinf) == 0 || len(unique_s) == 0 {
+        g_die("manifest missing required fields (id, stored_path, eval_cinf, unique_params)");
+    }
+    let unique: i64 = to_i64(unique_s);
+    let agree_in: string = g_kv(manifest, "output_agreement");
+    if len(agree_in) > 0 {
+        R_AGREE = agree_in;
+    }
+    let unfam_in: string = g_kv(manifest, "unfamiliar_correctness");
+    if len(unfam_in) > 0 {
+        R_UNFAM = unfam_in;
+    }
+    let stored_bytes: i64 = g_file_size(stored_path);
+    if stored_bytes <= 0 {
+        g_die("cannot stat stored artefact: " + stored_path);
+    }
+    let sha: string = g_file_sha256(stored_path);
+    if len(sha) == 0 {
+        g_die("cannot hash stored artefact: " + stored_path);
+    }
+    R_EVAL_SHA = g_file_sha256(eval_cinf);
+    let ppb: f64 = to_f64(unique_s) / g_file_size_f(stored_path);
+
+    // Parent (current accepted) — required for submit, absent at genesis.
+    let accepted: string = g_read_accepted();
+    var parent_id: string = "-";
+    var parent_battery: i64 = -1;
+    var parent_nll: f64 = 0.0;
+    if len(accepted) > 0 {
+        parent_id = g_kv(accepted, "id");
+        parent_battery = to_i64(g_kv(accepted, "battery_neural"));
+        parent_nll = to_f64(g_kv(accepted, "heldout_nll"));
+    }
+    if !genesis && len(accepted) == 0 {
+        g_die("submit before genesis: no accepted artefact registered");
+    }
+
+    print("guardian: evaluating " + id + " (stored " + str_i64(stored_bytes) + " B, " + str_f64(ppb) + " params/byte) ...");
+    let ok: bool = g_evaluate(id, eval_cinf, probe_mode, probe_base);
+    if !ok {
+        g_die("evaluation instruments failed for " + id + " (see " + G_STATE + "/eval-" + id + ")");
+    }
+    print("guardian: battery_neural=" + str_i64(R_BATTERY) + " heldout_nll=" + str_f64(R_NLL));
+
+    var delta: f64 = 0.0;
+    var reasons: string = "";
+    var verdict: string = "";
+    if genesis {
+        delta = 0.0;
+        verdict = "GENESIS-ACCEPTED";
+        reasons = "genesis registration: FP32 master measured directly on the pinned harness; becomes accepted artefact #0\n";
+    } else {
+        delta = R_NLL - parent_nll;
+        var fails: string = "";
+        if R_BATTERY < parent_battery {
+            fails = fails + "battery: candidate " + str_i64(R_BATTERY) + " < accepted " + str_i64(parent_battery) + " (non-inferiority required)\n";
+        }
+        if delta > G_LOSS_TOL {
+            fails = fails + "loss: delta " + str_f64(delta) + " > tolerance +0.05\n";
+        }
+        if len(R_SAMPLES) == 0 {
+            fails = fails + "samples: sampler produced no output\n";
+        }
+        if claim == "a" {
+            if R_EVAL_SHA != source_sha {
+                fails = fails + "claim (a): decoded bytes hash " + R_EVAL_SHA + " != claimed source " + source_sha + "\n";
+            }
+        }
+        if len(fails) == 0 {
+            verdict = "ACCEPTED";
+            reasons = "battery non-inferior (" + str_i64(R_BATTERY) + " >= " + str_i64(parent_battery) + "); loss delta " + str_f64(delta) + " within +0.05; samples recorded\n";
+        } else {
+            verdict = "REJECTED";
+            reasons = fails;
+        }
+    }
+
+    g_record(id, verdict, reasons, manifest, stored_bytes, sha, ppb, parent_id, parent_battery, parent_nll, delta);
+    var delta_s: string = "-";
+    if !genesis {
+        delta_s = str_f64(delta);
+    }
+    let line: string = g_now() + " | " + id + " | " + engine + " | " + claim + " | "
+        + str_i64(stored_bytes) + " | " + str_f64(ppb) + " | " + str_i64(R_BATTERY)
+        + " | " + str_f64(R_NLL) + " | " + delta_s + " | " + verdict + " | " + parent_id;
+    g_append_ledger(line);
+
+    if verdict == "ACCEPTED" || verdict == "GENESIS-ACCEPTED" {
+        g_write_accepted(id, engine, claim, stored_path, stored_bytes, sha, R_BATTERY, R_NLL);
+        print("VERDICT: " + verdict + " — " + id + " is now the accepted artefact");
+        return 0;
+    }
+    print("VERDICT: REJECTED — " + id + " (accepted artefact unchanged: " + parent_id + ")");
+    print(reasons);
+    return 3;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    var cmd: string = "";
+    var manifest_path: string = "";
+    var i: i64 = 0;
+    while i < len(a) {
+        let t: string = a[i];
+        if t == "register" || t == "submit" || t == "status" || t == "ledger" {
+            cmd = t;
+        }
+        if t == "--state" && i + 1 < len(a) {
+            G_STATE = a[i + 1];
+        }
+        if t == "--ledger" && i + 1 < len(a) {
+            G_LEDGER = a[i + 1];
+        }
+        if t == "--manifest" && i + 1 < len(a) {
+            manifest_path = a[i + 1];
+        }
+        i = i + 1;
+    }
+    let rcm: i64 = system("mkdir -p " + G_STATE);
+    if cmd == "register" {
+        exit(g_run(true, manifest_path));
+    }
+    if cmd == "submit" {
+        exit(g_run(false, manifest_path));
+    }
+    if cmd == "status" {
+        let acc: string = g_read_accepted();
+        if len(acc) == 0 {
+            print("no accepted artefact registered");
+            exit(1);
+        }
+        print(acc);
+        exit(0);
+    }
+    if cmd == "ledger" {
+        var p: string = G_LEDGER;
+        if len(p) == 0 {
+            p = G_STATE + "/ledger.md";
+        }
+        if file_exists(p) {
+            print(read_file(p));
+        } else {
+            print("(ledger empty)");
+        }
+        exit(0);
+    }
+    print("usage: guardian register|submit --state <dir> --ledger <file> --manifest <candidate.txt> | status --state <dir> | ledger --ledger <file>");
+    exit(1);
+}
