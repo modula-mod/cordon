@@ -103,3 +103,17 @@ serving figure.
 - Compliance on the final tree: **COMPLIANCE: PASS** (log in run dir).
 - Nothing here touches the served artefact or the lineage; all coded
   files are experiment copies in the run dir.
+
+
+## Addendum (2026-12-31, G-D4 composition run) — int4clip-g128 payload
+
+The owed item above is now measured. ENT1 on the scale programme's
+int4clip-g128 payload (run dir pkq-int4clip-g128/): payload 9,846,040 B
+-> ENT1 nibble 8,316,309 B (byte mode 8,322,105 B); round-trip sha256
+verified. Full ENT1 form (pkq prefix 615,444 B + coded payload) =
+8,931,753 B = 2.2047 params/byte, vs the deflated form 9,039,564 B =
+2.1784 params/byte. The candidate remains REJECTED (Ratchet Guardian,
+2026-12-31T02:24:58Z: battery 0/50, held-out NLL delta +3.12). This
+figure exists for ledger completeness and must never be quoted
+without the rejection beside it. Full record:
+docs/v1/DENSITY-COMPOSITION-RESULTS.md section 6.

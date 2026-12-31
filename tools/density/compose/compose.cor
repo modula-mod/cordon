@@ -164,7 +164,7 @@ fn cmp_cmd_dryrun(a: Array<string>) {
         print(cmp_stage_line(stages[i]));
         i = i + 1;
     }
-    let line: string = cmp_ledger_line(date, in_sha, stages, params, len(coded), "SAMPLE");
+    let line: string = cmp_ledger_line(date, in_sha, stages, params, len(coded), "SAMPLE", "DRY-RUN-NOT-SUBMITTED");
     print(line);
     var lf: Array<i64> = [];
     i = 0;
@@ -176,13 +176,126 @@ fn cmp_cmd_dryrun(a: Array<string>) {
     cmp_write(outdir + "/ledger-line.txt", lf);
 }
 
+
+fn cmp_write_text(path: string, text: string) {
+    var b: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(text) {
+        push(b, ord_at(text, i));
+        i = i + 1;
+    }
+    cmp_write(path, b);
+}
+
+// FULL composition run (G-D4): the head stages were APPLIED upstream by
+// their own engines (sparsity by stool, quantise by the qtool line) and
+// arrive here as measured artefacts with their bytes and hashes; this
+// command records them as APPLIED/UPSTREAM stage records with those
+// numbers, applies ENT1 to the quantise stage's RAW undeflated stream,
+// verifies the round-trip in-driver, and emits the scope-FULL ledger
+// line. The Guardian submission is a separate act; its record is the
+// verdict of record.
+fn cmp_cmd_fullrun(a: Array<string>) {
+    let in_path: string = cmp_flag(a, "--in");
+    let outdir: string = cmp_flag(a, "--outdir");
+    let mode_s: string = cmp_flag(a, "--mode");
+    let rule: string = cmp_flag(a, "--rule");
+    let date: string = cmp_flag(a, "--date");
+    if in_path == "" || outdir == "" || rule == "" || date == "" {
+        cmp_fail("fullrun needs --in --outdir --rule --date");
+    }
+    var mode: i64 = 0;
+    if mode_s == "nibble" {
+        mode = 1;
+    } else {
+        if mode_s != "byte" {
+            cmp_fail("--mode must be byte or nibble");
+        }
+    }
+    var chunk: i64 = 1048576;
+    if cmp_flag(a, "--chunk") != "" {
+        chunk = cmp_parse_i64(cmp_flag(a, "--chunk"));
+    }
+    var topk: i64 = 0;
+    if cmp_flag(a, "--topk") != "" {
+        topk = cmp_parse_i64(cmp_flag(a, "--topk"));
+    }
+    var params: i64 = 0;
+    if cmp_flag(a, "--params") != "" {
+        params = cmp_parse_i64(cmp_flag(a, "--params"));
+    }
+    let sp_params: string = cmp_flag(a, "--sp-params");
+    let sp_in_bytes: i64 = cmp_parse_i64(cmp_flag(a, "--sp-in-bytes"));
+    let sp_out_bytes: i64 = cmp_parse_i64(cmp_flag(a, "--sp-out-bytes"));
+    let sp_in_sha: string = cmp_flag(a, "--sp-in-sha");
+    let sp_out_sha: string = cmp_flag(a, "--sp-out-sha");
+    let q_in_bytes: i64 = cmp_parse_i64(cmp_flag(a, "--q-in-bytes"));
+    let q_in_sha: string = cmp_flag(a, "--q-in-sha");
+    if sp_params == "" || sp_in_sha == "" || sp_out_sha == "" || q_in_sha == "" {
+        cmp_fail("fullrun needs --sp-params --sp-in-bytes --sp-out-bytes --sp-in-sha --sp-out-sha --q-in-bytes --q-in-sha");
+    }
+
+    let src: Array<i64> = cmp_read(in_path);
+    let in_sha: string = sha256(read_file(in_path));
+    let n: i64 = len(src);
+    var stages: Array<CmpStage> = [];
+
+    push(stages, cmp_stage("factorise", "rank=excluded", "QUEUED", "(b)", sp_in_bytes, sp_in_bytes, sp_in_sha, sp_in_sha, "excluded by G-D3 evidence: no capability-preserving point on this checkpoint (F-BUDGET preserves only at 0.185 p/B, an expansion); not applied in this composition"));
+    push(stages, cmp_stage("sparsity", sp_params, "APPLIED", "(b)", sp_in_bytes, sp_out_bytes, sp_in_sha, sp_out_sha, "HEAD-2 structural trim applied upstream by the sparsity engine (stool); pure FP32 reconstruction verified against the master: pruned positions zeroed, every other weight identical"));
+
+    if topk > 0 {
+        let omodel: Array<i64> = cmp_outlier_side_bytes(topk);
+        push(stages, cmp_stage("outlier-split", "topk=" + str_i64(topk), "QUEUED-DESIGN", "(b)", q_in_bytes, q_in_bytes, q_in_sha, q_in_sha, "side file modelled, not built: " + str_i64(omodel[0]) + " B (u32 idx) / " + str_i64(omodel[1]) + " B (varint idx), values exact f32; stage not built, run proceeds without it"));
+    } else {
+        push(stages, cmp_stage("outlier-split", "topk=0", "QUEUED-DESIGN", "(b)", q_in_bytes, q_in_bytes, q_in_sha, q_in_sha, "stage designed + costed only (DENSITY-COMPOSITION.md section 3), NOT built; this run proceeds without it"));
+    }
+
+    push(stages, cmp_stage("quantise", "rule=" + rule, "UPSTREAM", "(b)", q_in_bytes, n, q_in_sha, in_sha, "applied upstream (qtool6, qtool5-faithful int4maxabs); this run's input is its RAW undeflated container; the scale rule is recorded verbatim"));
+
+    push(stages, cmp_stage("dictionary", "mode=exact", "QUEUED", "(a)", n, n, in_sha, in_sha, "exact mode measured ZERO gain (G-D2); pass-through by measurement, stage not applied, bytes unchanged"));
+
+    let coded: Array<i64> = ent_encode_bytes(src, mode, chunk, in_sha);
+    let coded_path: string = outdir + "/stage-entropy.bin";
+    cmp_write(coded_path, coded);
+    let coded_sha: string = sha256(read_file(coded_path));
+    let back: Array<i64> = ent_decode_bytes(coded);
+    if len(back) != n {
+        cmp_fail("entropy round-trip length mismatch in full run");
+    }
+    let dec_path: string = outdir + "/stage-entropy.decoded.bin";
+    cmp_write(dec_path, back);
+    if sha256(read_file(dec_path)) != in_sha {
+        cmp_fail("entropy round-trip sha mismatch in full run");
+    }
+    push(stages, cmp_stage("entropy", "codec=ENT1;mode=" + mode_s + ";chunk=" + str_i64(chunk), "APPLIED", "(a)", n, len(coded), in_sha, coded_sha, "bit-exact round-trip verified in-driver (sha256); claim (a) over its input only, launders nothing upstream"));
+
+    push(stages, cmp_stage("guardian", "submit=guardian-cli", "QUEUED", "none", len(coded), len(coded), coded_sha, coded_sha, "candidate submitted separately to the Ratchet Guardian; its record-<id>.txt and DENSITY-LEDGER line are the verdict of record"));
+
+    var text: string = "";
+    var i: i64 = 0;
+    while i < len(stages) {
+        let l: string = cmp_stage_line(stages[i]);
+        print(l);
+        text = text + l + "\n";
+        i = i + 1;
+    }
+    cmp_write_text(outdir + "/stages.txt", text);
+    let line: string = cmp_ledger_line(date, sp_in_sha, stages, params, len(coded), "FULL", "SUBMITTED-TO-GUARDIAN");
+    print(line);
+    cmp_write_text(outdir + "/ledger-line.txt", line + "\n");
+}
+
 fn main() {
     let a: Array<string> = args();
     if len(a) < 1 {
-        cmp_fail("usage: compose <dryrun> ...");
+        cmp_fail("usage: compose <dryrun|fullrun> ...");
     }
     if a[0] == "dryrun" {
         cmp_cmd_dryrun(a);
+        return;
+    }
+    if a[0] == "fullrun" {
+        cmp_cmd_fullrun(a);
         return;
     }
     cmp_fail("unknown subcommand: " + a[0]);
