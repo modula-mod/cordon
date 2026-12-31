@@ -239,3 +239,49 @@ search found"* — marked TESTING, and the results document scores
 responsiveness question by question, in the open. The library's
 limits stay the library's limits, disclosed rather than
 filtered into a prettier number.
+
+## 10. Amendment (2026-12-31, after the first battery run)
+
+The first arithmetic battery scored **12/24** against
+BAR-ARITHMETIC (≥20/24) — a fail, preserved in the results
+document beside the re-run. Diagnosis, from the transcript
+itself: the learned selector almost never abstains (firing
+probabilities 0.74–0.95), systematically prefers ASSEMBLE, and
+misreads operands through its NUM binder (31→51, 35→45, 15→5).
+Under the section-3 order it therefore *overrode* the
+deterministic router on ten turns where the router held an
+exact template match — and on the three out-of-vocabulary
+turns (minus, half, divide) it answered wrongly with a PROVEN
+mark, violating section 3's own rule that those questions must
+end in the OOV abstention. Stage 1's evidence already said the
+router is exact on template material and the selector's
+confidence is uncalibrated under shift; the assembled order
+ignored that evidence.
+
+The decision procedure is amended (the selector still runs
+first on every arithmetic turn; its choice is computed,
+executed and recorded every time):
+
+1. Learned fires and the router's label **agrees** (same op and
+   arguments) → the learned answer stands, provenance LEARNED.
+2. Learned fires and the router holds a **different** exact
+   label → the router's answer stands, provenance ROUTER, and
+   the learned selection is recorded verbatim in a
+   `LEARNED DISSENT` note. An exact template match is a
+   mechanical proof of the question's form; disagreement with
+   it is a demonstrated selection failure, which is what
+   "where it fails" in the routing order means.
+3. Learned fires and the router abstains:
+   a. if the question lexically names an out-of-vocabulary
+      operation (times, multiply, minus, subtract, divide,
+      half, quarter, square, cube, percent, remainder, and
+      their inflections) → NO-CLAIM, with a note that the
+      learned choice was not used (section 3's OOV rule,
+      now enforced on the learned path too);
+   b. otherwise the learned answer stands, provenance LEARNED,
+      with a note that no template covers the question.
+4. Learned abstains or fails to bind → the router answers, as
+   before; router OOV → NO-CLAIM, as before.
+
+The bars of section 6 are unchanged. Both battery runs are
+reported in the results document.
