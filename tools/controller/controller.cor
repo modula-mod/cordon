@@ -106,7 +106,9 @@ struct CFeat3 {
     span1val: i64;
 }
 
-fn ctrl_forward_feats(var mdl: InfModel, var tok: InfTok, prompt: string, completion: string) -> CFeat3 {
+fn ctrl_nosig() -> Array<f32> { return zeros_f32(0); }
+
+fn ctrl_forward_feats(var mdl: InfModel, var tok: InfTok, prompt: string, completion: string, sigtab: Array<f32>) -> CFeat3 {
     var r: CFeat3 = CFeat3 { ok: false, promptlast: [], span0: [], span1: [],
         nspans: 0, span0val: 0 - 1, span1val: 0 - 1 };
     var pk: OneTokPack = one_tokenize_ex_eos(tok, prompt, completion, 255);
@@ -114,6 +116,7 @@ fn ctrl_forward_feats(var mdl: InfModel, var tok: InfTok, prompt: string, comple
     let L: i64 = mdl.cfg.L;
     let D: i64 = mdl.cfg.D;
     var buf: InfBuf = inf_alloc_buf(mdl.cfg, 256);
+    if len(sigtab) > 0 { buf.sig = sigtab; buf.sig_on = 1; }
     var st: InfStreamState = inf_alloc_state(mdl.cfg);
     inf_reset_state(st);
     let n: i64 = len(pk.ids) - 1;
@@ -166,7 +169,7 @@ fn ctrl_dump(model_path: string, items_path: string, out_path: string, idx_path:
     var idx: string = "# idx\tnspans\tspan0val\tspan1val\n";
     var skipped: i64 = 0;
     for i in 0..len(items) {
-        let f: CFeat3 = ctrl_forward_feats(mdl, tok, items[i].prompt, items[i].completion);
+        let f: CFeat3 = ctrl_forward_feats(mdl, tok, items[i].prompt, items[i].completion, ctrl_nosig());
         if !f.ok { skipped = skipped + 1; continue; }
         // Rows are: idx, structure, pos, slot(0..6), csv — one row
         // per (position, slot); features inline (dump format v2,
@@ -192,6 +195,61 @@ fn ctrl_dump(model_path: string, items_path: string, out_path: string, idx_path:
     ctrl_require(write_file(out_path, out), "write dump");
     ctrl_require(write_file(idx_path, idx), "write idx");
     print("DUMP items=" + str_i64(len(items)) + " skipped=" + str_i64(skipped) + "\n");
+}
+
+// ---------- dumpabacus subcommand (Abacus arm) ----------
+// Reads the ABAC sidecar's weight table (first of the three
+// f32 blocks) and dumps features with the significance table
+// active in the forward pass (inference beta = 1, the
+// inf_alloc_buf default). Stock dump is untouched.
+
+fn ctrl_read_abacus_w(path: string, D: i64) -> Array<f32> {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = 112 * D;
+    ctrl_require(len(b) == 16 + n * 12 + 8, "abacus sidecar size in " + path);
+    ctrl_require(b[0] == 65 && b[1] == 66 && b[2] == 65 && b[3] == 67, "abacus sidecar magic in " + path);
+    ctrl_require(cinf_get_u32(b, 4) == 1 && cinf_get_u32(b, 8) == D && cinf_get_u32(b, 12) == 112, "abacus sidecar header in " + path);
+    ctrl_require(cinf_get_i64(b, len(b) - 8) == cinf_fnv1a_bytes(b, len(b) - 8), "abacus sidecar checksum in " + path);
+    var w: Array<f32> = zeros_f32(n);
+    var p: i64 = 16;
+    for i in 0..n { w[i] = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4; }
+    return w;
+}
+
+fn ctrl_dump_abacus(model_path: string, abacus_path: string, items_path: string, out_path: string, idx_path: string) {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    let L: i64 = mdl.cfg.L;
+    let D: i64 = mdl.cfg.D;
+    let sigtab: Array<f32> = ctrl_read_abacus_w(abacus_path, D);
+    var out: string = "# ctrl dump model=" + model_path + " L=" + str_i64(L) + " D=" + str_i64(D) + "\n";
+    var idx: string = "# idx\tnspans\tspan0val\tspan1val\n";
+    var skipped: i64 = 0;
+    for i in 0..len(items) {
+        let f: CFeat3 = ctrl_forward_feats(mdl, tok, items[i].prompt, items[i].completion, sigtab);
+        if !f.ok { skipped = skipped + 1; continue; }
+        var sets: Array<Array<f64>> = [f.promptlast, f.span0, f.span1];
+        var names: Array<string> = ["promptlast", "span0last", "span1last"];
+        var avail: Array<bool> = [true, f.nspans > 0, f.nspans > 1];
+        for s in 0..3 {
+            if !avail[s] { continue; }
+            for slot in 0..7 {
+                var csv: string = "";
+                for j in 0..D {
+                    if j > 0 { csv = csv + ","; }
+                    csv = csv + str_f64(sets[s][slot * D + j]);
+                }
+                out = out + str_i64(i) + "\t" + items[i].structure + "\t" + names[s]
+                    + "\t" + str_i64(slot) + "\t" + csv + "\n";
+            }
+        }
+        idx = idx + str_i64(i) + "\t" + str_i64(f.nspans) + "\t" + str_i64(f.span0val)
+            + "\t" + str_i64(f.span1val) + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write dump");
+    ctrl_require(write_file(idx_path, idx), "write idx");
+    print("DUMPABACUS items=" + str_i64(len(items)) + " skipped=" + str_i64(skipped) + "\n");
 }
 
 // ---------- dump loading ----------
@@ -1316,7 +1374,7 @@ fn ctrl_evalcomp(model_path: string, comp_path: string, heads_path: string, out_
                     let rl: CLabel = ctrl_route("User: " + c.prompt + "\nAssistant: ");
                     p1op = rl.op; p1a1 = rl.a1; p1a2 = rl.a2;
                 } else {
-                    let f1: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + c.prompt + "\nAssistant: ", "0");
+                    let f1: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + c.prompt + "\nAssistant: ", "0", ctrl_nosig());
                     let pr: CPred = ctrl_predict_live(heads, f1, c.prompt);
                     if !pr.abstain && !pr.bindfail {
                         p1op = pr.op; p1a1 = pr.a1; p1a2 = pr.a2;
@@ -1338,7 +1396,7 @@ fn ctrl_evalcomp(model_path: string, comp_path: string, heads_path: string, out_
                         let rl2: CLabel = ctrl_route("User: " + fu + "\nAssistant: ");
                         p2op = rl2.op; p2a1 = rl2.a1; p2a2 = rl2.a2;
                     } else {
-                        let f2: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + fu + "\nAssistant: ", "0");
+                        let f2: CFeat3 = ctrl_forward_feats(mdl, tok, "User: " + fu + "\nAssistant: ", "0", ctrl_nosig());
                         let pr2: CPred = ctrl_predict_live(heads, f2, fu);
                         if !pr2.abstain && !pr2.bindfail {
                             p2op = pr2.op; p2a1 = pr2.a1; p2a2 = pr2.a2;
@@ -1403,7 +1461,7 @@ fn ctrl_ask(model_path: string, heads_path: string, q_path: string) {
     var tok: InfTok = m01_tok();
     var heads: CHeads = ctrl_load_heads(heads_path);
     let t0: i64 = now_ms();
-    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "0");
+    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "0", ctrl_nosig());
     let t1: i64 = now_ms();
     print("QUESTION: " + q + "\n");
     if !f.ok {
@@ -1463,6 +1521,11 @@ fn main() {
     if a[0] == "dump" {
         ctrl_require(len(a) == 5, "dump MODEL ITEMS OUT IDX");
         ctrl_dump(a[1], a[2], a[3], a[4]);
+        return;
+    }
+    if a[0] == "dumpabacus" {
+        ctrl_require(len(a) == 6, "dumpabacus MODEL ABACUS ITEMS OUT IDX");
+        ctrl_dump_abacus(a[1], a[2], a[3], a[4], a[5]);
         return;
     }
     if a[0] == "train" {
