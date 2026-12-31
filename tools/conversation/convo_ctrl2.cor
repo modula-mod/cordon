@@ -1,0 +1,116 @@
+// tools/conversation/convo_ctrl2.cor — the Symbolic Controller's
+// Stage 2 LIVE prediction path, extracted from
+// tools/controller/controller.cor (Stage 2, branch controller/stage2
+// @ eb6e15a) for the conversational build, under the router-first
+// routing rule of docs/v1/CONVERSATION.md section 17.
+//
+// controller.cor carries its own main() and cannot be linked into
+// another binary; the functions below are the Stage 2 code —
+// 12-class operation mapping, phrase extraction, ten-direction and
+// live prediction — with only the ctrl2_ prefix added to the four
+// Stage-2-specific functions so they can sit beside the Stage 1
+// extraction in convo_ctrl.cor. Everything they call (CHeads,
+// CHead, CPred, ctrl_head_probs, ctrl_argmax, ctrl_num_decode,
+// ctrl_contains) is shared with the Stage 1 extraction and was
+// verified byte-identical between the two controller versions
+// before this extraction was made. If Stage 2's controller
+// changes, this file must be re-extracted, never silently
+// diverged.
+//
+// The Stage 2 heads file carries its own threshold (TAU 0.3 in
+// a2a-s2-heads.txt, sha256 8aa9b037...): ctrl_load_heads reads it
+// into heads.tau, and ctrl2_predict_live abstains below it,
+// exactly as the Stage 2 evaluation ran it.
+
+fn ctrl2_class_op(c: i64) -> i64 {
+    if c >= 0 && c <= 11 { return c; }
+    return 12;
+}
+
+fn ctrl2_extract_phrase(prompt: string) -> string {
+    let q1: i64 = ctrl_find(prompt, "\"");
+    if q1 >= 0 {
+        var q2: i64 = -1;
+        var j: i64 = q1 + 1;
+        while j < len(prompt) {
+            if ord_at(prompt, j) == 34 && q2 < 0 { q2 = j; }
+            j = j + 1;
+        }
+        if q2 > q1 + 1 { return substring(prompt, q1 + 1, q2 - q1 - 1); }
+    }
+    let w: i64 = ctrl_find(prompt, "Write ");
+    let d: i64 = ctrl_find(prompt, " in digits");
+    if w >= 0 && d > w + 6 { return substring(prompt, w + 6, d - (w + 6)); }
+    return "";
+}
+
+fn ctrl2_ten_dir(prompt: string) -> i64 {
+    if ctrl_contains(prompt, "less") || ctrl_contains(prompt, "fewer")
+        || ctrl_contains(prompt, "downward") || ctrl_contains(prompt, "subtract")
+        || ctrl_contains(prompt, "take away") || ctrl_contains(prompt, "decrease")
+        || ctrl_contains(prompt, "drop by ten") || ctrl_contains(prompt, "reduced by ten") {
+        return 0 - 1;
+    }
+    return 1;
+}
+
+fn ctrl2_predict_live(heads: CHeads, f: CFeat3, prompt: string) -> CPred {
+    var p: CPred = CPred { abstain: true, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: 0.0 };
+    if !f.ok { return p; }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    let c: i64 = ctrl_argmax(probs);
+    p.prob = probs[c];
+    if probs[c] < heads.tau { return p; }
+    p.abstain = false;
+    p.op = ctrl2_class_op(c);
+    if p.op == 0 || p.op == 1 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        return p;
+    }
+    if p.op == 2 || p.op == 4 || p.op == 11 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 3 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 {
+            // Single-part assemble form: the second part is 0.
+            p.a2 = 0;
+            return p;
+        }
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 5 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(prompt, "groups of ten") || ctrl_contains(prompt, "bundles of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    if p.op == 6 || p.op == 8 || p.op == 10 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = 0;
+        return p;
+    }
+    if p.op == 7 {
+        let ph: string = ctrl2_extract_phrase(prompt);
+        if len(ph) == 0 { p.bindfail = true; return p; }
+        p.phrase = ph;
+        return p;
+    }
+    if p.op == 9 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl2_ten_dir(prompt);
+        return p;
+    }
+    return p;
+}

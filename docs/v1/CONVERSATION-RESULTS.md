@@ -1449,3 +1449,55 @@ MARK: MEMORY (user-stated, recalled)
 
 
 TRANSCRIPT-DONE conversations=22```
+
+## Addendum (2026-12-31) — router-first routing deployed
+
+Branch `conversation/router-first-fallback` @ `0fb29e7` implements
+design section 17 (the Controller Stage 2 routing recommendation,
+approved by Andrei 2026-12-31) and is the build now serving
+cordon.modula.digital. Suite on the branch tree: **ALL 130 TESTS
+PASSED**, compliance gate **COMPLIANCE: PASS**.
+
+Regression evidence (drive mode, deployed binary, Stage 2 heads
+armed; full transcripts preserved in
+`/root/cordon-diagnosis/runs/convo/routerfirst/`):
+
+- Arithmetic battery: **24/24 answers identical** to the recorded
+  final transcript. Only diffs: the transcript header, and 3
+  agree-turns whose PROVENANCE/MARK lines now name the router
+  instead of the learned selector (section 17 rule 1; the answer
+  text is unchanged).
+- Knowledge battery: identical except the header (**23/32
+  preserved**).
+- Driven conversations (22, all memory and honesty cases):
+  identical except the header and the same 3 provenance relabels
+  (**memory 100% preserved**).
+
+New behaviour, same evidence base Stage 2 measured (held-out
+bank-B phrasings):
+
+- Three DIGIT_AT turns the previous build abstained on or
+  answered through Stage 1 now answer through the LEARNED
+  FALLBACK with correct executions — 40 → 4 (p 0.651), 24 → 2
+  (p 0.419), 54 → 5 (p 0.487) — each marked PROVEN for the
+  execution only, with the section-17 note on the answer.
+- One Stage 1 wrong-but-PROVEN answer is gone: "Spell out the
+  value 94" (previously ASSEMBLE(94,0), answered "The number is
+  94") is now NO-CLAIM.
+- All 100 held-out value-family turns: **zero** fallback answers;
+  14 answered by the router's own templates; where Stage 2 chose
+  outside the evidenced set the refusal is recorded on the turn
+  (EXPAND(88,0), p 0.365 — answer not used).
+
+Live verification (HTTPS, the page's own flow — login, /open,
+workspace, POST /turn — with a temporary credential, removed
+after; htpasswd restored byte-identical): greeting 0.080 s;
+memory store 0.031 s, recall 0.028 s; router arithmetic
+"25 plus 31" → 56 with ROUTER provenance and the LEARNED
+DISSENT note intact, 3.018 s; both DIGIT_AT fallback turns
+answered with the same probabilities and evidence digests as
+offline, 0.475 s / 0.375 s; the value-family turn and the
+out-of-vocabulary turn ("12 times 8") both NO-CLAIM, 0.368 s /
+0.280 s; a library question answered TESTING with citation,
+0.022 s. Rollback is one step and is recorded in
+RECOVERY-CONVO-DEPLOY.md.

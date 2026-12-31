@@ -396,3 +396,60 @@ returned — the delete executes solely on the confirmed
 replay, which runs as a typed turn. Verified live over the
 socket after the fix. The delete confirmations also name the
 key plainly instead of embedding it mid-sentence.
+
+## 17. Amendment (2026-12-31, router-first routing adopted)
+
+Andrei approved the Controller Stage 2 routing recommendation
+(SYMBOLIC-CONTROLLER-S2-RESULTS.md section 10) for this build:
+"apply router-first routing" (2026-12-31, in the main chat,
+as one of three approved actions). The arithmetic decision
+procedure of section 10 is amended as follows; the bars of
+section 6 are unchanged.
+
+1. **Router-first.** Where the deterministic router (section
+   5's `convo_route_ext`) holds a label, the router's answer
+   stands, with ROUTER provenance. The Stage 1 selector still
+   runs on every arithmetic turn — its choice is computed and
+   executed exactly as built — but it no longer answers; where
+   it disagrees with the router's label it is recorded as a
+   LEARNED DISSENT on the router's answer (section 10 rule 2,
+   unchanged). This replaces section 10 rule 1: on turns where
+   the selector and the router agreed, the answer text is
+   unchanged (same operation, same execution), but the
+   provenance now names the router, because a routed answer is
+   never dressed as a learned one.
+2. **Learned fallback, evidenced operations only.** Where the
+   router abstains, the Stage 2 selector (branch
+   controller/stage2, heads `a2a-s2-heads.txt` sha256
+   8aa9b037..., TAU 0.3 as recorded in the heads file) is
+   consulted through its own live prediction path, extracted
+   into `tools/conversation/convo_ctrl2.cor`. Its answer stands
+   only when it fires at or above its threshold with an
+   operation from the evidenced set {DIGIT_AT, WORDS_TO_NUMBER,
+   ASSEMBLE, COMPOSE, NUMBER_TO_WORDS} — held-out answered
+   precision 16/16, 14/14, 4/4, 4/5, 1/1 (Stage 2 results
+   section 5). The fallback answer executes through the same
+   executor and Bleed check as every other arithmetic answer
+   and carries the same execution-only PROVEN mark: the mark
+   certifies the computation, never the choice. Its provenance
+   names it LEARNED FALLBACK, and a note on the answer states
+   the rule it was given under.
+3. **No fallback for the value family or ADD.** Where the
+   router abstains and the Stage 2 selector chooses
+   PLACE_VALUE, WORTH, EXPAND, ADD_TEN, ROUND_TEN,
+   MISSING_PART or ADD, the choice is recorded in a note and
+   the turn ends in NO-CLAIM: those operations' held-out
+   answered precision did not earn the surface.
+4. **The OOV rule binds every learned path.** Section 10 rule
+   3a is unchanged and applies before the fallback is
+   consulted: a question naming an out-of-vocabulary operation
+   ends in NO-CLAIM.
+
+The Stage 2 heads file is an optional trailing argument to
+serve/drive/ask; without it the fallback is not armed and the
+procedure reduces to router-or-abstain. Nothing was retrained;
+the threshold and the operation set are exactly the Stage 2
+artefacts and evidence. Expected effect, measured by Stage 2
+on its held-out templates: router alone 7/240, router plus
+fallback 47/240, at the cost of 8 more wrong-but-executed
+answers; on template traffic the rule changes nothing.
