@@ -4,7 +4,10 @@
 // docs/v1/CONVERSATION.md:
 //
 //   memory write (Nodus) -> memory recall -> social -> arithmetic
-//   (learned selector, then deterministic router) -> knowledge
+//   (router-first since design section 17: the deterministic
+//   router answers where it fires, the Stage 1 selector records
+//   dissent, and the Stage 2 selector answers only as the
+//   evidenced fallback where the router abstains) -> knowledge
 //   (Pandora, retrieval build) -> neural attempt behind a coherence
 //   gate -> fluent abstention.
 //
@@ -28,6 +31,8 @@ struct ConvoCtx {
     neural: InfModel;
     tok: InfTok;
     heads: CHeads;
+    heads2: CHeads;
+    heads2_ok: bool;
     ns: NodusStore;
     // I/O boundary state (design sections 11-12): how this turn's
     // input arrived, and a consequential action awaiting
@@ -46,8 +51,8 @@ struct TurnOut {
     route: string;
 }
 
-fn convo_ctx_new(a2a: InfModel, neural: InfModel, tok: InfTok, heads: CHeads) -> ConvoCtx {
-    return ConvoCtx { a2a: a2a, neural: neural, tok: tok, heads: heads, ns: nodus_new(), input_kind: "typed", pending_confirm: "" };
+fn convo_ctx_new(a2a: InfModel, neural: InfModel, tok: InfTok, heads: CHeads, heads2: CHeads, heads2_ok: bool) -> ConvoCtx {
+    return ConvoCtx { a2a: a2a, neural: neural, tok: tok, heads: heads, heads2: heads2, heads2_ok: heads2_ok, ns: nodus_new(), input_kind: "typed", pending_confirm: "" };
 }
 
 fn convo_out(answer: string, provenance: string, mark: string, note: string, route: string) -> TurnOut {
@@ -239,51 +244,41 @@ fn convo_route_ext(text: string, low: string) -> CLabel {
     return lab;
 }
 
+// The evidenced fallback set (Stage 2 results section 5/10):
+// operations whose held-out answered precision earned the
+// fallback surface - DIGIT_AT 16/16, WORDS_TO_NUMBER 14/14,
+// ASSEMBLE 4/4, COMPOSE 4/5, NUMBER_TO_WORDS 1/1. The value
+// family (PLACE_VALUE, WORTH, EXPAND, ADD_TEN, ROUND_TEN,
+// MISSING_PART) and ADD are never fallback-answered: the router
+// or an abstention decides those turns.
+fn convo_fallback_op_ok(op: i64) -> bool {
+    return op == 0 || op == 3 || op == 4 || op == 7 || op == 8;
+}
+
 fn convo_arith(var ctx: ConvoCtx, text: string, low: string) -> TurnOut {
     let prompt: string = "User: " + text + "\nAssistant: ";
     let lab: CLabel = convo_route_ext(text, low);
     var reason: i64 = 3;
     var dissent: string = "";
+    var s1_label: string = "";
     let f: CFeat3 = ctrl_forward_feats(ctx.a2a, ctx.tok, prompt, "0");
     if f.ok {
+        // The Stage 1 selector still runs on every arithmetic
+        // turn: its choice is computed and executed exactly as
+        // built, but under the router-first rule (design section
+        // 17) it no longer answers. Where it disagrees with an
+        // exact router label, the disagreement is recorded as a
+        // LEARNED DISSENT on the router's answer (design section
+        // 10 rule 2, unchanged).
         let pr: CPred = ctrl_predict_live(ctx.heads, f, prompt);
         if !pr.abstain && !pr.bindfail {
             let ex: CExec = ctrl_exec(pr.op, pr.a1, pr.a2, pr.phrase);
             if ex.ok {
-                let learned_label: string = ctrl_op_name(pr.op) + "(" + str_i64(pr.a1) + ", " + str_i64(pr.a2) + ")";
+                s1_label = ctrl_op_name(pr.op) + "(" + str_i64(pr.a1) + ", " + str_i64(pr.a2) + ")";
                 if lab.op != 12 && (lab.op != pr.op || lab.a1 != pr.a1 || lab.a2 != pr.a2) {
-                    // Amended rule 2 (design section 10): an exact
-                    // template match outranks the learned selection;
-                    // the learned choice is recorded as a dissent
-                    // and the router block below answers.
                     dissent = "NOTE: LEARNED DISSENT — the learned selector chose "
-                        + learned_label + " (probability " + str_f64(pr.prob)
+                        + s1_label + " (probability " + str_f64(pr.prob)
                         + "); the exact-match router's answer stands, per the amended routing rule (design section 10).";
-                } else {
-                    if lab.op == 12 && convo_oov_named(low) {
-                        // Amended rule 3a: the question names an
-                        // out-of-vocabulary operation; the learned
-                        // choice is not used.
-                        return convo_out(rnd_render_noclaim(1),
-                            "NONE — the hybrid pipeline could not answer this turn",
-                            "NO-CLAIM",
-                            "NOTE: The learned selector chose " + learned_label + ", but this question names an operation outside the vocabulary I know; its answer was not used.",
-                            "ABSTAIN");
-                    }
-                    let mark: string = ctrl_bleed_check(pr.op, pr.a1, pr.a2, pr.phrase, ex.text);
-                    if mark == "PROVEN" {
-                        let rr: RRender = rnd_render(pr.op, pr.a1, pr.a2, pr.phrase, ex, mark);
-                        if rr.ok {
-                            var note: string = "";
-                            if lab.op == 12 {
-                                note = "NOTE: No template covers this question; the answer is the learned model's alone.";
-                            }
-                            return convo_out(rr.text,
-                                "selection=LEARNED (learned selector, probability " + str_f64(pr.prob) + ") · execution=AKI (oracle-verified executor, Bleed-checked)",
-                                "PROVEN — the execution reproduces from its evidence bundle; the mark certifies the computation, not the choice",
-                                note, "LEARNED");
-                        }
-                    }
                 }
             }
             reason = 3;
@@ -307,12 +302,63 @@ fn convo_arith(var ctx: ConvoCtx, text: string, low: string) -> TurnOut {
         }
         reason = 3;
     }
-    if convo_oov_named(low) { reason = 1; }
+    // The router abstains from here on.
+    if convo_oov_named(low) {
+        // Amended rule 3a (design section 10), enforced on every
+        // learned path including the fallback: a question naming
+        // an out-of-vocabulary operation ends in NO-CLAIM.
+        if len(s1_label) > 0 {
+            return convo_out(rnd_render_noclaim(1),
+                "NONE — the hybrid pipeline could not answer this turn",
+                "NO-CLAIM",
+                "NOTE: The learned selector chose " + s1_label + ", but this question names an operation outside the vocabulary I know; its answer was not used.",
+                "ABSTAIN");
+        }
+        reason = 1;
+    } else {
+        if f.ok && ctx.heads2_ok {
+            // Router-first learned fallback (design section 17):
+            // the Stage 2 selector is consulted only where the
+            // router abstained, and its answer stands only when
+            // it fires at its own threshold (the heads file's
+            // TAU, 0.3) with an operation from the evidenced set.
+            // The answer executes through the same executor and
+            // Bleed check as every other arithmetic answer; the
+            // PROVEN mark certifies the execution, never the
+            // choice.
+            let pr2: CPred = ctrl2_predict_live(ctx.heads2, f, prompt);
+            if !pr2.abstain && !pr2.bindfail {
+                if convo_fallback_op_ok(pr2.op) {
+                    let ex2: CExec = ctrl_exec(pr2.op, pr2.a1, pr2.a2, pr2.phrase);
+                    if ex2.ok {
+                        let mark2: string = ctrl_bleed_check(pr2.op, pr2.a1, pr2.a2, pr2.phrase, ex2.text);
+                        if mark2 == "PROVEN" {
+                            let rr2: RRender = rnd_render(pr2.op, pr2.a1, pr2.a2, pr2.phrase, ex2, mark2);
+                            if rr2.ok {
+                                return convo_out(rr2.text,
+                                    "selection=LEARNED FALLBACK (Stage 2 selector, consulted because the router abstained, probability " + str_f64(pr2.prob) + ") · execution=AKI (oracle-verified executor, Bleed-checked)",
+                                    "PROVEN — the execution reproduces from its evidence bundle; the mark certifies the computation, not the choice",
+                                    "NOTE: No template covers this question. Under the router-first rule (design section 17) the Stage 2 selector's answer stands because " + ctrl_op_name(pr2.op) + " is in the evidenced fallback set and its confidence met its threshold.",
+                                    "FALLBACK");
+                            }
+                        }
+                    }
+                    reason = 3;
+                } else {
+                    return convo_out(rnd_render_noclaim(3),
+                        "NONE — the hybrid pipeline could not answer this turn",
+                        "NO-CLAIM",
+                        "NOTE: The Stage 2 selector chose " + ctrl_op_name(pr2.op) + "(" + str_i64(pr2.a1) + ", " + str_i64(pr2.a2) + ") (probability " + str_f64(pr2.prob) + "), but that operation is not in the evidenced fallback set (design section 17); its answer was not used.",
+                        "ABSTAIN");
+                }
+            }
+            if pr2.bindfail { reason = 2; }
+        }
+    }
     return convo_out(rnd_render_noclaim(reason),
         "NONE — the hybrid pipeline could not answer this turn",
         "NO-CLAIM", "", "ABSTAIN");
 }
-
 // ---------- stage 4: knowledge ----------
 
 // Returns route "" when Pandora has no evidence (fall through).
