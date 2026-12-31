@@ -248,3 +248,83 @@ refusal is loud (gate check 1).
 
 Suite on the branch tip (fresh clone): ALL 130 TESTS PASSED;
 COMPLIANCE: PASS. Gate mode: ALL 6 CHECKS PASSED.
+
+## Addendum (2026-12-31): the Discharge Engine — discharge grade
+
+Branch `density/virtual-discharge` (from the eviction-fix tip),
+engine commit `430cfd3`. Andrei's framing: "If something is
+slow, create an engine." The discharge path is now a distinct,
+separately-gradable component — `tools/vp/discharge.cor`, the
+Discharge Engine — the one path a battery's stored chunks take
+back into arithmetic. Interface: `disch_row_into` (block row),
+`disch_gemv` (fused matrix discharge), `disch_dot` (tied-head
+row), each taking a validated chunk's codes + scales. The
+battery keeps validation and residency (VP's guards, unchanged);
+the engine itself refuses an empty chunk loudly. Any future
+battery (generative, expert) discharges through the same
+interface.
+
+What the engine does: (A) fusion — each weight is extracted
+once and accumulated immediately (no dequantise-into-buffer
+then re-walk), with an incremental word/scale walker instead
+of per-element division; (B) parallel column blocks in the
+gemv (the bc_dequantise block pattern): disjoint output
+segments, per-output accumulation still ascending-k, so every
+value is the reference path's bit for bit. The estate
+arithmetic is untouched: (q * 1.0) * (scale * 1.0) in f64,
+rounded to f32, per product xv * (f32 weight). A dequantised-
+weight cache was considered and rejected by design: it closes
+the discharge gap only by surrendering the resident win.
+
+**Fidelity (hard-locked, re-verified at every stage):** the
+40-item subset was bit-identical after Stage A and after
+Stage B; block width changes no values (outputs at CB 32 / 64
+/ 128 pairwise identical). Full battery with the engine:
+100/100 ITEM lines bit-identical to the resident arm, SCORE
+neural 1/50, neural-think 1/50, hits = 668,413 (the original
+access count). At 2 MiB with the engine: limit-10 run, 20/20
+ITEM lines identical under 70,317 evictions, rejected = 0.
+Gate mode: ALL 6 CHECKS PASSED.
+
+**Discharge (the grade that was ~222×):**
+- Subset A/B, same sitting, quiet box (load ~1.5–3), paged at
+  100 MB, 40 items: pre-engine 651,144 ms gen; Stage A
+  203,079 ms (3.2×); Stage B (CB=64) 45,714 ms — **14.2× the
+  pre-engine path**. (CB=128: 118,966 ms; CB=32's timing run
+  was load-contaminated and is not comparable.)
+- Full battery, one chain, box saturated (load ~6–15, mission
+  work on the same cores): paged gen 1,359,073 ms vs resident
+  23,982 ms — ratio 56.7× under saturation (LAT means 13,591
+  vs 239.8 ms/item).
+- Quiet-box ratio: engine subset rate 1,143 ms/item against
+  the resident subset rate 124.9 ms/item (resident timing is
+  load-insensitive — full battery 23,655 ms quiet vs 23,982 ms
+  saturated, within 1.4% — so the cross-sitting comparison is
+  sound): **≈ 9×, down from ~222×** before the engine.
+- Load sensitivity is part of the grade: the identical subset
+  paged run took 321,739 ms at load ~4–9 — the engine is the
+  most parallel consumer on the box (8–22 blocks over 12
+  cores) and absorbs contention first, while the resident arm
+  barely moves. A discharge ratio without its box load is not
+  a measurement; both conditions are recorded here.
+
+**Resident while discharging:** paged peak RSS 43,684 KB
+(full battery) vs resident 179,880–180,088 KB — the ~4.2×
+resident win is unchanged by the engine.
+
+**What the remaining ~9× gap is made of:** per token step the
+paged path re-derives ~19.7M weights from their codes — an
+f64 scale-multiply and an f32 rounding per weight, every step
+— while the resident arm reads ready f32 values and amortises
+its single dequantise over the whole run. That re-derivation
+is the structural price of the 4.2× residency win; the only
+known way past it (caching dequantised weights) is the
+rejected trade above. Within the engine's own terms, the
+remaining levers are block geometry under contention and the
+serial head/embedding rows (~2% of step cost) — neither
+changes the order of the gap.
+
+Suite on the branch tip (fresh clone `/root/cordon-disch-
+verify`, stale /tmp/cordon-* cleared first): ALL 130 TESTS
+PASSED, including test 76, the compliance gate. Full record:
+`/root/cordon-diagnosis/runs/RECOVERY-VP-FIX-1231.md`.
