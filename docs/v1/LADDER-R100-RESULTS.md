@@ -192,3 +192,20 @@ with this document as its evidence (capability KILL, above). Track B
 rung 100 is recorded KILL for the extended-training direction with
 the reproduction confirmed. Nothing is promoted; no artefact reaches
 any user-facing surface (§9).
+
+## Addendum (2026-12-31): Track B unedited samples
+
+Greedy generations (r500 sampler, first unseen probes per family),
+recorded after the main commit for completeness — the verdicts above
+do not depend on them:
+
+Reproduction (600 steps): samples in
+`/root/cordon-diagnosis/runs/ladder-r100/samples-repro600.txt`.
+x10 (6,000 steps):
+`CALC 54+73= => 42 [expected 127]`; `CALC 75-45= => 35 [expected 30]`;
+`CALC 10*3= => 12 [expected 30]`; `LOGIC (T OR T) AND NOT F= => T [T]`;
+`LOGIC NOT (T OR T)= => T [expected F]`; `CMP 67>83? => T [expected F]`;
+`CMP 94>60? => T [T]`; `COR let p=16; p=p+4; p=> => 10 [expected 20]`;
+`COR let p=17; p=p-9; p=> => 1 [expected 8]`.
+Same shape as the scores: format perfect, logic mostly right,
+number answers plausible-shaped and wrong.
