@@ -1,5 +1,6 @@
 // tools/ace/ace_model.cor — ACE model tool: probe + burst + burstc1 + burst16
-// + burstb1 + probeb1 + burstb2 + probeb2 + reshapea2a + bursta2a.
+// + burstb1 + probeb1 + burstb2 + probeb2 + reshapea2a + bursta2a
+// + burstabacus + probeabacus.
 //
 //   probe MODEL.cinf ITEMS.tsv OUT.tsv
 //       Greedy-score a checkpoint on an ACE item set (house V2Item TSV).
@@ -1752,6 +1753,374 @@ fn ace_burst_a2a(src: string, mix_path: string, outdir: string, steps: i64, lr: 
     eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs) + " dir=" + outdir);
 }
 
+
+// ---------------------------------------------------------------------------
+// burstabacus / probeabacus — Research Transfer #2 arm (Abacus
+// significance embeddings; McLeish et al., NeurIPS 2024; see
+// docs/v1/LLM-REVERSE-ENGINEERING-2026-12-31.md section 5 item 2 and
+// /root/cordon-diagnosis/runs/RECOVERY-ABACUS-ARM.md).
+//
+//   burstabacus SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP
+//   probeabacus MODEL.cinf ABACUS.bin|none ITEMS.tsv OUT.tsv
+//
+// burstabacus is bursta2a verbatim (same pool handling, schedule,
+// accumulation, C1 auxiliary heads at lambda = 0.1 as the
+// representation guard, freeze discipline) plus a learned Abacus
+// significance table (wave-2 refined design): 112 rows x D =
+// 57,344 parameters, summed into the token embedding at the INPUT
+// only (before layer 0) for digit tokens. Row = beta + significance,
+// where significance is the digit's distance from the FINAL digit
+// of its number (0 = least significant; MSD-first text, so equal
+// significances align across operands and answer), capped at 11,
+// and beta is a per-example random offset drawn U[1,100] during
+// TRAINING (the paper's length-generalisation device; the same beta
+// applies to every number in the example) and fixed at beta = 1 at
+// inference. Non-digit tokens receive no addition (no shared
+// non-digit row).
+// The hooks live in inf_core (InfBuf.sig / dsig / sig_on for the
+// chunk path, InfStepScratch.sig for the streaming path) and are
+// inert for every stock caller. Per-layer input injection (the
+// paper's further error cut) is NOT in this arm — input-only, by
+// design; see the recovery record.
+//
+// The table has its own AdamW (same lr schedule and bias
+// corrections as the B1/C1 side tables, no weight decay), stepped
+// once per optimiser step from the per-lane gradients the backward
+// stages in buf.dsig. It is a serving parameter, so it IS frozen
+// with the checkpoint — in a sidecar, abacus.bin, so the CINF
+// format and every stock reader stay untouched (stock readers
+// silently lose the table; documented hazard, same as B1).
+// Sidecar layout:
+//   "ABAC" | u32 version=1 | u32 D | u32 rows=112 |
+//   w (112D f32) | m (112D f32) | v (112D f32) |
+//   i64 FNV-1a over all preceding bytes
+// The freeze manifest covers all five files.
+//
+// Training origin: from the A2a checkpoint (the Stage 3 burst
+// parent) with the table ZERO-initialised when the source dir has
+// no abacus.bin — the model is then dense-identical at step 0, so
+// any measured difference is the table learning. If the source HAS
+// abacus.bin, table + moments are loaded and continued.
+//
+// Anti-silence (the B1 lesson: nested-array assignment may copy in
+// this runtime, so an installed table can go stale): the burst
+// RE-INSTALLS buf.sig = tab.w after every optimiser step, and the
+// freeze logs the cold loss with the trained table AND with a
+// zeroed table, plus every row's norm — a silent arm cannot pass
+// its own freeze log.
+// ---------------------------------------------------------------------------
+
+struct AceAbacusTab {
+    w: Array<f32>;
+    g: Array<f32>;
+    m: Array<f32>;
+    v: Array<f32>;
+    step: i64;
+}
+
+fn ace_abacus_tab_init(D: i64, base_step: i64) -> AceAbacusTab {
+    return AceAbacusTab {
+        w: zeros_f32(112 * D), g: zeros_f32(112 * D),
+        m: zeros_f32(112 * D), v: zeros_f32(112 * D),
+        step: base_step
+    };
+}
+
+fn ace_abacus_tab_step(var tab: AceAbacusTab, lr: f32) {
+    tab.step = tab.step + 1;
+    let bc1: f32 = 1.0 - pow(0.9, tab.step * 1.0);
+    let bc2: f32 = 1.0 - pow(0.95, tab.step * 1.0);
+    let step_lr: f32 = lr / bc1;
+    let inv_sqrt_bc2: f32 = 1.0 / sqrt(bc2);
+    inf_adamw_arr(tab.w, tab.g, tab.m, tab.v, 1.0, lr, step_lr, inv_sqrt_bc2, 0.0);
+    for i in 0..len(tab.g) { tab.g[i] = 0.0; }
+}
+
+fn ace_abacus_sidecar_write(path: string, var tab: AceAbacusTab, D: i64) -> bool {
+    let n: i64 = 112 * D;
+    var b: Array<u8> = zeros_u8(16 + n * 12 + 8);
+    b[0] = 65; b[1] = 66; b[2] = 65; b[3] = 67;
+    cinf_put_u32(b, 4, 1);
+    cinf_put_u32(b, 8, D);
+    cinf_put_u32(b, 12, 112);
+    var p: i64 = 16;
+    for i in 0..n { cinf_put_u32(b, p, cinf_f32_to_u32(tab.w[i])); p = p + 4; }
+    for i in 0..n { cinf_put_u32(b, p, cinf_f32_to_u32(tab.m[i])); p = p + 4; }
+    for i in 0..n { cinf_put_u32(b, p, cinf_f32_to_u32(tab.v[i])); p = p + 4; }
+    cinf_put_i64(b, p, cinf_fnv1a_bytes(b, p));
+    return write_bytes(path, b);
+}
+
+fn ace_abacus_sidecar_read(path: string, D: i64) -> AceAbacusTab {
+    var b: Array<u8> = read_bytes(path);
+    let n: i64 = 112 * D;
+    m01_require(len(b) == 16 + n * 12 + 8, "abacus sidecar size in " + path);
+    m01_require(b[0] == 65 && b[1] == 66 && b[2] == 65 && b[3] == 67, "abacus sidecar magic in " + path);
+    m01_require(cinf_get_u32(b, 4) == 1 && cinf_get_u32(b, 8) == D && cinf_get_u32(b, 12) == 112, "abacus sidecar header in " + path);
+    m01_require(cinf_get_i64(b, len(b) - 8) == cinf_fnv1a_bytes(b, len(b) - 8), "abacus sidecar checksum in " + path);
+    var tab: AceAbacusTab = ace_abacus_tab_init(D, 0);
+    var p: i64 = 16;
+    for i in 0..n { tab.w[i] = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4; }
+    for i in 0..n { tab.m[i] = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4; }
+    for i in 0..n { tab.v[i] = cinf_u32_to_f32(cinf_get_u32(b, p)); p = p + 4; }
+    return tab;
+}
+
+fn ace_abacus_manifest(dir: string) -> string {
+    var files: Array<string> = ["model.cinf", "m.cinf", "v.cinf", "cursor.txt", "abacus.bin"];
+    var s: string = "";
+    for i in 0..len(files) {
+        s = s + v1_hash_file(dir + "/" + files[i]) + "  " + files[i] + "\n";
+    }
+    return s;
+}
+
+fn ace_abacus_verify_dir(dir: string) -> string {
+    if file_exists(dir + "/abacus.bin") {
+        let manifest: string = read_file(dir + "/SHA256SUMS.txt");
+        m01_require(ace_abacus_manifest(dir) == manifest, "abacus manifest mismatch in " + dir);
+        m01_require(read_file(dir + "/verified") == sha256(manifest) + "\n", "abacus verified mark mismatch in " + dir);
+        return sha256(manifest);
+    }
+    return ace_verify_dir(dir);
+}
+
+fn ace_probe_abacus(model_path: string, abacus_path: string, items_path: string, out_path: string) {
+    var items: Array<AceItem> = ace_load_items(items_path);
+    var mdl: InfModel = ace_a2a_read_model(model_path);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    if abacus_path != "none" {
+        var tab: AceAbacusTab = ace_abacus_sidecar_read(abacus_path, mdl.cfg.D);
+        sc.sig = tab.w;
+        sc.sig_on = 1;
+    }
+    var out: string = "";
+    var hits: i64 = 0;
+    for i in 0..len(items) {
+        var st: InfStreamState = inf_alloc_state(mdl.cfg);
+        sc.sig_run = 0;
+        sc.sig_ppos = 0;
+        if sc.sig_on == 1 {
+            // Inference beta = 1; prompt numbers have known extent,
+            // so prompt indices are exact (1 + distance from the
+            // number's final digit, -1 for non-digit tokens).
+            var p_ids: Array<i64> = inf_tok_encode(mdl.tok, items[i].prompt);
+            var sarr: Array<i64> = [];
+            for t in 0..len(p_ids) {
+                let si: i64 = inf_sig_index(p_ids, 0, t);
+                if si >= 0 { push(sarr, 1 + si); } else { push(sarr, -1); }
+            }
+            sc.sig_prompt = sarr;
+        }
+        var hit: Array<i64> = [0, 0, 0];
+        let raw: string = one_greedy_gen(mdl, st, sc, items[i].prompt, 160, "", false, hit);
+        let ans: string = rc5_final_answer(raw, false);
+        var ok: bool = rc5_exact_answer(ans, items[i].expected);
+        if items[i].expected == "I do not know." { ok = rc5_exact_answer(ans, "I do not know"); }
+        let abst: bool = rc5_exact_answer(ans, "I do not know");
+        let capped: bool = hit[2] >= 160;
+        if ok { hits = hits + 1; }
+        out = out + items[i].kind + "\t" + str_i64(ace_level(items[i].structure)) + "\t"
+            + items[i].structure + "\t" + str_i64(cds_b2i(ok)) + "\t" + str_i64(cds_b2i(abst)) + "\t"
+            + str_i64(cds_b2i(capped)) + "\t" + ace_escape(raw) + "\n";
+        if (i + 1) % 50 == 0 { eprint("PROBE " + str_i64(i + 1) + "/" + str_i64(len(items)) + " hits=" + str_i64(hits)); }
+    }
+    m01_require(write_file(out_path, out), "write scores");
+    eprint("PROBE DONE n=" + str_i64(len(items)) + " hits=" + str_i64(hits) + " -> " + out_path);
+}
+
+fn ace_burst_abacus(src: string, mix_path: string, outdir: string, steps: i64, lr: f32, seed: i64, base_step: i64) {
+    m01_require(lr > 0.0 && lr <= 0.0002, "LR must be in (0, 2e-4] (diagnosis stability bound)");
+    m01_require(steps > 0 && steps <= 100000, "steps bound");
+    let parent: string = ace_abacus_verify_dir(src);
+    var items: Array<AceItem> = ace_load_items(mix_path);
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = ace_a2a_read_model(src + "/model.cinf");
+    var opt: InfAdamW = InfAdamW { step: base_step, m: ace_a2a_moment(src + "/m.cinf"), v: ace_a2a_moment(src + "/v.cinf") };
+    let D: i64 = mdl.cfg.D;
+    var hd: AceC1Heads = ace_c1_heads_init(D, base_step);
+    var tab: AceAbacusTab = ace_abacus_tab_init(D, base_step);
+    var tab_src: string = "zero-init (dense-identical at step 0)";
+    if file_exists(src + "/abacus.bin") {
+        tab = ace_abacus_sidecar_read(src + "/abacus.bin", D);
+        tab.step = base_step;
+        tab_src = "continued from source abacus.bin";
+    }
+    var packs: Array<OneTokPack> = [];
+    var ppos: Array<Array<i64>> = [];
+    var ptt: Array<Array<i64>> = [];
+    var pot: Array<Array<i64>> = [];
+    var famidx: Array<i64> = [];
+    var fams: Array<string> = [];
+    var tot_pos: i64 = 0;
+    var max_pos: i64 = 0;
+    var zero_pos: i64 = 0;
+    var sig_tot: i64 = 0;
+    var sig_max: i64 = 0;
+    var sig_capped: i64 = 0;
+    for i in 0..len(items) {
+        var pk: OneTokPack = one_tokenize_ex_eos(tok, items[i].prompt, items[i].completion, 255);
+        m01_require(pk.valid, "burst pack invalid");
+        push(packs, pk);
+        var pp: Array<i64> = [];
+        var pt2: Array<i64> = [];
+        var po2: Array<i64> = [];
+        ace_c1_targets(pk.ids, pk.mask_start, pp, pt2, po2);
+        push(ppos, pp);
+        push(ptt, pt2);
+        push(pot, po2);
+        tot_pos = tot_pos + len(pp);
+        if len(pp) > max_pos { max_pos = len(pp); }
+        if len(pp) == 0 { zero_pos = zero_pos + 1; }
+        for t in 0..(len(pk.ids) - 1) {
+            let sidx: i64 = inf_sig_index(pk.ids, 0, t);
+            if sidx >= 0 {
+                sig_tot = sig_tot + 1;
+                if sidx > sig_max { sig_max = sidx; }
+                if sidx == 11 { sig_capped = sig_capped + 1; }
+            }
+        }
+        var fi: i64 = -1;
+        for j in 0..len(fams) { if fams[j] == items[i].kind { fi = j; } }
+        if fi < 0 { push(fams, items[i].kind); fi = len(fams) - 1; }
+        push(famidx, fi);
+    }
+    var w: V1Work = v1_workspace(mdl.cfg, 256);
+    for li in 0..len(w.bufs) {
+        w.bufs[li].sig = tab.w;
+        w.bufs[li].sig_on = 1;
+    }
+    var acc: InfGrads = inf_alloc_grads(mdl.cfg);
+    var order: Array<i64> = [];
+    for i in 0..len(packs) { push(order, i); }
+    var rng: InfRng = inf_rng_make(seed);
+    ace_shuffle(rng, order);
+    var pos: i64 = 0;
+    var tokens: i64 = 0;
+    var fam_loss: Array<f64> = [];
+    var fam_cnt: Array<i64> = [];
+    for j in 0..len(fams) { push(fam_loss, 0.0); push(fam_cnt, 0); }
+    eprint("ACE BURST ABACUS start src_step=" + str_i64(base_step) + " steps=" + str_i64(steps)
+        + " pool=" + str_i64(len(packs)) + " lr=" + str_f64(lr) + " parent=" + parent
+        + " lambda=0.1 aux_pos_total=" + str_i64(tot_pos) + " aux_pos_max=" + str_i64(max_pos)
+        + " aux_pos_zero_items=" + str_i64(zero_pos)
+        + " sig_params=57344 sig_table=" + tab_src
+        + " sig_digit_tokens=" + str_i64(sig_tot) + " sig_max_significance=" + str_i64(sig_max)
+        + " sig_capped_tokens=" + str_i64(sig_capped) + " beta_train=U[1,100] beta_infer=1");
+    var step: i64 = 0;
+    var win_loss: f64 = 0.0;
+    var win_n: i64 = 0;
+    var win_aux: f64 = 0.0;
+    var win_aux_pos: f64 = 0.0;
+    var win_tc: f64 = 0.0;
+    var win_oc: f64 = 0.0;
+    while step < steps {
+        inf_zero_grads(acc);
+        var mb: i64 = 0;
+        while mb < 8 {
+            var lane: i64 = 0;
+            while lane < 2 {
+                if pos >= len(order) { ace_shuffle(rng, order); pos = 0; }
+                let idx: i64 = order[pos];
+                pos = pos + 1;
+                var pk: OneTokPack = packs[idx];
+                inf_reset_state(w.states[lane]);
+                inf_zero_grads(w.grads[lane]);
+                let n: i64 = len(pk.ids) - 1;
+                // Abacus training offset: one beta per item use,
+                // drawn from the burst RNG (deterministic per seed),
+                // applied to every number in the item via the lane
+                // buf; the backward reads the same buf field.
+                w.bufs[lane].sig_beta = inf_rng_int(rng, 100) + 1;
+                inf_forward_chunk(mdl, pk.ids, 0, 1, 0, n, w.states[lane], w.bufs[lane]);
+                var ar: Array<f64> = ace_c1_lane(w.bufs[lane], D, ppos[idx], ptt[idx], pot[idx], hd);
+                let loss: f64 = inf_backward_ce_masked(mdl, pk.ids, 0, 1, n, pk.mask_start, w.bufs[lane], w.grads[lane], 0.0625);
+                m01_require(inf_is_finite(loss), "nonfinite lane loss");
+                for q in 0..(112 * D) { tab.g[q] = tab.g[q] + w.bufs[lane].dsig[q]; }
+                fam_loss[famidx[idx]] = fam_loss[famidx[idx]] + loss;
+                fam_cnt[famidx[idx]] = fam_cnt[famidx[idx]] + 1;
+                win_loss = win_loss + loss;
+                win_n = win_n + 1;
+                win_aux = win_aux + ar[0];
+                win_aux_pos = win_aux_pos + ar[1];
+                win_tc = win_tc + ar[2];
+                win_oc = win_oc + ar[3];
+                tokens = tokens + n;
+                lane = lane + 1;
+            }
+            inf_add_grads(acc, w.grads[0]);
+            inf_add_grads(acc, w.grads[1]);
+            mb = mb + 1;
+        }
+        var lrt: f32 = lr;
+        if step < 10 { lrt = lr * (step + 1) / 10.0; }
+        let norm: f32 = inf_adamw_step(opt, mdl, acc, lrt, 0.01, 1.0);
+        m01_require(inf_is_finite(norm) && norm >= 0.0 && norm < 1.0e15, "invalid gradient norm");
+        ace_c1_heads_step(hd, lrt);
+        ace_abacus_tab_step(tab, lrt);
+        // Anti-silence re-install: refresh every lane's table copy
+        // from the stepped table (nested-array assignment may copy).
+        for li in 0..len(w.bufs) { w.bufs[li].sig = tab.w; }
+        step = step + 1;
+        if step % 25 == 0 || step == steps {
+            var line: string = "BURST step=" + str_i64(step) + " loss=" + str_f64(win_loss / win_n) + " tokens=" + str_i64(tokens) + " per-family:";
+            for j in 0..len(fams) {
+                if fam_cnt[j] > 0 { line = line + " " + fams[j] + "=" + str_f64(fam_loss[j] / fam_cnt[j]); }
+            }
+            if win_aux_pos > 0.0 {
+                line = line + " aux=" + str_f64(win_aux / win_aux_pos)
+                    + " tensacc=" + str_f64(win_tc / win_aux_pos)
+                    + " onesacc=" + str_f64(win_oc / win_aux_pos);
+            }
+            eprint(line);
+            win_loss = 0.0; win_n = 0;
+            win_aux = 0.0; win_aux_pos = 0.0; win_tc = 0.0; win_oc = 0.0;
+            for j in 0..len(fams) { fam_loss[j] = 0.0; fam_cnt[j] = 0; }
+        }
+    }
+    // Freeze with house discipline: tmp dir, manifest, verified, cold check.
+    let tmp: string = outdir + ".partial";
+    m01_require(!file_exists(outdir + "/model.cinf") && system("mkdir -p " + tmp) == 0, "freeze target");
+    ace_save_part(mdl, tmp + "/model.cinf");
+    ace_save_moment(mdl, opt.m, tmp + "/m.cinf");
+    ace_save_moment(mdl, opt.v, tmp + "/v.cinf");
+    m01_require(ace_abacus_sidecar_write(tmp + "/abacus.bin", tab, D), "abacus sidecar");
+    let mix_sha: string = sha256(read_file(mix_path));
+    let cursor: string = "cordon-ace-burstabacus\n" + str_i64(base_step + steps) + "\n" + str_i64(steps) + "\n"
+        + str_i64(tokens) + "\n" + parent + "\n" + mix_sha + "\n" + str_i64(seed) + "\n";
+    m01_require(write_file(tmp + "/cursor.txt", cursor), "cursor");
+    let manifest: string = ace_abacus_manifest(tmp);
+    m01_require(write_file(tmp + "/SHA256SUMS.txt", manifest), "manifest");
+    m01_require(write_file(tmp + "/verified", sha256(manifest) + "\n"), "verified mark");
+    m01_require(system("sync -f " + tmp + " && mv -T " + tmp + " " + outdir + " && sync -f " + outdir) == 0, "durability");
+    m01_require(ace_abacus_manifest(outdir) == manifest && read_file(outdir + "/verified") == sha256(manifest) + "\n", "cold manifest");
+    var cold: InfModel = ace_a2a_read_model(outdir + "/model.cinf");
+    var ctab: AceAbacusTab = ace_abacus_sidecar_read(outdir + "/abacus.bin", D);
+    var st: InfStreamState = inf_alloc_state(cold.cfg);
+    var cbuf: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    cbuf.sig = ctab.w;
+    cbuf.sig_on = 1;
+    let closs: f64 = one_masked_loss_only(cold, packs[0].ids, len(packs[0].ids) - 1, packs[0].mask_start, st, cbuf);
+    m01_require(inf_is_finite(closs), "cold forward");
+    // Anti-silence evidence: the same cold forward with a zeroed
+    // table must give a different loss once the table has trained.
+    var st0: InfStreamState = inf_alloc_state(cold.cfg);
+    var cbuf0: InfBuf = inf_alloc_buf(cold.cfg, 256);
+    cbuf0.sig = zeros_f32(112 * D);
+    cbuf0.sig_on = 1;
+    let closs_zero: f64 = one_masked_loss_only(cold, packs[0].ids, len(packs[0].ids) - 1, packs[0].mask_start, st0, cbuf0);
+    m01_require(inf_is_finite(closs_zero), "cold forward (zero table)");
+    var norms: string = "";
+    for ci in 0..112 {
+        var rn: f64 = 0.0;
+        for d in 0..D { let x: f64 = ctab.w[ci * D + d]; rn = rn + x * x; }
+        norms = norms + " r" + str_i64(ci) + "=" + str_f64(sqrt(rn));
+    }
+    eprint("SIG ROW NORMS" + norms);
+    eprint("BURST DONE manifest=" + sha256(manifest) + " cold_loss=" + str_f64(closs)
+        + " cold_loss_zero_table=" + str_f64(closs_zero) + " dir=" + outdir);
+}
+
 fn main() {
     var a: Array<string> = args();
     m01_require(len(a) >= 1, "subcommand");
@@ -1811,6 +2180,17 @@ fn main() {
         return;
     }
 
+    if a[0] == "burstabacus" {
+        m01_require(len(a) == 8, "burstabacus SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
+        var lrf6: f32 = to_f64(a[5]);
+        ace_burst_abacus(a[1], a[2], a[3], to_i64(a[4]), lrf6, to_i64(a[6]), to_i64(a[7]));
+        return;
+    }
+    if a[0] == "probeabacus" {
+        m01_require(len(a) == 5, "probeabacus MODEL.cinf ABACUS.bin|none ITEMS.tsv OUT.tsv");
+        ace_probe_abacus(a[1], a[2], a[3], a[4]);
+        return;
+    }
     if a[0] == "burst16" {
             m01_require(len(a) == 8, "burst16 SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
             var lrf: f32 = to_f64(a[5]);

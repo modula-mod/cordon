@@ -104,6 +104,25 @@ struct InfStepScratch {
     place: Array<f32>;
     place_on: i64;
     place_run: i64;
+    // Abacus arm hooks (significance embeddings, streaming path;
+    // refined design, wave-2 research): significance = a digit's
+    // distance from the FINAL digit of its number (0 = last digit),
+    // table index = beta + significance, beta = 1 at inference.
+    // When sig_on == 1, inf_step_stream first consumes the caller's
+    // precomputed per-token index array sig_prompt (one entry per
+    // prompt token, -1 = no addition; the caller computes it from
+    // the tokenised prompt, whose numbers have known extent). Once
+    // the array is exhausted (generation), a generated digit falls
+    // back to index 1 + its rank from the generated run's start,
+    // capped at significance 11 — a documented asymmetry: a
+    // generated digit's distance from its run's final digit is not
+    // knowable causally. Non-digit tokens add nothing. sig_on == 0
+    // for every stock caller, so the step is bit-identical to stock.
+    sig: Array<f32>;
+    sig_on: i64;
+    sig_run: i64;
+    sig_prompt: Array<i64>;
+    sig_ppos: i64;
     // Architecture-phase B2 hooks (column register, streaming path):
     // regA / regB hold the register factors PER LAYER (slot = the
     // layer's own index; attention layers carry size-1 dummies):
@@ -198,6 +217,20 @@ struct InfBuf {
     place: Array<f32>;
     dplace: Array<f32>;
     place_on: i64;
+    // Abacus arm hooks (significance embeddings, chunk path): when
+    // sig_on == 1, inf_forward_chunk adds sig[(sig_beta + idx) * D + d]
+    // to the embedding of every digit token (idx from inf_sig_index:
+    // distance from the number's final digit) and
+    // inf_backward_from_dlogits accumulates the matching input-side
+    // gradient into dsig. sig_beta is the per-example random offset
+    // (training: drawn U[1,100] by the trainer per item; inference:
+    // fixed at 1, the alloc default). sig_on == 0 for every stock
+    // caller: both hooks are skipped and training is bit-identical
+    // to stock.
+    sig: Array<f32>;
+    dsig: Array<f32>;
+    sig_on: i64;
+    sig_beta: i64;
     // Architecture-phase B2 hooks (column register, chunk path):
     // regA / regB hold the register factors PER LAYER (slot = the
     // layer's own index; attention layers carry size-1 dummies):
@@ -1008,6 +1041,11 @@ fn inf_alloc_step_scratch(c: InfConfig) -> InfStepScratch {
         place: zeros_f32(5 * c.D),
         place_on: 0,
         place_run: 0,
+        sig: zeros_f32(112 * c.D),
+        sig_on: 0,
+        sig_run: 0,
+        sig_prompt: [],
+        sig_ppos: 0,
         regA: ra,
         regB: rb,
         reg_on: 0,
@@ -1130,6 +1168,10 @@ fn inf_alloc_buf(c: InfConfig, T_cap: i64) -> InfBuf {
         place: zeros_f32(5 * c.D),
         dplace: zeros_f32(5 * c.D),
         place_on: 0,
+        sig: zeros_f32(112 * c.D),
+        dsig: zeros_f32(112 * c.D),
+        sig_on: 0,
+        sig_beta: 1,
         regA: ra,
         regB: rb,
         dregA: dra,
@@ -1318,6 +1360,29 @@ fn inf_step_stream(var m: InfModel, tok_id: i64, var st: InfStreamState, var sc:
             sc.place_run = sc.place_run + 1;
         } else {
             sc.place_run = 0;
+        }
+    }
+    if sc.sig_on == 1 {
+        var sidx: i64 = -1;
+        if sc.sig_ppos < len(sc.sig_prompt) {
+            sidx = sc.sig_prompt[sc.sig_ppos];
+            sc.sig_ppos = sc.sig_ppos + 1;
+            sc.sig_run = 0;
+        } else {
+            if tok_id >= 48 && tok_id <= 57 {
+                var gr: i64 = sc.sig_run;
+                if gr > 11 { gr = 11; }
+                sidx = 1 + gr;
+                sc.sig_run = sc.sig_run + 1;
+            } else {
+                sc.sig_run = 0;
+            }
+        }
+        if sidx >= 0 {
+            let s_off: i64 = sidx * D;
+            for d in 0..D {
+                sc.x[d] = sc.x[d] + sc.sig[s_off + d];
+            }
         }
     }
     if sc.reg_on == 1 {
@@ -1594,6 +1659,33 @@ fn inf_reg_class(seq: Array<i64>, tok_off: i64, t: i64, run_in: i64) -> i64 {
     return 0;
 }
 
+// Abacus significance index of the token at chunk position t
+// (McLeish et al., NeurIPS 2024, wave-2 refined design for MSD-first
+// text): a digit token's significance is its distance from the
+// FINAL digit of its number — 0 for the last (least significant)
+// digit, 1 for the tens digit, and so on — so digits of equal
+// significance in every operand and in the answer share an index.
+// Capped at 11 (numbers longer than 12 digits share the top row).
+// Non-digit tokens return -1 (no embedding added; there is no
+// shared non-digit row). The caller adds its beta offset (training
+// U[1,100], inference 1) to form the table row. Counting from the
+// final digit needs the run's extent, which is known wherever the
+// full sequence is available (training chunks, tokenised prompts);
+// the streaming generation fallback is documented at the
+// InfStepScratch sig fields.
+fn inf_sig_index(seq: Array<i64>, tok_off: i64, t: i64) -> i64 {
+    let id: i64 = seq[tok_off + t];
+    if id < 48 || id > 57 { return -1; }
+    var k: i64 = 0;
+    var j: i64 = t + 1;
+    while tok_off + j < len(seq) && seq[tok_off + j] >= 48 && seq[tok_off + j] <= 57 {
+        k = k + 1;
+        j = j + 1;
+    }
+    if k > 11 { k = 11; }
+    return k;
+}
+
 fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off: i64, has_targets: i64, T: i64, var st: InfStreamState, var buf: InfBuf) -> f64 {
     let D: i64 = m.cfg.D;
     let H: i64 = m.cfg.H;
@@ -1623,6 +1715,15 @@ fn inf_forward_chunk(var m: InfModel, var seq: Array<i64>, tok_off: i64, tgt_off
                 let p_off: i64 = cls * D;
                 for d in 0..D {
                     buf.layers[0].x_in[dst_off + d] = buf.layers[0].x_in[dst_off + d] + buf.place[p_off + d];
+                }
+            }
+        }
+        if buf.sig_on == 1 {
+            let sidx: i64 = inf_sig_index(seq, tok_off, t);
+            if sidx >= 0 {
+                let s_off: i64 = (buf.sig_beta + sidx) * D;
+                for d in 0..D {
+                    buf.layers[0].x_in[dst_off + d] = buf.layers[0].x_in[dst_off + d] + buf.sig[s_off + d];
                 }
             }
         }
@@ -2290,6 +2391,9 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
     if buf.place_on == 1 {
         for i in 0..(5 * D) { buf.dplace[i] = 0.0; }
     }
+    if buf.sig_on == 1 {
+        for i in 0..(112 * D) { buf.dsig[i] = 0.0; }
+    }
     for t in 0..T {
         let id: i64 = seq[tok_off + t];
         let w_off: i64 = id * D;
@@ -2303,6 +2407,15 @@ fn inf_backward_from_dlogits(var m: InfModel, var seq: Array<i64>, tok_off: i64,
                 let p_off: i64 = cls * D;
                 for d in 0..D {
                     buf.dplace[p_off + d] = buf.dplace[p_off + d] + buf.dx[dx_off + d];
+                }
+            }
+        }
+        if buf.sig_on == 1 {
+            let sidx: i64 = inf_sig_index(seq, tok_off, t);
+            if sidx >= 0 {
+                let s_off: i64 = (buf.sig_beta + sidx) * D;
+                for d in 0..D {
+                    buf.dsig[s_off + d] = buf.dsig[s_off + d] + buf.dx[dx_off + d];
                 }
             }
         }
