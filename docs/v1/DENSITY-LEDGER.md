@@ -35,3 +35,4 @@ date | id | engine | claim | stored_bytes | params_per_byte | battery_neural | h
 2026-12-31T02:24:28Z | s90163-int4clip-g64 | quantisation-curve | b | 9919882 | 1.9851123229086798 | 0 | 6.442954102817581 | 3.11972964001762 | REJECTED | s90163-int8g512
 2026-12-31T02:24:58Z | s90163-int4clip-g32 | quantisation-curve | b | 11441007 | 1.7212 | 0 | 6.460371304642403 | 3.137146841842442 | REJECTED | s90163-int8g512
 2026-12-31T02:24:58Z | s90163-int4clip-g128 | quantisation-curve | b | 9039564 | 2.1784 | 0 | 6.4450355878693575 | 3.1218111250693965 | REJECTED | s90163-int8g512
+2026-12-31T04:13:52Z | s90163-comp-head2-int4maxabs-g16f16-ent1 | composition | b | 11870358 | 1.658928905092837 | 0 | 3.386327718492333 | 0.06310325569237163 | REJECTED | s90163-int8g512
