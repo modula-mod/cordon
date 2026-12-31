@@ -715,6 +715,16 @@ grep -q "railway" /tmp/cordon-probe-dropped.txt || { echo "FAIL - dropped probe 
 /tmp/cordon-probe exposure --probe /tmp/cordon-probe-dropped.txt --corpus /tmp/cordon-probe-battery.txt | grep -q "present=0 of 1" || { echo "FAIL - exposure dropped"; exit 1; }
 ok "probe tool: kept/dropped factual pools built correctly, exposure counts agree"
 
+# sparse format (Density Engines, SPARSITY): the SPK1 format core —
+# 2:4 pair selection, 3-bit pattern packing, channel importance and
+# kept-channel selection, head masks, per-row INT8 quantisation,
+# pattern entropy, stored-byte accounting — known-answer checked in
+# the reference implementation.
+"$CORDON" build tools/sparsity/sparse_format.cor -o /tmp/cordon-sparsefmt > /dev/null || { echo "FAIL - sparse_format build"; exit 1; }
+/tmp/cordon-sparsefmt > /tmp/cordon-sparsefmt.log 2>&1 || { echo "FAIL - sparse_format run"; cat /tmp/cordon-sparsefmt.log; exit 1; }
+grep -q "SPARSE-FORMAT: PASS" /tmp/cordon-sparsefmt.log || { echo "FAIL - sparse_format checks"; cat /tmp/cordon-sparsefmt.log; exit 1; }
+ok "sparse format: SPK1 core known-answer checks (12/12) pass"
+
 # genquality: the genqual-1 runner against the suite's own 120-step
 # checkpoint. The battery total is pinned to a RANGE, not a point:
 # the measured total for this checkpoint is 0/16, and the gate's job

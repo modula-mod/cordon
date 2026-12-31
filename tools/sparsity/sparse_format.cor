@@ -1,0 +1,357 @@
+// sparse_format.cor — SPK1 sparse-artefact format: reference
+// implementation of the format core for the Density Engines SPARSITY
+// engine (programme section 7, gate G-D3).
+//
+// This file defines and known-answer-tests the pieces the format is
+// built from, independently of any checkpoint:
+//   * 2:4 block pair selection (which pair of 4 survives, code 0..5)
+//   * 3-bit packing / unpacking of pair codes (the B24 pattern stream)
+//   * MLP channel importance + kept-channel selection (CH structure)
+//   * head kept-masks (HEAD structure)
+//   * per-row symmetric INT8 quantisation of surviving values
+//   * pattern-stream Shannon entropy (the zero-pattern is data; its
+//     entropy is part of the artefact's true size)
+//   * stored-byte accounting: header + scales + small tensors +
+//     values stream + pattern stream, every component counted.
+//
+// The heavy measurement driver over the real checkpoint lives with
+// the engine's run records; this reference implementation is the
+// format's definition. A density figure that does not count its
+// pattern is not an SPK1 figure.
+
+fn spk_fabs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+
+fn spk_round(v: f64) -> i64 {
+    if v >= 0.0 {
+        return ftrunc(v + 0.5);
+    }
+    return 0 - ftrunc(0.0 - v + 0.5);
+}
+
+fn spk_log2(x: f64) -> f64 {
+    return ln(x) / ln(2.0);
+}
+
+// Pair table: code -> the two surviving positions inside a block of 4.
+fn spk_pair_first(code: i64) -> i64 {
+    if code == 0 { return 0; }
+    if code == 1 { return 0; }
+    if code == 2 { return 0; }
+    if code == 3 { return 1; }
+    if code == 4 { return 1; }
+    return 2;
+}
+
+fn spk_pair_second(code: i64) -> i64 {
+    if code == 0 { return 1; }
+    if code == 1 { return 2; }
+    if code == 2 { return 3; }
+    if code == 3 { return 2; }
+    if code == 4 { return 3; }
+    return 3;
+}
+
+fn spk_pair_code_of(a: i64, b: i64) -> i64 {
+    var code: i64 = 0;
+    while code < 6 {
+        if spk_pair_first(code) == a && spk_pair_second(code) == b {
+            return code;
+        }
+        code = code + 1;
+    }
+    return 0 - 1;
+}
+
+// 2:4 selection: keep the two largest by |w| in the block.
+fn spk_b24_code(v0: f64, v1: f64, v2: f64, v3: f64) -> i64 {
+    var best: i64 = 0;
+    var bs: f64 = 0.0 - 1.0;
+    var code: i64 = 0;
+    while code < 6 {
+        let a: i64 = spk_pair_first(code);
+        let b: i64 = spk_pair_second(code);
+        var s: f64 = 0.0;
+        if a == 0 || b == 0 { s = s + spk_fabs(v0); }
+        if a == 1 || b == 1 { s = s + spk_fabs(v1); }
+        if a == 2 || b == 2 { s = s + spk_fabs(v2); }
+        if a == 3 || b == 3 { s = s + spk_fabs(v3); }
+        if s > bs {
+            bs = s;
+            best = code;
+        }
+        code = code + 1;
+    }
+    return best;
+}
+
+// 3-bit LSB-first packing of pair codes into a byte stream.
+fn spk_pack_codes(codes: Array<i64>) -> Array<i64> {
+    let nbytes: i64 = (len(codes) * 3 + 7) / 8;
+    var out: Array<i64> = [];
+    var i: i64 = 0;
+    while i < nbytes {
+        push(out, 0);
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < len(codes) {
+        var b: i64 = 0;
+        while b < 3 {
+            if (codes[k] / (1 << b)) % 2 == 1 {
+                let bitpos: i64 = k * 3 + b;
+                out[bitpos / 8] = out[bitpos / 8] + (1 << (bitpos % 8));
+            }
+            b = b + 1;
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn spk_unpack_codes(bytes: Array<i64>, n: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    var k: i64 = 0;
+    while k < n {
+        var code: i64 = 0;
+        var b: i64 = 0;
+        while b < 3 {
+            let bitpos: i64 = k * 3 + b;
+            if (bytes[bitpos / 8] / (1 << (bitpos % 8))) % 2 == 1 {
+                code = code + (1 << b);
+            }
+            b = b + 1;
+        }
+        push(out, code);
+        k = k + 1;
+    }
+    return out;
+}
+
+// Channel importance for one MLP layer, exactly as pre-registered:
+// imp(m) = ||w2[m,:]||2 * (||w1[:,m]||2 + ||w3[:,m]||2).
+// w1, w3 are [D x MLP] row-major; w2 is [MLP x D] row-major.
+fn spk_channel_importance(w1: Array<f64>, w3: Array<f64>, w2: Array<f64>, d: i64, mlp: i64, m: i64) -> f64 {
+    var s1: f64 = 0.0;
+    var s3: f64 = 0.0;
+    var s2: f64 = 0.0;
+    var r: i64 = 0;
+    while r < d {
+        let a: f64 = w1[r * mlp + m];
+        s1 = s1 + a * a;
+        let c: f64 = w3[r * mlp + m];
+        s3 = s3 + c * c;
+        r = r + 1;
+    }
+    var cc: i64 = 0;
+    while cc < d {
+        let a2: f64 = w2[m * d + cc];
+        s2 = s2 + a2 * a2;
+        cc = cc + 1;
+    }
+    return sqrt(s2) * (sqrt(s1) + sqrt(s3));
+}
+
+// Kept-channel list after removing the `remove` lowest-importance
+// channels. Ties break toward removing the higher index first, so the
+// selection is deterministic.
+fn spk_kept_channels(w1: Array<f64>, w3: Array<f64>, w2: Array<f64>, d: i64, mlp: i64, remove: i64) -> Array<i64> {
+    var imp: Array<f64> = [];
+    var m: i64 = 0;
+    while m < mlp {
+        push(imp, spk_channel_importance(w1, w3, w2, d, mlp, m));
+        m = m + 1;
+    }
+    var dead: Array<i64> = [];
+    m = 0;
+    while m < mlp {
+        push(dead, 0);
+        m = m + 1;
+    }
+    var r: i64 = 0;
+    while r < remove {
+        var worst: i64 = 0 - 1;
+        var wi: i64 = 0;
+        while wi < mlp {
+            if dead[wi] == 0 {
+                if worst == 0 - 1 || imp[wi] < imp[worst] || (imp[wi] == imp[worst] && wi > worst) {
+                    worst = wi;
+                }
+            }
+            wi = wi + 1;
+        }
+        dead[worst] = 1;
+        r = r + 1;
+    }
+    var kept: Array<i64> = [];
+    m = 0;
+    while m < mlp {
+        if dead[m] == 0 {
+            push(kept, m);
+        }
+        m = m + 1;
+    }
+    return kept;
+}
+
+// Kept-head bitmask: bit h set means head h survives.
+fn spk_head_mask(h: i64, removed: Array<i64>) -> i64 {
+    var mask: i64 = 0;
+    var i: i64 = 0;
+    while i < h {
+        mask = mask + (1 << i);
+        i = i + 1;
+    }
+    var r: i64 = 0;
+    while r < len(removed) {
+        mask = mask - (1 << removed[r]);
+        r = r + 1;
+    }
+    return mask;
+}
+
+// Per-row symmetric INT8: scale = max|alive value| / 127 (1.0 if the
+// row is empty), code = round(v / scale) clamped to [-127, 127].
+fn spk_row_scale(vals: Array<f64>) -> f64 {
+    var mx: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(vals) {
+        let a: f64 = spk_fabs(vals[i]);
+        if a > mx {
+            mx = a;
+        }
+        i = i + 1;
+    }
+    if mx == 0.0 {
+        return 1.0;
+    }
+    return mx / 127.0;
+}
+
+fn spk_quant_code(v: f64, scale: f64) -> i64 {
+    var code: i64 = spk_round(v / scale);
+    if code > 127 {
+        code = 127;
+    }
+    if code < 0 - 127 {
+        code = 0 - 127;
+    }
+    return code;
+}
+
+// Shannon entropy of a pattern stream from symbol frequencies,
+// returned in millibits so the value is an exact integer check.
+fn spk_entropy_millibits(freqs: Array<i64>, total: i64) -> i64 {
+    var h: f64 = 0.0;
+    var i: i64 = 0;
+    while i < len(freqs) {
+        if freqs[i] > 0 {
+            let p: f64 = (freqs[i] * 1.0) / (total * 1.0);
+            h = h - p * spk_log2(p);
+        }
+        i = i + 1;
+    }
+    return spk_round(h * 1000.0);
+}
+
+// Stored-byte accounting: every component counted, nothing free.
+fn spk_stored_bytes(header: i64, scales: i64, small: i64, values: i64, pattern: i64) -> i64 {
+    return header + scales + small + values + pattern;
+}
+
+fn main() {
+    var checks: i64 = 0;
+    var passed: i64 = 0;
+
+    // 1. 2:4 pair selection, known answers.
+    checks = checks + 1;
+    if spk_b24_code(0.5, 0.0 - 2.0, 1.0, 0.25) == 3 { passed = passed + 1; }
+    checks = checks + 1;
+    if spk_b24_code(0.0 - 3.0, 0.5, 2.5, 0.0 - 0.5) == 1 { passed = passed + 1; }
+
+    // 2. Pair-code packing round-trip: codes [3, 1] pack to byte 11.
+    var codes: Array<i64> = [];
+    push(codes, 3);
+    push(codes, 1);
+    let packed: Array<i64> = spk_pack_codes(codes);
+    checks = checks + 1;
+    if len(packed) == 1 && packed[0] == 11 { passed = passed + 1; }
+    let unpacked: Array<i64> = spk_unpack_codes(packed, 2);
+    checks = checks + 1;
+    if unpacked[0] == 3 && unpacked[1] == 1 { passed = passed + 1; }
+
+    // 3. Channel importance + selection on a toy layer (D=2, MLP=3).
+    // w1 columns: m0 [3,4], m1 [0,0], m2 [1,0]; w3 all zero;
+    // w2 rows: m0 [1,0], m1 [5,0], m2 [2,0].
+    // imp = 5, 0, 2 -> removing 1 channel removes m1; kept = [0, 2].
+    var w1: Array<f64> = [];
+    push(w1, 3.0); push(w1, 0.0); push(w1, 1.0);
+    push(w1, 4.0); push(w1, 0.0); push(w1, 0.0);
+    var w3: Array<f64> = [];
+    var zi: i64 = 0;
+    while zi < 6 { push(w3, 0.0); zi = zi + 1; }
+    var w2: Array<f64> = [];
+    push(w2, 1.0); push(w2, 0.0);
+    push(w2, 5.0); push(w2, 0.0);
+    push(w2, 2.0); push(w2, 0.0);
+    checks = checks + 1;
+    if spk_round(spk_channel_importance(w1, w3, w2, 2, 3, 0) * 1000.0) == 5000 { passed = passed + 1; }
+    checks = checks + 1;
+    if spk_round(spk_channel_importance(w1, w3, w2, 2, 3, 2) * 1000.0) == 2000 { passed = passed + 1; }
+    let kept: Array<i64> = spk_kept_channels(w1, w3, w2, 2, 3, 1);
+    checks = checks + 1;
+    if len(kept) == 2 && kept[0] == 0 && kept[1] == 2 { passed = passed + 1; }
+
+    // 4. Head mask: H=8, remove heads 1 and 5 -> mask 221.
+    var rem: Array<i64> = [];
+    push(rem, 1);
+    push(rem, 5);
+    checks = checks + 1;
+    if spk_head_mask(8, rem) == 221 { passed = passed + 1; }
+
+    // 5. INT8 row quantisation, known answers:
+    // row [0.5, -1.0, 0.25], scale 1/127 -> codes [64, -127, 32],
+    // each dequantised value within half a step of the original.
+    var row: Array<f64> = [];
+    push(row, 0.5);
+    push(row, 0.0 - 1.0);
+    push(row, 0.25);
+    let sc: f64 = spk_row_scale(row);
+    checks = checks + 1;
+    if spk_quant_code(0.5, sc) == 64 && spk_quant_code(0.0 - 1.0, sc) == 0 - 127 && spk_quant_code(0.25, sc) == 32 { passed = passed + 1; }
+    var qi: i64 = 0;
+    var qok: i64 = 1;
+    while qi < 3 {
+        let dq: f64 = (spk_quant_code(row[qi], sc) * 1.0) * sc;
+        if spk_fabs(dq - row[qi]) > sc / 2.0 + 0.000000001 {
+            qok = 0;
+        }
+        qi = qi + 1;
+    }
+    checks = checks + 1;
+    if qok == 1 { passed = passed + 1; }
+
+    // 6. Pattern entropy: frequencies [2, 1, 1] over 4 -> 1.5 bits.
+    var freqs: Array<i64> = [];
+    push(freqs, 2);
+    push(freqs, 1);
+    push(freqs, 1);
+    checks = checks + 1;
+    if spk_entropy_millibits(freqs, 4) == 1500 { passed = passed + 1; }
+
+    // 7. Accounting identity on stated components.
+    checks = checks + 1;
+    if spk_stored_bytes(128, 40, 0, 1000, 24) == 1192 { passed = passed + 1; }
+
+    print("sparse-format checks " + str_i64(passed) + "/" + str_i64(checks));
+    if passed == checks {
+        print("SPARSE-FORMAT: PASS");
+    } else {
+        print("SPARSE-FORMAT: FAIL");
+        exit(1);
+    }
+}
