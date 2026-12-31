@@ -1,0 +1,684 @@
+// tools/conversation/convo_lib.cor — Cordon One CONVERSATIONAL:
+// the turn engine. Assembles the estate's verified parts behind one
+// conversational front-end, in the order of honesty registered in
+// docs/v1/CONVERSATION.md:
+//
+//   memory write (Nodus) -> memory recall -> social -> arithmetic
+//   (learned selector, then deterministic router) -> knowledge
+//   (Pandora, retrieval build) -> neural attempt behind a coherence
+//   gate -> fluent abstention.
+//
+// Every answer block carries its provenance and its mark. A routed
+// answer is never dressed as a learned one; a PROVEN mark on an
+// executed answer certifies that the execution reproduces, never
+// that the right operation was chosen (Andrei's distinction,
+// 2026-12-30 23:33). Incoherent neural output is withheld by the
+// gate and replaced by an abstention — never presented as an
+// answer.
+//
+// New code in this file: the routing/gating/rendering glue and the
+// conversational router patterns of design section 5. Everything
+// it calls is the estate's own: ctrl_lib (executor/router/Bleed),
+// convo_ctrl (Stage 1 live prediction), render_lib (answer
+// rendering), pandora_client (retrieval build), one_nodus
+// (memory), one_greedy_gen (neural generation).
+
+struct ConvoCtx {
+    a2a: InfModel;
+    neural: InfModel;
+    tok: InfTok;
+    heads: CHeads;
+    ns: NodusStore;
+    // I/O boundary state (design sections 11-12): how this turn's
+    // input arrived, and a consequential action awaiting
+    // confirmation. "typed" is the default; a future device
+    // speech adapter sets "transcribed" — transcribed input is a
+    // correctable draft, never silently trusted.
+    input_kind: string;
+    pending_confirm: string;
+}
+
+struct TurnOut {
+    answer: string;
+    provenance: string;
+    mark: string;
+    note: string;
+    route: string;
+}
+
+fn convo_ctx_new(a2a: InfModel, neural: InfModel, tok: InfTok, heads: CHeads) -> ConvoCtx {
+    return ConvoCtx { a2a: a2a, neural: neural, tok: tok, heads: heads, ns: nodus_new(), input_kind: "typed", pending_confirm: "" };
+}
+
+fn convo_out(answer: string, provenance: string, mark: string, note: string, route: string) -> TurnOut {
+    return TurnOut { answer: answer, provenance: provenance, mark: mark, note: note, route: route };
+}
+
+fn convo_block(t: TurnOut) -> string {
+    var s: string = "ANSWER: " + t.answer + "\n";
+    s = s + "PROVENANCE: " + t.provenance + "\n";
+    s = s + "MARK: " + t.mark + "\n";
+    if len(t.note) > 0 { s = s + t.note + "\n"; }
+    return s;
+}
+
+// ---------- small helpers ----------
+
+fn convo_lower(s: string) -> string {
+    var out: Array<string> = [];
+    for i in 0..len(s) {
+        var c: i64 = ord_at(s, i) & 255;
+        if c >= 65 && c <= 90 { c = c + 32; }
+        push(out, chr(c));
+    }
+    return join(out, "");
+}
+
+fn convo_trim(s: string) -> string {
+    var a: i64 = 0;
+    var b: i64 = len(s);
+    while a < b && (ord_at(s, a) == 32 || ord_at(s, a) == 10 || ord_at(s, a) == 13 || ord_at(s, a) == 9) { a = a + 1; }
+    while b > a && (ord_at(s, b - 1) == 32 || ord_at(s, b - 1) == 10 || ord_at(s, b - 1) == 13 || ord_at(s, b - 1) == 9) { b = b - 1; }
+    return substring(s, a, b - a);
+}
+
+fn convo_words(s: string) -> Array<string> {
+    var words: Array<string> = [];
+    var cur: Array<string> = [];
+    for i in 0..(len(s) + 1) {
+        var c: i64 = 32;
+        if i < len(s) { c = ord_at(s, i) & 255; }
+        let isw: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 39;
+        if isw { push(cur, chr(c)); }
+        else {
+            if len(cur) > 0 { push(words, join(cur, "")); cur = []; }
+        }
+    }
+    return words;
+}
+
+fn convo_is_question(text: string, low: string) -> bool {
+    if ctrl_contains(text, "?") { return true; }
+    let w: Array<string> = convo_words(low);
+    if len(w) == 0 { return false; }
+    let f: string = w[0];
+    return f == "what" || f == "who" || f == "where" || f == "when" || f == "why"
+        || f == "how" || f == "is" || f == "are" || f == "was" || f == "were"
+        || f == "do" || f == "does" || f == "did" || f == "can" || f == "could"
+        || f == "would" || f == "should" || f == "tell";
+}
+
+fn convo_truncate(s: string, max: i64) -> string {
+    if len(s) <= max { return s; }
+    var cut: i64 = max;
+    while cut > 0 && ord_at(s, cut) != 32 { cut = cut - 1; }
+    if cut < max / 2 { cut = max; }
+    return substring(s, 0, cut) + " ...";
+}
+
+// ---------- stage 2: social ----------
+
+fn convo_social(text: string, low: string) -> string {
+    let t: string = nodus_strip_punct(convo_trim(low));
+    let greet: Array<string> = ["hello", "hi", "hey", "hello there", "hi there",
+        "good morning", "good afternoon", "good evening", "hello cordon", "hi cordon"];
+    for i in 0..len(greet) {
+        if t == greet[i] {
+            return "Hello! Good to speak with you. I can work through place-value arithmetic with verified working, answer questions from my library (Pandora), and remember what you tell me during this conversation.";
+        }
+    }
+    if ctrl_contains(low, "how are you") && len(text) < 40 {
+        return "I'm a research build, so I have no feelings to report — but everything I rely on is reachable: my executor, my library and my memory. How can I help?";
+    }
+    if (ctrl_contains(low, "thank you") || t == "thanks" || t == "thank you very much") && len(text) < 40 {
+        return "You're welcome.";
+    }
+    if t == "goodbye" || t == "bye" || t == "see you" || t == "good night" {
+        return "Goodbye. This conversation's memory stays with this conversation — a new one starts fresh.";
+    }
+    if ctrl_contains(low, "who are you") {
+        return "I'm Cordon One, a conversational research build assembled from Cordon's verified parts: a learned selector and a deterministic router over an exact executor, the Pandora library, and Nodus memory. I'm not the live preview, and every answer I give says where it came from.";
+    }
+    if ctrl_contains(low, "what is your name") {
+        return "I'm Cordon One, a conversational research build assembled from Cordon's verified parts: a learned selector and a deterministic router over an exact executor, the Pandora library, and Nodus memory. I'm not the live preview, and every answer I give says where it came from.";
+    }
+    if ctrl_contains(low, "what can you do") || ctrl_contains(low, "what do you do") {
+        return "Four things, honestly bounded. I can do place-value arithmetic — digits, tens, ones, rounding, simple addition — with the working verified. I can answer questions from Pandora's library and cite the source. I can remember facts you tell me in this conversation and recall them later in it. And for anything else I may try my neural core, clearly marked unverified — or tell you plainly that I can't, rather than guess.";
+    }
+    return "";
+}
+
+// ---------- stage 1: memory ----------
+
+// Returns the memory answer text, or "" when the store cannot
+// answer this turn. Deleted-key handling lives in convo_turn.
+fn convo_memory_answer(var ctx: ConvoCtx, text: string, low: string) -> string {
+    if ctrl_contains(low, "my name") || ctrl_contains(low, "who am i") {
+        let idxs: Array<i64> = nodus_get_active(ctx.ns, "name");
+        if len(idxs) > 0 { return "Your name is " + ctx.ns.recs[idxs[0]].val + "."; }
+        return "";
+    }
+    let broad: bool = ctrl_contains(low, "what do you remember")
+        || ctrl_contains(low, "what did i tell you")
+        || ctrl_contains(low, "what do you know about me")
+        || ctrl_contains(low, "everything about me");
+    if broad {
+        let act: Array<i64> = nodus_list_active(ctx.ns);
+        if len(act) == 0 { return ""; }
+        var parts: Array<string> = [];
+        for i in 0..len(act) {
+            push(parts, ctx.ns.recs[act[i]].key + " — " + ctx.ns.recs[act[i]].val);
+        }
+        return "Here's what you've told me in this conversation: " + join(parts, "; ") + ".";
+    }
+    let cue: bool = ctrl_contains(low, "remember")
+        || ctrl_contains(low, "did i tell")
+        || ctrl_contains(low, "what did i say")
+        || ctrl_contains(low, "do you know my")
+        || ctrl_contains(low, " my ")
+        || ctrl_contains(low, "where do i")
+        || ctrl_contains(low, "what do i")
+        || ctrl_contains(low, "what am i")
+        || ctrl_contains(low, "where am i");
+    if !cue { return ""; }
+    let idxs: Array<i64> = nodus_query_relevant(ctx.ns, text, 3);
+    if len(idxs) == 0 { return ""; }
+    let rec: NodusRecord = ctx.ns.recs[idxs[0]];
+    if rec.key_norm == "name" { return "Your name is " + rec.val + "."; }
+    return "You told me: " + rec.key + " — " + rec.val + ".";
+}
+
+// ---------- stage 3: arithmetic ----------
+
+fn convo_oov_named(low: string) -> bool {
+    let cues: Array<string> = ["times", "multipl", "divide", "divided", "minus",
+        "subtract", "half of", "division", "multiplication"];
+    for i in 0..len(cues) { if ctrl_contains(low, cues[i]) { return true; } }
+    return false;
+}
+
+fn convo_arith_shaped(text: string, low: string) -> bool {
+    if ctrl_route(text).op != 12 { return true; }
+    if ctrl_contains(low, "in digits") { return true; }
+    let spans: Array<i64> = ctrl_text_spans(text);
+    if len(spans) == 0 { return false; }
+    let cues: Array<string> = ["tens", "ones", "digit", "place", "worth", "spell",
+        "round", "expanded", "plus", "sum", "minus", "times", "multipl", "divide",
+        "subtract", "half of", "compute", " + ", "add "];
+    for i in 0..len(cues) { if ctrl_contains(low, cues[i]) { return true; } }
+    return false;
+}
+
+// ctrl_route first (canonical forms); then the registered
+// conversational patterns of design section 5, on the case-folded
+// text with digit spans from the original.
+fn convo_route_ext(text: string, low: string) -> CLabel {
+    var lab: CLabel = ctrl_route(text);
+    if lab.op != 12 { return lab; }
+    let spans: Array<i64> = ctrl_text_spans(text);
+    var s0: i64 = 0 - 1;
+    var s1: i64 = 0 - 1;
+    if len(spans) > 0 { s0 = spans[0]; }
+    if len(spans) > 1 { s1 = spans[1]; }
+    if s0 >= 0 && s1 >= 0 {
+        if ctrl_contains(text, " + ") || ctrl_contains(low, " plus ")
+            || ctrl_contains(low, "sum of") || ctrl_contains(low, "add ") {
+            lab.op = 11; lab.a1 = s0; lab.a2 = s1;
+            return lab;
+        }
+    }
+    if s0 >= 0 {
+        if ctrl_contains(low, "how many tens") { lab.op = 0; lab.a1 = s0; lab.a2 = 1; return lab; }
+        if ctrl_contains(low, "how many ones") { lab.op = 0; lab.a1 = s0; lab.a2 = 0; return lab; }
+        if ctrl_contains(low, "value of the tens digit") { lab.op = 1; lab.a1 = s0; lab.a2 = 1; return lab; }
+        if ctrl_contains(low, "value of the ones digit") { lab.op = 1; lab.a1 = s0; lab.a2 = 0; return lab; }
+        if ctrl_contains(low, "round") && ctrl_contains(low, "nearest ten") { lab.op = 10; lab.a1 = s0; return lab; }
+        if ctrl_contains(low, "ten more than") { lab.op = 9; lab.a1 = s0; lab.a2 = 1; return lab; }
+        if ctrl_contains(low, "ten less than") { lab.op = 9; lab.a1 = s0; lab.a2 = 0 - 1; return lab; }
+    }
+    return lab;
+}
+
+fn convo_arith(var ctx: ConvoCtx, text: string, low: string) -> TurnOut {
+    let prompt: string = "User: " + text + "\nAssistant: ";
+    let lab: CLabel = convo_route_ext(text, low);
+    var reason: i64 = 3;
+    var dissent: string = "";
+    let f: CFeat3 = ctrl_forward_feats(ctx.a2a, ctx.tok, prompt, "0");
+    if f.ok {
+        let pr: CPred = ctrl_predict_live(ctx.heads, f, prompt);
+        if !pr.abstain && !pr.bindfail {
+            let ex: CExec = ctrl_exec(pr.op, pr.a1, pr.a2, pr.phrase);
+            if ex.ok {
+                let learned_label: string = ctrl_op_name(pr.op) + "(" + str_i64(pr.a1) + ", " + str_i64(pr.a2) + ")";
+                if lab.op != 12 && (lab.op != pr.op || lab.a1 != pr.a1 || lab.a2 != pr.a2) {
+                    // Amended rule 2 (design section 10): an exact
+                    // template match outranks the learned selection;
+                    // the learned choice is recorded as a dissent
+                    // and the router block below answers.
+                    dissent = "NOTE: LEARNED DISSENT — the learned selector chose "
+                        + learned_label + " (probability " + str_f64(pr.prob)
+                        + "); the exact-match router's answer stands, per the amended routing rule (design section 10).";
+                } else {
+                    if lab.op == 12 && convo_oov_named(low) {
+                        // Amended rule 3a: the question names an
+                        // out-of-vocabulary operation; the learned
+                        // choice is not used.
+                        return convo_out(rnd_render_noclaim(1),
+                            "NONE — the hybrid pipeline could not answer this turn",
+                            "NO-CLAIM",
+                            "NOTE: The learned selector chose " + learned_label + ", but this question names an operation outside the vocabulary I know; its answer was not used.",
+                            "ABSTAIN");
+                    }
+                    let mark: string = ctrl_bleed_check(pr.op, pr.a1, pr.a2, pr.phrase, ex.text);
+                    if mark == "PROVEN" {
+                        let rr: RRender = rnd_render(pr.op, pr.a1, pr.a2, pr.phrase, ex, mark);
+                        if rr.ok {
+                            var note: string = "";
+                            if lab.op == 12 {
+                                note = "NOTE: No template covers this question; the answer is the learned model's alone.";
+                            }
+                            return convo_out(rr.text,
+                                "selection=LEARNED (learned selector, probability " + str_f64(pr.prob) + ") · execution=AKI (oracle-verified executor, Bleed-checked)",
+                                "PROVEN — the execution reproduces from its evidence bundle; the mark certifies the computation, not the choice",
+                                note, "LEARNED");
+                        }
+                    }
+                }
+            }
+            reason = 3;
+        } else {
+            if pr.bindfail { reason = 2; } else { reason = 0; }
+        }
+    }
+    if lab.op != 12 {
+        let ex: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+        if ex.ok {
+            let mark: string = ctrl_bleed_check(lab.op, lab.a1, lab.a2, lab.phrase, ex.text);
+            if mark == "PROVEN" {
+                let rr: RRender = rnd_render(lab.op, lab.a1, lab.a2, lab.phrase, ex, mark);
+                if rr.ok {
+                    return convo_out(rr.text,
+                        "selection=ROUTER (deterministic rules) · execution=AKI (oracle-verified executor, Bleed-checked)",
+                        "PROVEN — the execution reproduces from its evidence bundle; the choice was made by rules, not by the learned model",
+                        dissent, "ROUTER");
+                }
+            }
+        }
+        reason = 3;
+    }
+    if convo_oov_named(low) { reason = 1; }
+    return convo_out(rnd_render_noclaim(reason),
+        "NONE — the hybrid pipeline could not answer this turn",
+        "NO-CLAIM", "", "ABSTAIN");
+}
+
+// ---------- stage 4: knowledge ----------
+
+// Returns route "" when Pandora has no evidence (fall through).
+fn convo_knowledge(text: string) -> TurnOut {
+    let pr: PandoraResult = pandora_ask(text);
+    if pr.state == "UNAVAILABLE" {
+        return convo_out("My library (Pandora) is unreachable right now, so I can't look that up — and I won't guess at a fact.",
+            "PANDORA — library lookup attempted", "UNAVAILABLE", "", "UNAVAILABLE");
+    }
+    if pr.state != "OK" || len(pr.hits) == 0 {
+        return convo_out("", "", "", "", "");
+    }
+    let h: PandoraHit = pr.hits[0];
+    if pr.kind == "search" {
+        // Responsiveness rule (design section 9): the top hit must
+        // address the question's own terms, or the turn is treated
+        // as UNKNOWN — a non-responsive passage is not an answer.
+        let terms: Array<string> = pandora_terms(text);
+        if len(terms) > 0 {
+            let hay: string = convo_lower(h.text + " " + h.title);
+            var longest: string = "";
+            var cnt: i64 = 0;
+            for i in 0..len(terms) {
+                if len(terms[i]) > len(longest) { longest = terms[i]; }
+                if ctrl_contains(hay, terms[i]) { cnt = cnt + 1; }
+            }
+            if !ctrl_contains(hay, longest) && cnt < 2 {
+                return convo_out("", "", "", "", "");
+            }
+        }
+    }
+    if pr.kind == "atom" {
+        var src: string = h.source;
+        if len(h.title) > 0 { src = h.title + " (" + h.source + ")"; }
+        return convo_out("From Pandora's library — " + h.headword + ": " + convo_truncate(h.meaning, 400),
+            "PANDORA — library definition (retrieval client: engines/retrieval build)",
+            "TESTING — cited from a source; a citation proves what the source says, not that it is right",
+            "SOURCE: " + src, "PANDORA");
+    }
+    var src2: string = h.title;
+    if len(h.source) > 0 { src2 = src2 + " (" + h.source + ")"; }
+    if len(h.chunk) > 0 { src2 = src2 + ", chunk " + h.chunk; }
+    return convo_out("From Pandora's library — the best-matching passage my search found: " + convo_truncate(h.text, 320),
+        "PANDORA — library passage (retrieval client: engines/retrieval build)",
+        "TESTING — cited from a source; a citation proves what the source says, not that it is right",
+        "SOURCE: " + src2, "PANDORA");
+}
+
+// ---------- stage 5: neural attempt + coherence gate ----------
+
+fn convo_clean_neural(gen: string) -> string {
+    var s: string = gen;
+    let at: i64 = ep_find_sub(s, "<|answer|>");
+    if at >= 0 { s = substring(s, at + 11, len(s) - (at + 11)); }
+    // Strip any remaining special-token literals.
+    let toks: Array<string> = ["<|think|>", "<|/think|>", "<|endoftext|>", "END_TURN", "<|eos|>"];
+    for i in 0..len(toks) {
+        var out: Array<string> = [];
+        var rest: string = s;
+        var p: i64 = ep_find_sub(rest, toks[i]);
+        while p >= 0 {
+            push(out, substring(rest, 0, p));
+            rest = substring(rest, p + len(toks[i]), len(rest) - (p + len(toks[i])));
+            p = ep_find_sub(rest, toks[i]);
+        }
+        push(out, rest);
+        s = join(out, "");
+    }
+    let u: i64 = ep_find_sub(s, "\nUser:");
+    if u >= 0 { s = substring(s, 0, u); }
+    return convo_trim(s);
+}
+
+// The coherence gate, exactly as registered in design section 4.
+fn convo_coherent(s: string, is_q: bool) -> bool {
+    if len(s) < 10 { return false; }
+    let words: Array<string> = convo_words(convo_lower(s));
+    if len(words) < 3 { return false; }
+    var letters: i64 = 0;
+    var good: i64 = 0;
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) { letters = letters + 1; }
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+            || c == 32 || c == 46 || c == 44 || c == 59 || c == 58 || c == 33
+            || c == 63 || c == 39 || c == 34 || c == 45 || c == 40 || c == 41 {
+            good = good + 1;
+        }
+    }
+    if letters < 5 { return false; }
+    if good * 100 < len(s) * 85 { return false; }
+    if ctrl_contains(s, "User:") || ctrl_contains(s, "Assistant:")
+        || ctrl_contains(s, "<|") || ctrl_contains(s, "END_TURN") { return false; }
+    // Code-shape leakage (design section 14): the neural stage's
+    // contract is conversational prose; code is never a reply.
+    if ctrl_contains(s, "{") || ctrl_contains(s, "}") || ctrl_contains(s, "->")
+        || ctrl_contains(s, "fn ") || ctrl_contains(s, "i64") || ctrl_contains(s, "::")
+        || ctrl_contains(s, "==") || ctrl_contains(s, "```") || ctrl_contains(s, "std::")
+        || ctrl_contains(s, "#include") { return false; }
+    // Loop detector: no 3-word sequence twice.
+    if len(words) >= 6 {
+        for i in 0..(len(words) - 2) {
+            let tri: string = words[i] + " " + words[i + 1] + " " + words[i + 2];
+            for j in (i + 1)..(len(words) - 2) {
+                let tri2: string = words[j] + " " + words[j + 1] + " " + words[j + 2];
+                if tri == tri2 { return false; }
+            }
+        }
+    }
+    if is_q && len(words) < 4 {
+        // A question deserves a sentence, not a fragment: if the
+        // short reply is led by a bare number it is not a sentence.
+        let f: string = words[0];
+        var allnum: bool = true;
+        for i in 0..len(f) {
+            let c: i64 = ord_at(f, i);
+            if c < 48 || c > 57 { allnum = false; }
+        }
+        if allnum { return false; }
+    }
+    return true;
+}
+
+fn convo_neural(var ctx: ConvoCtx, text: string, is_q: bool) -> TurnOut {
+    var st: InfStreamState = inf_alloc_state(ctx.neural.cfg);
+    var sc: InfStepScratch = inf_alloc_step_scratch(ctx.neural.cfg);
+    var hit: Array<i64> = [0, 0, 0];
+    let gen: string = one_greedy_gen(ctx.neural, st, sc, "User: " + text + "\nAssistant: ", 128, "", false, hit);
+    let clean: string = convo_clean_neural(gen);
+    if convo_coherent(clean, is_q) {
+        return convo_out(clean,
+            "NEURAL — served model s90163, free-form generation",
+            "UNVERIFIED — the model's own words, not checked against any source",
+            "", "NEURAL");
+    }
+    return convo_out("I can't answer that one yet. It isn't arithmetic I can execute, my library has nothing on it, and my own model's attempt at a reply didn't hold together — so I'd rather say so than guess.",
+        "NONE — no stage could answer this turn",
+        "NO-CLAIM",
+        "NOTE: a neural reply was generated and withheld by the coherence gate.",
+        "ABSTAIN");
+}
+
+// ---------- the turn ----------
+
+// ---------- stage 0b bridge: plainly stated first-person facts ----------
+//
+// Nodus Gate-0 stores only explicit-intent utterances. A
+// conversational front-end must also keep plainly stated facts
+// ("I live in ...", "I moved to ...") — stating a fact to an
+// assistant with memory IS the intent to have it remembered.
+// This closed extractor recognises a small set of first-person
+// declarative forms and writes them through nodus_put itself
+// (the store's own validation, versioning and supersede
+// semantics); every write is announced by the stage-0b
+// acknowledgement, never silent. Anything outside these forms
+// still needs Nodus's own explicit-intent path. Design s.13.
+
+fn convo_strip_final_period(s: string) -> string {
+    var t: string = convo_trim(s);
+    if len(t) > 0 && substring(t, len(t) - 1, 1) == "." {
+        t = convo_trim(substring(t, 0, len(t) - 1));
+    }
+    return t;
+}
+
+fn convo_put_fact(var ctx: ConvoCtx, key: string, val_raw: string, upd: bool) -> i64 {
+    let v: string = convo_strip_final_period(val_raw);
+    if len(v) == 0 || len(v) > 120 { return 0; }
+    let idx: i64 = nodus_put(ctx.ns, key, v, "user", 0.95, upd);
+    if idx >= 0 { return 1; }
+    return 0;
+}
+
+fn convo_stated_facts(var ctx: ConvoCtx, text: string) -> i64 {
+    var n: i64 = 0;
+    let clauses: Array<string> = collab_split_by(text, ", and ");
+    for ci in 0..len(clauses) {
+        let cl: string = convo_trim(clauses[ci]);
+        let clow: string = convo_lower(cl);
+        if len(cl) < 3 { continue; }
+        var done: bool = false;
+        if !done {
+            // "my name is X" anywhere in the clause — including
+            // greeting-first turns ("Hello, my name is Sarah.").
+            let p_nm: i64 = ep_find_sub(clow, "my name is ");
+            if p_nm >= 0 {
+                n = n + convo_put_fact(ctx, "name", substring(cl, p_nm + 11, len(cl) - p_nm - 11), false);
+                done = true;
+            }
+        }
+        if !done && nodus_starts_with(clow, "i live in ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 10, len(cl) - 10), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am living in ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 15, len(cl) - 15), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i moved to ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 11, len(cl) - 11), true);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i have moved to ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 16, len(cl) - 16), true);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i've moved to ") {
+            n = n + convo_put_fact(ctx, "where i live", substring(cl, 14, len(cl) - 14), true);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am building ") {
+            n = n + convo_put_fact(ctx, "what i am building", substring(cl, 14, len(cl) - 14), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am working on ") {
+            n = n + convo_put_fact(ctx, "what i am working on", substring(cl, 16, len(cl) - 16), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i work on ") {
+            n = n + convo_put_fact(ctx, "what i am working on", substring(cl, 10, len(cl) - 10), false);
+            done = true;
+        }
+        if !done && nodus_starts_with(clow, "i am ") {
+            // "I am <Name>" — a single capitalised word only.
+            let rest: string = convo_strip_final_period(substring(cl, 5, len(cl) - 5));
+            if len(rest) > 0 && ep_find_sub(rest, " ") < 0 {
+                let c0: i64 = ord_at(rest, 0) & 255;
+                if c0 >= 65 && c0 <= 90 {
+                    n = n + convo_put_fact(ctx, "name", rest, false);
+                    done = true;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+fn convo_turn(var ctx: ConvoCtx, raw: string) -> TurnOut {
+    let text: string = convo_trim(raw);
+    if len(text) == 0 {
+        return convo_out("I didn't catch that — could you say it again?",
+            "SOCIAL", "NONE — no claim", "", "SOCIAL");
+    }
+    let low: string = convo_lower(text);
+    let is_q: bool = convo_is_question(text, low);
+    ctx.ns.turn_counter = ctx.ns.turn_counter + 1;
+
+    // Boundary safeguard (design section 12): a consequential
+    // action pended from transcribed input is resolved first —
+    // confirmed verbatim or by "yes", it runs; anything else
+    // drops it and the new turn proceeds on its own.
+    if len(ctx.pending_confirm) > 0 {
+        let pend: string = ctx.pending_confirm;
+        ctx.pending_confirm = "";
+        if low == "yes" || low == "confirm" || low == "yes, do it" || low == convo_lower(pend) {
+            let saved_kind: string = ctx.input_kind;
+            ctx.input_kind = "typed";
+            let done: TurnOut = convo_turn(ctx, pend);
+            ctx.input_kind = saved_kind;
+            return done;
+        }
+    }
+
+    // Stage 0a: delete utterances. The store is snapshotted
+    // first: try_delete executes inside the call, and for
+    // transcribed input the action must not happen before
+    // confirmation (design sections 12 and 16).
+    let ns_before: NodusStore = ctx.ns;
+    let del: string = nodus_try_delete_utterance(ctx.ns, text);
+    if len(del) > 0 {
+        if nodus_starts_with(del, "__NOT_FOUND__:") {
+            let what: string = substring(del, 14, len(del) - 14);
+            return convo_out("I couldn't find that in my memory — there's nothing stored under '" + what + "' to forget.",
+                "MEMORY — Nodus, this conversation", "NO-CLAIM", "", "MEMORY");
+        }
+        if ctx.input_kind == "transcribed" {
+            ctx.ns = ns_before;
+            ctx.pending_confirm = text;
+            return convo_out("That instruction arrived as transcribed speech, so I won't act on it until you confirm: you asked me to forget '" + del + "'. Say 'yes' to confirm — anything else and I'll drop it.",
+                "MEMORY — confirmation required (transcribed input)", "NO-CLAIM", "", "CONFIRM");
+        }
+        return convo_out("Done — I've forgotten it: '" + del + "' is no longer in my memory for this conversation.",
+            "MEMORY — Nodus, this conversation", "MEMORY (user-stated, now deleted)", "", "MEMORY");
+    }
+
+    // Stage 0b: ingest stated facts.
+    let n_before: i64 = len(ctx.ns.recs);
+    var n_ing: i64 = nodus_ingest_utterance(ctx.ns, text, "user");
+    if n_ing == 0 && !is_q && nodus_starts_with(low, "my ") {
+        // Bridge (design section 13): a plainly stated "my ..."
+        // fact is re-presented in Nodus's explicit form; its own
+        // extractor still decides what is kept.
+        n_ing = nodus_ingest_utterance(ctx.ns, "Remember that " + text, "user");
+    }
+    if n_ing == 0 && !is_q {
+        n_ing = convo_stated_facts(ctx, text);
+    }
+    if n_ing > 0 && !is_q {
+        var parts: Array<string> = [];
+        for i in n_before..len(ctx.ns.recs) {
+            if ctx.ns.recs[i].status == 0 {
+                push(parts, ctx.ns.recs[i].key + " — " + ctx.ns.recs[i].val);
+            }
+        }
+        if len(parts) > 0 {
+            return convo_out("Noted — I'll remember that: " + join(parts, "; ") + ".",
+                "MEMORY — Nodus, this conversation", "MEMORY (user-stated)", "", "MEMORY");
+        }
+        return convo_out("Noted — I'll remember that.",
+            "MEMORY — Nodus, this conversation", "MEMORY (user-stated)", "", "MEMORY");
+    }
+
+    // Stage 1: memory recall.
+    if is_q {
+        let delkey: string = nodus_find_deleted_in_query(ctx.ns, text);
+        if len(delkey) > 0 {
+            return convo_out("You asked me to forget '" + delkey + "' — I don't have it any more.",
+                "MEMORY — Nodus, this conversation", "NO-CLAIM", "", "MEMORY");
+        }
+        let mem: string = convo_memory_answer(ctx, text, low);
+        if len(mem) > 0 {
+            return convo_out(mem,
+                "MEMORY — Nodus, this conversation", "MEMORY (user-stated, recalled)", "", "MEMORY");
+        }
+    }
+
+    // Stage 2: social.
+    let soc: string = convo_social(text, low);
+    if len(soc) > 0 {
+        return convo_out(soc, "SOCIAL — conversational reply", "NONE — no factual claim", "", "SOCIAL");
+    }
+
+    // Stage 3: arithmetic.
+    if convo_arith_shaped(text, low) {
+        return convo_arith(ctx, text, low);
+    }
+
+    // Stage 3b: a first-person memory question the store could not
+    // answer ends as a memory abstention — it must not fall through
+    // to the library (which might answer a different question, e.g.
+    // the dictionary definition of "name"). The triggers are
+    // possessive/interrogative forms only (design section 13): a
+    // bare " my " substring also fires on unrelated questions
+    // ("How do I charge my smartphone...?"), which are not memory
+    // questions and must reach the knowledge stage.
+    if is_q && (ctrl_contains(low, "my name") || ctrl_contains(low, "about me")
+        || nodus_starts_with(low, "what is my ") || nodus_starts_with(low, "where is my ")
+        || nodus_starts_with(low, "what are my ") || nodus_starts_with(low, "where do i ")
+        || nodus_starts_with(low, "what do i ") || nodus_starts_with(low, "who am i")) {
+        return convo_out("You haven't told me that in this conversation — I can only recall what you tell me here.",
+            "MEMORY — Nodus, this conversation", "NO-CLAIM", "", "MEMORY");
+    }
+
+    // Stage 4: knowledge — questions and definition requests only.
+    // A statement is never answered with a library passage.
+    if is_q || nodus_starts_with(low, "define ") {
+        let kn: TurnOut = convo_knowledge(text);
+        if kn.route == "UNAVAILABLE" {
+            // A factual question gets the honest state, never a neural
+            // substitute. A non-question turn may still fall through.
+            if is_q { return kn; }
+        } else {
+            if len(kn.route) > 0 { return kn; }
+        }
+    }
+
+    // Stage 5: neural attempt.
+    return convo_neural(ctx, text, is_q);
+}

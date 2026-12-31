@@ -35,7 +35,6 @@
 //                   hits: ranked hits in service order.
 
 struct PandoraHit {
-    atom: string;
     headword: string;
     pos: string;
     meaning: string;
@@ -58,7 +57,7 @@ struct PandoraResult {
 }
 
 fn pj_empty_hit() -> PandoraHit {
-    return PandoraHit {atom:"",headword:"",pos:"",meaning:"",source:"",title:"",domain:"",era:"",chunk:"",text:"",synonyms:[]};
+    return PandoraHit {headword:"",pos:"",meaning:"",source:"",title:"",domain:"",era:"",chunk:"",text:"",synonyms:[]};
 }
 
 fn pj_none_result() -> PandoraResult {
@@ -309,7 +308,6 @@ fn pj_atom_hits(body: string) -> Array<PandoraHit> {
         cur[0] = at;
         var c2: Array<i64> = [at];
         let av: string = pj_field_str(body,"atom",at,c2);
-        h.atom = av;
         h.headword = pj_field_str(body,"concept",c2[0],c2);
         h.pos = pj_field_str(body,"pos",c2[0],c2);
         h.meaning = pj_field_str(body,"meaning",c2[0],c2);
@@ -480,50 +478,712 @@ fn pandora_era_gate(q: string) -> bool {
 // questions search with all content terms (pass 1), retry with reduced
 // terms — first two content terms, or the single longest when fewer
 // (pass 2) — and, with >= 3 terms, the single longest term (pass 3).
+// ---------- retrieval quality (Engine 7, 2026-12-30) ----------
+//
+// Design: docs/v1/PANDORA-RETRIEVAL-DESIGN.md. The service ranks and
+// abstains server-side; the December real-questions run (18/32) showed
+// the client losing winnable questions three ways: it presented the
+// first non-empty pass in service order (wrong chunk or wrong atom
+// sense on top), its few passes never retrieved evidence that exists,
+// and nothing reranked anything. The mechanisms here are client-side
+// and general: candidate pooling across query formulations, client
+// reranking (question-term coverage, source/title match, front-matter
+// and word-list demotion, editorial-apparatus demotion), library-
+// derived expansion (atom synonyms, atom-meaning names, source-title
+// words and their synonyms), atom sense form ranking, and a
+// derivational atom fallback. The era gate is untouched and still
+// runs first. The presentation bar mirrors the server's abstention
+// discipline at the level of the question's own terms, so expansion
+// terms alone can never manufacture an answer.
+
+fn pj_lower_str(s: string) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(s) { push(parts, chr(pj_lower_c(ord_at(s, i) & 255))); }
+    return join(parts, "");
+}
+
+fn pj_is_word_char(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 || c == 45;
+}
+
+fn pj_run_len(text: string, frm: i64) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = frm;
+    while i < len(text) && pj_is_word_char(ord_at(text, i) & 255) { n = n + 1; i = i + 1; }
+    return n;
+}
+
+// Boundary-aware containment; both args lowercase. With flex, a term
+// also matches when followed by a short inflection tail (<= 3 word
+// chars): "caused" matches "causes", "roman" matches "romans".
+fn pj_word_present(text: string, w: string, flex: bool) -> bool {
+    if len(w) == 0 { return false; }
+    var stems: Array<string> = [w];
+    if flex {
+        if len(w) > 3 && substring(w, len(w) - 2, 2) == "ed" {
+            push(stems, substring(w, 0, len(w) - 2));
+            push(stems, substring(w, 0, len(w) - 1));
+        }
+        if len(w) > 2 && substring(w, len(w) - 1, 1) == "s" {
+            push(stems, substring(w, 0, len(w) - 1));
+        }
+    }
+    for si in 0..len(stems) {
+        let st: string = stems[si];
+        var frm: i64 = 0;
+        while true {
+            let p: i64 = pj_find(text, st, frm);
+            if p < 0 { break; }
+            var ok: bool = true;
+            if p > 0 && pj_is_word_char(ord_at(text, p - 1) & 255) { ok = false; }
+            let after: i64 = p + len(st);
+            if after < len(text) && pj_is_word_char(ord_at(text, after) & 255) {
+                if !flex { ok = false; }
+                else { if pj_run_len(text, after) > 3 { ok = false; } }
+            }
+            if ok { return true; }
+            frm = p + 1;
+        }
+    }
+    return false;
+}
+
+fn pj_word_count(text: string, w: string) -> i64 {
+    var n: i64 = 0;
+    var frm: i64 = 0;
+    while n < 10 {
+        let p: i64 = pj_find(text, w, frm);
+        if p < 0 { break; }
+        var ok: bool = true;
+        if p > 0 && pj_is_word_char(ord_at(text, p - 1) & 255) { ok = false; }
+        let after: i64 = p + len(w);
+        if after < len(text) && pj_is_word_char(ord_at(text, after) & 255) { ok = false; }
+        if ok { n = n + 1; }
+        frm = p + 1;
+    }
+    return n;
+}
+
+fn pj_count_sub(t: string, sub: string) -> i64 {
+    var n: i64 = 0;
+    var frm: i64 = 0;
+    while n < 12 {
+        let p: i64 = pj_find(t, sub, frm);
+        if p < 0 { break; }
+        n = n + 1;
+        frm = p + len(sub);
+    }
+    return n;
+}
+
+// Case-preserving tokeniser (twin of pandora_words).
+fn pj_raw_tokens(text: string) -> Array<string> {
+    var words: Array<string> = [];
+    var start: i64 = 0;
+    for i in 0..(len(text) + 1) {
+        var c: i64 = 32;
+        if i < len(text) { c = ord_at(text, i) & 255; }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 || c == 45 { continue; }
+        if start < i {
+            var a: i64 = start;
+            var b: i64 = i;
+            while a < b && ord_at(text, a) == 45 { a = a + 1; }
+            while b > a && ord_at(text, b - 1) == 45 { b = b - 1; }
+            if a < b { push(words, substring(text, a, b - a)); }
+        }
+        start = i + 1;
+    }
+    return words;
+}
+
+// Proper nouns of the question: capitalised tokens past the first,
+// minus question words and calendar words. Returned lowercase.
+fn pandora_proper_nouns(q: string) -> Array<string> {
+    let toks: Array<string> = pj_raw_tokens(q);
+    var out: Array<string> = [];
+    var i: i64 = 1;
+    while i < len(toks) {
+        let t: string = toks[i];
+        if len(t) >= 2 {
+            let c0: i64 = ord_at(t, 0) & 255;
+            if c0 >= 65 && c0 <= 90 {
+                let low: string = pj_lower_str(t);
+                if !pj_contains(" what who when where how define the a an in on of is are was were did does do can could would should has have had it its he she they we you his her their our your my january february march april may june july august september october november december sometimes called also ", " " + low + " ") {
+                    var dup: bool = false;
+                    for j in 0..len(out) { if out[j] == low { dup = true; } }
+                    if !dup { push(out, low); }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Question verbs: weak retrieval terms ("What did Prescott DESCRIBE
+// about..."). They stay in the primary formulation; the reduced
+// formulation drops them.
+fn pj_qverb(w: string) -> bool {
+    return pj_contains(" caused cause describe described argues argue argued observe observed discover discovered wrote say said tell tells ask asked begin began return returned ", " " + w + " ");
+}
+
+// Structural front matter on a chunk's lowercase text: contents
+// synopses, illustration lists, index ditto marks, and number-dense
+// list structure (tables of contents, indexes).
+fn pj_frontmatter(t: string) -> bool {
+    if pj_contains(t, "(return)") { return true; }
+    if pj_contains(t, "appendix.--") { return true; }
+    if pj_contains(t, "synopsis of contents") { return true; }
+    if pj_contains(t, "list of illustrations") { return true; }
+    if pj_count_sub(t, "----") >= 2 { return true; }
+    var digits: i64 = 0;
+    for i in 0..len(t) {
+        let c: i64 = ord_at(t, i) & 255;
+        if c >= 48 && c <= 57 { digits = digits + 1; }
+    }
+    if digits >= 30 && digits * 12 > len(t) { return true; }
+    return false;
+}
+
+fn pj_listlike(t: string) -> bool { return pj_count_sub(t, ";") >= 6; }
+
+// Count of four-digit year tokens (1400-1999). Bibliographies,
+// footnote citation runs and chronology tables are year-dense;
+// narrative answers rarely cite three years in 950 characters.
+fn pj_year_count(t: string) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i + 3 < len(t) {
+        let c0: i64 = ord_at(t, i) & 255;
+        if c0 >= 49 && c0 <= 57 {
+            var all: bool = true;
+            for k in 1..4 { let ck: i64 = ord_at(t, i + k) & 255; if ck < 48 || ck > 57 { all = false; } }
+            var left_ok: bool = true;
+            if i > 0 { let cp: i64 = ord_at(t, i - 1) & 255; if cp >= 48 && cp <= 57 { left_ok = false; } }
+            var right_ok: bool = true;
+            if i + 4 < len(t) { let cn: i64 = ord_at(t, i + 4) & 255; if cn >= 48 && cn <= 57 { right_ok = false; } }
+            if all && left_ok && right_ok {
+                let v: i64 = (c0 - 48) * 1000 + (ord_at(t, i + 1) & 255 - 48) * 100 + (ord_at(t, i + 2) & 255 - 48) * 10 + (ord_at(t, i + 3) & 255 - 48);
+                if v >= 1400 && v <= 1999 { n = n + 1; }
+                i = i + 4;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// Editorial apparatus: a chunk frm the opening of a book (byte
+// offset < 40000 in its source) that refers to the asked-about
+// author in the third person is the edition's apparatus — an
+// editor's preface or memoir — not the author's own text. An
+// author's own introduction does not name him that way.
+// Occurrences of a name allowing a possessive tail ("Prescotts",
+// "Prescott's"): editor's prose about an author is possessive-heavy.
+fn pj_author_mentions(text: string, w: string) -> i64 {
+    var n: i64 = 0;
+    var frm: i64 = 0;
+    while n < 10 {
+        let p: i64 = pj_find(text, w, frm);
+        if p < 0 { break; }
+        var ok: bool = true;
+        if p > 0 && pj_is_word_char(ord_at(text, p - 1) & 255) { ok = false; }
+        let after: i64 = p + len(w);
+        if after < len(text) {
+            let c: i64 = ord_at(text, after) & 255;
+            if pj_is_word_char(c) {
+                if c == 115 && (after + 1 >= len(text) || !pj_is_word_char(ord_at(text, after + 1) & 255)) { ok = true; }
+                else { ok = false; }
+            }
+        }
+        if ok { n = n + 1; }
+        frm = p + 1;
+    }
+    return n;
+}
+
+fn pj_apparatus(h: PandoraHit, off: i64, author: string) -> bool {
+    if len(author) == 0 { return false; }
+    if off < 0 || off >= 40000 { return false; }
+    let tl: string = pj_lower_str(h.text);
+    return pj_author_mentions(tl, author) >= 1;
+}
+
+// Scores and offsets aligned with pj_search_hits order for one body.
+fn pj_search_field(body: string, key: string) -> Array<i64> {
+    var out: Array<i64> = [];
+    let h0: i64 = pj_find(body, "\"hits\"", 0);
+    if h0 < 0 { return out; }
+    var frm: i64 = h0;
+    while true {
+        let at: i64 = pj_find(body, "\"chunk\"", frm);
+        if at < 0 { break; }
+        push(out, pj_field_int(body, key, at));
+        frm = at + 7;
+    }
+    return out;
+}
+
+
+fn pj_bump(scores: Array<i64>, idx: i64, val: i64) -> Array<i64> {
+    var out: Array<i64> = [];
+    for i in 0..len(scores) {
+        if i == idx && val > scores[i] { push(out, val); } else { push(out, scores[i]); }
+    }
+    return out;
+}
+
+// One pooled search. Returns 1 = hits appended, 0 = explicit empty,
+// -1 = transport failure (service unreachable / malformed).
+fn pj_pool_search(query: string, var hits_out: Array<PandoraHit>, var scores_out: Array<i64>, var offs_out: Array<i64>) -> i64 {
+    let body: string = pandora_search_raw(query, 10);
+    if len(body) == 0 { return -1; }
+    if pj_count(body) == 0 { return 0; }
+    var hs: Array<PandoraHit> = pj_search_hits(body);
+    var ss: Array<i64> = pj_search_field(body, "score");
+    var oo: Array<i64> = pj_search_field(body, "off");
+    var i: i64 = 0;
+    while i < len(hs) {
+        push(hits_out, hs[i]);
+        if i < len(ss) { push(scores_out, ss[i]); } else { push(scores_out, 0); }
+        if i < len(oo) { push(offs_out, oo[i]); } else { push(offs_out, -1); }
+        i = i + 1;
+    }
+    if len(hs) == 0 { return 0; }
+    return 1;
+}
+
+fn pj_in_list(list: Array<string>, w: string) -> bool {
+    for i in 0..len(list) { if list[i] == w { return true; } }
+    return false;
+}
+
+// The author a question asks about, if any: a proper noun standing
+// next to a question verb or after "did/does/to" ("according to
+// Gibbon", "What did Darwin observe", "What does Mill say").
+fn pj_author_noun(q: string, nouns: Array<string>) -> string {
+    let w: Array<string> = pandora_words(q);
+    for i in 0..len(w) {
+        if pj_in_list(nouns, w[i]) {
+            if i > 0 && (w[i - 1] == "did" || w[i - 1] == "does" || w[i - 1] == "to") { return w[i]; }
+            if i + 1 < len(w) && pj_qverb(w[i + 1]) { return w[i]; }
+            if i + 1 < len(w) && (w[i + 1] == "say" || w[i + 1] == "says") { return w[i]; }
+        }
+    }
+    return "";
+}
+
+// Rerank a pooled candidate set. Returns hit indices, best first.
+// Scoring (design doc M2): normalised server score; question-term
+// coverage in the text; proper nouns in text; source-title matches;
+// demotions for structural front matter, word lists, and editorial
+// apparatus.
+fn pj_rerank_order(hits: Array<PandoraHit>, sscores: Array<i64>, offs: Array<i64>, terms: Array<string>, nouns: Array<string>, author: string) -> Array<i64> {
+    let maxs: i64 = 1000;
+    var finals: Array<i64> = [];
+    for i in 0..len(hits) {
+        let h: PandoraHit = hits[i];
+        let tl: string = pj_lower_str(h.text);
+        let ttl: string = pj_lower_str(h.title);
+        var cov: i64 = 0;
+        var occ: i64 = 0;
+        for j in 0..len(terms) {
+            if pj_word_present(tl, terms[j], true) {
+                cov = cov + 1;
+                let extra: i64 = pj_word_count(tl, terms[j]) - 1;
+                if extra > 0 { occ = occ + extra; }
+            }
+        }
+        if occ > 4 { occ = 4; }
+        var ncov: i64 = 0;
+        for j in 0..len(nouns) { if pj_word_present(tl, nouns[j], true) { ncov = ncov + 1; } }
+        var f: i64 = sscores[i] * 40 / maxs + 14 * cov + 2 * occ + 10 * ncov;
+        var title_noun: bool = false;
+        for j in 0..len(nouns) { if pj_word_present(ttl, nouns[j], true) { title_noun = true; } }
+        if title_noun { f = f + 30; }
+        var title_term: bool = false;
+        for j in 0..len(terms) { if pj_word_present(ttl, terms[j], true) { title_term = true; } }
+        if title_term { f = f + 16; }
+        if pj_frontmatter(tl) { f = f - 45; }
+        if pj_listlike(tl) { f = f - 25; }
+        if pj_year_count(tl) >= 3 { f = f - 25; }
+        if pj_apparatus(h, offs[i], author) { f = f - 45; }
+        push(finals, f);
+    }
+    var order: Array<i64> = [];
+    var used: Array<bool> = [];
+    for i in 0..len(hits) { push(used, false); }
+    var k: i64 = 0;
+    while k < len(hits) {
+        var best: i64 = 0 - 9223372036854775807;
+        var bi: i64 = 0;
+        for i in 0..len(hits) {
+            if used[i] { continue; }
+            if finals[i] > best { best = finals[i]; bi = i; }
+        }
+        push(order, bi);
+        used[bi] = true;
+        k = k + 1;
+    }
+    return order;
+}
+
+// Coverage of the question's own terms in a hit, plus whether the
+// hit's source title matches a question noun or term. The
+// presentation bar: cov >= 2, or cov >= 1 with a title match.
+fn pj_hit_coverage(h: PandoraHit, terms: Array<string>, nouns: Array<string>) -> Array<i64> {
+    let tl: string = pj_lower_str(h.text);
+    let ttl: string = pj_lower_str(h.title);
+    var cov: i64 = 0;
+    for j in 0..len(terms) { if pj_word_present(tl, terms[j], true) { cov = cov + 1; } }
+    var title_hit: bool = false;
+    for j in 0..len(nouns) { if pj_word_present(ttl, nouns[j], true) { title_hit = true; } }
+    for j in 0..len(terms) { if pj_word_present(ttl, terms[j], true) { title_hit = true; } }
+    var th: i64 = 0;
+    if title_hit { th = 1; }
+    return [cov, th];
+}
+
+fn pj_winner_weak(hits: Array<PandoraHit>, offs: Array<i64>, order: Array<i64>, terms: Array<string>, nouns: Array<string>, author: string) -> bool {
+    if len(order) == 0 { return true; }
+    let h: PandoraHit = hits[order[0]];
+    let bc: Array<i64> = pj_hit_coverage(h, terms, nouns);
+    if bc[0] < 2 && bc[1] == 0 { return true; }
+    if pj_frontmatter(pj_lower_str(h.text)) { return true; }
+    if pj_apparatus(h, offs[order[0]], author) { return true; }
+    return false;
+}
+
+// Capitalised name words mined frm an atom meaning (the library's
+// own cross-references: "the Rubaiyat of Omar Khayyam").
+fn pj_mine_names(meaning: string) -> Array<string> {
+    let toks: Array<string> = pj_raw_tokens(meaning);
+    var out: Array<string> = [];
+    var i: i64 = 1;
+    while i < len(toks) {
+        let t: string = toks[i];
+        if len(t) >= 2 {
+            let c0: i64 = ord_at(t, 0) & 255;
+            if c0 >= 65 && c0 <= 90 {
+                let low: string = pj_lower_str(t);
+                if !pj_contains(" the a an in on of is are was were it its as at by for with from sometimes called also see one two ", " " + low + " ") {
+                    if !pj_in_list(out, low) { push(out, low); }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Normalise a concept string for use as query words: hyphens become
+// spaces (multi-word concepts contribute their words).
+fn pj_concept_words(s: string) -> string {
+    var parts: Array<string> = [];
+    for i in 0..len(s) {
+        let c: i64 = ord_at(s, i) & 255;
+        if c == 45 { push(parts, " "); } else { push(parts, chr(c)); }
+    }
+    return join(parts, "");
+}
+
+// Derivational stems for a missing atom concept (electricity ->
+// electric). Each is tried against the atom endpoint as-is.
+fn pj_derivations(target: string) -> Array<string> {
+    var out: Array<string> = [];
+    let n: i64 = len(target);
+    if n > 4 && substring(target, n - 3, 3) == "ity" { push(out, substring(target, 0, n - 3)); }
+    if n > 5 && substring(target, n - 4, 4) == "ness" { push(out, substring(target, 0, n - 4)); }
+    if n > 3 && substring(target, n - 3, 3) == "ies" { push(out, substring(target, 0, n - 3) + "y"); }
+    if n > 3 && substring(target, n - 2, 2) == "es" { push(out, substring(target, 0, n - 2)); }
+    if n > 3 && substring(target, n - 1, 1) == "s" { push(out, substring(target, 0, n - 1)); }
+    return out;
+}
+
+// Atom sense form class: 2 = bare cross-reference (defines nothing),
+// 1 = wrong form for a substance question (relational gloss, or a
+// verb/adjective sense while a noun sense exists), 0 = plain sense.
+// (Usage-based sense ranking was evaluated and rejected on evidence:
+// corpus usage frequency does not track the general sense — see the
+// results doc.)
+fn pj_sense_class(h: PandoraHit, any_noun: bool) -> i64 {
+    let m: string = pj_lower_str(h.meaning);
+    var t: string = m;
+    var a: i64 = 0;
+    while a < len(t) && ord_at(t, a) == 32 { a = a + 1; }
+    if a > 0 { t = substring(t, a, len(t) - a); }
+    if len(t) < 60 && pj_find(t, "see ", 0) == 0 { return 2; }
+    if pj_find(t, "of or pertaining to", 0) == 0 { return 1; }
+    if any_noun {
+        if pj_find(h.pos, "v.", 0) == 0 { return 1; }
+        if h.pos == "a." { return 1; }
+    }
+    return 0;
+}
+
+// Stable class sort of atom senses, best class first.
+fn pj_rank_senses(hits: Array<PandoraHit>) -> Array<PandoraHit> {
+    var any_noun: bool = false;
+    for i in 0..len(hits) { if pj_find(hits[i].pos, "n.", 0) == 0 { any_noun = true; } }
+    var classes: Array<i64> = [];
+    for i in 0..len(hits) { push(classes, pj_sense_class(hits[i], any_noun)); }
+    var out: Array<PandoraHit> = [];
+    var cls: i64 = 0;
+    while cls <= 2 {
+        for i in 0..len(hits) { if classes[i] == cls { push(out, hits[i]); } }
+        cls = cls + 1;
+    }
+    return out;
+}
+
+// pandora_ask: era gate first (unchanged). Definition intent takes
+// the atom path with sense form ranking, a derivational fallback, and
+// finally pooled passage search. General questions pool candidates
+// across formulations, rerank them client-side, and present the best
+// five — or abstain when no candidate clears the presentation bar.
 fn pandora_ask(question: string) -> PandoraResult {
-    // Era gate first (Phase 2 WS-B): a post-1923 subject is a genuine
-    // UNKNOWN for this pre-1923 corpus — abstain without consulting
-    // the service, and never let period senses answer it by accident.
     if pandora_era_gate(question) {
         var gated: PandoraResult = pj_none_result();
         gated.attempts = 0;
         return gated;
     }
+    var calls: i64 = 0;
     var flag: Array<bool> = [false];
-    let target: string = pandora_def_target(question,flag);
+    let target: string = pandora_def_target(question, flag);
     if flag[0] && len(target) > 0 {
         var r: PandoraResult = pandora_atom(target);
-        if r.kind == "atom" { r.pass_used = 1; r.attempts = 1; return r; }
-        var r2: PandoraResult = pandora_search(target,5);
-        if r2.kind == "search" { r2.pass_used = 2; r2.attempts = 2; return r2; }
+        calls = calls + 1;
+        if r.kind == "atom" {
+            var rr: PandoraResult = r;
+            rr.hits = pj_rank_senses(r.hits);
+            rr.pass_used = 1;
+            rr.attempts = calls;
+            return rr;
+        }
+        var unavail: bool = r.state == "UNAVAILABLE";
+        let stems: Array<string> = pj_derivations(target);
+        var si: i64 = 0;
+        var found: bool = false;
+        var out: PandoraResult = pj_none_result();
+        while si < len(stems) && !found {
+            var rs: PandoraResult = pandora_atom(stems[si]);
+            calls = calls + 1;
+            if rs.kind == "atom" {
+                var rr2: PandoraResult = rs;
+                rr2.hits = pj_rank_senses(rs.hits);
+                rr2.pass_used = 1;
+                rr2.attempts = calls;
+                out = rr2;
+                found = true;
+            }
+            if rs.state == "UNAVAILABLE" { unavail = true; }
+            si = si + 1;
+        }
+        if found { return out; }
+        var dterms: Array<string> = pandora_terms(question);
+        if !pj_in_list(dterms, target) { push(dterms, target); }
+        var dr: PandoraResult = pj_pooled_ask(question, dterms, calls);
+        if dr.kind == "search" { return dr; }
         var none: PandoraResult = pj_none_result();
-        if r.state == "UNAVAILABLE" || r2.state == "UNAVAILABLE" { none.state = "UNAVAILABLE"; }
-        none.attempts = 2;
+        if unavail || dr.state == "UNAVAILABLE" { none.state = "UNAVAILABLE"; }
+        none.attempts = dr.attempts;
         return none;
     }
     var terms: Array<string> = pandora_terms(question);
     if len(terms) == 0 { return pj_none_result(); }
-    let q1: string = join(terms," ");
-    var a: PandoraResult = pandora_search(q1,5);
-    if a.kind == "search" { a.pass_used = 1; a.attempts = 1; return a; }
-    var unavail: bool = a.state == "UNAVAILABLE";
-    var reduced: string = "";
-    if len(terms) >= 2 { reduced = terms[0] + " " + terms[1]; } else { reduced = pj_longest(terms); }
-    if reduced != q1 {
-        var b: PandoraResult = pandora_search(reduced,5);
-        if b.kind == "search" { b.pass_used = 2; b.attempts = 2; return b; }
-        if b.state == "UNAVAILABLE" { unavail = true; }
-    }
-    if len(terms) >= 3 {
-        let longest: string = pj_longest(terms);
-        if longest != q1 && longest != reduced {
-            var c: PandoraResult = pandora_search(longest,5);
-            if c.kind == "search" { c.pass_used = 3; c.attempts = 3; return c; }
-            if c.state == "UNAVAILABLE" { unavail = true; }
+    return pj_pooled_ask(question, terms, 0);
+}
+
+// The pooled general path, shared by general questions and the
+// definition fallback. base_calls counts service calls already made.
+fn pj_pooled_ask(question: string, terms: Array<string>, base_calls: i64) -> PandoraResult {
+    var calls: i64 = base_calls;
+    var unavail: bool = false;
+    let nouns: Array<string> = pandora_proper_nouns(question);
+    var author: string = pj_author_noun(question, nouns);
+    var forms: Array<string> = [];
+    var f1: string = join(terms, " ");
+    if len(terms) >= 2 { push(forms, f1); }
+    if len(terms) >= 3 { push(forms, terms[0] + " " + terms[1]); }
+    var topic: Array<string> = [];
+    for i in 0..len(terms) { if !pj_qverb(terms[i]) { push(topic, terms[i]); } }
+    if len(topic) == 0 { topic = terms; }
+    let f2: string = join(topic, " ");
+    if len(topic) >= 2 && f2 != f1 { push(forms, f2); }
+    var strong: Array<string> = [];
+    for i in 0..len(nouns) { if !pj_in_list(strong, nouns[i]) { push(strong, nouns[i]); } }
+    var rounds: i64 = 0;
+    while rounds < 2 {
+        var bi: i64 = -1;
+        var bl: i64 = -1;
+        for i in 0..len(terms) {
+            if pj_in_list(strong, terms[i]) { continue; }
+            if len(terms[i]) > bl { bl = len(terms[i]); bi = i; }
         }
+        if bi < 0 { break; }
+        push(strong, terms[bi]);
+        rounds = rounds + 1;
+    }
+    let f3: string = join(strong, " ");
+    if len(strong) >= 2 && f3 != f1 && f3 != f2 { push(forms, f3); }
+    // gather pools
+    var hits: Array<PandoraHit> = [];
+    var sscores: Array<i64> = [];
+    var offs: Array<i64> = [];
+    var hpass: Array<i64> = [];
+    var fi: i64 = 0;
+    while fi < len(forms) {
+        var ph: Array<PandoraHit> = [];
+        var ps: Array<i64> = [];
+        var po: Array<i64> = [];
+        let code: i64 = pj_pool_search(forms[fi], ph, ps, po);
+        calls = calls + 1;
+        if code < 0 { unavail = true; }
+        if code > 0 {
+            var fmax: i64 = 1;
+            for t in 0..len(ps) { if ps[t] > fmax { fmax = ps[t]; } }
+            var i: i64 = 0;
+            while i < len(ph) {
+                let nrm: i64 = ps[i] * 1000 / fmax;
+                var dj: i64 = -1;
+                for j in 0..len(hits) { if len(ph[i].chunk) > 0 && hits[j].chunk == ph[i].chunk { dj = j; } }
+                if dj < 0 { push(hits, ph[i]); push(sscores, nrm); push(offs, po[i]); push(hpass, fi + 1); }
+                else { sscores = pj_bump(sscores, dj, nrm); }
+                i = i + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    // The author attribution is only trusted when the pool actually
+    // contains a book by that author (his name in a source title);
+    // otherwise the noun is a character or a subject, and author
+    // signals (apparatus demotion) must not fire.
+    if len(author) > 0 {
+        var seen: bool = false;
+        for i in 0..len(hits) { if pj_word_present(pj_lower_str(hits[i].title), author, true) { seen = true; } }
+        if !seen { author = ""; }
+    }
+    var order: Array<i64> = pj_rerank_order(hits, sscores, offs, terms, nouns, author);
+    // expansion formulations, only while the pooled best is weak
+    if pj_winner_weak(hits, offs, order, terms, nouns, author) {
+        var cand: Array<string> = [];
+        var mining: Array<string> = [];
+        for i in 0..len(terms) { if pj_in_list(nouns, terms[i]) { push(mining, terms[i]); } }
+        for i in 0..len(terms) { if !pj_in_list(mining, terms[i]) { push(mining, terms[i]); } }
+        var ti: i64 = 0;
+        while ti < len(mining) && ti < 4 {
+            var ar: PandoraResult = pandora_atom(mining[ti]);
+            calls = calls + 1;
+            if ar.state == "UNAVAILABLE" { unavail = true; }
+            if ar.kind == "atom" {
+                for hi in 0..len(ar.hits) {
+                    let mined: Array<string> = pj_mine_names(ar.hits[hi].meaning);
+                    for mi in 0..len(mined) {
+                        if !pj_in_list(terms, mined[mi]) && !pj_in_list(cand, mined[mi]) { push(cand, mined[mi]); }
+                    }
+                    for yi in 0..len(ar.hits[hi].synonyms) {
+                        var syn: string = pj_concept_words(pj_lower_str(ar.hits[hi].synonyms[yi]));
+                        if len(syn) > 0 && !pj_in_list(terms, syn) && !pj_in_list(cand, syn) { push(cand, syn); }
+                    }
+                }
+            }
+            ti = ti + 1;
+        }
+        if len(hits) > 0 {
+            var dom_title: string = "";
+            var dom_n: i64 = 0;
+            for i in 0..len(hits) {
+                var cnt: i64 = 0;
+                for j in 0..len(hits) { if hits[j].source == hits[i].source { cnt = cnt + 1; } }
+                if cnt > dom_n { dom_n = cnt; dom_title = hits[i].title; }
+            }
+            let tw: Array<string> = pandora_terms(dom_title);
+            var title_words: Array<string> = [];
+            for i in 0..len(tw) {
+                if !pj_in_list(terms, tw[i]) && !pj_in_list(cand, tw[i]) { push(cand, tw[i]); push(title_words, tw[i]); }
+            }
+            var wi: i64 = 0;
+            while wi < len(title_words) && wi < 3 {
+                var ar2: PandoraResult = pandora_atom(title_words[wi]);
+                calls = calls + 1;
+                if ar2.kind == "atom" {
+                    for hi in 0..len(ar2.hits) {
+                        for yi in 0..len(ar2.hits[hi].synonyms) {
+                            var syn2: string = pj_concept_words(pj_lower_str(ar2.hits[hi].synonyms[yi]));
+                            if len(syn2) > 0 && !pj_in_list(terms, syn2) && !pj_in_list(cand, syn2) { push(cand, syn2); }
+                        }
+                    }
+                }
+                wi = wi + 1;
+            }
+        }
+        var ci: i64 = 0;
+        var exp_forms: i64 = 0;
+        var still_weak: bool = true;
+        while ci < len(cand) && exp_forms < 6 && still_weak {
+            var parts: Array<string> = [];
+            for i in 0..len(topic) { push(parts, topic[i]); }
+            let cw: Array<string> = pandora_words(cand[ci]);
+            for i in 0..len(cw) { if !pj_in_list(parts, cw[i]) { push(parts, cw[i]); } }
+            if len(parts) >= 2 {
+                let q: string = join(parts, " ");
+                var tried: bool = false;
+                for i in 0..len(forms) { if forms[i] == q { tried = true; } }
+                if !tried {
+                    push(forms, q);
+                    var ph2: Array<PandoraHit> = [];
+                    var ps2: Array<i64> = [];
+                    var po2: Array<i64> = [];
+                    let code2: i64 = pj_pool_search(q, ph2, ps2, po2);
+                    calls = calls + 1;
+                    exp_forms = exp_forms + 1;
+                    if code2 < 0 { unavail = true; }
+                    if code2 > 0 {
+                        var fmax2: i64 = 1;
+                        for t in 0..len(ps2) { if ps2[t] > fmax2 { fmax2 = ps2[t]; } }
+                        var i2: i64 = 0;
+                        while i2 < len(ph2) {
+                            let nrm2: i64 = ps2[i2] * 1000 / fmax2;
+                            var dj2: i64 = -1;
+                            for j in 0..len(hits) { if len(ph2[i2].chunk) > 0 && hits[j].chunk == ph2[i2].chunk { dj2 = j; } }
+                            if dj2 < 0 { push(hits, ph2[i2]); push(sscores, nrm2); push(offs, po2[i2]); push(hpass, len(forms)); }
+                            else { sscores = pj_bump(sscores, dj2, nrm2); }
+                            i2 = i2 + 1;
+                        }
+                    }
+                    order = pj_rerank_order(hits, sscores, offs, terms, nouns, author);
+                    still_weak = pj_winner_weak(hits, offs, order, terms, nouns, author);
+                }
+            }
+            ci = ci + 1;
+        }
+        order = pj_rerank_order(hits, sscores, offs, terms, nouns, author);
+    }
+    if len(order) == 0 {
+        var none: PandoraResult = pj_none_result();
+        if unavail { none.state = "UNAVAILABLE"; }
+        none.attempts = calls;
+        return none;
+    }
+    let win: PandoraHit = hits[order[0]];
+    let wc: Array<i64> = pj_hit_coverage(win, terms, nouns);
+    if wc[0] < 2 && wc[1] == 0 {
+        var none2: PandoraResult = pj_none_result();
+        if unavail && len(hits) == 0 { none2.state = "UNAVAILABLE"; }
+        none2.attempts = calls;
+        return none2;
     }
     var out: PandoraResult = pj_none_result();
-    if unavail { out.state = "UNAVAILABLE"; }
-    out.attempts = 3;
+    out.kind = "search";
+    out.state = "OK";
+    out.pass_used = hpass[order[0]];
+    out.attempts = calls;
+    out.query_used = forms[hpass[order[0]] - 1];
+    var n: i64 = 0;
+    while n < len(order) && n < 8 {
+        push(out.hits, hits[order[n]]);
+        n = n + 1;
+    }
     return out;
 }
