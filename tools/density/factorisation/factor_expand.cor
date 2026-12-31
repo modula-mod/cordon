@@ -1,0 +1,190 @@
+// tools/density/factorisation/factor_expand.cor — Density Engine 3
+// (FACTORISATION): the .cfac v1 expander, in Cordon.
+//
+// Reads a .cfac artefact (see DENSITY-FACTORISATION-DESIGN.md) and its
+// parent CINF, verifies the parent binding (sha256 of the parent file must
+// equal the hash in the .cfac trailer, and the parent's own FNV-1a
+// checksum must verify), expands every factorised segment (W = A * B),
+// splices raw and expanded segments into the parent's weight stream, and
+// writes a round-trip CINF with a recomputed FNV-1a checksum — a file the
+// stock harness (v1-eval, bc-train, v1-sampler) loads unmodified.
+//
+// Usage: factor_expand <in.cfac> <parent.cinf> <out.cinf>
+//
+// The .cfac artefact is a CANDIDATE format for the Ratchet Guardian.
+// Expansion proves the format is complete and self-contained; it makes no
+// capability claim — that is the battery's job, run on the expanded file.
+
+fn fx_require(cond: bool, msg: string) {
+    if !cond {
+        print("factor_expand: ERROR " + msg + "\n");
+        exit(1);
+    }
+}
+
+fn fx_get_u32(var b: Array<u8>, pos: i64) -> i64 {
+    let b0: i64 = b[pos];
+    let b1: i64 = b[pos + 1];
+    let b2: i64 = b[pos + 2];
+    let b3: i64 = b[pos + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn fx_put_u32(var b: Array<u8>, pos: i64, v: i64) {
+    b[pos] = v & 255;
+    b[pos + 1] = (v >> 8) & 255;
+    b[pos + 2] = (v >> 16) & 255;
+    b[pos + 3] = (v >> 24) & 255;
+}
+
+fn fx_put_i64(var b: Array<u8>, pos: i64, v: i64) {
+    for k in 0..8 {
+        b[pos + k] = (v >> (k * 8)) & 255;
+    }
+}
+
+fn fx_get_i64(var b: Array<u8>, pos: i64) -> i64 {
+    var v: i64 = 0;
+    for k in 0..8 {
+        let bk: i64 = b[pos + k];
+        v = v | (bk << (k * 8));
+    }
+    return v;
+}
+
+// f32 <-> bits, via f64 (same construction as inf/inf_ckpt.cor).
+fn fx_f32_to_u32(x: f32) -> i64 {
+    if x == 0.0 { return 0; }
+    let d: f64 = x * 1.0;
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let exp64: i64 = (bits >> 52) & 2047;
+    let mant64: i64 = bits & 4503599627370495;
+    if exp64 == 0 { return sign << 31; }
+    var exp32: i64 = exp64 - 1023 + 127;
+    if exp32 <= 0 { return sign << 31; }
+    if exp32 >= 255 { return (sign << 31) | (255 << 23); }
+    let mant32: i64 = (mant64 >> 29) & 8388607;
+    return (sign << 31) | (exp32 << 23) | mant32;
+}
+
+fn fx_u32_to_f32(u: i64) -> f32 {
+    let sign: i64 = (u >> 31) & 1;
+    let exp32: i64 = (u >> 23) & 255;
+    let mant32: i64 = u & 8388607;
+    if exp32 == 0 { return 0.0; }
+    let exp64: i64 = exp32 - 127 + 1023;
+    let bits: i64 = (sign << 63) | (exp64 << 52) | (mant32 << 29);
+    let d: f64 = bits_f64(bits);
+    let out: f32 = d;
+    return out;
+}
+
+fn fx_fnv1a(var b: Array<u8>, n: i64) -> i64 {
+    var h: i64 = 1469598103934665603;
+    for i in 0..n {
+        let bv: i64 = b[i];
+        h = (h ^ bv) * 1099511628211;
+    }
+    return h;
+}
+
+fn fx_hex32(var b: Array<u8>, pos: i64) -> string {
+    let hexd: string = "0123456789abcdef";
+    var s: string = "";
+    for i in 0..32 {
+        let v: i64 = b[pos + i];
+        s = s + substring(hexd, (v >> 4) & 15, 1) + substring(hexd, v & 15, 1);
+    }
+    return s;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    fx_require(len(a) == 3, "usage: factor_expand <in.cfac> <parent.cinf> <out.cinf>");
+    var cf: Array<u8> = read_bytes(a[0]);
+    var src: Array<u8> = read_bytes(a[1]);
+    fx_require(len(cf) >= 16 + 36, "cfac too small");
+    fx_require(cf[0] == 67 && cf[1] == 70 && cf[2] == 65 && cf[3] == 67, "not a CFAC file");
+    let ver: i64 = fx_get_u32(cf, 4);
+    fx_require(ver == 1, "unsupported cfac version");
+    let np: i64 = fx_get_u32(cf, 8);
+    let nseg: i64 = fx_get_u32(cf, 12);
+
+    // Parent checks: CINF magic, FNV self-checksum, sha256 binding.
+    fx_require(len(src) >= 52 && src[0] == 67 && src[1] == 73 && src[2] == 78 && src[3] == 70,
+        "parent is not CINF");
+    let payload: i64 = len(src) - 8;
+    let stored: i64 = fx_get_i64(src, payload);
+    fx_require(stored == fx_fnv1a(src, payload), "parent CINF checksum mismatch");
+    let nm: i64 = fx_get_u32(src, 32);
+    let woff: i64 = 44 + nm * 8;
+    let src_np: i64 = (len(src) - woff - 8) / 4;
+    fx_require(src_np == np, "cfac np does not match parent np");
+    let trailer: i64 = len(cf) - 36;
+    let bound: string = fx_hex32(cf, trailer);
+    let actual: string = sha256(read_file(a[1]));
+    fx_require(bound == actual, "cfac parent hash does not match parent file");
+    let nseg_check: i64 = fx_get_u32(cf, trailer + 32);
+    fx_require(nseg_check == nseg, "cfac segment count check mismatch");
+
+    // Output = parent copy; weight stream replaced segment by segment.
+    var out: Array<u8> = src;
+    var p: i64 = 16;
+    var covered: i64 = 0;
+    var nfact: i64 = 0;
+    for s in 0..nseg {
+        fx_require(p < trailer, "segment overruns cfac");
+        let kind: i64 = cf[p];
+        let off: i64 = fx_get_u32(cf, p + 1);
+        p = p + 5;
+        fx_require(off >= covered, "segments out of order");
+        if kind == 0 {
+            let n: i64 = fx_get_u32(cf, p);
+            p = p + 4;
+            fx_require(p + n * 4 <= trailer, "raw segment overruns cfac");
+            for i in 0..n {
+                let v: i64 = fx_get_u32(cf, p + i * 4);
+                fx_put_u32(out, woff + (off + i) * 4, v);
+            }
+            p = p + n * 4;
+            covered = off + n;
+        } else {
+            fx_require(kind == 1, "unknown segment kind");
+            let m: i64 = fx_get_u32(cf, p);
+            let n: i64 = fx_get_u32(cf, p + 4);
+            let r: i64 = fx_get_u32(cf, p + 8);
+            p = p + 12;
+            let na: i64 = m * r;
+            let nb: i64 = r * n;
+            fx_require(p + (na + nb) * 4 <= trailer, "factor segment overruns cfac");
+            var fa: Array<f32> = zeros_f32(na);
+            var fb: Array<f32> = zeros_f32(nb);
+            for i in 0..na { fa[i] = fx_u32_to_f32(fx_get_u32(cf, p + i * 4)); }
+            p = p + na * 4;
+            for i in 0..nb { fb[i] = fx_u32_to_f32(fx_get_u32(cf, p + i * 4)); }
+            p = p + nb * 4;
+            for i in 0..m {
+                for j in 0..n {
+                    var acc: f64 = 0.0;
+                    for k in 0..r {
+                        acc = acc + fa[i * r + k] * 1.0 * (fb[k * n + j] * 1.0);
+                    }
+                    let v: f32 = acc;
+                    fx_put_u32(out, woff + (off + i * n + j) * 4, fx_f32_to_u32(v));
+                }
+            }
+            covered = off + m * n;
+            nfact = nfact + 1;
+        }
+    }
+    fx_require(p == trailer, "cfac payload does not end at trailer");
+    fx_require(covered == np, "segments do not cover the full weight stream");
+
+    let csum: i64 = fx_fnv1a(out, payload);
+    fx_put_i64(out, payload, csum);
+    let ok: bool = write_bytes(a[2], out);
+    fx_require(ok, "write failed");
+    print("EXPANDED cfac segments=" + str_i64(nseg) + " factorised=" + str_i64(nfact)
+        + " np=" + str_i64(np) + " parent_sha256=" + bound + "\n");
+}
