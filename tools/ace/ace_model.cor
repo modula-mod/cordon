@@ -1510,6 +1510,100 @@ fn ace_probe_a2a(model_path: string, items_path: string, out_path: string) {
     eprint("PROBE DONE n=" + str_i64(len(items)) + " hits=" + str_i64(hits) + " -> " + out_path);
 }
 
+// ---------------------------------------------------------------------------
+// STaR round (mission/star-round): temperature sampler for A2a checkpoints.
+// samplea2a MODEL.cinf ITEMS.tsv OUT.tsv K TEMP_MILLI SEED
+//   For each item, K independent temperature samples (TEMP_MILLI/1000,
+//   softmax over the full vocab, seeded InfRng per (item, sample)) plus
+//   the greedy trace as sample 0 is NOT included here (use probea2a).
+//   Writes one row per sample: idx, sample_j, structure, raw(escaped).
+//   max_new = 64 (S3 traces are short; greedy probe used 160 and the
+//   observed traces end by EOS far earlier). Read-only on the checkpoint.
+// ---------------------------------------------------------------------------
+
+fn ace_sample_gen(var m: InfModel, var sc: InfStepScratch, prompt: string, temp: f64, topp: f64, var rng: InfRng, var hit_stop: Array<i64>) -> string {
+    hit_stop[0] = 0; hit_stop[1] = 0; hit_stop[2] = 0;
+    var st: InfStreamState = inf_alloc_state(m.cfg);
+    var p_ids: Array<i64> = inf_tok_encode(m.tok, prompt);
+    for i in 0..len(p_ids) { inf_step_token(m, p_ids[i], st, sc); }
+    var dec: string = "";
+    var single: Array<i64> = [0];
+    let V: i64 = m.cfg.V;
+    let eos_id: i64 = inf_eos_id();
+    for step in 0..64 {
+        var mx: f64 = -1000000000.0;
+        for v in 0..V { if (sc.logits[v] * 1.0) > mx { mx = (sc.logits[v] * 1.0); } }
+        var probs: Array<f64> = [];
+        var tot: f64 = 0.0;
+        for v in 0..V {
+            let pr: f64 = exp(((sc.logits[v] * 1.0) - mx) / temp);
+            push(probs, pr);
+            tot = tot + pr;
+        }
+        // Nucleus (top-p) truncation: repeatedly take the largest
+        // remaining probability until the cumulative mass reaches
+        // topp * tot; tokens outside the nucleus get zero mass.
+        var used: Array<i64> = [];
+        for v in 0..V { push(used, 0); }
+        var cum_mass: f64 = 0.0;
+        var nuc_mass: f64 = 0.0;
+        var guard: i64 = 0;
+        while cum_mass < topp * tot && guard < V {
+            var bv: i64 = -1;
+            var bp: f64 = -1.0;
+            for v in 0..V { if used[v] == 0 && probs[v] > bp { bp = probs[v]; bv = v; } }
+            if bv < 0 { break; }
+            used[bv] = 1;
+            cum_mass = cum_mass + bp;
+            nuc_mass = nuc_mass + bp;
+            guard = guard + 1;
+        }
+        let u: f64 = inf_rng_uniform(rng) * nuc_mass;
+        var cum: f64 = 0.0;
+        var pick: i64 = eos_id;
+        var done_pick: bool = false;
+        for v in 0..V {
+            if used[v] == 1 {
+                cum = cum + probs[v];
+                if !done_pick && u <= cum { pick = v; done_pick = true; }
+            }
+        }
+        if pick == eos_id { hit_stop[0] = 1; hit_stop[1] = 2; break; }
+        hit_stop[2] = step + 1;
+        single[0] = pick;
+        dec = dec + inf_tok_decode(m.tok, single);
+        if ep_find_sub(dec, "\nUser:") >= 0 || ep_find_sub(dec, "<|endoftext|>") >= 0 || ep_find_sub(dec, "END_TURN") >= 0 {
+            hit_stop[0] = 1; hit_stop[1] = 1; break;
+        }
+        inf_step_token(m, pick, st, sc);
+    }
+    var ends: Array<string> = ["\nUser:", "<|endoftext|>", "END_TURN"];
+    for i in 0..len(ends) {
+        let at: i64 = ep_find_sub(dec, ends[i]);
+        if at >= 0 { dec = substring(dec, 0, at); }
+    }
+    return dec;
+}
+
+fn ace_sample_a2a(model_path: string, items_path: string, out_path: string, k: i64, temp_milli: i64, seed: i64) {
+    var items: Array<AceItem> = ace_load_items(items_path);
+    var mdl: InfModel = ace_a2a_read_model(model_path);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    let temp: f64 = to_f64(str_i64(temp_milli)) / 1000.0;
+    var out: string = "";
+    for i in 0..len(items) {
+        for j in 0..k {
+            var rng: InfRng = inf_rng_make(seed + i * 100003 + j * 7919);
+            var hit: Array<i64> = [0, 0, 0];
+            let raw: string = ace_sample_gen(mdl, sc, items[i].prompt, temp, 0.95, rng, hit);
+            out = out + str_i64(i) + "\t" + str_i64(j) + "\t" + items[i].structure + "\t" + ace_escape(raw) + "\n";
+        }
+        if (i + 1) % 50 == 0 { eprint("SAMPLE " + str_i64(i + 1) + "/" + str_i64(len(items))); m01_require(write_file(out_path, out), "write samples (partial)"); }
+    }
+    m01_require(write_file(out_path, out), "write samples");
+    eprint("SAMPLE DONE n=" + str_i64(len(items)) + " k=" + str_i64(k) + " -> " + out_path);
+}
+
 fn ace_a2a_fill(var dst: Array<f32>, src: Array<f32>) {
     for i in 0..len(src) { dst[i] = src[i]; }
 }
@@ -1803,6 +1897,11 @@ fn main() {
         m01_require(len(a) == 8, "bursta2a SRCDIR MIX.tsv OUTDIR STEPS LR SEED BASESTEP");
         var lrf5: f32 = to_f64(a[5]);
         ace_burst_a2a(a[1], a[2], a[3], to_i64(a[4]), lrf5, to_i64(a[6]), to_i64(a[7]));
+        return;
+    }
+    if a[0] == "samplea2a" {
+        m01_require(len(a) == 7, "samplea2a MODEL.cinf ITEMS.tsv OUT.tsv K TEMP_MILLI SEED");
+        ace_sample_a2a(a[1], a[2], a[3], to_i64(a[4]), to_i64(a[5]), to_i64(a[6]));
         return;
     }
     if a[0] == "probea2a" {

@@ -1443,11 +1443,89 @@ fn ctrl_ask(model_path: string, heads_path: string, q_path: string) {
         + " exec_ms=" + str_i64(t3 - t2) + "\n");
 }
 
+// ---------- STaR rationalisation (mission/star-round) ----------
+// star ITEMS.tsv OUT.tsv
+//   For every item: derive the label mechanically (ctrl_derive_label),
+//   execute it with the symbolic executor (ctrl_exec, the AKI role),
+//   and ONLY if the executed text reproduces the item's expected
+//   answer, emit an executor-generated verified trace in the model's
+//   own trace format: <|think|><rationale><|answer|><exec text>.
+//   The rationale is a deterministic template over (op, a1, a2, phrase);
+//   the answer value comes from ctrl_exec alone, never from the item's
+//   completion field. Any mismatch or OOV item fails the run (exit 1).
+//   OUT rows: idx, structure, op, exec_text, trace(escaped).
+
+fn star_escape(s: string) -> string {
+    var out: string = "";
+    for i in 0..len(s) {
+        let b: i64 = ord_at(s, i);
+        var done: bool = false;
+        if b == 92 { out = out + "\\\\"; done = true; }
+        if !done && b == 10 { out = out + "\\n"; done = true; }
+        if !done && b == 9 { out = out + "\\t"; done = true; }
+        if !done { out = out + chr(b); }
+    }
+    return out;
+}
+
+fn star_place_name(p: i64) -> string {
+    if p == 0 { return "ones"; }
+    if p == 1 { return "tens"; }
+    if p == 2 { return "hundreds"; }
+    return "thousands";
+}
+
+fn star_rationale(lab: CLabel, r: CExec) -> string {
+    let t: string = r.text;
+    if lab.op == 0 { return "Reading " + str_i64(lab.a1) + " by places, the " + star_place_name(lab.a2) + " digit is " + t + "."; }
+    if lab.op == 1 { return "Reading " + str_i64(lab.a1) + " by places, the " + star_place_name(lab.a2) + " digit is worth " + t + "."; }
+    if lab.op == 2 { return "The digit " + str_i64(lab.a2) + " in " + str_i64(lab.a1) + " is worth " + t + "."; }
+    if lab.op == 3 { return str_i64(lab.a1) + " + " + str_i64(lab.a2) + " = " + t + "."; }
+    if lab.op == 4 { return str_i64(lab.a1) + " tens and " + str_i64(lab.a2) + " ones make " + t + "."; }
+    if lab.op == 5 { return str_i64(lab.a1) + " - " + str_i64(lab.a2) + " = " + t + "."; }
+    if lab.op == 6 { return str_i64(lab.a1) + " expands to " + t + "."; }
+    if lab.op == 7 { return lab.phrase + " in digits is " + t + "."; }
+    if lab.op == 8 { return str_i64(lab.a1) + " in words is " + t + "."; }
+    if lab.op == 9 {
+        if lab.a2 == 1 { return str_i64(lab.a1) + " + 10 = " + t + "."; }
+        return str_i64(lab.a1) + " - 10 = " + t + ".";
+    }
+    if lab.op == 10 { return "Rounding " + str_i64(lab.a1) + " to the nearest ten gives " + t + "."; }
+    if lab.op == 11 { return str_i64(lab.a1) + " + " + str_i64(lab.a2) + " = " + t + "."; }
+    return "";
+}
+
+fn ctrl_star(items_path: string, out_path: string) -> i64 {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    var out: string = "";
+    var bad: i64 = 0;
+    for i in 0..len(items) {
+        let lab: CLabel = ctrl_derive_label(items[i]);
+        let r: CExec = ctrl_exec(lab.op, lab.a1, lab.a2, lab.phrase);
+        if lab.op == 12 || !r.ok || r.text != items[i].expected {
+            bad = bad + 1;
+            print("STAR-FAIL idx=" + str_i64(i) + " family=" + items[i].structure + " op=" + str_i64(lab.op) + " expected=[" + items[i].expected + "] got=[" + r.text + "]\n");
+            continue;
+        }
+        let trace: string = "<|think|>" + star_rationale(lab, r) + "<|answer|>" + r.text;
+        out = out + str_i64(i) + "\t" + items[i].structure + "\t" + str_i64(lab.op) + "\t" + r.text + "\t" + star_escape(trace) + "\n";
+    }
+    ctrl_require(write_file(out_path, out), "write star traces");
+    print("STAR total=" + str_i64(len(items)) + " rationalised=" + str_i64(len(items) - bad) + " failed=" + str_i64(bad) + "\n");
+    return bad;
+}
+
 // ---------- main ----------
 
 fn main() {
     let a: Array<string> = args();
     ctrl_require(len(a) >= 1, "usage: controller <labels|ops|dump|train|eval|gencomp|evalcomp|ask> ...");
+    if a[0] == "star" {
+        ctrl_require(len(a) == 3, "star ITEMS OUT");
+        let bad: i64 = ctrl_star(a[1], a[2]);
+        if bad > 0 { exit(1); }
+        return;
+    }
     if a[0] == "labels" {
         ctrl_require(len(a) == 3, "labels ITEMS OUT");
         var items: Array<CItem> = ctrl_load_items(a[1]);
