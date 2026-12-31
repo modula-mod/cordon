@@ -1,0 +1,138 @@
+// vp_store.cor — vp_store(artefact) -> chunk store (Density
+// Engines, engine 6). Splits the INT8 BCQ serving artefact into
+// per-tensor chunks: each chunk file is the tensor's own BCQ
+// section, byte-exact, named by its SHA-256 (content-addressed,
+// Mission-03 discipline). The manifest binds the set. Two proofs
+// run before success is printed: (1) the chunk files on disk
+// reassemble, in order, into the artefact byte-for-byte (sha256
+// equality); (2) every chunk decodes to exactly the tensor the
+// artefact itself decodes to.
+//   vp_store --bcq weights.bcq --outdir dir --model s90163
+fn vp_t_equal(a: BCQT, b: BCQT) -> bool {
+    if a.n != b.n {
+        return false;
+    }
+    if len(a.scales) != len(b.scales) {
+        return false;
+    }
+    if len(a.codes) != len(b.codes) {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < len(a.scales) {
+        if a.scales[i] != b.scales[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(a.codes) {
+        if a.codes[i] != b.codes[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    let bcq: string = vp_flag(a, "--bcq");
+    let dir: string = vp_flag(a, "--outdir");
+    var model_id: string = vp_flag(a, "--model");
+    if model_id == "" {
+        model_id = "model";
+    }
+    if bcq == "" || dir == "" {
+        eprint("usage: vp_store --bcq <weights.bcq> --outdir <dir> [--model <id>]");
+        exit(2);
+    }
+    let rc: i64 = system("mkdir -p " + dir);
+    var fw: BCFile = bc_read_bcq(bcq, "BCQW");
+    if !fw.ok {
+        eprint("vp_store: cannot read artefact " + bcq);
+        exit(1);
+    }
+    let body: string = read_file(bcq);
+    var b: Array<u8> = read_bytes(bcq);
+    if len(b) != len(body) {
+        eprint("vp_store: byte/string length mismatch on artefact");
+        exit(1);
+    }
+    let art_sha: string = sha256(body);
+    let L: i64 = fw.cfg.L;
+    let nt: i64 = len(fw.ts);
+    var man: string = "VPSTORE1\n";
+    man = man + "model " + model_id + "\n";
+    man = man + "artefact " + art_sha + "\n";
+    man = man + "artefact_bytes " + str_i64(len(body)) + "\n";
+    man = man + "vocab " + str_i64(fw.cfg.V) + "\n";
+    man = man + "layers " + str_i64(fw.cfg.L) + "\n";
+    man = man + "width " + str_i64(fw.cfg.D) + "\n";
+    man = man + "heads " + str_i64(fw.cfg.H) + "\n";
+    man = man + "mlp " + str_i64(fw.cfg.MLP) + "\n";
+    man = man + "seq " + str_i64(fw.cfg.W) + "\n";
+    man = man + "step " + str_i64(fw.step) + "\n";
+    man = man + "tensors " + str_i64(nt) + "\n";
+    var p: i64 = 48;
+    var total_params: i64 = 0;
+    var chunk_bytes: i64 = 0;
+    var fnames: Array<string> = [];
+    var i: i64 = 0;
+    while i < nt {
+        let n: i64 = cinf_get_i64(b, p);
+        let ns: i64 = cinf_get_i64(b, p + 8);
+        let plen: i64 = cinf_get_i64(b, p + 16 + ns * 4 + 256);
+        let seclen: i64 = 16 + ns * 4 + 256 + 8 + plen;
+        let slice: string = substring(body, p, seclen);
+        if len(slice) != seclen {
+            eprint("vp_store: short slice at tensor " + str_i64(i));
+            exit(1);
+        }
+        let digest: string = sha256(slice);
+        let fname: string = digest + ".chunk";
+        if !write_file(dir + "/" + fname, slice) {
+            eprint("vp_store: cannot write chunk " + fname);
+            exit(1);
+        }
+        // The chunk on disk must decode to the artefact's tensor.
+        let rd: VPChunkRead = vp_read_chunk(dir, fname, digest);
+        if !rd.ok || !vp_t_equal(rd.t, fw.ts[i]) {
+            eprint("vp_store: chunk decode mismatch at tensor " + str_i64(i));
+            exit(1);
+        }
+        let name: string = vp_tensor_name(i, L);
+        man = man + "chunk " + name + " " + fname + " " + str_i64(seclen) + " " + digest + " " + str_i64(n) + "\n";
+        push(fnames, fname);
+        total_params = total_params + n;
+        chunk_bytes = chunk_bytes + seclen;
+        p = p + seclen;
+        i = i + 1;
+    }
+    if p != len(body) {
+        eprint("vp_store: section walk ended at " + str_i64(p) + " of " + str_i64(len(body)));
+        exit(1);
+    }
+    if !write_file(dir + "/manifest.txt", man) {
+        eprint("vp_store: cannot write manifest");
+        exit(1);
+    }
+    // Proof: the chunk files on disk, read back and concatenated
+    // after the 48-byte header, reproduce the artefact byte-for-
+    // byte (sha256 equality) — the store is the artefact, split.
+    var rebuilt: string = substring(body, 0, 48);
+    i = 0;
+    while i < nt {
+        rebuilt = rebuilt + read_file(dir + "/" + fnames[i]);
+        i = i + 1;
+    }
+    if sha256(rebuilt) != art_sha {
+        eprint("vp_store: reassembly sha256 mismatch");
+        exit(1);
+    }
+    print("VPSTORE ok model=" + model_id + " chunks=" + str_i64(nt) + " params=" + str_i64(total_params));
+    print("  artefact bytes " + str_i64(len(body)) + " sha256 " + art_sha);
+    print("  chunk bytes " + str_i64(chunk_bytes) + " + manifest " + str_i64(len(man)) + " = store " + str_i64(chunk_bytes + len(man)));
+    print("  per-chunk decode equality vs artefact: PASS (" + str_i64(nt) + "/" + str_i64(nt) + ")");
+    print("  reassembly sha256 == artefact sha256: PASS");
+}

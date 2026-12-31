@@ -1,0 +1,703 @@
+// vp_lib.cor — Virtual Parameters for the real Cordon One model
+// (Density Engines Programme, engine 6; DENSITY-ENGINES-PROGRAMME.md §10).
+//
+// Mission-03's proven paging mechanism (core/chunks.cor +
+// runtime/packed.cor) applied to the real model's stored form:
+// the INT8 BCQ artefact (weights.bcq, BCQW). The artefact is split
+// into per-tensor chunks, each chunk the tensor's own BCQ section
+// bytes, content-addressed by SHA-256. A chunk is admitted to the
+// bounded LRU cache only AFTER its bytes hash to the digest the
+// manifest binds — validation before use, exactly as pk_read_chunk.
+// The paged forward (vp_step_stream) mirrors inf_step_stream line
+// for line; matrices are consumed through vp_gemv, which
+// dequantises one row at a time from the cached codes using
+// bc_dequantise's own arithmetic ((q * 1.0) * scale), in
+// inf_gemv's accumulation order — so paged outputs are bit-for-bit
+// the resident BCQ model's outputs, and the ONLY thing paging
+// changes is how many stored bytes are resident at answer time.
+//
+// Claim type (programme §1): (a) LOSSLESS — the chunk store
+// reassembles into the artefact byte-for-byte (sha256-verified at
+// store time), and every decoded tensor equals the artefact's.
+
+struct VPTensor {
+    name: string;
+    file: string;
+    size: i64;
+    digest: string;
+    n: i64;
+    t: BCQT;
+    resident: bool;
+}
+
+struct VPModel {
+    cfg: InfConfig;
+    tok: InfTok;
+    rope_inv_freq: Array<f32>;
+    dir: string;
+    artefact_sha: string;
+    tensors: Array<VPTensor>;
+    capacity: i64;
+    cache_used: i64;
+    cache_high: i64;
+    tick: i64;
+    last_used: Array<i64>;
+    pinned: Array<bool>;
+    hits: i64;
+    misses: i64;
+    evictions: i64;
+    rejected: i64;
+    loads: i64;
+}
+
+struct VPChunkRead {
+    ok: bool;
+    t: BCQT;
+}
+
+struct VPScratch {
+    rowbuf: Array<f32>;
+    s_rms_mix: Array<f32>;
+    s_rms_ffn: Array<f32>;
+    s_w_decay: Array<f32>;
+    s_b_decay: Array<f32>;
+    s_w_beta: Array<f32>;
+    s_b_beta: Array<f32>;
+    s_rms_final: Array<f32>;
+}
+
+// Tensor order is bc_collect's canonical order (bc_quant.cor):
+// wte, then per layer rms_mix wq wk wv wo w_decay b_decay w_beta
+// b_beta rms_ffn w1 w3 w2, then rms_final.
+fn vp_layer_names() -> Array<string> {
+    return ["rms_mix", "wq", "wk", "wv", "wo", "w_decay", "b_decay", "w_beta", "b_beta", "rms_ffn", "w1", "w3", "w2"];
+}
+
+fn vp_tensor_name(idx: i64, L: i64) -> string {
+    if idx == 0 {
+        return "wte";
+    }
+    if idx == 1 + L * 13 {
+        return "rms_final";
+    }
+    let l: i64 = (idx - 1) / 13;
+    let off: i64 = (idx - 1) % 13;
+    let names: Array<string> = vp_layer_names();
+    return "l" + str_i64(l) + "." + names[off];
+}
+
+// The estate's flag convention (runtime/lm.cor's flag_val),
+// restated here so this toolset builds without the LM runtime.
+fn vp_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn vp_empty_t() -> BCQT {
+    return BCQT { codes: [], scales: [], n: 0 };
+}
+
+// Decode one BCQ section (the exact per-section walk of
+// bc_read_bcq, standing alone): n, nscales, scales, huff lens,
+// payload. The section must be consumed exactly.
+fn vp_decode_section(var b: Array<u8>) -> VPChunkRead {
+    let bad: VPChunkRead = VPChunkRead { ok: false, t: vp_empty_t() };
+    if len(b) < 16 + 256 + 8 {
+        return bad;
+    }
+    var p: i64 = 0;
+    let n: i64 = cinf_get_i64(b, p);
+    p = p + 8;
+    let ns: i64 = cinf_get_i64(b, p);
+    p = p + 8;
+    if n < 0 || ns < 0 {
+        return bad;
+    }
+    if p + ns * 4 + 256 + 8 > len(b) {
+        return bad;
+    }
+    var scales: Array<f32> = zeros_f32(ns);
+    var i: i64 = 0;
+    while i < ns {
+        scales[i] = cinf_u32_to_f32(cinf_get_u32(b, p));
+        p = p + 4;
+        i = i + 1;
+    }
+    var lens: Array<i64> = zeros_i64(256);
+    i = 0;
+    while i < 256 {
+        lens[i] = b[p];
+        p = p + 1;
+        i = i + 1;
+    }
+    let plen: i64 = cinf_get_i64(b, p);
+    p = p + 8;
+    if plen < 0 || p + plen != len(b) {
+        return bad;
+    }
+    var huff: CdsHuffModel = cds_huff_from_lens(lens, 256);
+    var ids: Array<i64> = cds_huff_decode(b, p, plen, n, huff);
+    if len(ids) != n {
+        return bad;
+    }
+    var codes: Array<i64> = zeros_i64((n + 7) / 8);
+    var w: i64 = 0;
+    while w < len(codes) {
+        var word: i64 = 0;
+        var k: i64 = 0;
+        while k < 8 {
+            let idx: i64 = w * 8 + k;
+            if idx < n {
+                word = word | ((ids[idx] & 255) << (k * 8));
+            }
+            k = k + 1;
+        }
+        codes[w] = word;
+        w = w + 1;
+    }
+    return VPChunkRead { ok: true, t: BCQT { codes: codes, scales: scales, n: n } };
+}
+
+// Read and validate one chunk file. The SHA-256 of the file's
+// bytes must equal the manifest digest BEFORE the section is
+// decoded or admitted — a flipped byte is refused here, before
+// any use. (Mission-03: pk_read_chunk.)
+fn vp_read_chunk(dir: string, file: string, want_digest: string) -> VPChunkRead {
+    let bad: VPChunkRead = VPChunkRead { ok: false, t: vp_empty_t() };
+    let path: string = dir + "/" + file;
+    if !file_exists(path) {
+        return bad;
+    }
+    let body: string = read_file(path);
+    if sha256(body) != want_digest {
+        return bad;
+    }
+    var b: Array<u8> = zeros_u8(len(body));
+    var i: i64 = 0;
+    while i < len(body) {
+        b[i] = ord_at(body, i);
+        i = i + 1;
+    }
+    return vp_decode_section(b);
+}
+
+// Open a paged model from a chunk store: metadata from the
+// manifest, NO chunk payloads resident. capacity is the cache
+// budget in stored-form bytes. (Mission-03: pk_open_paged.)
+fn vp_open(dir: string, capacity: i64) -> VPModel {
+    var pm: VPModel = VPModel { cfg: InfConfig { V: 0, L: 0, D: 0, H: 0, MLP: 0, W: 0 }, tok: m01_tok(), rope_inv_freq: [], dir: dir, artefact_sha: "", tensors: [], capacity: capacity, cache_used: 0, cache_high: 0, tick: 0, last_used: [], pinned: [], hits: 0, misses: 0, evictions: 0, rejected: 0, loads: 0 };
+    var cv: i64 = 0;
+    var cl: i64 = 0;
+    var cd: i64 = 0;
+    var ch: i64 = 0;
+    var cm: i64 = 0;
+    var cw: i64 = 0;
+    let body: string = read_file(dir + "/manifest.txt");
+    let lines: Array<string> = splitc(body, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = words_of(lines[i]);
+        if len(ws) >= 2 {
+            if ws[0] == "artefact" { pm.artefact_sha = ws[1]; }
+            if ws[0] == "vocab" { cv = to_i64(ws[1]); }
+            if ws[0] == "layers" { cl = to_i64(ws[1]); }
+            if ws[0] == "width" { cd = to_i64(ws[1]); }
+            if ws[0] == "heads" { ch = to_i64(ws[1]); }
+            if ws[0] == "mlp" { cm = to_i64(ws[1]); }
+            if ws[0] == "seq" { cw = to_i64(ws[1]); }
+            if ws[0] == "chunk" {
+                // chunk <name> <file> <size> <digest> <n>
+                var vt: VPTensor = VPTensor { name: ws[1], file: ws[2], size: to_i64(ws[3]), digest: ws[4], n: to_i64(ws[5]), t: vp_empty_t(), resident: false };
+                push(pm.tensors, vt);
+                push(pm.last_used, 0);
+                push(pm.pinned, false);
+            }
+        }
+        i = i + 1;
+    }
+    pm.cfg = InfConfig { V: cv, L: cl, D: cd, H: ch, MLP: cm, W: cw };
+    pm.rope_inv_freq = inf_build_rope_inv_freq(pm.cfg.D / pm.cfg.H);
+    return pm;
+}
+
+// Ensure tensor idx is resident, admitting it through the bounded
+// cache. Returns false when the chunk is invalid (hash/size) or
+// cannot be admitted (oversized, or everything else is pinned).
+// (Mission-03: pk_ensure — LRU eviction, pinning, counters.)
+fn vp_ensure(var pm: VPModel, idx: i64) -> bool {
+    if pm.tensors[idx].resident {
+        pm.hits = pm.hits + 1;
+        pm.tick = pm.tick + 1;
+        pm.last_used[idx] = pm.tick;
+        return true;
+    }
+    pm.misses = pm.misses + 1;
+    let rd: VPChunkRead = vp_read_chunk(pm.dir, pm.tensors[idx].file, pm.tensors[idx].digest);
+    if !rd.ok {
+        pm.rejected = pm.rejected + 1;
+        return false;
+    }
+    if rd.t.n != pm.tensors[idx].n {
+        pm.rejected = pm.rejected + 1;
+        return false;
+    }
+    let need: i64 = pm.tensors[idx].size;
+    if need > pm.capacity {
+        pm.rejected = pm.rejected + 1;
+        return false;
+    }
+    while pm.cache_used + need > pm.capacity {
+        var victim: i64 = -1;
+        var vi: i64 = 0;
+        while vi < len(pm.tensors) {
+            if pm.tensors[vi].resident && !pm.pinned[vi] {
+                if victim < 0 || pm.last_used[vi] < pm.last_used[victim] {
+                    victim = vi;
+                }
+            }
+            vi = vi + 1;
+        }
+        if victim < 0 {
+            pm.rejected = pm.rejected + 1;
+            return false;
+        }
+        pm.cache_used = pm.cache_used - pm.tensors[victim].size;
+        var gone: VPTensor = pm.tensors[victim];
+        gone.t = vp_empty_t();
+        gone.resident = false;
+        pm.tensors[victim] = gone;
+        pm.evictions = pm.evictions + 1;
+    }
+    var slot: VPTensor = pm.tensors[idx];
+    slot.t = rd.t;
+    slot.resident = true;
+    pm.tensors[idx] = slot;
+    pm.cache_used = pm.cache_used + need;
+    if pm.cache_used > pm.cache_high {
+        pm.cache_high = pm.cache_used;
+    }
+    pm.loads = pm.loads + 1;
+    pm.tick = pm.tick + 1;
+    pm.last_used[idx] = pm.tick;
+    return true;
+}
+
+fn vp_pin(var pm: VPModel, name: string) {
+    var i: i64 = 0;
+    while i < len(pm.tensors) {
+        if pm.tensors[i].name == name {
+            pm.pinned[i] = true;
+        }
+        i = i + 1;
+    }
+}
+
+fn vp_alloc_scratch(c: InfConfig) -> VPScratch {
+    var mx: i64 = c.MLP;
+    if c.D > mx { mx = c.D; }
+    return VPScratch {
+        rowbuf: zeros_f32(mx),
+        s_rms_mix: zeros_f32(c.D),
+        s_rms_ffn: zeros_f32(c.D),
+        s_w_decay: zeros_f32(c.D * c.H),
+        s_b_decay: zeros_f32(c.H),
+        s_w_beta: zeros_f32(c.D * c.H),
+        s_b_beta: zeros_f32(c.H),
+        s_rms_final: zeros_f32(c.D)
+    };
+}
+
+// bc_dequantise's own element arithmetic, nothing else:
+// out = (q * 1.0) * (scale * 1.0), computed in f64, held in f32.
+// Index-based: the tensor is read in place — a BCQT passed by
+// value is deep-copied by this runtime (the B1/B2 lesson), and a
+// per-row copy of a 90K-word codes array was the paged path's
+// dominant cost before this discipline was applied.
+fn vp_deq_at(var pm: VPModel, idx: i64, i: i64) -> f32 {
+    let w: i64 = pm.tensors[idx].t.codes[i / 8];
+    let q: i64 = ((w >> ((i % 8) * 8)) & 255) - 128;
+    let s: f64 = pm.tensors[idx].t.scales[i / 512] * 1.0;
+    return (q * 1.0) * s;
+}
+
+fn vp_deq_row(var pm: VPModel, idx: i64, row: i64, cols: i64, var out: Array<f32>) {
+    // Word-wise extraction of the same codes, same (q * 1.0) * s
+    // arithmetic as bc_dequantise — identical values, fewer divisions.
+    // The arrays are bound to locals once per row: walking the
+    // pm.tensors[idx].t chain per element cost ~200x the resident
+    // path's per-element time in generated code (measured).
+    let codes: Array<i64> = pm.tensors[idx].t.codes;
+    let scales: Array<f32> = pm.tensors[idx].t.scales;
+    let base: i64 = row * cols;
+    var i: i64 = 0;
+    var s: f64 = 0.0;
+    while i < cols {
+        let gi: i64 = base + i;
+        if i == 0 || gi % 512 == 0 {
+            let bi2: i64 = gi / 512;
+            let ns: f64 = scales[bi2] * 1.0;
+            s = ns;
+        }
+        let word: i64 = codes[gi / 8];
+        let sub: i64 = gi % 8;
+        var take: i64 = 8 - sub;
+        if take > cols - i { take = cols - i; }
+        let room: i64 = 512 - (gi % 512);
+        if take > room { take = room; }
+        var u: i64 = 0;
+        while u < take {
+            let code: i64 = ((word >> ((sub + u) * 8)) & 255) - 128;
+            out[i + u] = (code * 1.0) * s;
+            u = u + 1;
+        }
+        i = i + take;
+    }
+}
+
+// y[N] = x[K] @ W[K, N] with W paged: inf_gemv's exact loop and
+// accumulation order, dequantising one weight row at a time into
+// the row buffer (Mission-03's residency contract).
+fn vp_gemv(var pm: VPModel, idx: i64, var x: Array<f32>, var y: Array<f32>, K: i64, N: i64, var rowbuf: Array<f32>) {
+    var j: i64 = 0;
+    while j < N {
+        y[j] = 0.0;
+        j = j + 1;
+    }
+    var k: i64 = 0;
+    while k < K {
+        let xv: f32 = x[k];
+        if xv != 0.0 {
+            vp_deq_row(pm, idx, k, N, rowbuf);
+            var jj: i64 = 0;
+            while jj < N {
+                y[jj] = y[jj] + xv * rowbuf[jj];
+                jj = jj + 1;
+            }
+        }
+        k = k + 1;
+    }
+}
+
+// The paged single-token forward: inf_step_stream with weight
+// provenance swapped for the cache — every other line, every
+// accumulation order, every constant identical.
+fn vp_step_stream(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: InfStepScratch, var vs: VPScratch, emit: bool) {
+    let D: i64 = pm.cfg.D;
+    let H: i64 = pm.cfg.H;
+    let HD: i64 = D / H;
+    let MLP: i64 = pm.cfg.MLP;
+    let W: i64 = pm.cfg.W;
+    let V: i64 = pm.cfg.V;
+    let pos: i64 = st.stream_pos;
+    let eps: f32 = 0.00001;
+    let invD: f32 = 1.0 / (D * 1.0);
+    let inv_sqrt_hd: f32 = 1.0 / sqrt(HD * 1.0);
+
+    // Token embedding (ZERO pos_emb!)
+    if !vp_ensure(pm, 0) {
+        eprint("vp: embedding chunk unavailable (invalid or cache cannot admit)");
+        exit(1);
+    }
+    vp_deq_row(pm, 0, tok_id, D, vs.rowbuf);
+    var d: i64 = 0;
+    while d < D {
+        sc.x[d] = vs.rowbuf[d];
+        d = d + 1;
+    }
+
+    var l: i64 = 0;
+    while l < pm.cfg.L {
+        let base: i64 = 1 + l * 13;
+        var ii: i64 = 0;
+        while ii < 13 {
+            if !vp_ensure(pm, base + ii) {
+                eprint("vp: layer chunk unavailable: " + pm.tensors[base + ii].name);
+                exit(1);
+            }
+            ii = ii + 1;
+        }
+        let kind: i64 = inf_layer_kind(l);
+        // Small tensors dequantised whole, by bc_dequantise itself.
+        bc_dequantise(pm.tensors[base + 0].t, vs.s_rms_mix);
+        bc_dequantise(pm.tensors[base + 5].t, vs.s_w_decay);
+        bc_dequantise(pm.tensors[base + 6].t, vs.s_b_decay);
+        bc_dequantise(pm.tensors[base + 7].t, vs.s_w_beta);
+        bc_dequantise(pm.tensors[base + 8].t, vs.s_b_beta);
+        bc_dequantise(pm.tensors[base + 9].t, vs.s_rms_ffn);
+
+        // Pre-RMSNorm 1
+        var ss1: f32 = 0.0;
+        for dd in 0..D {
+            let v: f32 = sc.x[dd];
+            ss1 = ss1 + v * v;
+        }
+        let inv1: f32 = 1.0 / sqrt(ss1 * invD + eps);
+        for dd2 in 0..D {
+            sc.xn[dd2] = sc.x[dd2] * inv1 * vs.s_rms_mix[dd2];
+        }
+
+        // Q, K, V projections
+        let kv_only: bool = !emit && l + 1 == pm.cfg.L && kind == 1;
+        if !kv_only { vp_gemv(pm, base + 1, sc.xn, sc.q, D, D, vs.rowbuf); }
+        vp_gemv(pm, base + 2, sc.xn, sc.k, D, D, vs.rowbuf);
+        vp_gemv(pm, base + 3, sc.xn, sc.v, D, D, vs.rowbuf);
+
+        if kind == 0 {
+            // --- Gated Delta-Rule Recurrent State (O(1) RAM!) ---
+            let S_stride: i64 = HD * HD;
+            for h in 0..H {
+                let hoff: i64 = h * HD;
+                // Compute decay_h and beta_h
+                var a_log: f32 = vs.s_b_decay[h];
+                var b_log: f32 = vs.s_b_beta[h];
+                for dd3 in 0..D {
+                    let xv: f32 = sc.xn[dd3];
+                    a_log = a_log + xv * vs.s_w_decay[dd3 * H + h];
+                    b_log = b_log + xv * vs.s_w_beta[dd3 * H + h];
+                }
+                let dec: f32 = inf_sigmoid(a_log);
+                let bet: f32 = inf_sigmoid(b_log);
+
+                // L2 normalize q_h and k_h
+                var qss: f32 = 0.0;
+                var kss: f32 = 0.0;
+                for i in 0..HD {
+                    let qv: f32 = sc.q[hoff + i];
+                    let kv: f32 = sc.k[hoff + i];
+                    qss = qss + qv * qv;
+                    kss = kss + kv * kv;
+                }
+                let inv_qr: f32 = 1.0 / sqrt(qss + eps);
+                let inv_kr: f32 = 1.0 / sqrt(kss + eps);
+                for i2 in 0..HD {
+                    sc.q[hoff + i2] = sc.q[hoff + i2] * inv_qr;
+                    sc.k[hoff + i2] = sc.k[hoff + i2] * inv_kr;
+                }
+
+                let soff: i64 = h * S_stride;
+                // v_pred = S^T k
+                for j in 0..HD {
+                    sc.v_pred[j] = 0.0;
+                }
+                for i3 in 0..HD {
+                    let ki: f32 = sc.k[hoff + i3];
+                    let row_off: i64 = soff + i3 * HD;
+                    for j2 in 0..HD {
+                        sc.v_pred[j2] = sc.v_pred[j2] + st.layers[l].S[row_off + j2] * ki;
+                    }
+                }
+                // S <- dec * S + bet * k * (v - v_pred)^T, and y = S^T q
+                for j3 in 0..HD {
+                    sc.y[hoff + j3] = 0.0;
+                }
+                for i4 in 0..HD {
+                    let bki: f32 = bet * sc.k[hoff + i4];
+                    let qi: f32 = sc.q[hoff + i4];
+                    let row_off2: i64 = soff + i4 * HD;
+                    for j4 in 0..HD {
+                        let erj: f32 = sc.v[hoff + j4] - sc.v_pred[j4];
+                        let s_new: f32 = dec * st.layers[l].S[row_off2 + j4] + bki * erj;
+                        st.layers[l].S[row_off2 + j4] = s_new;
+                        sc.y[hoff + j4] = sc.y[hoff + j4] + s_new * qi;
+                    }
+                }
+            }
+        } else {
+            // --- Sliding-Window Local Attention with Analytical RoPE (O(W) Ring Buffer!) ---
+            if !kv_only { inf_rope_apply_pos(sc.q, 0, pos, pm.rope_inv_freq, H, HD, 1.0); }
+            inf_rope_apply_pos(sc.k, 0, pos, pm.rope_inv_freq, H, HD, 1.0);
+
+            // Write rotated K and V into ring buffer slot = pos % W
+            let slot: i64 = pos % W;
+            let slot_off: i64 = slot * D;
+            for dd4 in 0..D {
+                st.layers[l].kv_k[slot_off + dd4] = sc.k[dd4];
+                st.layers[l].kv_v[slot_off + dd4] = sc.v[dd4];
+            }
+            var n_valid: i64 = st.layers[l].kv_len + 1;
+            if n_valid > W {
+                n_valid = W;
+            }
+            st.layers[l].kv_len = n_valid;
+
+            if kv_only { st.stream_pos = pos + 1; return; }
+            // Attend over all n_valid slots in the ring buffer
+            for h2 in 0..H {
+                let hoff2: i64 = h2 * HD;
+                var mx: f32 = -1000000000.0;
+                for s in 0..n_valid {
+                    let k_off: i64 = s * D + hoff2;
+                    var dot: f32 = 0.0;
+                    for i5 in 0..HD {
+                        dot = dot + sc.q[hoff2 + i5] * st.layers[l].kv_k[k_off + i5];
+                    }
+                    let scv: f32 = dot * inv_sqrt_hd;
+                    sc.att_scores[s] = scv;
+                    if scv > mx {
+                        mx = scv;
+                    }
+                }
+                var sm: f32 = 0.0;
+                for s2 in 0..n_valid {
+                    let ev: f32 = exp((sc.att_scores[s2] - mx) * 1.0);
+                    sc.att_scores[s2] = ev;
+                    sm = sm + ev;
+                }
+                let inv_sm: f32 = 1.0 / sm;
+                for i6 in 0..HD {
+                    sc.y[hoff2 + i6] = 0.0;
+                }
+                for s3 in 0..n_valid {
+                    let p: f32 = sc.att_scores[s3] * inv_sm;
+                    let v_off: i64 = s3 * D + hoff2;
+                    for i7 in 0..HD {
+                        sc.y[hoff2 + i7] = sc.y[hoff2 + i7] + p * st.layers[l].kv_v[v_off + i7];
+                    }
+                }
+            }
+        }
+
+        // Output projection + residual
+        vp_gemv(pm, base + 4, sc.y, sc.out, D, D, vs.rowbuf);
+        for dd5 in 0..D {
+            sc.x[dd5] = sc.x[dd5] + sc.out[dd5];
+        }
+
+        // Pre-RMSNorm 2
+        var ss2: f32 = 0.0;
+        for dd6 in 0..D {
+            let v2: f32 = sc.x[dd6];
+            ss2 = ss2 + v2 * v2;
+        }
+        let inv2: f32 = 1.0 / sqrt(ss2 * invD + eps);
+        for dd7 in 0..D {
+            sc.xn[dd7] = sc.x[dd7] * inv2 * vs.s_rms_ffn[dd7];
+        }
+
+        // SwiGLU FFN
+        vp_gemv(pm, base + 10, sc.xn, sc.h1, D, MLP, vs.rowbuf);
+        vp_gemv(pm, base + 11, sc.xn, sc.h3, D, MLP, vs.rowbuf);
+        for j5 in 0..MLP {
+            let g: f32 = sc.h1[j5];
+            let sig: f32 = inf_sigmoid(g);
+            sc.h1[j5] = (g * sig) * sc.h3[j5];
+        }
+        vp_gemv(pm, base + 12, sc.h1, sc.out, MLP, D, vs.rowbuf);
+        for dd8 in 0..D {
+            sc.x[dd8] = sc.x[dd8] + sc.out[dd8];
+        }
+        l = l + 1;
+    }
+
+    if !emit { st.stream_pos = pos + 1; return; }
+    // Final RMSNorm + tied LM head logits
+    let rf_idx: i64 = 1 + pm.cfg.L * 13;
+    if !vp_ensure(pm, rf_idx) {
+        eprint("vp: rms_final chunk unavailable");
+        exit(1);
+    }
+    bc_dequantise(pm.tensors[rf_idx].t, vs.s_rms_final);
+    if !vp_ensure(pm, 0) {
+        eprint("vp: embedding chunk unavailable for tied head");
+        exit(1);
+    }
+    var ssf: f32 = 0.0;
+    for dd9 in 0..D {
+        let v3: f32 = sc.x[dd9];
+        ssf = ssf + v3 * v3;
+    }
+    let invf: f32 = 1.0 / sqrt(ssf * invD + eps);
+    for dd10 in 0..D {
+        sc.xn[dd10] = sc.x[dd10] * invf * vs.s_rms_final[dd10];
+    }
+    var vv: i64 = 0;
+    while vv < V {
+        vp_deq_row(pm, 0, vv, D, vs.rowbuf);
+        var dot2: f32 = 0.0;
+        var dd11: i64 = 0;
+        while dd11 < D {
+            dot2 = dot2 + sc.xn[dd11] * vs.rowbuf[dd11];
+            dd11 = dd11 + 1;
+        }
+        sc.logits[vv] = dot2;
+        vv = vv + 1;
+    }
+    st.stream_pos = pos + 1;
+}
+
+fn vp_step_token(var pm: VPModel, tok_id: i64, var st: InfStreamState, var sc: InfStepScratch, var vs: VPScratch) {
+    vp_step_stream(pm, tok_id, st, sc, vs, true);
+}
+
+// one_greedy_gen, line for line, over the paged step. Same
+// tokenisation, same argmax, same stop semantics, same hit_stop
+// accounting — the battery comparison is then a pure residency
+// comparison.
+fn vp_greedy_gen(
+    var pm: VPModel,
+    var st: InfStreamState,
+    var sc: InfStepScratch,
+    var vs: VPScratch,
+    prompt: string,
+    max_new: i64,
+    stop_str: string,
+    stop_on_nl: bool,
+    var hit_stop: Array<i64>
+) -> string {
+    hit_stop[0] = 0;
+    if len(hit_stop) > 2 { hit_stop[2] = 0; }
+    if len(hit_stop) >= 2 { hit_stop[1] = 0; }
+    var p_ids: Array<i64> = inf_tok_encode(pm.tok, prompt);
+    for i in 0..len(p_ids) {
+        vp_step_token(pm, p_ids[i], st, sc, vs);
+    }
+    var dec: string = "";
+    var single: Array<i64> = [0];
+    let V: i64 = pm.cfg.V;
+    let eos_id: i64 = inf_eos_id();
+    for step in 0..max_new {
+        var best_v: i64 = 0;
+        var best_s: f32 = -1000000000.0;
+        for v in 0..V {
+            if sc.logits[v] > best_s {
+                best_s = sc.logits[v];
+                best_v = v;
+            }
+        }
+        // Dedicated <|eos|> token stop (no artificial newline cutoff!)
+        if best_v == eos_id {
+            hit_stop[0] = 1;
+            if len(hit_stop) >= 2 { hit_stop[1] = 2; }
+            break;
+        }
+        if len(hit_stop) > 2 { hit_stop[2] = step + 1; }
+        single[0] = best_v;
+        dec = dec + inf_tok_decode(pm.tok, single);
+        if len(stop_str) > 0 && ep_find_sub(dec, stop_str) >= 0 {
+            if stop_str != "}\n" || one_braces_balanced(dec) {
+                hit_stop[0] = 1;
+                if len(hit_stop) >= 2 { hit_stop[1] = 1; }
+                break;
+            }
+        }
+        // Clean turn/EOS boundaries (never truncates multi-line answers on first newline!)
+        if ep_find_sub(dec, "\nUser:") >= 0 || ep_find_sub(dec, "<|endoftext|>") >= 0 || ep_find_sub(dec, "END_TURN") >= 0 {
+            hit_stop[0] = 1;
+            if len(hit_stop) >= 2 { hit_stop[1] = 1; }
+            break;
+        }
+        vp_step_token(pm, best_v, st, sc, vs);
+    }
+    var ends: Array<string> = ["\nUser:", "<|endoftext|>", "END_TURN"];
+    for i2 in 0..len(ends) {
+        let at: i64 = ep_find_sub(dec, ends[i2]);
+        if at >= 0 { dec = substring(dec, 0, at); }
+    }
+    return dec;
+}

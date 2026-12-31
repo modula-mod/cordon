@@ -1,0 +1,254 @@
+// vp_bench.cor — the Virtual Parameters acceptance driver
+// (Density Engines, engine 6; gate G-D5).
+//
+//   vp_bench resident --bcqdir <dir>
+//       The resident arm: the estate's own serving load
+//       (bc_read_bcq -> bc_scatter -> bc_dequantise_model, as in
+//       one/release/serve_tool.cor) + one_greedy_gen over the
+//       strict battery's neural modes (tests/v1_eval.cor's item
+//       construction, prompts, budgets and grading, unchanged).
+//   vp_bench paged --store <dir> --capacity <bytes> [--reverse] [--limit k]
+//       The paged arm: identical items/prompts/budgets/grading,
+//       weights fetched through the bounded cache (vp_lib.cor).
+//       ITEM lines must be byte-identical to the resident arm's.
+//   vp_bench gate --store <dir> --self <this-binary>
+//       Oversized-chunk refusal, flipped-byte refusal (unit and
+//       end-to-end), in the pagebench style.
+//
+// ITEM/SCORE formats mirror tests/v1_eval.cor exactly (modes
+// neural and neural-think — the model's own forward; the
+// assisted/workspace modes consume those generations plus memory
+// state and are outside this engine's paged path).
+
+fn vp_peak_rss_kb() -> i64 {
+    if !file_exists("/proc/self/status") {
+        return -1;
+    }
+    let body: string = read_file("/proc/self/status");
+    let lines: Array<string> = splitc(body, 10);
+    var i: i64 = 0;
+    while i < len(lines) {
+        let ws: Array<string> = words_of(lines[i]);
+        if len(ws) >= 2 && ws[0] == "VmHWM:" {
+            return to_i64(ws[1]);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn vp_labels() -> Array<string> {
+    return ["neural", "neural-think"];
+}
+
+// Shared scoring tail: buckets by battery index / 10, as v1_eval.
+fn vp_print_scores(counts: Array<i64>) {
+    let labels: Array<string> = vp_labels();
+    var m: i64 = 0;
+    while m < 2 {
+        var total: i64 = 0;
+        var cells: string = "";
+        var j: i64 = 0;
+        while j < 5 {
+            total = total + counts[m * 5 + j];
+            cells = cells + " " + str_i64(counts[m * 5 + j]);
+            j = j + 1;
+        }
+        print("SCORE " + labels[m] + " " + str_i64(total) + "/50 A-E" + cells);
+        m = m + 1;
+    }
+}
+
+fn run_resident(bcqdir: string, limit: i64) {
+    var fw: BCFile = bc_read_bcq(bcqdir + "/weights.bcq", "BCQW");
+    if !fw.ok {
+        eprint("vp_bench: cannot read artefact in " + bcqdir);
+        exit(1);
+    }
+    var tok: InfTok = m01_tok();
+    var mdl: InfModel = inf_init_random(fw.cfg, tok, 1);
+    var bm: BCModel = BCModel { cfg: fw.cfg, t: bc_scatter(fw.cfg, fw.ts) };
+    bc_dequantise_model(bm, mdl);
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    let labels: Array<string> = vp_labels();
+    var counts: Array<i64> = zeros_i64(10);
+    var sc: InfStepScratch = inf_alloc_step_scratch(mdl.cfg);
+    var n_items: i64 = len(dev);
+    if limit > 0 && limit < n_items {
+        n_items = limit;
+    }
+    let t_all: i64 = now_ms();
+    var total_ms: i64 = 0;
+    var mode: i64 = 0;
+    while mode < 2 {
+        var i: i64 = 0;
+        while i < n_items {
+            let it: Rc5DevItem = dev[i];
+            var st: InfStreamState = inf_alloc_state(mdl.cfg);
+            var p: string = "User: " + it.prompt + "\nAssistant: ";
+            if mode == 1 { p = p + "<|think|>"; }
+            var stop: Array<i64> = [0, 0, 0];
+            let t0: i64 = now_ms();
+            let raw: string = one_greedy_gen(mdl, st, sc, p, one_generation_budget(it.is_code), "", false, stop);
+            let ms: i64 = now_ms() - t0;
+            total_ms = total_ms + ms;
+            let ok: bool = rc5_grade_completion(it, raw, mode == 1);
+            if ok { counts[mode * 5 + i / 10] = counts[mode * 5 + i / 10] + 1; }
+            print("ITEM id=" + str_i64(i + 1) + " mode=" + labels[mode] + " route=" + labels[mode] + " hit=" + str_i64(cds_b2i(ok)) + " generated=" + str_i64(stop[2]) + " raw=" + json_escape(raw));
+            print("LAT id=" + str_i64(i + 1) + " mode=" + labels[mode] + " ms=" + str_i64(ms));
+            i = i + 1;
+        }
+        mode = mode + 1;
+    }
+    vp_print_scores(counts);
+    print("STATS arm=resident items=" + str_i64(n_items) + " total_ms=" + str_i64(now_ms() - t_all) + " gen_ms=" + str_i64(total_ms) + " peak_rss_kb=" + str_i64(vp_peak_rss_kb()));
+}
+
+fn run_paged(store: string, capacity: i64, reverse: bool, limit: i64) {
+    var pm: VPModel = vp_open(store, capacity);
+    if len(pm.tensors) == 0 {
+        eprint("vp_bench: empty chunk store at " + store);
+        exit(1);
+    }
+    var dev: Array<Rc5DevItem> = one_rc5_build_dev_battery();
+    let labels: Array<string> = vp_labels();
+    var counts: Array<i64> = zeros_i64(10);
+    var sc: InfStepScratch = inf_alloc_step_scratch(pm.cfg);
+    var vs: VPScratch = vp_alloc_scratch(pm.cfg);
+    var n_items: i64 = len(dev);
+    if limit > 0 && limit < n_items {
+        n_items = limit;
+    }
+    let t_all: i64 = now_ms();
+    var total_ms: i64 = 0;
+    var mode: i64 = 0;
+    while mode < 2 {
+        var pos: i64 = 0;
+        while pos < n_items {
+            var i: i64 = pos;
+            if reverse {
+                i = n_items - 1 - pos;
+            }
+            let it: Rc5DevItem = dev[i];
+            var st: InfStreamState = inf_alloc_state(pm.cfg);
+            var p: string = "User: " + it.prompt + "\nAssistant: ";
+            if mode == 1 { p = p + "<|think|>"; }
+            var stop: Array<i64> = [0, 0, 0];
+            let t0: i64 = now_ms();
+            let raw: string = vp_greedy_gen(pm, st, sc, vs, p, one_generation_budget(it.is_code), "", false, stop);
+            let ms: i64 = now_ms() - t0;
+            total_ms = total_ms + ms;
+            let ok: bool = rc5_grade_completion(it, raw, mode == 1);
+            if ok { counts[mode * 5 + i / 10] = counts[mode * 5 + i / 10] + 1; }
+            print("ITEM id=" + str_i64(i + 1) + " mode=" + labels[mode] + " route=" + labels[mode] + " hit=" + str_i64(cds_b2i(ok)) + " generated=" + str_i64(stop[2]) + " raw=" + json_escape(raw));
+            print("LAT id=" + str_i64(i + 1) + " mode=" + labels[mode] + " ms=" + str_i64(ms));
+            pos = pos + 1;
+        }
+        mode = mode + 1;
+    }
+    vp_print_scores(counts);
+    print("STATS arm=paged capacity=" + str_i64(capacity) + " reverse=" + str_i64(cds_b2i(reverse)) + " items=" + str_i64(n_items) + " total_ms=" + str_i64(now_ms() - t_all) + " gen_ms=" + str_i64(total_ms) + " loads=" + str_i64(pm.loads) + " hits=" + str_i64(pm.hits) + " misses=" + str_i64(pm.misses) + " evictions=" + str_i64(pm.evictions) + " rejected=" + str_i64(pm.rejected) + " cache_high=" + str_i64(pm.cache_high) + " peak_rss_kb=" + str_i64(vp_peak_rss_kb()));
+}
+
+global VP_CHECKS: i64 = 0;
+
+fn vp_check(name: string, cond: bool) {
+    VP_CHECKS = VP_CHECKS + 1;
+    if !cond {
+        print("FAIL - " + name);
+        exit(1);
+    }
+    print("ok - " + name);
+}
+
+fn run_gate(store: string, self_path: string) {
+    // Oversized: a cache smaller than the largest chunk admits
+    // nothing — refused at admission, never loaded.
+    var pm0: VPModel = vp_open(store, 64);
+    var wq0: i64 = -1;
+    var i: i64 = 0;
+    while i < len(pm0.tensors) {
+        if pm0.tensors[i].name == "l0.wq" {
+            wq0 = i;
+        }
+        i = i + 1;
+    }
+    vp_check("l0.wq present in the store manifest", wq0 >= 0);
+    vp_check("an oversized chunk is refused at admission, not loaded", !vp_ensure(pm0, wq0) && pm0.rejected > 0);
+
+    // Corruption: flip one byte in a copy of one chunk; the hash
+    // validation must refuse it before any use.
+    let bad_dir: string = "/tmp/vp-gate-bad";
+    let rc1: i64 = system("rm -rf " + bad_dir + " && cp -r " + store + " " + bad_dir);
+    var pm1: VPModel = vp_open(store, 1000000000);
+    let victim_file: string = pm1.tensors[wq0].file;
+    let victim: string = bad_dir + "/" + victim_file;
+    var body: string = read_file(victim);
+    let lastb: i64 = ord_at(body, len(body) - 1);
+    var nb: i64 = lastb + 1;
+    if nb > 255 {
+        nb = 0;
+    }
+    body = substring(body, 0, len(body) - 1) + chr(nb);
+    let wok: bool = write_file(victim, body);
+    var pm2: VPModel = vp_open(bad_dir, 1000000000);
+    vp_check("a corrupted chunk is rejected on hash validation before use", !vp_ensure(pm2, wq0));
+    let rc2: i64 = system(self_path + " paged --store " + bad_dir + " --capacity 1000000000 --limit 1 > /tmp/vp-gate-bad.out 2>&1; echo $? > /tmp/vp-gate-bad.rc");
+    let brc: i64 = to_i64(read_file("/tmp/vp-gate-bad.rc"));
+    vp_check("end-to-end: generation on corrupted chunks refuses to run", brc != 0);
+
+    // Pinning: a pinned chunk is never evicted under pressure.
+    var pm3: VPModel = vp_open(store, 2000000);
+    vp_pin(pm3, "l0.wq");
+    var all_ok: bool = true;
+    var j: i64 = 0;
+    while j < len(pm3.tensors) {
+        if !vp_ensure(pm3, j) {
+            all_ok = false;
+        }
+        j = j + 1;
+    }
+    vp_check("full sweep under a 2 MB cache admits every chunk (evicting as needed)", all_ok);
+    vp_check("a pinned chunk is never evicted", pm3.tensors[wq0].resident);
+
+    print("ALL VP GATE CHECKS PASSED (" + str_i64(VP_CHECKS) + " checks)");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        eprint("usage: vp_bench resident --bcqdir <dir> | paged --store <dir> --capacity <n> [--reverse] [--limit k] | gate --store <dir> --self <binary>");
+        exit(2);
+    }
+    let mode: string = a[0];
+    var limit: i64 = 0;
+    if vp_flag(a, "--limit") != "" {
+        limit = to_i64(vp_flag(a, "--limit"));
+    }
+    if mode == "resident" {
+        run_resident(vp_flag(a, "--bcqdir"), limit);
+        return;
+    }
+    if mode == "paged" {
+        var cap: i64 = 1000000000;
+        if vp_flag(a, "--capacity") != "" {
+            cap = to_i64(vp_flag(a, "--capacity"));
+        }
+        var rev: bool = false;
+        var i: i64 = 0;
+        while i < len(a) {
+            if a[i] == "--reverse" {
+                rev = true;
+            }
+            i = i + 1;
+        }
+        run_paged(vp_flag(a, "--store"), cap, rev, limit);
+        return;
+    }
+    if mode == "gate" {
+        run_gate(vp_flag(a, "--store"), vp_flag(a, "--self"));
+        return;
+    }
+    eprint("vp_bench: unknown mode " + mode);
+    exit(2);
+}
