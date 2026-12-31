@@ -825,6 +825,14 @@ ok "shell runners: halving-loop.sh and run-arms.sh parse cleanly (execution is a
 grep -q "ALL CKPTGUARD PROOFS PASSED" /tmp/cordon-ckptguard.log || { echo "FAIL - ckptguard incomplete"; cat /tmp/cordon-ckptguard.log; exit 1; }
 ok "artifact integrity: corrupted checkpoints/CPAK/chunks refused cleanly, chunk metadata bound into digests (A1/A2/A3)"
 
+# Eval harness build: tests/v1_eval.cor must always build. The
+# 2026-12-31 main defect (one/v1/pandora.cor reads PandoraHit.atom,
+# missing from tools/pandora_client.cor) passed a 130/130 suite
+# because nothing in the suite built the harness. Build it here so
+# a broken harness can never pass silently again.
+"$CORDON" build core/contracts.cor core/ledger.cor core/nodus.cor core/aki.cor core/governor.cor core/mar.cor inf/inf_core.cor inf/inf_memory.cor inf/inf_ckpt.cor inf/inf_data.cor inf/inf_exec.cor inf/inf_collab.cor tools/affect/affect.cor one/one_nodus.cor one/one_data.cor one/one_train.cor one/one_pointer.cor one/one_engine.cor one/one_server.cor one/one_rc5_data.cor dataset/cds_format.cor dataset/cds_import.cor dataset/cds_train.cor one/model01_inputs.cor one/model01_assist.cor one/v1/affect.cor one/v1/assistant.cor one/v1/checkpoint.cor one/v1/pandora.cor one/v1/retrieve.cor one/v1/state.cor one/v1/tools.cor one/v1/view.cor one/v1/webgate.cor tools/pandora_client.cor tools/webgate_client.cor tests/v1_eval.cor -o /tmp/cordon-v1eval > /dev/null || { echo "FAIL - v1_eval harness build"; exit 1; }
+ok "eval harness builds: tests/v1_eval.cor compiles against the current tree"
+
 # CTP: TOKP1 packed-corpus direct training must be bit-identical to
 # text training (project brief acceptance gate). The frozen tokeniser
 # reference is built the way tools/run-arms.sh builds it (a train run
