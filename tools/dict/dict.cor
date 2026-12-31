@@ -1,0 +1,345 @@
+// dict.cor — DICTIONARY ENGINE (exact mode), Density Engines Programme §5, gate G-D2.
+//
+// dict_build(block_stream) -> dictionary + index_stream + manifest
+// dict_expand(dictionary, index_stream) -> block_stream, bit-exact.
+//
+// Method: the source artefact is split into consecutive blocks of B bytes
+// (the final partial block is stored verbatim as the residual). Block
+// indices are merge-sorted by block CONTENT (byte-wise comparator over the
+// source buffer), so identical blocks become adjacent; equality is proven
+// by full byte comparison, never by a hash — there is no collision risk.
+// Each unique block is stored once in the dictionary; the index stream
+// holds one fixed-width id per block, in source order.
+//
+// Byte accounting (all counted, nothing free):
+//   total = dictionary bytes + index bytes + residual bytes + manifest bytes
+// The manifest states its own length; all numbers are zero-padded to a
+// fixed width so the manifest length is identical across the two
+// formatting passes used to compute it.
+//
+// Modes:
+//   dict build  --in F --block B --params P --out PREFIX
+//   dict expand --prefix PREFIX --out F
+//   dict selftest
+//
+// EXPERIMENTAL. Copies only; never touches a served artefact.
+
+// ---- block compare: -1 / 0 / +1 over data at block offsets a, b ----
+fn blk_cmp(data: Array<u8>, blk: i64, a: i64, b: i64) -> i64 {
+    let base_a: i64 = a * blk;
+    let base_b: i64 = b * blk;
+    var i: i64 = 0;
+    while i < blk {
+        let x: i64 = data[base_a + i];
+        let y: i64 = data[base_b + i];
+        if x != y {
+            if x < y { return 0 - 1; }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn blk_equal(data: Array<u8>, blk: i64, a: i64, b: i64) -> bool {
+    return blk_cmp(data, blk, a, b) == 0;
+}
+
+fn blk_is_zero(data: Array<u8>, blk: i64, a: i64) -> bool {
+    let base: i64 = a * blk;
+    var i: i64 = 0;
+    while i < blk {
+        if data[base + i] != 0 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- iterative merge sort of idx by block content ----
+fn idx_sort(data: Array<u8>, blk: i64, var idx: Array<i64>, var tmp: Array<i64>, n: i64) {
+    var width: i64 = 1;
+    while width < n {
+        var lo: i64 = 0;
+        while lo < n {
+            var mid: i64 = lo + width;
+            if mid > n { mid = n; }
+            var hi: i64 = lo + 2 * width;
+            if hi > n { hi = n; }
+            var i: i64 = lo;
+            var j: i64 = mid;
+            var k: i64 = lo;
+            while i < mid && j < hi {
+                if blk_cmp(data, blk, idx[i], idx[j]) <= 0 {
+                    tmp[k] = idx[i];
+                    i = i + 1;
+                } else {
+                    tmp[k] = idx[j];
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            while i < mid { tmp[k] = idx[i]; i = i + 1; k = k + 1; }
+            while j < hi { tmp[k] = idx[j]; j = j + 1; k = k + 1; }
+            lo = lo + 2 * width;
+        }
+        var t: i64 = 0;
+        while t < n { idx[t] = tmp[t]; t = t + 1; }
+        width = width * 2;
+    }
+}
+
+fn pad12(v: i64) -> string {
+    var s: string = str_i64(v);
+    while len(s) < 12 { s = "0" + s; }
+    return s;
+}
+
+fn flag_val(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+// manifest text; the totals fields let pass 1 measure length with zeros.
+fn manifest_text(src_bytes: i64, blk: i64, blocks: i64, uniq: i64, width: i64,
+                 dict_b: i64, index_b: i64, resid_b: i64, man_b: i64,
+                 total_b: i64, params: i64, ppb_micro: i64) -> string {
+    var s: string = "CDICT1\n";
+    s = s + "source_bytes=" + pad12(src_bytes) + "\n";
+    s = s + "block_bytes=" + pad12(blk) + "\n";
+    s = s + "blocks=" + pad12(blocks) + "\n";
+    s = s + "unique=" + pad12(uniq) + "\n";
+    s = s + "id_width=" + pad12(width) + "\n";
+    s = s + "dict_bytes=" + pad12(dict_b) + "\n";
+    s = s + "index_bytes=" + pad12(index_b) + "\n";
+    s = s + "resid_bytes=" + pad12(resid_b) + "\n";
+    s = s + "manifest_bytes=" + pad12(man_b) + "\n";
+    s = s + "total_bytes=" + pad12(total_b) + "\n";
+    s = s + "params=" + pad12(params) + "\n";
+    s = s + "params_per_byte_micro=" + pad12(ppb_micro) + "\n";
+    return s;
+}
+
+fn do_build(in_path: string, blk: i64, params: i64, prefix: string) -> bool {
+    var data: Array<u8> = read_bytes(in_path);
+    let n: i64 = len(data);
+    if n == 0 { eprint("dict: empty input"); return false; }
+    if blk <= 0 { eprint("dict: bad block size"); return false; }
+    let blocks: i64 = n / blk;
+    let resid_b: i64 = n - blocks * blk;
+
+    var idx: Array<i64> = [];
+    var tmp: Array<i64> = [];
+    var i: i64 = 0;
+    while i < blocks { push(idx, i); push(tmp, 0); i = i + 1; }
+    idx_sort(data, blk, idx, tmp, blocks);
+
+    // scan sorted order: assign ids, build dictionary, id per source block
+    var id_of: Array<i64> = [];
+    i = 0;
+    while i < blocks { push(id_of, 0); i = i + 1; }
+    var dict: Array<u8> = [];
+    var uniq: i64 = 0;
+    var zero_id: i64 = 0 - 1;
+    var max_mult: i64 = 0;
+    var run_start: i64 = 0;
+    i = 0;
+    while i < blocks {
+        if i == 0 || !blk_equal(data, blk, idx[i], idx[i - 1]) {
+            // close previous run
+            if i > 0 {
+                let mult: i64 = i - run_start;
+                if mult > max_mult { max_mult = mult; }
+            }
+            run_start = i;
+            let src: i64 = idx[i];
+            if blk_is_zero(data, blk, src) { zero_id = uniq; }
+            var j: i64 = 0;
+            let base: i64 = src * blk;
+            while j < blk { push(dict, data[base + j]); j = j + 1; }
+            uniq = uniq + 1;
+        }
+        id_of[idx[i]] = uniq - 1;
+        i = i + 1;
+    }
+    if blocks > 0 {
+        let mult2: i64 = blocks - run_start;
+        if mult2 > max_mult { max_mult = mult2; }
+    }
+    var zero_instances: i64 = 0;
+    if zero_id >= 0 {
+        i = 0;
+        while i < blocks {
+            if id_of[i] == zero_id { zero_instances = zero_instances + 1; }
+            i = i + 1;
+        }
+    }
+
+    var width: i64 = 4;
+    if uniq <= 255 { width = 1; } else {
+        if uniq <= 65535 { width = 2; } else {
+            if uniq <= 16777215 { width = 3; }
+        }
+    }
+    var index: Array<u8> = [];
+    i = 0;
+    while i < blocks {
+        var v: i64 = id_of[i];
+        var w: i64 = 0;
+        while w < width {
+            push(index, (v % 256));
+            v = v / 256;
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    var resid: Array<u8> = [];
+    i = blocks * blk;
+    while i < n { push(resid, data[i]); i = i + 1; }
+
+    let dict_b: i64 = len(dict);
+    let index_b: i64 = len(index);
+    // pass 1: measure manifest length with zero totals (same fixed width)
+    let m0: string = manifest_text(n, blk, blocks, uniq, width, dict_b, index_b, resid_b, 0, 0, params, 0);
+    let man_b: i64 = len(m0);
+    let total_b: i64 = dict_b + index_b + resid_b + man_b;
+    var ppb_micro: i64 = 0;
+    if total_b > 0 { ppb_micro = (params * 1000000) / total_b; }
+    let man: string = manifest_text(n, blk, blocks, uniq, width, dict_b, index_b, resid_b, man_b, total_b, params, ppb_micro);
+    if len(man) != man_b { eprint("dict: manifest length drift"); return false; }
+
+    if !write_bytes(prefix + ".dict", dict) { eprint("dict: write .dict failed"); return false; }
+    if !write_bytes(prefix + ".index", index) { eprint("dict: write .index failed"); return false; }
+    if !write_bytes(prefix + ".resid", resid) { eprint("dict: write .resid failed"); return false; }
+    if !write_file(prefix + ".manifest", man) { eprint("dict: write .manifest failed"); return false; }
+
+    print("DICT-BUILD source_bytes=" + str_i64(n) + " block_bytes=" + str_i64(blk)
+        + " blocks=" + str_i64(blocks) + " unique=" + str_i64(uniq)
+        + " dup_instances=" + str_i64(blocks - uniq)
+        + " zero_instances=" + str_i64(zero_instances)
+        + " max_multiplicity=" + str_i64(max_mult)
+        + " id_width=" + str_i64(width)
+        + " dict_bytes=" + str_i64(dict_b) + " index_bytes=" + str_i64(index_b)
+        + " resid_bytes=" + str_i64(resid_b) + " manifest_bytes=" + str_i64(man_b)
+        + " total_bytes=" + str_i64(total_b)
+        + " params_per_byte_micro=" + str_i64(ppb_micro));
+    return true;
+}
+
+fn parse_field(text: string, key: string) -> i64 {
+    // find "key=" then read the following 12 digits
+    let klen: i64 = len(key);
+    var i: i64 = 0;
+    while i + klen + 12 <= len(text) {
+        if substring(text, i, klen) == key {
+            return to_i64(substring(text, i + klen, 12));
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn do_expand(prefix: string, out_path: string) -> bool {
+    let man: string = read_file(prefix + ".manifest");
+    if len(man) == 0 { eprint("dict: manifest missing"); return false; }
+    let blk: i64 = parse_field(man, "block_bytes=");
+    let blocks: i64 = parse_field(man, "blocks=");
+    let width: i64 = parse_field(man, "id_width=");
+    let src_bytes: i64 = parse_field(man, "source_bytes=");
+    if blk <= 0 || blocks < 0 || width <= 0 { eprint("dict: bad manifest"); return false; }
+    let dict: Array<u8> = read_bytes(prefix + ".dict");
+    let index: Array<u8> = read_bytes(prefix + ".index");
+    let resid: Array<u8> = read_bytes(prefix + ".resid");
+    if len(index) != blocks * width { eprint("dict: index size mismatch"); return false; }
+    var out: Array<u8> = [];
+    var i: i64 = 0;
+    while i < blocks {
+        var v: i64 = 0;
+        var mult: i64 = 1;
+        var w: i64 = 0;
+        while w < width {
+            v = v + index[i * width + w] * mult;
+            mult = mult * 256;
+            w = w + 1;
+        }
+        let base: i64 = v * blk;
+        var j: i64 = 0;
+        while j < blk { push(out, dict[base + j]); j = j + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(resid) { push(out, resid[i]); i = i + 1; }
+    if len(out) != src_bytes { eprint("dict: expanded size mismatch"); return false; }
+    if !write_bytes(out_path, out) { eprint("dict: write out failed"); return false; }
+    print("DICT-EXPAND expanded_bytes=" + str_i64(len(out)));
+    return true;
+}
+
+fn selftest() -> bool {
+    // synthetic: 10 blocks of 8 bytes; blocks 0,3,7 identical (A);
+    // blocks 4,5,6,8 share pattern B; block 2 pattern C; blocks 1,9 zero;
+    // tail residual 5 bytes. Unique = 4 of 10.
+    var data: Array<u8> = [];
+    let pat_a: Array<i64> = [10, 20, 30, 40, 50, 60, 70, 80];
+    let pat_b: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
+    let pat_c: Array<i64> = [9, 9, 9, 9, 9, 9, 9, 9];
+    let pat_z: Array<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+    var b: i64 = 0;
+    while b < 10 {
+        var pat: Array<i64> = pat_b;
+        if b == 0 || b == 3 || b == 7 { pat = pat_a; }
+        if b == 2 { pat = pat_c; }
+        if b == 1 || b == 9 { pat = pat_z; }
+        var j: i64 = 0;
+        while j < 8 { push(data, pat[j]); j = j + 1; }
+        b = b + 1;
+    }
+    var t: i64 = 0;
+    while t < 5 { push(data, 200 + t); t = t + 1; }
+    if !write_bytes("/tmp/dict-selftest.bin", data) { eprint("selftest: write src"); return false; }
+    if !do_build("/tmp/dict-selftest.bin", 8, 85, "/tmp/dict-selftest") { return false; }
+    if !do_expand("/tmp/dict-selftest", "/tmp/dict-selftest.out") { return false; }
+    let back: Array<u8> = read_bytes("/tmp/dict-selftest.out");
+    if len(back) != len(data) { eprint("selftest: length mismatch"); return false; }
+    var i: i64 = 0;
+    while i < len(data) {
+        if back[i] != data[i] { eprint("selftest: byte mismatch at " + str_i64(i)); return false; }
+        i = i + 1;
+    }
+    let h1: string = sha256(read_file("/tmp/dict-selftest.bin"));
+    let h2: string = sha256(read_file("/tmp/dict-selftest.out"));
+    if h1 != h2 { eprint("selftest: sha256 mismatch"); return false; }
+    print("DICT-SELFTEST PASS sha256=" + h1);
+    return true;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 { eprint("usage: dict build|expand|selftest ..."); exit(2); }
+    let mode: string = a[0];
+    if mode == "selftest" {
+        if !selftest() { exit(1); }
+        return;
+    }
+    if mode == "build" {
+        let inp: string = flag_val(a, "--in");
+        let blk: i64 = to_i64(flag_val(a, "--block"));
+        let params: i64 = to_i64(flag_val(a, "--params"));
+        let out: string = flag_val(a, "--out");
+        if inp == "" || out == "" || blk <= 0 { eprint("dict build: need --in --block --params --out"); exit(2); }
+        if !do_build(inp, blk, params, out) { exit(1); }
+        return;
+    }
+    if mode == "expand" {
+        let prefix: string = flag_val(a, "--prefix");
+        let out: string = flag_val(a, "--out");
+        if prefix == "" || out == "" { eprint("dict expand: need --prefix --out"); exit(2); }
+        if !do_expand(prefix, out) { exit(1); }
+        return;
+    }
+    eprint("dict: unknown mode " + mode);
+    exit(2);
+}
