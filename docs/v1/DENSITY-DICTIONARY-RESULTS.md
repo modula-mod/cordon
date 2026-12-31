@@ -99,3 +99,15 @@ every block size.** Both halves are the result.
 
 Peak RSS across runs: 253 MB (FP32 256 B) — well inside the agent guard.
 Build+expand wall time: <= 3.6 s per configuration.
+
+## Suite / compliance on the final tree
+
+Full suite on branch tip: **ALL 130 TESTS PASSED**, including
+ok 76 (compliance gate, ADR-004) and ok 1 (bootstrap fixpoint).
+Log: `/root/cordon-diagnosis/runs/engines/dict-suite3.log`.
+Two earlier runs aborted at tests 98/101 on the known suite idempotency
+defect — stale `/tmp/cordon-*` directories from concurrent agents
+colliding with linker output paths (`/tmp/cordon-ckptguard`,
+`/tmp/cordon-nodus-auth`: "Is a directory"); after clearing the stale
+dirs (the estates established remedy) the suite passed end-to-end.
+Neither abort involved this engines code.
