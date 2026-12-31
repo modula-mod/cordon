@@ -1,0 +1,141 @@
+// ladder_r10.cor — E-R10 (Pandora 100K Ladder, rung 10, Track A):
+// Cordon-native applier for CORR1 sparse-correction artefacts.
+//
+//   ladder_r10 <out.cinf> <recon.cinf> <file.corr>
+//
+// <recon.cinf> is a checkpoint whose target family was generated from a
+// GNS1 seed (see generation.cor); <file.corr> is a CORR1 artefact:
+//   header 32B: "COR1", class_id u32, K u32, gns_fnv u64, gns_size u64,
+//               reserved u32 x2
+//   entries K x { u32 family-flat index, f32 value bits }
+// Application semantics: SET W[idx] = value (the stored f32 bits are
+// written verbatim, so corrected entries are bit-exact by construction).
+// The family-flat index enumerates the family's matrices layer-major:
+// idx = layer * (R*C) + within-matrix index, with class shape from the
+// CINF header. The output is a full CINF checkpoint (FNV-1a checksum
+// recomputed) judged by the standard harness (battery + held-out loss).
+//
+// Counting discipline: the CORR1 bytes are stored bytes of the rung
+// artefact and are counted in the rung budget alongside the GNS1 seed
+// and the ER10M manifest. This tool is generic — it carries no
+// model-specific state; any hidden learned content lives in the
+// counted artefact files, never in this program.
+
+fn rd_u32(b: Array<u8>, off: i64) -> i64 {
+    return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216;
+}
+
+fn wr_u8_32(var b: Array<u8>, off: i64, bits: i64) {
+    b[off] = (bits & 255);
+    b[off + 1] = ((bits >> 8) & 255);
+    b[off + 2] = ((bits >> 16) & 255);
+    b[off + 3] = ((bits >> 24) & 255);
+}
+
+// ---- CINF layout (same as generation.cor) ------------------------------
+// header 44B (+ nm*8 merge bytes); then wte; per layer: rms_mix,
+// wq wk wv wo, [kind0 (even l): w_decay b_decay w_beta b_beta],
+// rms_ffn, w1, w3, w2; then rms_final. Class ids: 0 wq 1 wk 2 wv
+// 3 wo 4 w1 5 w3 6 w2 (the CORR1 header carries the same ids).
+
+fn class_rows(cls: i64, D: i64, MLP: i64) -> i64 {
+    if cls <= 3 { return D; }
+    if cls == 6 { return MLP; }
+    return D;
+}
+
+fn class_cols(cls: i64, D: i64, MLP: i64) -> i64 {
+    if cls <= 3 { return D; }
+    if cls == 6 { return D; }
+    return MLP;
+}
+
+// offset (in floats, from the first weight) of class cls in layer l
+fn class_off(cls: i64, l: i64, V: i64, L: i64, D: i64, H: i64, MLP: i64) -> i64 {
+    var p: i64 = V * D;
+    var ll: i64 = 0;
+    while ll < L {
+        let base: i64 = p;
+        var q: i64 = base + D;                    // rms_mix
+        let oq: i64 = q; q = q + D * D;
+        let ok: i64 = q; q = q + D * D;
+        let ov: i64 = q; q = q + D * D;
+        let oo: i64 = q; q = q + D * D;
+        if (ll % 2) == 0 { q = q + 2 * D * H + 2 * H; }
+        q = q + D;                                 // rms_ffn
+        let o1: i64 = q; q = q + D * MLP;
+        let o3: i64 = q; q = q + D * MLP;
+        let o2: i64 = q; q = q + MLP * D;
+        if ll == l {
+            if cls == 0 { return oq; }
+            if cls == 1 { return ok; }
+            if cls == 2 { return ov; }
+            if cls == 3 { return oo; }
+            if cls == 4 { return o1; }
+            if cls == 5 { return o3; }
+            return o2;
+        }
+        p = q;
+        ll = ll + 1;
+    }
+    return 0 - 1;
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 3 {
+        eprint("usage: ladder_r10 <out.cinf> <recon.cinf> <file.corr>");
+        exit(2);
+    }
+    var out: Array<u8> = read_bytes(a[1]);
+    let cb: Array<u8> = read_bytes(a[2]);
+    if len(cb) < 32 || cb[0] != 67 || cb[1] != 79 || cb[2] != 82 || cb[3] != 49 {
+        eprint("not a CORR1 artefact");
+        exit(1);
+    }
+    let cls: i64 = rd_u32(cb, 4);
+    let K: i64 = rd_u32(cb, 8);
+    if len(cb) != 32 + 8 * K {
+        eprint("CORR1 size mismatch vs header K");
+        exit(1);
+    }
+    let V: i64 = rd_u32(out, 8);
+    let L: i64 = rd_u32(out, 12);
+    let D: i64 = rd_u32(out, 16);
+    let H: i64 = rd_u32(out, 20);
+    let MLP: i64 = rd_u32(out, 24);
+    let nm: i64 = rd_u32(out, 32);
+    let woff: i64 = 44 + nm * 8;
+    let N: i64 = class_rows(cls, D, MLP) * class_cols(cls, D, MLP);
+    var i: i64 = 0;
+    while i < K {
+        let eoff: i64 = 32 + 8 * i;
+        let idx: i64 = rd_u32(cb, eoff);
+        let bits: i64 = rd_u32(cb, eoff + 4);
+        let layer: i64 = idx / N;
+        let within: i64 = idx - layer * N;
+        let foff: i64 = woff + (class_off(cls, layer, V, L, D, H, MLP) + within) * 4;
+        wr_u8_32(out, foff, bits);
+        i = i + 1;
+    }
+    // FNV-1a 64 over all but the last 8 bytes; store little-endian
+    var h: i64 = 1469598103934665603;
+    var j: i64 = 0;
+    let n: i64 = len(out);
+    while j < n - 8 {
+        h = (h ^ out[j]) * 1099511628211;
+        j = j + 1;
+    }
+    var m: i64 = 0;
+    while m < 8 {
+        out[n - 8 + m] = ((h >> (8 * m)) & 255);
+        m = m + 1;
+    }
+    write_bytes(a[0], out);
+    print("APPLIED class:");
+    print(cls);
+    print("corrections:");
+    print(K);
+    print("WROTE:");
+    print(a[0]);
+}
