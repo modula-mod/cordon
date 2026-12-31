@@ -381,3 +381,18 @@ name?" then honestly — but avoidably — answered "haven't
 told me"). The closed extractor gains one clause-level form:
 a clause containing `my name is ` stores the remainder as
 the name. Closed set, announced write, same as section 13.
+
+## 16. Amendment (2026-12-31, safeguard made real)
+
+The first live socket test of the section-12 safeguard
+showed it was cosmetic: `nodus_try_delete_utterance`
+executes the delete inside the call, so the confirmation
+request was issued for an action that had already happened
+(the follow-up recall answered "you asked me to forget"
+before any confirmation was given). Fix: the turn snapshots
+the store before the delete call; for transcribed input the
+snapshot is restored and only the confirmation request is
+returned — the delete executes solely on the confirmed
+replay, which runs as a typed turn. Verified live over the
+socket after the fix. The delete confirmations also name the
+key plainly instead of embedding it mid-sentence.
