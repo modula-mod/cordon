@@ -1,0 +1,338 @@
+// generation.cor — GENERATION engine (Density Engines Programme, engine 7,
+// spec section 9 / gate G-D6): a Cordon-native generator that CONSTRUCTS
+// weight blocks from compact seed artefacts (.gns) instead of storing
+// the blocks themselves.
+//
+//   generation <out.cinf> <src.cinf> <seed1.gns> [seed2.gns ...]
+//
+// Each seed replaces one weight-block family (one matrix class across
+// all layers) of the source checkpoint with blocks generated from the
+// seed's stored factors:
+//   mode svd    : per-matrix factors A (R x rank), B (rank x C); M = A*B
+//   mode shared : one shared basis + per-layer coefficient matrices
+// Factor storage inside the seed: f32, or int8 group-512 maxabs codes
+// (+ f32 scales, counted in the seed's bytes).
+//
+// Counting discipline (programme section 2): the parameters of a
+// generated family are GENERATED parameters — the seed artefact's
+// bytes are the stored bytes; the two are reported separately by the
+// fit/eval tooling, never merged. This tool only constructs blocks.
+//
+// The output is a full CINF checkpoint (FNV-1a checksum recomputed) so
+// the reconstructed model can be judged on capability (battery +
+// held-out loss) by the standard harness. The .gns seed format is
+// written by the offline fit tool (see docs/v1/GENERATION-ENGINE.md).
+
+fn rd_u32(b: Array<u8>, off: i64) -> i64 {
+    // house idiom (inf/inf_ckpt.cor): bind bytes to i64 first — inline
+    // arithmetic on u8 elements is typed i32 in the generated code and
+    // overflows on values with the top bit set (found the hard way:
+    // negative f32 factor values decoded as denormals).
+    let b0: i64 = b[off];
+    let b1: i64 = b[off + 1];
+    let b2: i64 = b[off + 2];
+    let b3: i64 = b[off + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn rd_i64(b: Array<u8>, off: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        let bb: i64 = b[off + i];
+        v = v | (bb << (8 * i));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn wr_u8_32(var b: Array<u8>, off: i64, bits: i64) {
+    b[off] = (bits & 255);
+    b[off + 1] = ((bits >> 8) & 255);
+    b[off + 2] = ((bits >> 16) & 255);
+    b[off + 3] = ((bits >> 24) & 255);
+}
+
+// exact f32 decode from its 32-bit pattern (value is exact in f64)
+fn f32_of_bits(bits: i64) -> f64 {
+    let sign: i64 = (bits >> 31) & 1;
+    let e32: i64 = (bits >> 23) & 255;
+    let m32: i64 = bits & 8388607;
+    if e32 == 0 {
+        let v: f64 = (m32 * 1.0) * pow(2.0, 0.0 - 149.0);
+        if sign == 1 { return 0.0 - v; }
+        return v;
+    }
+    let v2: f64 = (1.0 + (m32 * 1.0) / 8388608.0) * pow(2.0, ((e32 - 127) * 1.0));
+    if sign == 1 { return 0.0 - v2; }
+    return v2;
+}
+
+fn rd_f32(b: Array<u8>, off: i64) -> f64 {
+    return f32_of_bits(rd_u32(b, off));
+}
+
+// exact f32 bit pattern of an f64 value (round-to-nearest-even via an
+// f32 round-trip, then pure bit surgery on the f64 pattern)
+fn f32_bits_of(v: f64) -> i64 {
+    var arr: Array<f32> = zeros_f32(1);
+    arr[0] = v;
+    let d: f64 = arr[0];
+    if d == 0.0 {
+        if v < 0.0 { return 2147483648; }
+        return 0;
+    }
+    let bits: i64 = f64_bits(d);
+    let sign: i64 = (bits >> 63) & 1;
+    let e64: i64 = (bits >> 52) & 2047;
+    let m64: i64 = bits & 4503599627370495;
+    var e32: i64 = e64 - 896;
+    var m32: i64 = m64 >> 29;
+    let rem: i64 = m64 & 536870911;
+    if rem > 268435456 || (rem == 268435456 && (m32 & 1) == 1) {
+        m32 = m32 + 1;
+    }
+    if m32 == 8388608 {
+        m32 = 0;
+        e32 = e32 + 1;
+    }
+    return sign * 2147483648 + e32 * 8388608 + m32;
+}
+
+// ---- CINF layout ------------------------------------------------------
+// header 44B (+ nm*8 merge bytes); then wte; per layer: rms_mix,
+// wq wk wv wo, [kind0 (even l): w_decay b_decay w_beta b_beta],
+// rms_ffn, w1, w3, w2; then rms_final. Class ids: 0 wq 1 wk 2 wv
+// 3 wo 4 w1 5 w3 6 w2 (the .gns header carries the same ids).
+
+fn class_rows(cls: i64, D: i64, MLP: i64) -> i64 {
+    if cls <= 3 { return D; }
+    if cls == 6 { return MLP; }
+    return D;
+}
+
+fn class_cols(cls: i64, D: i64, MLP: i64) -> i64 {
+    if cls <= 3 { return D; }
+    if cls == 6 { return D; }
+    return MLP;
+}
+
+// offset (in floats, from the first weight) of class cls in layer l
+fn class_off(cls: i64, l: i64, V: i64, L: i64, D: i64, H: i64, MLP: i64) -> i64 {
+    if cls == 7 { return 0; }
+    var p: i64 = V * D;
+    var ll: i64 = 0;
+    while ll < L {
+        let base: i64 = p;
+        var q: i64 = base + D;                    // rms_mix
+        let oq: i64 = q; q = q + D * D;
+        let ok: i64 = q; q = q + D * D;
+        let ov: i64 = q; q = q + D * D;
+        let oo: i64 = q; q = q + D * D;
+        if (ll % 2) == 0 { q = q + 2 * D * H + 2 * H; }
+        q = q + D;                                 // rms_ffn
+        let o1: i64 = q; q = q + D * MLP;
+        let o3: i64 = q; q = q + D * MLP;
+        let o2: i64 = q; q = q + MLP * D;
+        if ll == l {
+            if cls == 0 { return oq; }
+            if cls == 1 { return ok; }
+            if cls == 2 { return ov; }
+            if cls == 3 { return oo; }
+            if cls == 4 { return o1; }
+            if cls == 5 { return o3; }
+            return o2;
+        }
+        p = q;
+        ll = ll + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- seed (.gns) loading ----------------------------------------------
+// header 128B: "GNS1", u32 fields at 8..: cls, shared, rank, storebits,
+// nfac, R, C, L. Then per factor: i64 count; if int8: i64 ngroups,
+// ngroups f32 scales, count code bytes (group = 512); else count f32s.
+
+struct Seed {
+    cls: i64;
+    shared: i64;
+    rank: i64;
+    storebits: i64;
+    nfac: i64;
+    R: i64;
+    C: i64;
+    L: i64;
+    fac: Array<Array<f64>>;
+    seed_bytes: i64;
+}
+
+fn load_seed(path: string) -> Seed {
+    let b: Array<u8> = read_bytes(path);
+    var s: Seed = Seed {
+        cls: rd_u32(b, 8), shared: rd_u32(b, 12), rank: rd_u32(b, 16),
+        storebits: rd_u32(b, 20), nfac: rd_u32(b, 24), R: rd_u32(b, 28),
+        C: rd_u32(b, 32), L: rd_u32(b, 36), fac: [], seed_bytes: len(b)
+    };
+    var p: i64 = 128;
+    var i: i64 = 0;
+    while i < s.nfac {
+        let n: i64 = rd_i64(b, p);
+        p = p + 8;
+        var arr: Array<f64> = [];
+        if s.storebits == 8 {
+            let ng: i64 = rd_i64(b, p);
+            p = p + 8;
+            var scales: Array<f64> = [];
+            var g: i64 = 0;
+            while g < ng {
+                push(scales, rd_f32(b, p));
+                p = p + 4;
+                g = g + 1;
+            }
+            var j: i64 = 0;
+            while j < n {
+                let code: i64 = b[p + j];
+                push(arr, ((code - 128) * 1.0) * scales[j / 512]);
+                j = j + 1;
+            }
+            p = p + n;
+        } else {
+            var j2: i64 = 0;
+            while j2 < n {
+                push(arr, rd_f32(b, p));
+                p = p + 4;
+                j2 = j2 + 1;
+            }
+        }
+        push(s.fac, arr);
+        i = i + 1;
+    }
+    return s;
+}
+
+// ---- generation ---------------------------------------------------------
+
+fn generate_into(var out: Array<u8>, woff: i64, s: Seed, V: i64, L: i64, D: i64, H: i64, MLP: i64) {
+    let R: i64 = s.R;
+    let C: i64 = s.C;
+    let rank: i64 = s.rank;
+    var l: i64 = 0;
+    var lmax: i64 = L;
+    if s.cls == 7 { lmax = 1; }
+    while l < lmax {
+        let foff: i64 = woff + class_off(s.cls, l, V, L, D, H, MLP) * 4;
+        if s.shared == 0 {
+            let A: Array<f64> = s.fac[2 * l];
+            let B: Array<f64> = s.fac[2 * l + 1];
+            var i: i64 = 0;
+            while i < R {
+                var j: i64 = 0;
+                while j < C {
+                    var acc: f64 = 0.0;
+                    var t: i64 = 0;
+                    while t < rank {
+                        acc = acc + A[i * rank + t] * B[t * C + j];
+                        t = t + 1;
+                    }
+                    wr_u8_32(out, foff + (i * C + j) * 4, f32_bits_of(acc));
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        } else {
+            if R > C {
+            // shared left basis U = fac[0]; per-layer Cf (rank x C) = fac[1+l]
+            let U: Array<f64> = s.fac[0];
+            let Cf: Array<f64> = s.fac[1 + l];
+            var i2: i64 = 0;
+            while i2 < R {
+                var j2: i64 = 0;
+                while j2 < C {
+                    var acc2: f64 = 0.0;
+                    var t2: i64 = 0;
+                    while t2 < rank {
+                        acc2 = acc2 + U[i2 * rank + t2] * Cf[t2 * C + j2];
+                        t2 = t2 + 1;
+                    }
+                    wr_u8_32(out, foff + (i2 * C + j2) * 4, f32_bits_of(acc2));
+                    j2 = j2 + 1;
+                }
+                i2 = i2 + 1;
+            }
+            } else {
+            // shared right basis Vb = fac[0] (C x rank); per-layer Cf (R x rank)
+            let Vb: Array<f64> = s.fac[0];
+            let Cf2: Array<f64> = s.fac[1 + l];
+            var i3: i64 = 0;
+            while i3 < R {
+                var j3: i64 = 0;
+                while j3 < C {
+                    var acc3: f64 = 0.0;
+                    var t3: i64 = 0;
+                    while t3 < rank {
+                        acc3 = acc3 + Cf2[i3 * rank + t3] * Vb[j3 * rank + t3];
+                        t3 = t3 + 1;
+                    }
+                    wr_u8_32(out, foff + (i3 * C + j3) * 4, f32_bits_of(acc3));
+                    j3 = j3 + 1;
+                }
+                i3 = i3 + 1;
+            }
+            }
+        }
+        l = l + 1;
+    }
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 3 {
+        eprint("usage: generation <out.cinf> <src.cinf> <seed1.gns> [seed2.gns ...]");
+        exit(2);
+    }
+    var out: Array<u8> = read_bytes(a[1]);
+    let V: i64 = rd_u32(out, 8);
+    let L: i64 = rd_u32(out, 12);
+    let D: i64 = rd_u32(out, 16);
+    let H: i64 = rd_u32(out, 20);
+    let MLP: i64 = rd_u32(out, 24);
+    let nm: i64 = rd_u32(out, 32);
+    let woff: i64 = 44 + nm * 8;
+    var total_seed: i64 = 0;
+    var k: i64 = 2;
+    while k < len(a) {
+        let s: Seed = load_seed(a[k]);
+        generate_into(out, woff, s, V, L, D, H, MLP);
+        total_seed = total_seed + s.seed_bytes;
+        print("GENERATED class:");
+        print(s.cls);
+        print("mode(shared=1):");
+        print(s.shared);
+        print("rank:");
+        print(s.rank);
+        print("storebits:");
+        print(s.storebits);
+        print("seed_bytes:");
+        print(s.seed_bytes);
+        k = k + 1;
+    }
+    // FNV-1a 64 over all but the last 8 bytes; store little-endian
+    var h: i64 = 1469598103934665603;
+    var i: i64 = 0;
+    let n: i64 = len(out);
+    while i < n - 8 {
+        h = (h ^ out[i]) * 1099511628211;
+        i = i + 1;
+    }
+    var m: i64 = 0;
+    while m < 8 {
+        out[n - 8 + m] = ((h >> (8 * m)) & 255);
+        m = m + 1;
+    }
+    write_bytes(a[0], out);
+    print("WROTE:");
+    print(a[0]);
+    print("total_seed_bytes:");
+    print(total_seed);
+}
