@@ -37,6 +37,10 @@ global R_NLL: f64 = 0.0;
 global R_GATE0: string = "";
 global R_SAMPLES: string = "";
 global R_EVAL_SHA: string = "";
+global R_LAT_S: f64 = -1.0;
+global R_RSS_KB: i64 = -1;
+global R_AGREE: string = "PENDING-ADAPTIVE-INSTRUMENT";
+global R_UNFAM: string = "PENDING-ADAPTIVE-INSTRUMENT";
 
 // ---------- small helpers ----------
 
@@ -198,6 +202,68 @@ fn g_parse_nll(log: string) -> f64 {
     return to_f64(num);
 }
 
+// Elapsed seconds from /usr/bin/time -v text ("Elapsed (wall clock) time
+// (h:mm:ss or m:ss): M:SS.ss"); -1.0 if absent.
+fn g_parse_elapsed(log: string) -> f64 {
+    let pat: string = "): ";
+    var idx: i64 = g_find(log, "Elapsed (wall clock) time", 0);
+    if idx < 0 {
+        return -1.0;
+    }
+    idx = g_find(log, pat, idx);
+    if idx < 0 {
+        return -1.0;
+    }
+    var i: i64 = idx + len(pat);
+    var tok: string = "";
+    while i < len(log) {
+        let c: string = substring(log, i, 1);
+        if c == "\n" || c == "\r" {
+            // split M:SS.ss (or H:MM:SS.ss) on colons
+            var total: f64 = 0.0;
+            var part: string = "";
+            var j: i64 = 0;
+            while j <= len(tok) {
+                var cc: string = "";
+                if j < len(tok) {
+                    cc = substring(tok, j, 1);
+                }
+                if cc == ":" || j == len(tok) {
+                    total = total * 60.0 + to_f64(part);
+                    part = "";
+                } else {
+                    part = part + cc;
+                }
+                j = j + 1;
+            }
+            return total;
+        }
+        tok = tok + c;
+        i = i + 1;
+    }
+    return -1.0;
+}
+
+// Peak RSS (KB) from /usr/bin/time -v text; -1 if absent.
+fn g_parse_rss(log: string) -> i64 {
+    let pat: string = "Maximum resident set size (kbytes): ";
+    let idx: i64 = g_find(log, pat, 0);
+    if idx < 0 {
+        return -1;
+    }
+    var i: i64 = idx + len(pat);
+    var num: string = "";
+    while i < len(log) {
+        let c: string = substring(log, i, 1);
+        if c == "\n" || c == "\r" || c == " " {
+            return to_i64(num);
+        }
+        num = num + c;
+        i = i + 1;
+    }
+    return to_i64(num);
+}
+
 // ---------- evaluation on the pinned harness ----------
 
 // Evaluates eval_cinf (battery + sampler, in a frozen workspace) and the
@@ -225,10 +291,20 @@ fn g_evaluate(id: string, eval_cinf: string, probe_mode: string, probe_base: str
     write_file(edir + "/battery.log", blog);
     R_BATTERY = g_parse_battery(blog);
     R_GATE0 = g_parse_gate0(blog);
-    // Sampler (same frozen workspace).
-    rc = g_sh("cd " + ws + " && " + G_SAMPLER_BIN + " 90163", "sampler");
+    // Sampler (same frozen workspace), under /usr/bin/time -v: the
+    // broadened bar (2026-12-31 01:29) requires latency + peak RAM
+    // beside the samples themselves.
+    let scmd: string = "cd " + ws + " && /usr/bin/time -v " + G_SAMPLER_BIN + " 90163 > "
+        + G_STATE + "/sh-sampler.out 2> " + G_STATE + "/sh-sampler.err; echo $? > " + G_STATE + "/sh-sampler.rc";
+    let _sx: i64 = system(scmd);
     R_SAMPLES = g_sh_out("sampler");
     write_file(edir + "/samples.txt", R_SAMPLES);
+    if file_exists(G_STATE + "/sh-sampler.err") {
+        let terr: string = read_file(G_STATE + "/sh-sampler.err");
+        write_file(edir + "/sampler-time.txt", terr);
+        R_LAT_S = g_parse_elapsed(terr);
+        R_RSS_KB = g_parse_rss(terr);
+    }
     // Held-out loss probe.
     rc = g_sh("cd " + G_PROBE_CWD + " && " + G_PROBE_BIN + " probe " + probe_mode + " " + probe_base + " 90163", "probe");
     let plog: string = g_sh_out("probe");
@@ -291,6 +367,10 @@ fn g_record(id: string, verdict: string, reasons: string, manifest: string,
     body = body + "loss_delta_vs_accepted=" + str_f64(delta) + "\n";
     body = body + "eval_model_sha256=" + R_EVAL_SHA + "\n";
     body = body + "gate0_model_sha256=" + R_GATE0 + "\n";
+    body = body + "sampler_elapsed_s=" + str_f64(R_LAT_S) + "\n";
+    body = body + "sampler_peak_rss_kb=" + str_i64(R_RSS_KB) + "\n";
+    body = body + "output_agreement_with_fp32=" + R_AGREE + "\n";
+    body = body + "unfamiliar_question_correctness=" + R_UNFAM + "\n";
     body = body + "loss_tolerance=+0.05 (registered, docs/v1/RATCHET-GUARDIAN.md)\n";
     body = body + "battery_resolution_note=battery baseline is coarse (1/50 class); loss is the sensitive instrument\n";
     body = body + "reasons:\n" + reasons + "\n";
@@ -319,6 +399,14 @@ fn g_run(genesis: bool, manifest_path: string) -> i64 {
         g_die("manifest missing required fields (id, stored_path, eval_cinf, unique_params)");
     }
     let unique: i64 = to_i64(unique_s);
+    let agree_in: string = g_kv(manifest, "output_agreement");
+    if len(agree_in) > 0 {
+        R_AGREE = agree_in;
+    }
+    let unfam_in: string = g_kv(manifest, "unfamiliar_correctness");
+    if len(unfam_in) > 0 {
+        R_UNFAM = unfam_in;
+    }
     let stored_bytes: i64 = g_file_size(stored_path);
     if stored_bytes <= 0 {
         g_die("cannot stat stored artefact: " + stored_path);
