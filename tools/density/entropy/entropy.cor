@@ -1,0 +1,375 @@
+// entropy.cor — CLI for the ENT1 lossless entropy coder (Density Engine 5).
+//
+//   entropy selftest
+//   entropy encode  --in <file> --out <file.ent1> [--mode byte|nibble|auto] [--chunk N] [--params N]
+//   entropy decode  --in <file.ent1> --out <file>
+//   entropy verify  --in <source> --coded <file.ent1> [--out <decoded>]
+//   entropy measure --in <file> [--chunk N]
+//
+// verify decodes and compares sha256(decoded) with sha256(source) — the
+// Seal hashing discipline (sha256 over the file bytes via read_file).
+
+fn ent_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name {
+            return a[i + 1];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn ent_parse_i64(s: string) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    var neg: bool = false;
+    if len(s) > 0 && ord_at(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    }
+    while i < len(s) {
+        let d: i64 = ord_at(s, i) - 48;
+        if d < 0 || d > 9 {
+            ent_fail("bad integer: " + s);
+        }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        v = 0 - v;
+    }
+    return v;
+}
+
+fn ent_to_i64(b: Array<u8>) -> Array<i64> {
+    var a: Array<i64> = [];
+    var i: i64 = 0;
+    while i < len(b) {
+        push(a, b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn ent_to_u8(a: Array<i64>) -> Array<u8> {
+    var b: Array<u8> = [];
+    var i: i64 = 0;
+    while i < len(a) {
+        push(b, a[i] % 256);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn ent_read(path: string) -> Array<i64> {
+    if !file_exists(path) {
+        ent_fail("no such file: " + path);
+    }
+    return ent_to_i64(read_bytes(path));
+}
+
+fn ent_write(path: string, a: Array<i64>) {
+    if !write_bytes(path, ent_to_u8(a)) {
+        ent_fail("cannot write: " + path);
+    }
+}
+
+fn ent_same(a: Array<i64>, b: Array<i64>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------------- selftest (known-answer vectors) ----------------
+
+fn ent_st_check(name: string, ok: bool) -> i64 {
+    if ok {
+        print("SELFTEST " + name + " PASS");
+        return 0;
+    }
+    print("SELFTEST " + name + " FAIL");
+    return 1;
+}
+
+fn ent_st_roundtrip(name: string, src: Array<i64>, mode: i64, chunk: i64, var coded_len_out: Array<i64>) -> i64 {
+    let coded: Array<i64> = ent_encode_bytes(src, mode, chunk, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    let back: Array<i64> = ent_decode_bytes(coded);
+    coded_len_out[0] = len(coded);
+    return ent_st_check(name, ent_same(src, back));
+}
+
+fn ent_lcg_next(var state: i64) -> i64 {
+    state = (state * 1103515245 + 12345) % 2147483648;
+    return state;
+}
+
+fn ent_st_nib_sym(u2: i64) -> i64 {
+    if u2 < 500 {
+        return 8;
+    }
+    if u2 < 620 {
+        return 7;
+    }
+    if u2 < 740 {
+        return 9;
+    }
+    if u2 < 820 {
+        return 6;
+    }
+    if u2 < 900 {
+        return 10;
+    }
+    return u2 % 16;
+}
+
+fn ent_selftest() {
+    var fails: i64 = 0;
+    var cl: Array<i64> = [0];
+    // 1. empty stream
+    var empty: Array<i64> = [];
+    fails = fails + ent_st_roundtrip("empty", empty, 0, 1024, cl);
+    fails = fails + ent_st_check("empty-header-only", cl[0] == 91);
+    // 2. single byte
+    var one: Array<i64> = [171];
+    fails = fails + ent_st_roundtrip("single-byte", one, 0, 1024, cl);
+    // 3. 1000 x one byte
+    var rep: Array<i64> = [];
+    var i: i64 = 0;
+    while i < 1000 {
+        push(rep, 85);
+        i = i + 1;
+    }
+    fails = fails + ent_st_roundtrip("constant-1000", rep, 0, 1048576, cl);
+    print("SELFTEST constant-1000 coded_bytes=" + str_i64(cl[0]));
+    fails = fails + ent_st_check("constant-1000-table-bound", cl[0] < 700);
+    // 4. repeated sentence
+    let sentence: string = "the quick brown fox jumps over the lazy dog. ";
+    var text: Array<i64> = [];
+    var r: i64 = 0;
+    while r < 50 {
+        var j: i64 = 0;
+        while j < len(sentence) {
+            push(text, ord_at(sentence, j));
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    fails = fails + ent_st_roundtrip("sentence-x50", text, 0, 1048576, cl);
+    print("SELFTEST sentence-x50 coded_bytes=" + str_i64(cl[0]) + " raw=" + str_i64(len(text)));
+    fails = fails + ent_st_check("sentence-compresses", cl[0] < len(text));
+    // 5. LCG pseudo-random bytes (near-uniform: must round-trip, ~no gain)
+    var rnd: Array<i64> = [];
+    var state: i64 = 123456789;
+    i = 0;
+    while i < 100000 {
+        state = ent_lcg_next(state);
+        push(rnd, (state / 65536) % 256);
+        i = i + 1;
+    }
+    fails = fails + ent_st_roundtrip("lcg-100k", rnd, 0, 1048576, cl);
+    // 6. skewed 3-symbol stream: entropy ~1.16 bits/sym
+    var skew: Array<i64> = [];
+    state = 987654321;
+    i = 0;
+    while i < 50000 {
+        state = ent_lcg_next(state);
+        let u: i64 = state % 1000;
+        if u < 700 {
+            push(skew, 0);
+        } else {
+            if u < 900 {
+                push(skew, 1);
+            } else {
+                push(skew, 2);
+            }
+        }
+        i = i + 1;
+    }
+    fails = fails + ent_st_roundtrip("skewed-3sym", skew, 0, 1048576, cl);
+    fails = fails + ent_st_check("skewed-3sym-density", cl[0] * 4 < len(skew));
+    // 7. nibble mode, peaked 16-symbol stream (int4-like, peak at 8)
+    var nib: Array<i64> = [];
+    state = 55555555;
+    i = 0;
+    while i < 20000 {
+        state = ent_lcg_next(state);
+        var pair: Array<i64> = [0, 0];
+        var half: i64 = 0;
+        while half < 2 {
+            let u2: i64 = state % 1000;
+            state = ent_lcg_next(state);
+            pair[half] = ent_st_nib_sym(u2);
+            half = half + 1;
+        }
+        push(nib, pair[0] + pair[1] * 16);
+        i = i + 1;
+    }
+    fails = fails + ent_st_roundtrip("nibble-peaked", nib, 1, 1048576, cl);
+    fails = fails + ent_st_check("nibble-compresses", cl[0] * 5 < len(nib) * 4);
+    // 8. chunk boundaries: exactly chunk, chunk+1 (byte mode, chunk 1024)
+    var bnd: Array<i64> = [];
+    i = 0;
+    while i < 1024 {
+        push(bnd, i % 251);
+        i = i + 1;
+    }
+    fails = fails + ent_st_roundtrip("chunk-exact", bnd, 0, 1024, cl);
+    push(bnd, 77);
+    fails = fails + ent_st_roundtrip("chunk-plus-one", bnd, 0, 1024, cl);
+    // 9. nibble chunk boundary: 513 bytes = 1026 syms, chunk 1024 -> 2 chunks
+    var nb: Array<i64> = [];
+    i = 0;
+    while i < 513 {
+        push(nb, (i * 37) % 256);
+        i = i + 1;
+    }
+    fails = fails + ent_st_roundtrip("nibble-chunk-boundary", nb, 1, 1024, cl);
+    if fails > 0 {
+        print("SELFTEST RESULT: FAIL (" + str_i64(fails) + ")");
+        exit(1);
+    }
+    print("SELFTEST RESULT: PASS");
+}
+
+// ---------------- commands ----------------
+
+fn ent_cmd_encode(a: Array<string>) {
+    let in_path: string = ent_flag(a, "--in");
+    let out_path: string = ent_flag(a, "--out");
+    if in_path == "" || out_path == "" {
+        ent_fail("usage: entropy encode --in <file> --out <file.ent1>");
+    }
+    var chunk: i64 = 1048576;
+    let chunk_s: string = ent_flag(a, "--chunk");
+    if chunk_s != "" {
+        chunk = ent_parse_i64(chunk_s);
+    }
+    let src: Array<i64> = ent_read(in_path);
+    let sha: string = sha256(read_file(in_path));
+    var mode: i64 = 0;
+    let mode_s: string = ent_flag(a, "--mode");
+    if mode_s == "nibble" {
+        mode = 1;
+    }
+    if mode_s == "auto" {
+        let est_byte: f64 = ent_estimate(src, 0, chunk);
+        let est_nib: f64 = ent_estimate(src, 1, chunk);
+        if est_nib < est_byte {
+            mode = 1;
+        } else {
+            mode = 0;
+        }
+        print("auto mode: est byte=" + str_f64(est_byte) + " est nibble=" + str_f64(est_nib));
+    }
+    if mode_s != "" && mode_s != "byte" && mode_s != "nibble" && mode_s != "auto" {
+        ent_fail("unknown mode: " + mode_s);
+    }
+    let coded: Array<i64> = ent_encode_bytes(src, mode, chunk, sha);
+    ent_write(out_path, coded);
+    print("ENT1 source_bytes=" + str_i64(len(src)) + " source_sha256=" + sha);
+    print("ENT1 mode=" + str_i64(mode) + " K=" + str_i64(ent_alpha(mode)) + " chunk=" + str_i64(chunk) + " symbols=" + str_i64(ent_total_syms(len(src), mode)));
+    print("ENT1 coded_bytes=" + str_i64(len(coded)) + " ratio=" + str_f64((len(coded) * 1.0) / (len(src) * 1.0)));
+    let params_s: string = ent_flag(a, "--params");
+    if params_s != "" {
+        let p: i64 = ent_parse_i64(params_s);
+        print("ENT1 params_per_byte_before=" + str_f64((p * 1.0) / (len(src) * 1.0)) + " params_per_byte_after=" + str_f64((p * 1.0) / (len(coded) * 1.0)));
+    }
+}
+
+fn ent_cmd_decode(a: Array<string>) {
+    let in_path: string = ent_flag(a, "--in");
+    let out_path: string = ent_flag(a, "--out");
+    if in_path == "" || out_path == "" {
+        ent_fail("usage: entropy decode --in <file.ent1> --out <file>");
+    }
+    let container: Array<i64> = ent_read(in_path);
+    let back: Array<i64> = ent_decode_bytes(container);
+    ent_write(out_path, back);
+    print("ENT1 decoded_bytes=" + str_i64(len(back)) + " sha256=" + sha256(read_file(out_path)));
+}
+
+fn ent_cmd_verify(a: Array<string>) {
+    let src_path: string = ent_flag(a, "--in");
+    let coded_path: string = ent_flag(a, "--coded");
+    if src_path == "" || coded_path == "" {
+        ent_fail("usage: entropy verify --in <source> --coded <file.ent1>");
+    }
+    var out_path: string = ent_flag(a, "--out");
+    if out_path == "" {
+        out_path = coded_path + ".decoded";
+    }
+    let container: Array<i64> = ent_read(coded_path);
+    let back: Array<i64> = ent_decode_bytes(container);
+    ent_write(out_path, back);
+    let h_src: string = sha256(read_file(src_path));
+    let h_dec: string = sha256(read_file(out_path));
+    print("VERIFY source_sha256=" + h_src);
+    print("VERIFY decoded_sha256=" + h_dec);
+    if h_src == h_dec {
+        print("VERIFY RESULT: BIT-EXACT");
+    } else {
+        print("VERIFY RESULT: MISMATCH");
+        exit(1);
+    }
+}
+
+fn ent_cmd_measure(a: Array<string>) {
+    let in_path: string = ent_flag(a, "--in");
+    if in_path == "" {
+        ent_fail("usage: entropy measure --in <file>");
+    }
+    var chunk: i64 = 1048576;
+    let chunk_s: string = ent_flag(a, "--chunk");
+    if chunk_s != "" {
+        chunk = ent_parse_i64(chunk_s);
+    }
+    let src: Array<i64> = ent_read(in_path);
+    let hb: f64 = ent_entropy(src, 0);
+    let hn: f64 = ent_entropy(src, 1);
+    let hbc: f64 = ent_entropy_chunked(src, 0, chunk);
+    let hnc: f64 = ent_entropy_chunked(src, 1, chunk);
+    let nb: f64 = len(src) * 1.0;
+    print("MEASURE bytes=" + str_i64(len(src)));
+    print("MEASURE byte_H0_bits_per_symbol=" + str_f64(hb) + " floor_bytes=" + str_f64(nb * hb / 8.0));
+    print("MEASURE nibble_H0_bits_per_symbol=" + str_f64(hn) + " floor_bytes=" + str_f64(nb * 2.0 * hn / 8.0));
+    print("MEASURE byte_H0_chunked=" + str_f64(hbc) + " floor_bytes=" + str_f64(nb * hbc / 8.0));
+    print("MEASURE nibble_H0_chunked=" + str_f64(hnc) + " floor_bytes=" + str_f64(nb * 2.0 * hnc / 8.0));
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) < 1 {
+        ent_fail("usage: entropy <selftest|encode|decode|verify|measure> ...");
+    }
+    let sub: string = a[0];
+    if sub == "selftest" {
+        ent_selftest();
+        return;
+    }
+    if sub == "encode" {
+        ent_cmd_encode(a);
+        return;
+    }
+    if sub == "decode" {
+        ent_cmd_decode(a);
+        return;
+    }
+    if sub == "verify" {
+        ent_cmd_verify(a);
+        return;
+    }
+    if sub == "measure" {
+        ent_cmd_measure(a);
+        return;
+    }
+    ent_fail("unknown subcommand: " + sub);
+}

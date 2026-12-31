@@ -1,0 +1,561 @@
+// entropy_lib.cor — ENT1 lossless entropy coding for quantised artefacts.
+//
+// Density Engine 5 (Entropy), gate G-D1. Claim type (a) LOSSLESS only:
+// decode(encode(x)) == x bit-exact, or the tool fails loudly. This stage
+// preserves exactly what quantisation left — no more, no less — and makes
+// no capability claim of any kind.
+//
+// Method: order-0 static range coding over the artefact's symbol stream,
+// chunked (default 1,048,576 symbols/chunk) so local histograms track
+// per-region statistics. Frequencies are scaled to TOT=16384 with every
+// symbol >= 1 — the estate discipline proven in runtime/c1000.cor
+// (c1k_rc_encode) — and each chunk's table is stored in the container as
+// (K-1) u16 and counted in the stored bytes. The decoder derives
+// freq[K-1] = TOT - sum(stored) and binary-searches the cumulative table
+// (the c1000 decoder's linear scan does not scale to artefact streams).
+//
+// Symbol modes: 0 = byte (K=256); 1 = nibble, low nibble first (K=16),
+// matching the semantic symbol order of packed int4/int2/int1 streams.
+
+fn ent_fail(msg: string) {
+    eprint("entropy: " + msg);
+    exit(1);
+}
+
+fn ent_u32(x: i64) -> i64 {
+    var v: i64 = x % 4294967296;
+    if v < 0 {
+        v = v + 4294967296;
+    }
+    return v;
+}
+
+fn ent_xor32(a: i64, b: i64) -> i64 {
+    var x: i64 = 0;
+    var bit: i64 = 1;
+    var i: i64 = 0;
+    var aa: i64 = ent_u32(a);
+    var bb: i64 = ent_u32(b);
+    while i < 32 {
+        let abit: i64 = aa % 2;
+        let bbit: i64 = bb % 2;
+        if abit != bbit {
+            x = x + bit;
+        }
+        aa = aa / 2;
+        bb = bb / 2;
+        bit = bit * 2;
+        i = i + 1;
+    }
+    return x;
+}
+
+fn ent_zeros(n: i64) -> Array<i64> {
+    var a: Array<i64> = [];
+    var i: i64 = 0;
+    while i < n {
+        push(a, 0);
+        i = i + 1;
+    }
+    return a;
+}
+
+// Symbol j of the stream over source bytes src.
+// mode 0 (byte): src[j]. mode 1 (nibble): low nibble of src[j/2] when j
+// is even, high nibble when j is odd.
+fn ent_sym_at(src: Array<i64>, mode: i64, j: i64) -> i64 {
+    if mode == 0 {
+        return src[j];
+    }
+    let b: i64 = src[j / 2];
+    if j % 2 == 0 {
+        return b % 16;
+    }
+    return b / 16;
+}
+
+fn ent_total_syms(nbytes: i64, mode: i64) -> i64 {
+    if mode == 0 {
+        return nbytes;
+    }
+    return nbytes * 2;
+}
+
+fn ent_alpha(mode: i64) -> i64 {
+    if mode == 0 {
+        return 256;
+    }
+    return 16;
+}
+
+// Scale raw counts to frequencies summing to TOT=16384, each >= 1
+// (the c1000 rule; remainder lands on the most frequent symbol).
+fn ent_scale_freq(counts: Array<i64>, total: i64) -> Array<i64> {
+    let TOT: i64 = 16384;
+    let K: i64 = len(counts);
+    var freq: Array<i64> = ent_zeros(K);
+    var i: i64 = 0;
+    if total > 0 {
+        i = 0;
+        while i < K {
+            freq[i] = 1;
+            i = i + 1;
+        }
+        var used: i64 = K;
+        let rem: i64 = TOT - K;
+        i = 0;
+        while i < K {
+            let add: i64 = (counts[i] * rem) / total;
+            freq[i] = freq[i] + add;
+            used = used + add;
+            i = i + 1;
+        }
+        var best: i64 = 0;
+        i = 1;
+        while i < K {
+            if counts[i] > counts[best] {
+                best = i;
+            }
+            i = i + 1;
+        }
+        freq[best] = freq[best] + (TOT - used);
+    } else {
+        i = 0;
+        while i < K {
+            freq[i] = 1;
+            i = i + 1;
+        }
+        freq[0] = freq[0] + (TOT - K);
+    }
+    return freq;
+}
+
+fn ent_cum(freq: Array<i64>) -> Array<i64> {
+    var cum: Array<i64> = ent_zeros(len(freq) + 1);
+    var i: i64 = 0;
+    while i < len(freq) {
+        cum[i + 1] = cum[i] + freq[i];
+        i = i + 1;
+    }
+    return cum;
+}
+
+// Range-encode n symbols starting at global symbol index start.
+// Returns the coded bytes (without the flush-free header; caller stores
+// the table and length).
+fn ent_rc_encode_chunk(src: Array<i64>, mode: i64, start: i64, n: i64, freq: Array<i64>, cum: Array<i64>) -> Array<i64> {
+    var out: Array<i64> = [];
+    var low: i64 = 0;
+    var range: i64 = 4294967295;
+    let TOP: i64 = 16777216;
+    let BOT: i64 = 65536;
+    var i: i64 = 0;
+    while i < n {
+        let s: i64 = ent_sym_at(src, mode, start + i);
+        range = range / 16384;
+        low = ent_u32(low + cum[s] * range);
+        range = ent_u32(range * freq[s]);
+        var spinning: bool = true;
+        while spinning {
+            let sumlr: i64 = ent_u32(low + range);
+            let x: i64 = ent_xor32(low, sumlr);
+            if x < TOP || range < BOT {
+                if range < BOT && x >= TOP {
+                    var nlow: i64 = 0;
+                    if low != 0 {
+                        nlow = 4294967296 - low;
+                    }
+                    range = nlow % BOT;
+                }
+                push(out, (low / 16777216) % 256);
+                low = ent_u32(low * 256);
+                range = ent_u32(range * 256);
+            } else {
+                spinning = false;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        push(out, (low / 16777216) % 256);
+        low = ent_u32(low * 256);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Range-decode n_syms symbols from data[start .. start+coded_len).
+// Returns the symbols.
+fn ent_rc_decode_chunk(data: Array<i64>, start: i64, coded_len: i64, n_syms: i64, freq: Array<i64>, cum: Array<i64>, K: i64) -> Array<i64> {
+    var low: i64 = 0;
+    var range: i64 = 4294967295;
+    var code: i64 = 0;
+    var pos: i64 = start;
+    let limit: i64 = start + coded_len;
+    var i: i64 = 0;
+    while i < 4 {
+        var by: i64 = 0;
+        if pos < limit {
+            by = data[pos];
+            pos = pos + 1;
+        }
+        code = ent_u32(code * 256 + by);
+        i = i + 1;
+    }
+    let TOP: i64 = 16777216;
+    let BOT: i64 = 65536;
+    var out: Array<i64> = [];
+    var idx: i64 = 0;
+    while idx < n_syms {
+        range = range / 16384;
+        if range == 0 {
+            ent_fail("range decoder collapsed");
+        }
+        let diff: i64 = ent_u32(code - low);
+        let target: i64 = diff / range;
+        var lo_s: i64 = 0;
+        var hi_s: i64 = K - 1;
+        while lo_s < hi_s {
+            let mid: i64 = (lo_s + hi_s + 1) / 2;
+            if cum[mid] <= target {
+                lo_s = mid;
+            } else {
+                hi_s = mid - 1;
+            }
+        }
+        let s: i64 = lo_s;
+        push(out, s);
+        low = ent_u32(low + cum[s] * range);
+        range = ent_u32(range * freq[s]);
+        var spinning: bool = true;
+        while spinning {
+            let sumlr: i64 = ent_u32(low + range);
+            let x: i64 = ent_xor32(low, sumlr);
+            if x < TOP || range < BOT {
+                if range < BOT && x >= TOP {
+                    var nlow: i64 = 0;
+                    if low != 0 {
+                        nlow = 4294967296 - low;
+                    }
+                    range = nlow % BOT;
+                }
+                var by2: i64 = 0;
+                if pos < limit {
+                    by2 = data[pos];
+                    pos = pos + 1;
+                }
+                code = ent_u32(code * 256 + by2);
+                low = ent_u32(low * 256);
+                range = ent_u32(range * 256);
+            } else {
+                spinning = false;
+            }
+        }
+        idx = idx + 1;
+    }
+    return out;
+}
+
+// ---- little-endian writers / readers over Array<i64> byte buffers ----
+
+fn ent_put_u8(var out: Array<i64>, v: i64) {
+    push(out, v % 256);
+}
+
+fn ent_put_u16(var out: Array<i64>, v: i64) {
+    push(out, v % 256);
+    push(out, (v / 256) % 256);
+}
+
+fn ent_put_u32(var out: Array<i64>, v: i64) {
+    push(out, v % 256);
+    push(out, (v / 256) % 256);
+    push(out, (v / 65536) % 256);
+    push(out, (v / 16777216) % 256);
+}
+
+fn ent_put_u64(var out: Array<i64>, v: i64) {
+    var i: i64 = 0;
+    var x: i64 = v;
+    while i < 8 {
+        push(out, x % 256);
+        x = x / 256;
+        i = i + 1;
+    }
+}
+
+fn ent_put_str(var out: Array<i64>, s: string) {
+    var i: i64 = 0;
+    while i < len(s) {
+        push(out, ord_at(s, i));
+        i = i + 1;
+    }
+}
+
+struct EntRd {
+    b: Array<i64>;
+    pos: i64;
+}
+
+fn ent_rd_u8(var r: EntRd) -> i64 {
+    if r.pos + 1 > len(r.b) {
+        ent_fail("ENT1 truncated");
+    }
+    let v: i64 = r.b[r.pos];
+    r.pos = r.pos + 1;
+    return v;
+}
+
+fn ent_rd_u16(var r: EntRd) -> i64 {
+    let lo: i64 = ent_rd_u8(r);
+    let hi: i64 = ent_rd_u8(r);
+    return lo + hi * 256;
+}
+
+fn ent_rd_u32(var r: EntRd) -> i64 {
+    var v: i64 = 0;
+    var mul: i64 = 1;
+    var i: i64 = 0;
+    while i < 4 {
+        v = v + ent_rd_u8(r) * mul;
+        mul = mul * 256;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn ent_rd_u64(var r: EntRd) -> i64 {
+    var v: i64 = 0;
+    var mul: i64 = 1;
+    var i: i64 = 0;
+    while i < 8 {
+        v = v + ent_rd_u8(r) * mul;
+        mul = mul * 256;
+        i = i + 1;
+    }
+    return v;
+}
+
+// ---- ENT1 container ----
+// Header (91 B): "ENT1" · mode u8 · K u16 · chunk_symbols u32 ·
+// total_symbols u64 · source_bytes u64 · source sha256 hex (64 ASCII).
+// Per chunk: n_syms u32 · (K-1) u16 scaled freqs · coded_len u32 · bytes.
+
+fn ent_encode_bytes(src: Array<i64>, mode: i64, chunk_syms: i64, sha_hex: string) -> Array<i64> {
+    if len(sha_hex) != 64 {
+        ent_fail("source sha256 hex must be 64 chars");
+    }
+    let K: i64 = ent_alpha(mode);
+    var cs: i64 = chunk_syms;
+    if mode == 1 && cs % 2 == 1 {
+        cs = cs - 1;
+    }
+    if cs <= 0 {
+        ent_fail("chunk size must be positive");
+    }
+    let total: i64 = ent_total_syms(len(src), mode);
+    var out: Array<i64> = [];
+    ent_put_str(out, "ENT1");
+    ent_put_u8(out, mode);
+    ent_put_u16(out, K);
+    ent_put_u32(out, cs);
+    ent_put_u64(out, total);
+    ent_put_u64(out, len(src));
+    ent_put_str(out, sha_hex);
+    var start: i64 = 0;
+    while start < total {
+        var n: i64 = cs;
+        if start + n > total {
+            n = total - start;
+        }
+        var counts: Array<i64> = ent_zeros(K);
+        var i: i64 = 0;
+        while i < n {
+            let s: i64 = ent_sym_at(src, mode, start + i);
+            counts[s] = counts[s] + 1;
+            i = i + 1;
+        }
+        let freq: Array<i64> = ent_scale_freq(counts, n);
+        let cum: Array<i64> = ent_cum(freq);
+        let coded: Array<i64> = ent_rc_encode_chunk(src, mode, start, n, freq, cum);
+        ent_put_u32(out, n);
+        i = 0;
+        while i < K - 1 {
+            ent_put_u16(out, freq[i]);
+            i = i + 1;
+        }
+        ent_put_u32(out, len(coded));
+        i = 0;
+        while i < len(coded) {
+            push(out, coded[i]);
+            i = i + 1;
+        }
+        start = start + n;
+    }
+    return out;
+}
+
+// Decode an ENT1 container. Returns the source bytes; the caller
+// verifies integrity by hashing (sha256 over the written file).
+fn ent_decode_bytes(container: Array<i64>) -> Array<i64> {
+    var r: EntRd = EntRd { b: container, pos: 0 };
+    var magic: string = "";
+    var i: i64 = 0;
+    while i < 4 {
+        magic = magic + chr(ent_rd_u8(r));
+        i = i + 1;
+    }
+    if magic != "ENT1" {
+        ent_fail("not an ENT1 container");
+    }
+    let mode: i64 = ent_rd_u8(r);
+    let K: i64 = ent_rd_u16(r);
+    if K != ent_alpha(mode) {
+        ent_fail("ENT1 alphabet mismatch");
+    }
+    let cs: i64 = ent_rd_u32(r);
+    let total: i64 = ent_rd_u64(r);
+    let nbytes: i64 = ent_rd_u64(r);
+    i = 0;
+    var sha_hex: string = "";
+    while i < 64 {
+        sha_hex = sha_hex + chr(ent_rd_u8(r));
+        i = i + 1;
+    }
+    var out: Array<i64> = [];
+    if mode == 1 {
+        out = ent_zeros(nbytes);
+    }
+    var done: i64 = 0;
+    while done < total {
+        let n: i64 = ent_rd_u32(r);
+        if n <= 0 || done + n > total {
+            ent_fail("ENT1 chunk size corrupt");
+        }
+        var freq: Array<i64> = ent_zeros(K);
+        var acc: i64 = 0;
+        i = 0;
+        while i < K - 1 {
+            freq[i] = ent_rd_u16(r);
+            acc = acc + freq[i];
+            i = i + 1;
+        }
+        freq[K - 1] = 16384 - acc;
+        if freq[K - 1] < 0 {
+            ent_fail("ENT1 frequency table corrupt");
+        }
+        let cum: Array<i64> = ent_cum(freq);
+        let coded_len: i64 = ent_rd_u32(r);
+        if r.pos + coded_len > len(container) {
+            ent_fail("ENT1 coded chunk truncated");
+        }
+        let syms: Array<i64> = ent_rc_decode_chunk(container, r.pos, coded_len, n, freq, cum, K);
+        r.pos = r.pos + coded_len;
+        i = 0;
+        while i < n {
+            let g: i64 = done + i;
+            if mode == 0 {
+                push(out, syms[i]);
+            } else {
+                if g % 2 == 0 {
+                    out[g / 2] = out[g / 2] + syms[i];
+                } else {
+                    out[g / 2] = out[g / 2] + syms[i] * 16;
+                }
+            }
+            i = i + 1;
+        }
+        done = done + n;
+    }
+    if len(out) != nbytes {
+        ent_fail("ENT1 decoded length mismatch");
+    }
+    return out;
+}
+
+// Zero-order entropy (bits/symbol) of the stream under the given mode,
+// from the pooled histogram.
+fn ent_entropy(src: Array<i64>, mode: i64) -> f64 {
+    let K: i64 = ent_alpha(mode);
+    let total: i64 = ent_total_syms(len(src), mode);
+    if total == 0 {
+        return 0.0;
+    }
+    var counts: Array<i64> = ent_zeros(K);
+    var j: i64 = 0;
+    while j < total {
+        let s: i64 = ent_sym_at(src, mode, j);
+        counts[s] = counts[s] + 1;
+        j = j + 1;
+    }
+    var h: f64 = 0.0;
+    var i: i64 = 0;
+    while i < K {
+        if counts[i] > 0 {
+            let p: f64 = (counts[i] * 1.0) / (total * 1.0);
+            h = h - p * (ln(p) / ln(2.0));
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+// Mean per-chunk zero-order entropy at the given chunk size — the floor
+// a chunked static coder of this design can approach.
+fn ent_entropy_chunked(src: Array<i64>, mode: i64, chunk_syms: i64) -> f64 {
+    let K: i64 = ent_alpha(mode);
+    var cs: i64 = chunk_syms;
+    if mode == 1 && cs % 2 == 1 {
+        cs = cs - 1;
+    }
+    let total: i64 = ent_total_syms(len(src), mode);
+    if total == 0 {
+        return 0.0;
+    }
+    var weighted: f64 = 0.0;
+    var start: i64 = 0;
+    while start < total {
+        var n: i64 = cs;
+        if start + n > total {
+            n = total - start;
+        }
+        var counts: Array<i64> = ent_zeros(K);
+        var i: i64 = 0;
+        while i < n {
+            let s: i64 = ent_sym_at(src, mode, start + i);
+            counts[s] = counts[s] + 1;
+            i = i + 1;
+        }
+        var h: f64 = 0.0;
+        i = 0;
+        while i < K {
+            if counts[i] > 0 {
+                let p: f64 = (counts[i] * 1.0) / (n * 1.0);
+                h = h - p * (ln(p) / ln(2.0));
+            }
+            i = i + 1;
+        }
+        weighted = weighted + h * (n * 1.0);
+        start = start + n;
+    }
+    return weighted / (total * 1.0);
+}
+
+// Estimated total coded bytes for a mode (entropy estimate + overhead),
+// used by --mode auto.
+fn ent_estimate(src: Array<i64>, mode: i64, chunk_syms: i64) -> f64 {
+    let K: i64 = ent_alpha(mode);
+    var cs: i64 = chunk_syms;
+    if mode == 1 && cs % 2 == 1 {
+        cs = cs - 1;
+    }
+    let total: i64 = ent_total_syms(len(src), mode);
+    let h: f64 = ent_entropy_chunked(src, mode, cs);
+    var nchunks: i64 = 0;
+    if total > 0 {
+        nchunks = (total + cs - 1) / cs;
+    }
+    let per_chunk: f64 = (4 + (K - 1) * 2 + 4) * 1.0;
+    return 91.0 + (total * 1.0) * h / 8.0 + (nchunks * 1.0) * per_chunk + (nchunks * 1.0) * 4.0;
+}
