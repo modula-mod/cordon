@@ -1,0 +1,185 @@
+// tools/conversation/vote_verify.cor — TEST-TIME VOTE+VERIFY at the
+// SELECTION layer (LLM-RESEARCH-WAVE2-2026-12-31, wave-2 decision
+// procedure, adopted for the mission demo instance 2026-12-31).
+//
+// Procedure (exactly as specified; NO majority vote over final
+// answers):
+//   1. Take the top 5 distinct (operation, arguments) hypotheses
+//      from the selector's OP/NUM head distributions (the five
+//      highest-probability OP classes, each bound to arguments by
+//      the same NUM/PL head decoders the single-pick path uses).
+//   2. Group hypotheses by (operation, arguments, phrase); a group's
+//      vote count is how many of the 5 hypotheses landed in it.
+//   3. AKI-execute each distinct group once (ctrl_exec).
+//   4. A group VERIFIES when its execution reproduces under the
+//      Bleed check (ctrl_bleed_check == PROVEN: re-executed from
+//      the bundle alone and compared).
+//   5. Decision: the verified group with the most votes wins;
+//      ties are broken by verification first, then by the group's
+//      highest hypothesis probability. If NO group verifies,
+//      ABSTAIN (NO-CLAIM) — never fall back to the top-1 guess.
+// Cost: one model forward (shared), up to 5 head decodes and one
+// execution per distinct group (~5-6x the single-pick decision
+// cost, zero extra generation cost).
+//
+// Modes:
+//   vvote MODEL.cinf HEADS QUESTION.txt   — one question, vote+verify
+// This file carries its own main() and is built as its own binary
+// (bin/vote-verify); it is a wrapper around the existing
+// predict+exec machinery (convo_ctrl / convo_ctrl2 / ctrl_lib),
+// not a change to it.
+
+fn vv_bind(heads: CHeads, f: CFeat3, prompt: string, c: i64, prob: f64) -> CPred {
+    var p: CPred = CPred { abstain: false, bindfail: false, op: 12, a1: 0, a2: 0, phrase: "", prob: prob };
+    p.op = ctrl2_class_op(c);
+    if p.op == 0 || p.op == 1 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_argmax(ctrl_head_probs(heads.pl, f.promptlast));
+        return p;
+    }
+    if p.op == 2 || p.op == 4 || p.op == 11 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 3 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        if f.nspans < 2 { p.a2 = 0; return p; }
+        p.a2 = ctrl_num_decode(heads, 1, f.span1);
+        return p;
+    }
+    if p.op == 5 {
+        if f.nspans < 2 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        var known: i64 = ctrl_num_decode(heads, 1, f.span1);
+        if ctrl_contains(prompt, "groups of ten") || ctrl_contains(prompt, "bundles of ten") { known = known * 10; }
+        p.a2 = known;
+        return p;
+    }
+    if p.op == 6 || p.op == 8 || p.op == 10 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = 0;
+        return p;
+    }
+    if p.op == 7 {
+        let ph: string = ctrl2_extract_phrase(prompt);
+        if len(ph) == 0 { p.bindfail = true; return p; }
+        p.phrase = ph;
+        return p;
+    }
+    if p.op == 9 {
+        if f.nspans < 1 { p.bindfail = true; return p; }
+        p.a1 = ctrl_num_decode(heads, 0, f.span0);
+        p.a2 = ctrl2_ten_dir(prompt);
+        return p;
+    }
+    p.bindfail = true;
+    return p;
+}
+
+fn vv_ask(model_path: string, heads_path: string, q_path: string) {
+    var q: string = read_file(q_path);
+    var qe: i64 = len(q);
+    while qe > 0 && (ord_at(q, qe - 1) == 10 || ord_at(q, qe - 1) == 13 || ord_at(q, qe - 1) == 32) { qe = qe - 1; }
+    q = substring(q, 0, qe);
+    var prompt: string = q;
+    if !ctrl_contains(q, "User:") { prompt = "User: " + q + "\nAssistant: "; }
+    var mdl: InfModel = ctrl_read_model(model_path);
+    var tok: InfTok = m01_tok();
+    var heads: CHeads = ctrl_load_heads(heads_path);
+    print("QUESTION: " + q + "\n");
+    print("DECISION-PROCEDURE: VOTE+VERIFY (selection layer, top-5 hypotheses, AKI execution + Bleed verification; no answer-level majority vote)\n");
+    let f: CFeat3 = ctrl_forward_feats(mdl, tok, prompt, "0");
+    if !f.ok {
+        print("RESULT: could not tokenise/forward this question (NO-CLAIM)\n");
+        print("ANSWER: none. Vote+verify abstains (NO-CLAIM).\n");
+        return;
+    }
+    let probs: Array<f64> = ctrl_head_probs(heads.op, f.promptlast);
+    let nc: i64 = len(probs);
+    // Top-5 OP classes by probability (selection, no replacement).
+    var picked: Array<bool> = [];
+    for i in 0..nc { push(picked, false); }
+    var classes: Array<i64> = [];
+    var cprobs: Array<f64> = [];
+    var want: i64 = 5;
+    if nc < want { want = nc; }
+    var step: i64 = 0;
+    while step < want {
+        var bi: i64 = -1;
+        for i in 0..nc {
+            if !picked[i] && (bi < 0 || probs[i] > probs[bi]) { bi = i; }
+        }
+        if bi < 0 { break; }
+        picked[bi] = true;
+        push(classes, bi);
+        push(cprobs, probs[bi]);
+        step = step + 1;
+    }
+    // Bind each hypothesis and group by (op, a1, a2, phrase).
+    var g_op: Array<i64> = [];
+    var g_a1: Array<i64> = [];
+    var g_a2: Array<i64> = [];
+    var g_ph: Array<string> = [];
+    var g_votes: Array<i64> = [];
+    var g_best: Array<f64> = [];
+    for h in 0..len(classes) {
+        let pr: CPred = vv_bind(heads, f, prompt, classes[h], cprobs[h]);
+        if pr.bindfail {
+            print("HYPOTHESIS " + str_i64(h + 1) + ": class " + str_i64(classes[h]) + " (" + ctrl_op_name(ctrl2_class_op(classes[h])) + ", prob " + str_f64(cprobs[h]) + ") - binding failed, dropped\n");
+            continue;
+        }
+        print("HYPOTHESIS " + str_i64(h + 1) + ": " + ctrl_op_name(pr.op) + "(" + str_i64(pr.a1) + ", " + str_i64(pr.a2) + ") prob " + str_f64(cprobs[h]) + "\n");
+        var gi: i64 = -1;
+        for g in 0..len(g_op) {
+            if g_op[g] == pr.op && g_a1[g] == pr.a1 && g_a2[g] == pr.a2 && g_ph[g] == pr.phrase { gi = g; }
+        }
+        if gi < 0 {
+            push(g_op, pr.op); push(g_a1, pr.a1); push(g_a2, pr.a2); push(g_ph, pr.phrase);
+            push(g_votes, 1); push(g_best, cprobs[h]);
+        } else {
+            g_votes[gi] = g_votes[gi] + 1;
+            if cprobs[h] > g_best[gi] { g_best[gi] = cprobs[h]; }
+        }
+    }
+    // Execute + verify each distinct group; verification breaks ties.
+    var win: i64 = -1;
+    var win_text: string = "";
+    for g in 0..len(g_op) {
+        let r: CExec = ctrl_exec(g_op[g], g_a1[g], g_a2[g], g_ph[g]);
+        var verified: bool = false;
+        var mark: string = "NO-EXEC";
+        if r.ok {
+            mark = ctrl_bleed_check(g_op[g], g_a1[g], g_a2[g], g_ph[g], r.text);
+            verified = (mark == "PROVEN");
+        }
+        print("GROUP " + str_i64(g + 1) + ": " + ctrl_op_name(g_op[g]) + "(" + str_i64(g_a1[g]) + ", " + str_i64(g_a2[g]) + ") votes=" + str_i64(g_votes[g]) + " exec=" + r.text + " verify=" + mark + "\n");
+        if verified {
+            if win < 0 || g_votes[g] > g_votes[win] || (g_votes[g] == g_votes[win] && g_best[g] > g_best[win]) {
+                win = g;
+                win_text = r.text;
+            }
+        }
+    }
+    if win < 0 {
+        print("ANSWER: none. No hypothesis group verified - vote+verify abstains rather than guess (NO-CLAIM).\n");
+        return;
+    }
+    print("SELECTED: " + ctrl_op_name(g_op[win]) + "(" + str_i64(g_a1[win]) + ", " + str_i64(g_a2[win]) + ") votes=" + str_i64(g_votes[win]) + " verified=PROVEN\n");
+    print("ANSWER: " + win_text + "\n");
+    print("BLEED: PROVEN (winning group re-executed from its bundle alone and compared)\n");
+}
+
+fn main() {
+    let a: Array<string> = args();
+    if len(a) == 4 && a[0] == "vvote" {
+        vv_ask(a[1], a[2], a[3]);
+        return;
+    }
+    eprint("usage: vote-verify vvote MODEL.cinf HEADS QUESTION.txt\n");
+    exit(2);
+}
