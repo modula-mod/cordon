@@ -114,3 +114,38 @@ date | id | engine | claim | stored_bytes | params_per_byte | battery_neural | h
 Densities are stored density (unique params / true stored bytes)
 unless the line's notes name a resident or generated figure, which is
 then reported as a second labelled number, never merged (programme §2).
+
+## Revision 2 — the broadened bar (registered 2026-12-31 01:29 GMT)
+
+By Andrei's mission "Pandora Adaptive: Precision by Importance", the
+evidence set every Guardian judgement rests on is broadened. From this
+revision onward, every candidate's record carries:
+
+1. actual file bytes (true stored size, metadata counted),
+2. params/byte (stored density; resident/generated counts separate),
+3. held-out loss (pinned probe),
+4. strict battery (pinned v1-eval, SCORE neural),
+5. **output agreement with FP32** — token-level agreement on held-out
+   generations, as the Adaptive programme (branch `density/adaptive`)
+   defines it,
+6. **unfamiliar-question correctness** — on the Adaptive programme's
+   frozen probe set,
+7. **latency** — sampler wall-clock under `/usr/bin/time -v`,
+8. **peak RAM** — sampler maximum resident set size, same instrument.
+
+Andrei's words, registered: "Passing a 1/50 battery alone is not
+enough to establish capability retention."
+
+**Tolerances and ratchet mechanics are UNCHANGED** (battery
+non-inferiority + loss delta <= +0.05 + samples present, judged against
+the last accepted artefact). The broadened fields are evidence beside
+the verdict: fields 7–8 are measured by the Guardian itself from this
+revision; fields 5–6 are recorded as `PENDING-ADAPTIVE-INSTRUMENT`
+until the Adaptive programme pins their definitions, after which the
+Guardian adopts them as pinned (a further revision of this document,
+committed before the first run that uses them). A feeder programme may
+supply fields 5–6 in the submission manifest (`output_agreement=`,
+`unfamiliar_correctness=`), in which case they are recorded as
+feeder-measured evidence with their source in the manifest notes.
+No acceptance in this programme has ever rested, or will rest, on a
+PENDING field.
