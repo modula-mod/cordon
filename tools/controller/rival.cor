@@ -1,0 +1,500 @@
+// tools/controller/rival.cor — CHEAP RIVAL SELECTOR (wave 3, item 1).
+//
+// A Cordon-native, text-only multinomial naive Bayes selector over
+// word unigrams + bigrams of the prompt. It exists to establish what
+// a cheap non-neural selector scores on the SAME items the neural
+// selectors are graded on — the number the neural machinery must
+// beat. No model features, no neural head, no dumps.
+//
+// Features: the prompt string fed to the classifier is the item's
+// full prompt field exactly as the controller sees it (CItem.prompt
+// from ctrl_load_items, i.e. the TSV field with \n unescaped:
+// "User: ...\nAssistant: "). Tokenisation: lowercase, split on any
+// byte that is not [a-z0-9]. A token that is a digit string
+// contributes BOTH the raw token and a NUM token (inserted into the
+// token stream immediately after the raw token, so bigrams see it).
+// Features are all unigrams of the expanded stream plus all bigrams
+// of adjacent expanded-stream tokens (joined with '#').
+//
+// Classes: the 13 label ops 0..11 plus class 12 = NO-CLAIM (the
+// labels files' op 12, family s3_abstain). Multinomial NB with
+// Laplace (add-1) smoothing on feature likelihoods and on the class
+// prior; log-space scoring; decision = argmax posterior (ties go to
+// the lowest class index). The prediction ABSTAINS (counts as
+// NO-CLAIM in grading) when the argmax class is 12 OR when the max
+// posterior is below tau — mirroring the controller eval semantics,
+// where a below-tau decision counts as abstain / no-claim.
+//
+// Usage:
+//   rival --pool1-items F --pool1-labels F --pool2-items F
+//         --pool2-labels F --dev-sel-items F --dev-sel-labels F
+//         --dev-abs-items F --dev-abs-labels F --s3-sel-items F
+//         --s3-sel-labels F --s3-abs-items F --s3-abs-labels F
+//         --out REPORT.txt
+//
+// Tau is picked by the registered rule: sweep tau in
+// {0.10,0.15,...,0.50} on DEV-SEL + DEV-ABS; eligible = DEV-ABS
+// correct-abstention >= 0.90 AND DEV-SEL answered-wrong <= 6; among
+// eligible pick max DEV-SEL correct, ties -> fewer answered-wrong,
+// then higher tau. Fallback 1 (none eligible): among tau with
+// DEV-ABS >= 0.90, max DEV-SEL correct (same tie-breaks). Fallback
+// 2: max DEV-ABS rate, then max DEV-SEL correct (then fewer wrong,
+// then higher tau). S3-SEL and S3-ABS are graded ONCE, at the
+// picked tau only.
+
+struct RLabel {
+    op: i64;
+    family: string;
+}
+
+struct RSet {
+    prompts: Array<string>;
+    ops: Array<i64>;
+    families: Array<string>;
+}
+
+fn rv_flag(a: Array<string>, name: string) -> string {
+    var i: i64 = 0;
+    while i + 1 < len(a) {
+        if a[i] == name { return a[i + 1]; }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn rv_load_labels(path: string) -> Array<RLabel> {
+    let content: string = read_file(path);
+    var lines: Array<string> = ctrl_split_byte(content, 10);
+    var out: Array<RLabel> = [];
+    for i in 0..len(lines) {
+        if len(lines[i]) == 0 { continue; }
+        var f: Array<string> = ctrl_split_byte(lines[i], 9);
+        if len(f) < 3 { continue; }
+        push(out, RLabel { op: ctrl_parse_i64(f[2]), family: f[1] });
+    }
+    return out;
+}
+
+// Items and labels are aligned positionally (row i of the items
+// file is row i of the labels file; the label index field and the
+// family column were verified to agree with the item structure
+// column on every set used here).
+fn rv_load_set(items_path: string, labels_path: string) -> RSet {
+    var items: Array<CItem> = ctrl_load_items(items_path);
+    var labels: Array<RLabel> = rv_load_labels(labels_path);
+    var prompts: Array<string> = [];
+    var ops: Array<i64> = [];
+    var families: Array<string> = [];
+    var i: i64 = 0;
+    while i < len(items) && i < len(labels) {
+        push(prompts, items[i].prompt);
+        push(ops, labels[i].op);
+        push(families, labels[i].family);
+        i = i + 1;
+    }
+    return RSet { prompts: prompts, ops: ops, families: families };
+}
+
+fn rv_is_digit_str(tok: string) -> bool {
+    if len(tok) == 0 { return false; }
+    for i in 0..len(tok) {
+        let b: i64 = ord_at(tok, i);
+        if b < 48 || b > 57 { return false; }
+    }
+    return true;
+}
+
+// Lowercase + split on non-[a-z0-9]; digit strings also emit NUM.
+fn rv_tokens(prompt: string) -> Array<string> {
+    var toks: Array<string> = [];
+    var cur: string = "";
+    var i: i64 = 0;
+    while i <= len(prompt) {
+        var emit: bool = false;
+        var b: i64 = -1;
+        if i < len(prompt) {
+            b = ord_at(prompt, i);
+            if b >= 65 && b <= 90 { b = b + 32; }
+            if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                cur = cur + chr(b);
+            } else {
+                emit = true;
+            }
+        } else {
+            emit = true;
+        }
+        if emit && len(cur) > 0 {
+            push(toks, cur);
+            if rv_is_digit_str(cur) { push(toks, "NUM"); }
+            cur = "";
+        }
+        i = i + 1;
+    }
+    return toks;
+}
+
+fn rv_features(prompt: string) -> Array<string> {
+    var toks: Array<string> = rv_tokens(prompt);
+    var feats: Array<string> = [];
+    for i in 0..len(toks) { push(feats, toks[i]); }
+    var i: i64 = 0;
+    while i + 1 < len(toks) {
+        push(feats, toks[i] + "#" + toks[i + 1]);
+        i = i + 1;
+    }
+    return feats;
+}
+
+// ---- vocabulary: open-addressing hash table over feature strings ----
+
+fn rv_hash(s: string) -> i64 {
+    var h: i64 = 7;
+    for i in 0..len(s) {
+        h = (h * 31 + ord_at(s, i)) - ((h * 31 + ord_at(s, i)) / 1000003) * 1000003;
+    }
+    return h;
+}
+
+struct RVocab {
+    keys: Array<string>;
+    idx: Array<i64>;
+    words: Array<string>;
+}
+
+fn rv_vocab_new(cap: i64) -> RVocab {
+    var keys: Array<string> = [];
+    var idx: Array<i64> = [];
+    var i: i64 = 0;
+    while i < cap { push(keys, ""); push(idx, 0 - 1); i = i + 1; }
+    return RVocab { keys: keys, idx: idx, words: [] };
+}
+
+// Lookup only: the vocab index of feat, or -1 when unseen.
+fn rv_lookup(v: RVocab, feat: string) -> i64 {
+    let cap: i64 = len(v.keys);
+    var slot: i64 = rv_hash(feat) - (rv_hash(feat) / cap) * cap;
+    var probes: i64 = 0;
+    while probes < cap {
+        if v.idx[slot] < 0 { return 0 - 1; }
+        if v.keys[slot] == feat { return v.idx[slot]; }
+        slot = slot + 1;
+        if slot >= cap { slot = 0; }
+        probes = probes + 1;
+    }
+    return 0 - 1;
+}
+
+// Intern: like rv_lookup, but creates the entry when unseen.
+fn rv_intern(var v: RVocab, feat: string) -> i64 {
+    let cap: i64 = len(v.keys);
+    var slot: i64 = rv_hash(feat) - (rv_hash(feat) / cap) * cap;
+    var probes: i64 = 0;
+    while probes < cap {
+        if v.idx[slot] < 0 {
+            let ni: i64 = len(v.words);
+            push(v.words, feat);
+            v.keys[slot] = feat;
+            v.idx[slot] = ni;
+            return ni;
+        }
+        if v.keys[slot] == feat { return v.idx[slot]; }
+        slot = slot + 1;
+        if slot >= cap { slot = 0; }
+        probes = probes + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- the model ----
+
+struct RModel {
+    vocab: RVocab;
+    counts: Array<i64>;
+    class_docs: Array<i64>;
+    class_toks: Array<i64>;
+    ndocs: i64;
+}
+
+fn rv_feat_idxs(m: RModel, prompt: string) -> Array<i64> {
+    var feats: Array<string> = rv_features(prompt);
+    var out: Array<i64> = [];
+    for i in 0..len(feats) {
+        let ix: i64 = rv_lookup(m.vocab, feats[i]);
+        if ix >= 0 { push(out, ix); }
+    }
+    return out;
+}
+
+// Scores all 13 classes for a feature-index list; writes the argmax
+// class into best_out[0] and its posterior into post_out[0].
+fn rv_predict(m: RModel, fidx: Array<i64>, var best_out: Array<i64>,
+              var post_out: Array<f64>) {
+    let v: i64 = len(m.vocab.words);
+    var scores: Array<f64> = [];
+    var c: i64 = 0;
+    while c < 13 {
+        var s: f64 = ln(((m.class_docs[c] + 1) * 1.0) / ((m.ndocs + 13) * 1.0));
+        let denom: f64 = (m.class_toks[c] + v) * 1.0;
+        var i: i64 = 0;
+        while i < len(fidx) {
+            s = s + ln(((m.counts[fidx[i] * 13 + c] + 1) * 1.0) / denom);
+            i = i + 1;
+        }
+        push(scores, s);
+        c = c + 1;
+    }
+    var best: i64 = 0;
+    c = 1;
+    while c < 13 {
+        if scores[c] > scores[best] { best = c; }
+        c = c + 1;
+    }
+    var denom2: f64 = 0.0;
+    c = 0;
+    while c < 13 {
+        denom2 = denom2 + exp(scores[c] - scores[best]);
+        c = c + 1;
+    }
+    best_out[0] = best;
+    post_out[0] = exp(scores[best] - scores[best]) / denom2;
+}
+
+// Decision at tau: -1 = abstain (NO-CLAIM), else the answered op.
+fn rv_decide(m: RModel, prompt: string, tau: f64) -> i64 {
+    var fidx: Array<i64> = rv_feat_idxs(m, prompt);
+    var best_out: Array<i64> = [0];
+    var post_out: Array<f64> = [0.0];
+    rv_predict(m, fidx, best_out, post_out);
+    if best_out[0] == 12 { return 0 - 1; }
+    if post_out[0] < tau { return 0 - 1; }
+    return best_out[0];
+}
+
+struct RGrade {
+    correct: i64;
+    wrong: i64;
+    abst: i64;
+    n: i64;
+}
+
+// Grade an answerable set (gold ops 0..11).
+fn rv_grade_sel(m: RModel, s: RSet, tau: f64) -> RGrade {
+    var g: RGrade = RGrade { correct: 0, wrong: 0, abst: 0, n: len(s.prompts) };
+    for i in 0..len(s.prompts) {
+        let d: i64 = rv_decide(m, s.prompts[i], tau);
+        if d < 0 { g.abst = g.abst + 1; }
+        if d >= 0 && d == s.ops[i] { g.correct = g.correct + 1; }
+        if d >= 0 && d != s.ops[i] { g.wrong = g.wrong + 1; }
+    }
+    return g;
+}
+
+// Grade an abstention set (gold op 12 for every row): returns the
+// number of correct abstentions.
+fn rv_grade_abs(m: RModel, s: RSet, tau: f64) -> i64 {
+    var ok: i64 = 0;
+    for i in 0..len(s.prompts) {
+        if rv_decide(m, s.prompts[i], tau) < 0 { ok = ok + 1; }
+    }
+    return ok;
+}
+
+fn rv_triple(g: RGrade) -> string {
+    let answered: i64 = g.correct + g.wrong;
+    var cov: f64 = 0.0;
+    var acc: f64 = 0.0;
+    if g.n > 0 { cov = (answered * 1.0) / (g.n * 1.0); }
+    if answered > 0 { acc = (g.correct * 1.0) / (answered * 1.0); }
+    var overall: f64 = 0.0;
+    if g.n > 0 { overall = (g.correct * 1.0) / (g.n * 1.0); }
+    return "coverage " + str_f64(cov) + " | acc-when-answering " + str_f64(acc)
+        + " | overall " + str_f64(overall) + " | correct " + str_i64(g.correct)
+        + "/" + str_i64(g.n) + " | answered-wrong " + str_i64(g.wrong)
+        + " | abstained " + str_i64(g.abst);
+}
+
+fn main() {
+    let a: Array<string> = args();
+    var p1: RSet = rv_load_set(rv_flag(a, "--pool1-items"), rv_flag(a, "--pool1-labels"));
+    var p2: RSet = rv_load_set(rv_flag(a, "--pool2-items"), rv_flag(a, "--pool2-labels"));
+    var devsel: RSet = rv_load_set(rv_flag(a, "--dev-sel-items"), rv_flag(a, "--dev-sel-labels"));
+    var devabs: RSet = rv_load_set(rv_flag(a, "--dev-abs-items"), rv_flag(a, "--dev-abs-labels"));
+    var s3sel: RSet = rv_load_set(rv_flag(a, "--s3-sel-items"), rv_flag(a, "--s3-sel-labels"));
+    var s3abs: RSet = rv_load_set(rv_flag(a, "--s3-abs-items"), rv_flag(a, "--s3-abs-labels"));
+
+    // Merge the two training pools (same pool as the neural heads).
+    var pool_prompts: Array<string> = [];
+    var pool_ops: Array<i64> = [];
+    for i in 0..len(p1.prompts) { push(pool_prompts, p1.prompts[i]); push(pool_ops, p1.ops[i]); }
+    for i in 0..len(p2.prompts) { push(pool_prompts, p2.prompts[i]); push(pool_ops, p2.ops[i]); }
+
+    var vocab: RVocab = rv_vocab_new(65536);
+    // Pass 1: build the vocabulary from the training pool only.
+    for d in 0..len(pool_prompts) {
+        var feats: Array<string> = rv_features(pool_prompts[d]);
+        for i in 0..len(feats) { let tmp: i64 = rv_intern(vocab, feats[i]); }
+    }
+    let vcount: i64 = len(vocab.words);
+
+    var counts: Array<i64> = [];
+    var z: i64 = 0;
+    while z < vcount * 13 { push(counts, 0); z = z + 1; }
+    var class_docs: Array<i64> = [];
+    var class_toks: Array<i64> = [];
+    var c: i64 = 0;
+    while c < 13 { push(class_docs, 0); push(class_toks, 0); c = c + 1; }
+
+    var m: RModel = RModel { vocab: vocab, counts: counts,
+        class_docs: class_docs, class_toks: class_toks,
+        ndocs: len(pool_prompts) };
+    // Pass 2: count.
+    for d in 0..len(pool_prompts) {
+        let op: i64 = pool_ops[d];
+        m.class_docs[op] = m.class_docs[op] + 1;
+        var feats2: Array<string> = rv_features(pool_prompts[d]);
+        for i in 0..len(feats2) {
+            let ix: i64 = rv_lookup(m.vocab, feats2[i]);
+            if ix >= 0 {
+                m.counts[ix * 13 + op] = m.counts[ix * 13 + op] + 1;
+                m.class_toks[op] = m.class_toks[op] + 1;
+            }
+        }
+    }
+
+    var report: string = "";
+    report = report + "RIVAL SELECTOR (multinomial naive Bayes, word uni+bi-grams, Laplace add-1)\n";
+    report = report + "train pool rows: " + str_i64(len(pool_prompts))
+        + " (pool1 " + str_i64(len(p1.prompts)) + " + pool2 " + str_i64(len(p2.prompts)) + ")\n";
+    report = report + "vocab features (train pool only): " + str_i64(vcount) + "\n";
+    report = report + "class doc counts 0..12:";
+    c = 0;
+    while c < 13 { report = report + " " + str_i64(m.class_docs[c]); c = c + 1; }
+    report = report + "\n\nTAU SWEEP ON DEV (registered rule)\n";
+
+    var taus: Array<f64> = [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50];
+    var sw_correct: Array<i64> = [];
+    var sw_wrong: Array<i64> = [];
+    var sw_absok: Array<i64> = [];
+    for t in 0..len(taus) {
+        var g: RGrade = rv_grade_sel(m, devsel, taus[t]);
+        var ab: i64 = rv_grade_abs(m, devabs, taus[t]);
+        push(sw_correct, g.correct);
+        push(sw_wrong, g.wrong);
+        push(sw_absok, ab);
+        let rate: f64 = (ab * 1.0) / (len(devabs.prompts) * 1.0);
+        report = report + "tau " + str_f64(taus[t]) + ": DEV-SEL correct "
+            + str_i64(g.correct) + "/" + str_i64(g.n) + " wrong " + str_i64(g.wrong)
+            + " abst " + str_i64(g.abst) + " | DEV-ABS correct-abstention "
+            + str_i64(ab) + "/" + str_i64(len(devabs.prompts))
+            + " rate " + str_f64(rate) + "\n";
+    }
+
+    // Registered tau rule.
+    var pick: i64 = 0 - 1;
+    var rule: string = "";
+    var t2: i64 = 0;
+    // Primary: eligible = DEV-ABS >= 0.90 AND DEV-SEL wrong <= 6.
+    while t2 < len(taus) {
+        let rate: f64 = (sw_absok[t2] * 1.0) / (len(devabs.prompts) * 1.0);
+        if rate >= 0.90 && sw_wrong[t2] <= 6 {
+            if pick < 0 || sw_correct[t2] > sw_correct[pick]
+                || (sw_correct[t2] == sw_correct[pick] && sw_wrong[t2] < sw_wrong[pick])
+                || (sw_correct[t2] == sw_correct[pick] && sw_wrong[t2] == sw_wrong[pick]
+                    && taus[t2] > taus[pick]) {
+                pick = t2;
+            }
+        }
+        t2 = t2 + 1;
+    }
+    if pick >= 0 { rule = "primary (eligible set non-empty)"; }
+    if pick < 0 {
+        // Fallback 1: among tau with DEV-ABS >= 0.90, max DEV-SEL correct.
+        t2 = 0;
+        while t2 < len(taus) {
+            let rate: f64 = (sw_absok[t2] * 1.0) / (len(devabs.prompts) * 1.0);
+            if rate >= 0.90 {
+                if pick < 0 || sw_correct[t2] > sw_correct[pick]
+                    || (sw_correct[t2] == sw_correct[pick] && sw_wrong[t2] < sw_wrong[pick])
+                    || (sw_correct[t2] == sw_correct[pick] && sw_wrong[t2] == sw_wrong[pick]
+                        && taus[t2] > taus[pick]) {
+                    pick = t2;
+                }
+            }
+            t2 = t2 + 1;
+        }
+        if pick >= 0 { rule = "fallback 1 (no eligible tau; best correct among DEV-ABS >= 0.90)"; }
+    }
+    if pick < 0 {
+        // Fallback 2: max DEV-ABS rate, then max DEV-SEL correct.
+        t2 = 0;
+        while t2 < len(taus) {
+            if pick < 0 { pick = t2; }
+            else {
+                let r_new: f64 = (sw_absok[t2] * 1.0) / (len(devabs.prompts) * 1.0);
+                let r_old: f64 = (sw_absok[pick] * 1.0) / (len(devabs.prompts) * 1.0);
+                if r_new > r_old
+                    || (r_new == r_old && sw_correct[t2] > sw_correct[pick])
+                    || (r_new == r_old && sw_correct[t2] == sw_correct[pick]
+                        && sw_wrong[t2] < sw_wrong[pick])
+                    || (r_new == r_old && sw_correct[t2] == sw_correct[pick]
+                        && sw_wrong[t2] == sw_wrong[pick] && taus[t2] > taus[pick]) {
+                    pick = t2;
+                }
+            }
+            t2 = t2 + 1;
+        }
+        rule = "fallback 2 (no tau reached DEV-ABS >= 0.90)";
+    }
+    let tau: f64 = taus[pick];
+    report = report + "picked tau " + str_f64(tau) + " via " + rule + "\n";
+
+    var gdev: RGrade = rv_grade_sel(m, devsel, tau);
+    report = report + "\nDEV-SEL at picked tau: " + rv_triple(gdev) + "\n";
+    let devabs_ok: i64 = rv_grade_abs(m, devabs, tau);
+    report = report + "DEV-ABS at picked tau: correct-abstention " + str_i64(devabs_ok)
+        + "/" + str_i64(len(devabs.prompts)) + " rate "
+        + str_f64((devabs_ok * 1.0) / (len(devabs.prompts) * 1.0)) + "\n";
+
+    // Sealed sets graded ONCE, at the picked tau.
+    var gs3: RGrade = rv_grade_sel(m, s3sel, tau);
+    report = report + "\nS3-SEL at picked tau (graded once): " + rv_triple(gs3) + "\n";
+    let s3abs_ok: i64 = rv_grade_abs(m, s3abs, tau);
+    report = report + "S3-ABS at picked tau (graded once): correct-abstention "
+        + str_i64(s3abs_ok) + "/" + str_i64(len(s3abs.prompts)) + " rate "
+        + str_f64((s3abs_ok * 1.0) / (len(s3abs.prompts) * 1.0)) + "\n";
+
+    // Per-family joint table for S3-SEL.
+    report = report + "\nS3-SEL per-family joint table (family: correct/wrong/abstained of n)\n";
+    var fam_names: Array<string> = [];
+    var fam_c: Array<i64> = [];
+    var fam_w: Array<i64> = [];
+    var fam_a: Array<i64> = [];
+    var fam_n: Array<i64> = [];
+    for i in 0..len(s3sel.prompts) {
+        var fi: i64 = 0 - 1;
+        var j: i64 = 0;
+        while j < len(fam_names) {
+            if fam_names[j] == s3sel.families[i] { fi = j; }
+            j = j + 1;
+        }
+        if fi < 0 {
+            push(fam_names, s3sel.families[i]);
+            push(fam_c, 0); push(fam_w, 0); push(fam_a, 0); push(fam_n, 0);
+            fi = len(fam_names) - 1;
+        }
+        fam_n[fi] = fam_n[fi] + 1;
+        let d: i64 = rv_decide(m, s3sel.prompts[i], tau);
+        if d < 0 { fam_a[fi] = fam_a[fi] + 1; }
+        if d >= 0 && d == s3sel.ops[i] { fam_c[fi] = fam_c[fi] + 1; }
+        if d >= 0 && d != s3sel.ops[i] { fam_w[fi] = fam_w[fi] + 1; }
+    }
+    for j2 in 0..len(fam_names) {
+        report = report + fam_names[j2] + ": " + str_i64(fam_c[j2]) + "/"
+            + str_i64(fam_w[j2]) + "/" + str_i64(fam_a[j2]) + " of "
+            + str_i64(fam_n[j2]) + "\n";
+    }
+
+    print(report);
+    let out: string = rv_flag(a, "--out");
+    if out != "" { write_file(out, report); }
+}
